@@ -54,7 +54,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 按名称、格式或能力搜索模型，安装新模型后点击刷新。选择上下文时可查看识别到的上限和当前档位。
 
 <p align="center">
-  <img src="docs/screenshots/picker.png" width="45%" alt="Windows 模型列表，显示引擎、量化格式和能力标签">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="macOS 上下文选择，双列显示可选档位">
+  <img src="docs/screenshots/picker.png" width="45%" alt="macOS 模型列表，显示引擎、量化格式和能力标签">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="macOS 上下文选择，双列显示可选档位">
 </p>
 
 ### 连接局域网设备
@@ -62,7 +62,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 点击左上角的应用图标或「设置」，进入「网络共享」。启用后，点击 API 地址、模型 ID 或密钥圆点即可复制对应内容。
 
 <p align="center">
-  <img src="docs/screenshots/mac-settings.png" width="45%" alt="macOS 设置中的网络共享与用量统计入口">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="Windows 网络共享，显示开关、密钥重置和连接信息">
+  <img src="docs/screenshots/mac-settings.png" width="45%" alt="macOS 设置中的网络共享与用量统计入口">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="macOS 网络共享，显示开关、密钥重置和连接信息">
 </p>
 
 > [!IMPORTANT]
@@ -73,10 +73,10 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 收起对话后，草稿会保留，回答也会继续生成。在「用量统计」中，可按今日、本月或累计查看当前模型的 Token 用量、生成速度和调用来源。
 
 <p align="center">
-  <img src="docs/screenshots/chat.png" width="45%" alt="Windows 本地对话和本次模型运行时长">&emsp;<img src="docs/screenshots/usage-expanded.png" width="45%" alt="Windows 展开窗口中的用量统计与本机、网络调用明细">
+  <img src="docs/screenshots/chat.png" width="45%" alt="macOS 本地对话和本次模型运行时长">&emsp;<img src="docs/screenshots/usage-expanded.png" width="45%" alt="macOS 展开窗口中的用量统计与本机、网络调用明细">
 </p>
 
-<sub>首屏两图均来自 macOS 原生窗口。其余截图来自 macOS 原生窗口和 Windows 界面模拟环境。对话、连接信息及用量均为演示数据。</sub>
+<sub>所有截图均来自 Glimmer 的 macOS 原生界面。设备信息、模型列表、对话、连接信息及用量均为演示数据。</sub>
 
 <details>
 <summary>用量如何统计？哪些数据会保留？</summary>
