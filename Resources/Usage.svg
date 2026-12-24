@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="134" height="110" viewBox="0 0 134 110" fill="none">
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#a3b6ff" stop-opacity=".11"/><stop offset="1" stop-color="#96adff" stop-opacity=".3"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2=".5" y2="1">
+      <stop stop-color="#d5e3ff" stop-opacity=".97"/><stop offset=".38" stop-color="#9dadff" stop-opacity=".82"/><stop offset="1" stop-color="#6384ff" stop-opacity=".32"/>
+    </linearGradient>
+    <linearGradient id="side" x1=".5" y1="0" x2=".5" y2="1">
+      <stop stop-color="#7f8eff"/><stop offset="1" stop-color="#4d60b4" stop-opacity=".28"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".5" y1="0" x2=".5" y2="1">
+      <stop stop-color="#e0e8ff"/><stop offset="1" stop-color="#b3caff" stop-opacity=".35"/>
+    </linearGradient>
+  </defs>
+  <path d="M16 77 89 51Q92 50 95 51L117 62Q121 64 117 66L45 93Q42 94 39 93L16 81Q12 79 16 77Z" fill="url(#base)" stroke="#b0bcff" stroke-opacity=".6"/>
+  <path d="M15 85 39 97Q42 98 45 97L118 70" stroke="#9fafff" stroke-opacity=".4"/>
+  <g stroke="url(#rim)" stroke-width=".9" stroke-linejoin="round">
+    <path d="M28 62l10 5v17l-10-5Z" fill="url(#front)"/>
+    <path d="M38 67l11-4v17l-11 4Z" fill="url(#side)"/>
+    <path d="M28 62l11-4 10 5-11 4Z" fill="#d7e5ff"/>
+    <path d="M48 43l10 5v29l-10-5Z" fill="url(#front)"/>
+    <path d="M58 48l11-4v29l-11 4Z" fill="url(#side)"/>
+    <path d="M48 43l11-4 10 5-11 4Z" fill="#d7e5ff"/>
+    <path d="M68 47l10 5v18l-10-5Z" fill="url(#front)"/>
+    <path d="M78 52l11-4v18l-11 4Z" fill="url(#side)"/>
+    <path d="M68 47l11-4 10 5-11 4Z" fill="#d7e5ff"/>
+    <path d="M88 19l10 5v39l-10-5Z" fill="url(#front)"/>
+    <path d="M98 24l11-4v39l-11 4Z" fill="url(#side)"/>
+    <path d="M88 19l11-4 10 5-11 4Z" fill="#e4edff"/>
+  </g>
+  <g fill="#dce4ff">
+    <path d="M31 45l21-20 19 5 11-15" stroke="#bdcdff" stroke-width="1.4" fill="none"/>
+    <circle cx="31" cy="45" r="2.2"/><circle cx="52" cy="25" r="2.2"/><circle cx="71" cy="30" r="2.2"/><circle cx="82" cy="15" r="2.2"/>
+    <path d="M23 24q.5 4 4.5 4.5-4 .5-4.5 4.5-.5-4-4.5-4.5 4-.5 4.5-4.5Z"/>
+    <circle cx="108" cy="84" r="1.4"/>
+  </g>
+</svg>

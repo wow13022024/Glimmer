@@ -1,0 +1,192 @@
+// Build and run with python3 -B Tests/lan.py. No live model or LAN interface.
+import Foundation
+
+private struct Failure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+private func check(_ condition: Bool, _ description: String) throws {
+    if !condition { throw Failure(description) }
+}
+
+@main struct LANTests {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.httpMaximumConnectionsPerHost = 10
+        config.timeoutIntervalForRequest = 16
+        return URLSession(configuration: config)
+    }()
+
+    static func request(_ address: String, key: String? = nil,
+                        body: [String: Any]? = nil) throws -> URLRequest {
+        guard let url = URL(string: address), url.host == "127.0.0.1" else {
+            throw Failure("test requires loopback")
+        }
+        var req = URLRequest(url: url)
+        if let key { req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.httpMethod = "POST"
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    static func fetch(_ req: URLRequest) async throws -> (Int, Data) {
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw Failure("expected HTTP") }
+        return (http.statusCode, data)
+    }
+
+    // Only the simulated client holds the bearer token.
+    struct Client {
+        let access:LANAccess
+        let key:String
+        var url:String {access.url}
+        var model:String {access.model}
+    }
+
+    static func chat(_ access: Client, _ text: String, stream: Bool = false) throws -> URLRequest {
+        try request(access.url + "/chat/completions", key: access.key, body: [
+            "model": access.model, "messages": [["role": "user", "content": text]], "stream": stream
+        ])
+    }
+
+    static func list(_ access: Client) async throws {
+        let (status, data) = try await fetch(request(access.url + "/models", key: access.key))
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let rows = json?["data"] as? [[String: Any]]
+        try check(status == 200 && rows?.count == 1 && rows?.first?["id"] as? String == access.model,
+                  "expected only the shared model")
+    }
+
+    static func queue(_ access: Client, backend: Int) async throws {
+        // The fixture holds the first generation open without producing tokens.
+        // Cancelling it must free the slot so the next stream can start.
+        let (pending, headers) = try await session.bytes(for: chat(access, "cancel", stream: true))
+        try check((headers as? HTTPURLResponse)?.statusCode == 200, "pending stream rejected")
+        pending.task.cancel()
+        let (stream, response) = try await session.bytes(for: chat(access, "stream", stream: true))
+        try check((response as? HTTPURLResponse)?.statusCode == 200, "stream rejected")
+        var lines = stream.lines.makeAsyncIterator()
+        let first = try await lines.next()
+        try check(first?.contains("first") == true, "missing first streamed chunk")
+        // The stream is deliberately held open. Exactly three of four further
+        // requests should wait, with the fourth refused before we release it.
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 1...4 {
+                let req = try chat(access, "queued-\(i)")
+                group.addTask { try await fetch(req).0 }
+            }
+            let refused = try await group.next() ?? 0
+            _ = try await fetch(request("http://127.0.0.1:\(backend)/release"))
+            try check(refused == 429, "expected queue limit")
+            for try await result in group { try check(result == 200, "waiting client failed") }
+        }
+        var done = false
+        while let line = try await lines.next() {
+            try check(!line.contains("usage"), "unexpected usage event")
+            if line.contains("[DONE]") { done = true }
+        }
+        try check(done, "missing end of stream")
+    }
+
+    static func run() async throws {
+        let local = LANHost(ip: "192.168.5.8", mask: "255.255.255.0", interface: "en0")
+        try check(local.accepts("192.168.5.12") && !local.accepts("192.168.6.12") &&
+                  !local.accepts("invalid"), "wrong LAN subnet checks")
+        let nonlocal = LANHost(ip: "203.0.113.1", mask: "255.255.255.0", interface: "en0")
+        try check(!nonlocal.accepts("203.0.113.2"), "non-private network accepted")
+        let backend = Int(CommandLine.arguments[1])!
+        let host = LANHost(ip: "127.0.0.1", mask: "255.0.0.0", interface: "lo0")
+        let server = LANServer()
+        let keys = LANKeyStore()
+        defer { server.stop(); session.invalidateAndCancel() }
+        var measured=UsageCount()
+        guard let verifier=try await keys.verifier(allowCreation:true) else {throw Failure("missing verifier")}
+        let access = try server.start(host:host,backendPort:backend,model:"fixture-a",verifier:verifier,
+                                      onUsage:{measured.add($0)},onLoss:{})
+        let a = Client(access:access,key:try await keys.keyForCopy(verifier))
+        let digest = verifier.digest.map { String(format:"%02x",$0) }.joined()
+        try check(try await fetch(request(a.url + "/models", key:digest)).0 == 401, "verifier accepted as bearer")
+        try check(!a.key.isEmpty && a.model == "fixture-a", "wrong access metadata")
+        try check(try await fetch(request(a.url + "/models")).0 == 401, "missing key accepted")
+        try check(try await fetch(request(a.url + "/models", key: "wrong")).0 == 401, "bad key accepted")
+        try await list(a)
+        let root = URL(string: a.url)!.deletingLastPathComponent().absoluteString
+        for path in ["api/pull", "api/delete", "v1/models/load"] {
+            let status = try await fetch(request(root + path, key: a.key, body: [:])).0
+            try check((400..<500).contains(status), "management endpoint available")
+        }
+        let text = ["role": "user", "content": "你好"]
+        let endpoint = a.url + "/chat/completions"
+        let wrongModel = try request(endpoint, key: a.key, body: ["model": "other-model", "messages": [text]])
+        try check((400..<500).contains(try await fetch(wrongModel).0), "wrong model accepted")
+        let media: [String: Any] = ["type": "image_url", "image_url": ["url": "https://example.invalid/image.jpg"]]
+        let badInput = try request(endpoint, key: a.key, body: [
+            "model": a.model, "messages": [["role": "user", "content": [media]]]
+        ])
+        try check((400..<500).contains(try await fetch(badInput).0), "non-text input accepted")
+        let call = try request(endpoint, key: a.key, body: [
+            "model": a.model, "messages": [text], "reasoning_effort": "off",
+            "tools": [["type": "function", "function": ["name": "get_time"]]]
+        ])
+        let (code, body) = try await fetch(call)
+        let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let choice = (json?["choices"] as? [[String: Any]])?.first
+        let answer = (choice?["message"] as? [String: Any])?["content"] as? String
+        try check(code == 200 && answer == "已收到", "chat reply missing")
+        try await queue(a, backend: backend)
+        server.stop()
+        try check(measured==UsageCount(calls:5,reported:5,input:68,output:18,cache:12),"wrong LAN counts or cancellation counted")
+        var probe=ReplyMeter()
+        probe.streaming=true
+        probe.includeUsage=true
+        let metrics=Data("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n".utf8)
+        var output=Data()
+        for byte in metrics {output.append(probe.receive(Data([byte])))}
+        try check(output==metrics && probe.finish().usage?.total==4,"split SSE usage")
+        for stream in [false,true] {
+            for error in ["null", #"{"message":"failed"}"#] {
+                var meter=ReplyMeter()
+                meter.streaming=stream
+                let json=#"{"error":\#(error),"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}}"#
+                let body=stream ? "data: "+json+"\n\ndata: [DONE]\n\n":json
+                _=meter.receive(Data(body.utf8))
+                let expected:Int? = error=="null" ? 120:nil
+                try check(meter.finish().usage?.total==expected,"incorrect usage for error field, stream=\(stream)")
+            }
+        }
+        guard let restored=try await keys.verifier(allowCreation:false) else {throw Failure("restore failed")}
+        let b = Client(access:try server.start(host:host,backendPort:backend,model:"fixture-b",verifier:restored,onLoss:{}),
+                       key:try await keys.keyForCopy(restored))
+        try check(a.key == b.key && b.model == "fixture-b", "key changed on restart")
+        try await list(b)
+        let replacement = try await keys.reset()
+        server.replaceKey(replacement)
+        try check(replacement != verifier, "reset did not rotate the key")
+        try check(try await fetch(request(b.url + "/models", key: a.key)).0 == 401, "stale key accepted")
+        let saved = try await keys.keyForCopy(replacement)
+        try check(LANVerifier(saved) == replacement, "new key not retained")
+        try await list(Client(access:b.access,key:saved))
+        server.stop()
+        do {
+            _ = try await fetch(request(b.url + "/models", key: b.key))
+            throw Failure("server still reachable after stop")
+        } catch {
+            let failure = error as NSError
+            guard failure.domain == NSURLErrorDomain,
+                  [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(failure.code) else {
+                throw error
+            }
+        }
+    }
+
+    static func main() async {
+        do { try await run() }
+        catch let error as Failure { print(error.description); exit(1) }
+        catch { print("LAN test failed, code", (error as NSError).code); exit(1) }
+    }
+}

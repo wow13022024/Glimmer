@@ -1,0 +1,170 @@
+'use strict';
+const fs=require('node:fs');
+const path=require('node:path');
+const {createHash}=require('node:crypto');
+const {Worker,workerData,parentPort,isMainThread}=require('node:worker_threads');
+
+// Keep paths out of the usage log, even for files sharing a display name.
+const modelKey=item=>createHash('sha256').update(item.usageID || item.id).digest('base64');
+const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seconds:0});
+const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
+function responseCounts(obj) {
+    const u=obj?.usage;
+    const prompt=u?.prompt_tokens ?? obj?.prompt_eval_count,output=u?.completion_tokens ?? obj?.eval_count;
+    if (!valid(prompt) || !valid(output)) return null;
+    const cached=u?.prompt_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
+    const cache=valid(cached) ? Math.min(cached,prompt):0;
+    const seconds=obj.eval_duration/1e9 || obj.timings?.predicted_ms/1000;
+    const timed=output>0 && seconds>0 && seconds<86400;
+    return {calls:1,reported:1,input:prompt-cache,output,cache,timedTokens:timed?output:0,seconds:timed?seconds:0};
+}
+function add(target,values) {
+    for (const key of Object.keys(target)) target[key]+=values[key];
+}
+function dateKey(date) {
+    return [date.getFullYear(),date.getMonth()+1,date.getDate()].map(n=>String(n).padStart(2,'0')).join('-');
+}
+
+function report(rows,period,now=new Date()) {
+    const prefix=dateKey(now).slice(0,[10,7,0][period]);
+    const total=empty(),local=empty(),lan=empty(),openCode=empty();
+    for (const {day,source,values} of rows) {
+        if (!day.startsWith(prefix)) continue;
+        add(total,values);
+        add(source==='lan'?lan:local,values);
+        if (source==='opencode') add(openCode,values);
+    }
+    return {total,local,lan,openCode};
+}
+
+function stamp(file) {
+    const stat=fs.statSync(file,{bigint:true,throwIfNoEntry:false});
+    return stat && [stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
+}
+
+// Read only local Ollama counts. Keep the external data out of usage.json.
+function openCodeRows({file,model,cancelled}) {
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(file,{readOnly:true});
+    try {
+        db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=250');
+        // Worker termination alone cannot interrupt a synchronous native SQLite scan.
+        db.function('check_active',()=>{
+            if (Atomics.load(cancelled,0)) throw Error('cancelled');
+            return 1;
+        });
+        const rows=db.prepare(`
+            WITH samples AS (
+                SELECT date(time_created/1000,'unixepoch','localtime') day,json_extract(data,'$.model.id') model,
+                    json_extract(data,'$.tokens.input') prompt,json_extract(data,'$.tokens.output') generated,
+                    coalesce(json_extract(data,'$.tokens.cache.read'),0) cached,
+                    json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
+                FROM session_message
+                WHERE type IN ('assistant','compaction') AND check_active() AND json_extract(data,'$.model.providerID')='ollama'
+                  AND json_extract(data,'$.model.id')=?
+                  AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
+            )
+            SELECT day,model,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
+                sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
+                sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
+            FROM samples WHERE prompt+generated+cached>0 GROUP BY day,model`).all(model);
+        return rows.filter(r=>r.day && [r.calls,r.input,r.output,r.cache,r.timedTokens,r.elapsed]
+            .every(n=>Number.isSafeInteger(n) && n>=0 && n<1e12))
+            .map(({day,model,calls,input,output,cache,timedTokens,elapsed})=>({day,model,source:'opencode',
+                values:{calls,reported:calls,input,output,cache,timedTokens,seconds:elapsed/1000}}));
+    } finally {db.close();}
+}
+
+if (!isMainThread && workerData?.usageQuery) parentPort.postMessage(openCodeRows(workerData));
+
+class UsageBook {
+    constructor(dataDir,home,env,notify) {
+        this.file=path.join(dataDir,'usage.json');
+        this.db=env.OPENCODE_DB || path.join(env.XDG_DATA_HOME || path.join(home,'.local/share'),'opencode/opencode.db');
+        this.notify=notify;
+        this.queries=new Set();
+        this.rows=[];
+        try {
+            const rows=JSON.parse(fs.readFileSync(this.file,'utf8'));
+            if (!Array.isArray(rows) || !rows.every(r=>typeof r.day==='string' && typeof r.model==='string' &&
+                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) &&
+                Object.keys(empty()).every(k=>Number.isFinite(r.values?.[k]) && r.values[k]>=0))) throw Error();
+            this.rows=rows;
+        } catch(e) {if (e.code!=='ENOENT') this.corrupt=true;}
+    }
+    record(item,source,count,now=new Date()) {
+        const day=dateKey(now),modelID=modelKey(item);
+        let row=this.rows.findLast(r=>r.modelID===modelID && r.day===day && r.source===source);
+        if (!row) this.rows.push(row={day,model:item.name,modelID,source,values:empty()});
+        add(row.values,count ?? {...empty(),calls:1});
+        if (!this.corrupt) {
+            try {
+                fs.mkdirSync(path.dirname(this.file),{recursive:true});
+                fs.writeFileSync(this.file+'.tmp',JSON.stringify(this.rows),{mode:0o600});
+                fs.renameSync(this.file+'.tmp',this.file);
+                this.failed=false;
+            } catch {this.failed=true;}
+        }
+        this.cache=null;
+        this.notify('usageChanged');
+    }
+    cancelQueries(all=false) {
+        for (const query of this.queries) if (all || query.auto) {
+            if (this.external===query) this.external=null;
+            query.cancel();
+        }
+    }
+    readExternal(model,refresh) {
+        const last=this.external?.model===model ? this.external:null;
+        if (!refresh || this.queries.has(last)) return last?.data;
+        if (!path.isAbsolute(this.db) || /^[\\/]{2}/.test(this.db)) return;
+        let signature;
+        try {
+            const db=stamp(this.db);
+            if (!db) {this.external=null;return;}
+            signature=db+'|'+(stamp(this.db+'-wal') || '');
+        } catch {signature='unreadable';}
+        const auto=refresh==='auto';
+        if (auto && last?.signature===signature && (!last.retry || Date.now()<last.retry)) return last.data;
+        const request=this.external={model,signature,auto,rows:last?.rows};
+        let timer;
+        request.data=new Promise((resolve,reject)=>{
+            const cancelled=new Int32Array(new SharedArrayBuffer(4));
+            const worker=new Worker(__filename,{workerData:{usageQuery:true,file:this.db,model,cancelled}});
+            request.cancel=()=>{
+                Atomics.store(cancelled,0,1);
+                reject(Error('cancelled'));
+                void worker.terminate();
+            };
+            this.queries.add(request);
+            timer=setTimeout(request.cancel,15000);
+            worker.once('message',resolve);
+            worker.once('error',reject);
+            worker.once('exit',()=>reject(Error()));
+        }).then(rows=>{
+            request.rows=rows;
+            return {rows};
+        },()=>{
+            request.retry=Date.now()+60000;
+            return {rows:request.rows,unavailable:true};
+        }).finally(()=>{
+            clearTimeout(timer);
+            this.queries.delete(request);
+            delete request.cancel;
+        });
+        return request.data;
+    }
+    snapshot(item,unique,external) {
+        const now=new Date(),day=dateKey(now),cached=this.cache;
+        if (cached && cached.item===item && cached.unique===unique && cached.external===external && cached.day===day)
+            return cached.data;
+        const id=item && modelKey(item);
+        // Legacy entries only identify a model by name. Never guess between duplicates.
+        const rows=item ? this.rows.filter(r=>r.model===item.name && (r.modelID===undefined ? unique:r.modelID===id)):[];
+        if (external?.rows) rows.push(...external.rows);
+        const data={periods:[0,1,2].map(i=>report(rows,i,now)),failed:!!(this.failed||this.corrupt),unavailable:!!external?.unavailable};
+        this.cache={item,unique,external,day,data};
+        return data;
+    }
+}
+module.exports={UsageBook,responseCounts,report};

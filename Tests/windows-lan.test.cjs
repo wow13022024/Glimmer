@@ -1,0 +1,556 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const os=require('node:os');
+const http=require('node:http');
+const {randomBytes}=require('node:crypto');
+const fs=require('node:fs');
+const path=require('node:path');
+const {once}=require('node:events');
+const {setTimeout:delay}=require('node:timers/promises');
+const {Backend}=require('../Windows/backend.cjs');
+const {network,onSubnet}=require('../Windows/lan.cjs');
+
+const privateAddress='192.168.45.12';
+function wifi(address=privateAddress) {
+    return {'Wi-Fi':[{address,netmask:'255.255.255.0',internal:false,family:'IPv4',mac:'1a:2b:3c:4d:5e:6f'}]};
+}
+
+async function wait(fn) {
+    for (let n=0;n<100;n++) {
+        if (fn()) return;
+        await delay(10);
+    }
+    assert.fail('未在限定时间内收到预期请求');
+}
+
+// Only bind to loopback in tests. Simulate the private interface and peer
+// address at the socket boundary without requiring access to the host LAN.
+async function local(t, answer, autostart=true) {
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-local-'));
+    const events=[],calls=[];
+    let interfaces=wifi(), peer='192.168.45.89', base='', busy=false;
+    const engine=http.createServer(async (req,res)=>{
+        let body='';
+        for await(const data of req) body+=data;
+        const reply=obj=>res.end(JSON.stringify(obj));
+        switch (req.url) {
+            case '/api/tags':return reply({models:[{name:'local-a',size:1000},{name:'local-b',size:1000}]});
+            case '/api/v1/models':return reply({models:[]});
+            case '/api/show':return reply({capabilities:['completion']});
+            case '/api/ps':return reply({models:[{name:'local-a'},{name:'local-b'}]});
+            case '/v1/chat/completions':{
+                const payload=JSON.parse(body);
+                calls.push({payload,headers:req.headers});
+                if (answer) return answer(payload,res,calls.length);
+                return reply({choices:[{message:{content:'ok'}}]});
+            }
+            default:assert.fail('不应调用此引擎接口 '+req.url);
+        }
+    });
+    engine.listen(0,'127.0.0.1');
+    await once(engine,'listening');
+    const port=engine.address().port;
+    t.mock.method(os,'networkInterfaces',()=>interfaces);
+    const listen=http.Server.prototype.listen;
+    const attempts=[];
+    t.mock.method(http.Server.prototype,'listen',function(options) {
+        assert.equal(options.host,privateAddress);
+        attempts.push(options.port);
+        if (busy && options.port===11434) {
+            queueMicrotask(()=>this.emit('error',Object.assign(new Error('busy'),{code:'EADDRINUSE'})));
+            return this;
+        }
+        this.prependOnceListener('listening',()=>{base='http://127.0.0.1:'+this.address().port;});
+        this.prependListener('connection',socket=>Object.defineProperty(socket,'remoteAddress',{value:peer}));
+        return listen.call(this,0,'127.0.0.1');
+    });
+    // Mock Electron's OS-bound storage with opaque handles valid only inside this test.
+    const vault=new Map();
+    const safeStorage={
+        isEncryptionAvailable:()=>true,
+        encryptString(token) {
+            const handle=randomBytes(16);
+            vault.set(handle.toString('hex'),token);
+            return handle;
+        },
+        decryptString:handle=>vault.get(handle.toString('hex'))
+    };
+    const instances=[];
+    const make=()=>{
+        const instance=new Backend({dataDir:dir,home:dir,ports:{ollama:port,studio:port},env:{},safeStorage,
+            notify:(_e,s)=>events.push(s)});
+        instances.push(instance);
+        return instance;
+    };
+    const b=make();
+    t.after(async()=>{
+        for (const instance of instances) await instance.invoke('quit');
+        engine.closeAllConnections();engine.close();
+        fs.rmSync(dir,{recursive:true,force:true});
+    });
+    await b.invoke('scan');
+    assert.equal(b.snapshot().shareEnabled,false);
+    assert.equal(b.snapshot().sharing,false);
+    assert.equal(b.shareKey(),'');
+    if (autostart) assert.equal((await b.invoke('start')).phase,'ready');
+    assert.equal(vault.size,0);
+    const send=(route,{method,body,token=b.shareKey(),headers={},signal}={})=>fetch(base+route,{
+        method:method || (body?'POST':'GET'),
+        headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json',...headers},
+        signal,body:body?JSON.stringify(body):undefined
+    });
+    const chat=(body={},opts={})=>send('/v1/chat/completions',{...opts,body:{model:'local-a',messages:[{role:'user',content:'hello'}],...body}});
+    return {b,make,safeStorage,vault,send,chat,events,calls,dir,attempts,base:()=>base,
+        peer:p=>peer=p,nic:n=>interfaces=n,conflict:()=>busy=true};
+}
+
+test('只选择物理私网 IPv4 并按实际掩码限制网段',t=>{
+    t.mock.method(os,'networkInterfaces',()=>({
+        ...wifi('169.254.1.1'),
+        'vEthernet (WSL)':wifi()['Wi-Fi'],
+        'VPN':wifi()['Wi-Fi'],
+        'Loopback':wifi('127.0.0.1')['Wi-Fi'],
+        'Cell':wifi('100.120.37.4')['Wi-Fi'],
+        'Ethernet':wifi('172.18.2.9')['Wi-Fi']
+    }));
+    assert.equal(network().address,'172.18.2.9');
+    const subnet={address:'172.18.2.91',netmask:'255.255.255.192'};
+    for (const address of ['172.18.2.64','172.18.2.127','172.18.2.129','172.18.3.91','172.33.2.92','::1','127.0.0.1'])
+        assert.equal(onSubnet(subnet,address),false);
+    assert.equal(onSubnet(subnet,'172.18.2.67'),true);
+});
+
+test('共享默认关闭，认证、网段与路由隔离，冲突端口回退，密钥只在主进程可取',async t=>{
+    const {b,events,dir,send,calls,attempts,conflict,peer}=await local(t);
+    conflict();
+    const state=await b.invoke('share',true);
+    assert.deepEqual(attempts,[11434,11435]);
+    assert.equal(state.shareURL,'http://'+privateAddress+':11435/v1');
+    assert.equal(state.shareModel,'local-a');
+    const token=b.shareKey();
+    assert.equal(Buffer.from(token,'base64url').length,32);
+    assert.equal((await send('/v1/models',{token:'wrong'})).status,401);
+    assert.equal((await send('/v1/models',{headers:{Authorization:token}})).status,401);
+    const models=await (await send('/v1/models')).json();
+    assert.deepEqual(models.data.map(m=>m.id),['local-a']);
+    for (const route of ['/api/generate','/api/show','/api/tags','/api/v1/models/unload','/v1/models?all','/v1/completions'])
+        assert.equal((await send(route,{method:'POST'})).status,404);
+    assert.equal(calls.length,0);
+    peer('192.168.46.201');
+    await assert.rejects(send('/v1/models'));
+    peer('192.168.45.205');
+    await b.invoke('share',false);
+    assert.equal(b.shareKey(),'');
+    assert.equal(b.snapshot().phase,'ready');
+    await b.invoke('share',true);
+    assert.equal(b.shareKey(),token);
+    assert.equal((await send('/v1/models',{token})).status,200);
+    assert.equal(JSON.stringify(events).includes(token),false);
+    for (const name of fs.readdirSync(dir)) assert.equal(fs.readFileSync(path.join(dir,name),'utf8').includes(token),false);
+});
+
+test('仅向本机固定模型转发已验证的文本、函数调用和生成参数，不转发密钥及自定义字段',async t=>{
+    const {b,calls,chat,base}=await local(t);
+    await b.invoke('share',true);
+    const prompt={temperature:0,stream:false,top_p:0.5,reasoning_effort:'off',
+        messages:[
+            {role:'user',content:[{type:'text',text:'how'}]},
+            {role:'assistant',content:null,reasoning_content:'tool',tool_calls:[{type:'function',id:'call-1',function:{name:'time',arguments:'{}'}}]},
+            {role:'tool',tool_call_id:'call-1',content:'5'}
+        ],
+        tools:[{type:'function',function:{name:'time',parameters:{type:'object',properties:{tz:{type:'string'}}}}}],
+        parallel_tool_calls:true,tool_choice:'auto', keep_alive:0,metadata:{extra:'arbitrary'}
+    };
+    const response=await chat(prompt,{headers:{'X-Custom':'ignored'}});
+    assert.equal((await response.json()).choices[0].message.content,'ok');
+    const {payload,headers}=calls[0];
+    assert.equal(payload.model,'local-a');
+    assert.equal(payload.reasoning_effort,'off');
+    assert.equal(payload.messages[0].content,'how');
+    assert.equal(payload.messages[1].reasoning_content,'tool');
+    assert.deepEqual(payload.messages[1].tool_calls,prompt.messages[1].tool_calls);
+    assert.deepEqual(payload.messages[2],prompt.messages[2]);
+    assert.deepEqual(payload.tools,prompt.tools);
+    assert.equal(payload.tool_choice,'auto');
+    assert.equal(payload.parallel_tool_calls,true);
+    assert.equal(payload.keep_alive,undefined);
+    assert.equal(payload.metadata,undefined);
+    assert.equal(headers.authorization,undefined);
+    assert.equal(headers['x-custom'],undefined);
+    for (const invalid of [
+        {model:'local-b'},
+        {messages:[{role:'user',content:[{type:'image_url',image_url:{url:'https://example.invalid'}}]}]},
+        {images:['file:///tmp/data']},
+        {messages:[{role:'user',content:'no',attachments:['data']}]},
+        {tools:[{type:'web_search'}]},
+        {tools:[{type:'function',function:{name:'time',parameters:{$ref:'https://example.invalid'}}}]}
+    ]) assert.equal((await chat(invalid)).status,400);
+    // Probe the length limit before sending a body. Rejecting early is allowed
+    // to close the socket while a larger fetch body is still being uploaded.
+    const oversized=await new Promise((resolve,reject)=>{
+        const r=http.request(base()+'/v1/chat/completions',{method:'POST',headers:{
+            'Content-Type':'application/json','Content-Length':1024*1024+1,
+            'Authorization':'Bearer '+b.shareKey()
+        }},res=>{res.resume();resolve(res.statusCode);});
+        r.on('error',reject);r.end();
+    });
+    assert.equal(oversized,413);
+    assert.equal(calls.length,1);
+    assert.deepEqual(b.snapshot().turns,[]);
+});
+
+test('引擎已开始流式响应时，首个字到达前就能收到响应头并取消生成',async t=>{
+    let upstream;
+    const {b,chat,calls}=await local(t,(_body,res)=>{
+        upstream=res;
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.flushHeaders();
+    });
+    await b.invoke('share',true);
+    const stream=await chat({stream:true},{signal:AbortSignal.timeout(3000)});
+    assert.equal(stream.status,200);
+    assert.match(stream.headers.get('content-type'),/event-stream/);
+    assert.equal(calls[0].payload.reasoning_effort,undefined);
+    await stream.body.cancel();
+    await wait(()=>upstream.destroyed && b.lan.jobs.size===0 && !b.lan.busy);
+});
+
+test('流式文本实时到达，串行三路等待，超过上限拒绝，断连清理',async t=>{
+    const open=[];
+    const {b,chat,calls}=await local(t,(_body,res)=>{
+        open.push(res);
+        res.write('data: {"choices":[{"delta":{"content":"早"}}]}\n\n');
+    });
+    await b.invoke('share',true);
+    const first=await chat({stream:true});
+    assert.match(first.headers.get('content-type'),/event-stream/);
+    const reader=first.body.getReader();
+    const text=new TextDecoder().decode((await reader.read()).value);
+    assert.match(text,/早/);
+    const waiting=[1,2,3].map(()=>chat({stream:true}));
+    await wait(()=>b.lan.waiting.length===3);
+    assert.equal((await chat({stream:true})).status,429);
+    assert.equal(calls.length,1);
+    open[0].end('data: [DONE]\n\n');
+    await wait(()=>open.length===2);
+    assert.equal(calls.length,2);
+    await reader.cancel();
+    await Promise.allSettled([b.invoke('share',false),...waiting]);
+    await wait(()=>open[1].destroyed);
+    assert.equal(calls.length,2);
+    assert.equal(b.shareKey(),'');
+});
+
+test('网络变更、切换、停止和退出均撤销共享，保持本机服务独立',async t=>{
+    const {b,nic,send,base}=await local(t);
+    nic({});
+    assert.ok((await b.invoke('share',true)).shareError);
+    assert.equal(b.snapshot().shareEnabled,true);
+    assert.equal(b.snapshot().sharing,false);
+    assert.equal(b.snapshot().phase,'ready');
+    nic(wifi());
+    await b.invoke('share',true);
+    nic(wifi('192.168.45.13'));
+    await assert.rejects(send('/v1/models'));
+    assert.equal(b.snapshot().sharing,false);
+    assert.equal(b.snapshot().shareEnabled,true);
+    assert.equal(b.snapshot().phase,'ready');
+    nic(wifi());
+    await b.invoke('share',true);
+    const prior=base();
+    const next=b.snapshot().models.find(m=>m.name==='local-b');
+    await b.invoke('select',next.id);
+    assert.equal(b.snapshot().phase,'ready');
+    assert.equal(b.snapshot().shareEnabled,false);
+    assert.equal(b.shareKey(),'');
+    await assert.rejects(fetch(prior+'/v1/models'));
+    await b.invoke('share',true);
+    await b.invoke('stop');
+    assert.equal(b.shareKey(),'');
+    assert.equal(b.snapshot().sharing,false);
+    assert.equal(b.snapshot().shareEnabled,true);
+    assert.equal((await b.invoke('start')).sharing,true);
+    await b.invoke('quit');
+    assert.equal(b.shareKey(),'');
+    assert.equal(b.snapshot().sharing,false);
+});
+
+test('每个模型单独记住开关，停机和加载时可更改，仅在就绪时恢复，共用本机密钥',async t=>{
+    const {b,make,attempts,vault,send,events}=await local(t,null,false);
+    const [a,other]=b.snapshot().models;
+    const armed=await b.invoke('share',true);
+    assert.equal(armed.phase,'off');
+    assert.equal(armed.shareEnabled,true);
+    assert.equal(armed.sharing,false);
+    assert.equal(b.shareKey(),'');
+    assert.equal(attempts.length,0);
+    assert.equal((await b.invoke('select',other.id)).shareEnabled,false);
+    assert.equal((await b.invoke('start')).sharing,false);
+    assert.equal((await b.invoke('select',a.id)).sharing,true);
+    const token=b.shareKey();
+    assert.ok(token);
+    assert.equal((await b.invoke('select',other.id)).sharing,false);
+    await b.invoke('stop');
+    const loading=b.invoke('start');
+    assert.equal(b.snapshot().phase,'loading');
+    assert.equal((await b.invoke('share',true)).sharing,false);
+    assert.equal((await loading).sharing,true);
+    assert.equal(b.shareKey(),token);
+    await b.invoke('quit');
+    assert.equal(b.shareKey(),'');
+    const again=make();
+    const found=await again.invoke('scan');
+    assert.equal(found.selected.id,other.id);
+    assert.equal(found.shareEnabled,true);
+    assert.equal(found.sharing,false);
+    assert.equal((await again.invoke('start')).sharing,true);
+    assert.equal(again.shareKey(),token);
+    assert.equal((await send('/v1/models',{token})).status,200);
+    assert.equal(vault.size,1);
+    assert.equal((await again.invoke('share',false)).sharing,false);
+    assert.equal((await again.invoke('select',a.id)).sharing,true);
+    assert.equal((await again.invoke('select',other.id)).sharing,false);
+    await again.invoke('quit');
+    const third=make();
+    assert.equal((await third.invoke('scan')).shareEnabled,false);
+    assert.equal((await third.invoke('start')).sharing,false);
+    assert.equal((await third.invoke('select',a.id)).sharing,true);
+    await third.invoke('stop');
+    assert.equal((await third.invoke('share',false)).shareEnabled,false);
+    assert.equal((await third.invoke('start')).sharing,false);
+    assert.ok(events.every(s=>!s.sharing || (s.shareEnabled && s.phase==='ready' && s.shareURL && s.shareModel)));
+});
+
+test('手动重置原子替换密钥，保留端口，立即断开流式对话和队列中的所有请求',async t=>{
+    let live;
+    const {b,make,attempts,chat,calls,send,events,dir,base}=await local(t,(_payload,res,n)=>{
+        if (n!==1) return res.end('{}');
+        live=res;
+        res.write('data: {"choices":[{"delta":{"content":"早"}}]}\n\n');
+    });
+    const before=await b.invoke('share',true);
+    const url=base(),token=b.shareKey();
+    const reader=(await chat({stream:true})).body.getReader();
+    await reader.read();
+    const streamClosed=assert.rejects(reader.read());
+    const requests=[1,2,3].map(()=>assert.rejects(chat({stream:true})));
+    await wait(()=>b.lan.waiting.length===3);
+    const reset=await b.invoke('resetShareKey');
+    const renewed=b.shareKey();
+    assert.equal(reset.shareKeyError,'');
+    assert.equal(reset.shareEnabled,true);
+    assert.equal(reset.sharing,true);
+    assert.equal(reset.shareURL,before.shareURL);
+    assert.equal(base(),url);
+    assert.deepEqual(attempts,[11434]);
+    assert.ok(renewed && renewed!==token);
+    assert.equal(b.lan.jobs.size,0);
+    assert.equal(b.lan.waiting.length,0);
+    await Promise.all([streamClosed,...requests]);
+    await wait(()=>live.destroyed);
+    assert.equal(calls.length,1);
+    assert.equal((await send('/v1/models',{token})).status,401);
+    assert.equal((await chat({},{token})).status,401);
+    assert.equal((await chat()).status,200);
+    assert.equal(calls.length,2);
+    await b.invoke('quit');
+    const again=make();
+    await again.invoke('scan');
+    assert.equal((await again.invoke('start')).sharing,true);
+    assert.equal(again.shareKey(),renewed);
+    for (const secret of [token,renewed]) {
+        assert.equal(JSON.stringify(events).includes(secret),false);
+        for (const name of fs.readdirSync(dir))
+            assert.equal(fs.readFileSync(path.join(dir,name)).includes(secret),false);
+    }
+});
+
+test('密钥可在未选模型或未启动时重置，不改变共享偏好，也不会意外开启监听',async t=>{
+    const {b,make,attempts,nic,vault}=await local(t,null,false);
+    await b.invoke('quit');
+    const fresh=make();
+    assert.equal(fresh.snapshot().selected,null);
+    const initial=await fresh.invoke('resetShareKey');
+    assert.equal(initial.shareKeyError,'');
+    assert.equal(initial.shareEnabled,false);
+    assert.equal(vault.size,1);
+    const first=[...vault.values()][0];
+    assert.equal(fresh.shareKey(),'');
+    await fresh.invoke('scan');
+    await fresh.invoke('share',true);
+    assert.deepEqual(attempts,[]);
+    assert.equal((await fresh.invoke('start')).sharing,true);
+    assert.equal(fresh.shareKey(),first);
+    await fresh.invoke('stop');
+    const reset=await fresh.invoke('resetShareKey');
+    assert.equal(reset.shareEnabled,true);
+    assert.equal(reset.sharing,false);
+    assert.deepEqual(attempts,[11434]);
+    nic({});
+    const failed=await fresh.invoke('start');
+    assert.ok(failed.shareError);
+    assert.equal(failed.shareKeyError,'');
+    const retry=await fresh.invoke('resetShareKey');
+    assert.equal(retry.shareError,failed.shareError);
+    assert.equal(retry.shareKeyError,'');
+    assert.equal(retry.sharing,false);
+    nic(wifi());
+    assert.equal((await fresh.invoke('share',true)).sharing,true);
+    assert.notEqual(fresh.shareKey(),first);
+    assert.equal(vault.size,3);
+});
+
+test('安全存储不可用、密钥损坏或丢失时不降级、不静默重建，支持修复后重试',async t=>{
+    const {b,make,safeStorage,vault,attempts}=await local(t);
+    safeStorage.isEncryptionAvailable=()=>false;
+    const unavailable=await b.invoke('share',true);
+    assert.ok(unavailable.shareKeyError);
+    assert.equal(unavailable.shareEnabled,true);
+    assert.equal(unavailable.sharing,false);
+    assert.deepEqual(attempts,[]);
+    assert.equal(vault.size,0);
+    assert.equal(fs.existsSync(b.keyPath),false);
+    safeStorage.isEncryptionAvailable=()=>true;
+    assert.equal((await b.invoke('share',true)).sharing,true);
+    const first=b.shareKey();
+    await b.invoke('quit');
+    fs.unlinkSync(b.keyPath);
+    const again=make();
+    await again.invoke('scan');
+    const missing=await again.invoke('start');
+    assert.equal(missing.sharing,false);
+    assert.ok(missing.shareKeyError);
+    assert.equal(missing.phase,'ready');
+    assert.equal(vault.size,1);
+    assert.equal(fs.existsSync(b.keyPath),false);
+    fs.writeFileSync(b.keyPath,'corrupted');
+    const broken=await again.invoke('share',true);
+    assert.equal(broken.sharing,false);
+    assert.ok(broken.shareKeyError);
+    assert.equal(vault.size,1);
+    assert.equal(fs.readFileSync(b.keyPath,'utf8'),'corrupted');
+    const reset=await again.invoke('resetShareKey');
+    assert.equal(reset.shareKeyError,'');
+    assert.equal(reset.sharing,false);
+    assert.equal(reset.shareEnabled,true);
+    assert.equal((await again.invoke('share',true)).sharing,true);
+    assert.notEqual(again.shareKey(),first);
+});
+
+test('写入或加密失败时原密钥和服务保持有效，不传递底层错误或残留临时文件',async t=>{
+    const {b,safeStorage,events,dir,send}=await local(t);
+    await b.invoke('share',true);
+    const token=b.shareKey(),ciphertext=fs.readFileSync(b.keyPath);
+    const encrypt=safeStorage.encryptString;
+    const assertIntact=async()=>{
+        const state=await b.invoke('resetShareKey');
+        assert.ok(state.shareKeyError);
+        assert.equal(state.sharing,true);
+        assert.equal(b.shareKey(),token);
+        assert.deepEqual(fs.readFileSync(b.keyPath),ciphertext);
+        assert.equal((await send('/v1/models',{token})).status,200);
+        assert.equal(JSON.stringify(events).includes(token),false);
+        assert.equal(fs.readdirSync(dir).some(name=>name.endsWith('.tmp')),false);
+    };
+    safeStorage.encryptString=()=>{throw new Error(token);};
+    await assertIntact();
+    safeStorage.encryptString=s=>Buffer.from(s);
+    await assertIntact();
+    safeStorage.encryptString=encrypt;
+    const rename=fs.renameSync;
+    t.mock.method(fs,'renameSync',(tmp,target)=>{
+        if (target===b.keyPath) throw new Error(token);
+        return rename(tmp,target);
+    });
+    await assertIntact();
+});
+
+test('同名不同来源模型不继承共享偏好，加载中关停可阻止自动监听',async t=>{
+    const {b,dir,attempts}=await local(t,null,false);
+    const a=b.snapshot().selected;
+    await b.invoke('share',true);
+    fs.mkdirSync(path.join(dir,'Models'));
+    fs.writeFileSync(path.join(dir,'Models',a.name+'.gguf'),'GGUF');
+    const {models}=await b.invoke('scan');
+    const other=models.find(m=>m.name===a.name && m.id!==a.id);
+    assert.equal((await b.invoke('select',other.id)).shareEnabled,false);
+    assert.equal((await b.invoke('select',a.id)).shareEnabled,true);
+    const starting=b.invoke('start');
+    assert.equal(b.snapshot().phase,'loading');
+    await b.invoke('share',false);
+    assert.equal((await starting).sharing,false);
+    assert.deepEqual(attempts,[]);
+});
+
+test('正在开启监听时重置或停止，不会恢复旧密钥或遗留端口',async t=>{
+    const {b,send,vault,base}=await local(t);
+    const opening=b.invoke('share',true);
+    assert.equal(b.snapshot().shareBusy,true);
+    const first=[...vault.values()][0];
+    await b.invoke('resetShareKey');
+    assert.equal((await opening).sharing,true);
+    assert.notEqual(b.shareKey(),first);
+    assert.equal((await send('/v1/models',{token:first})).status,401);
+    await b.invoke('share',false);
+    const reopening=b.invoke('share',true);
+    await b.invoke('stop');
+    await reopening;
+    assert.equal(b.snapshot().shareEnabled,true);
+    assert.equal(b.snapshot().sharing,false);
+    assert.equal(b.snapshot().shareBusy,false);
+    assert.equal(b.lan,null);
+    assert.equal(b.shareKey(),'');
+    await assert.rejects(fetch(base()+'/v1/models'));
+});
+
+test('偏好保存失败时默认不监听，关闭仍立即生效，退出前重试持久化关闭设置',async t=>{
+    const {b,attempts,make,base}=await local(t);
+    const rename=fs.renameSync;
+    let writable=false;
+    t.mock.method(fs,'renameSync',(tmp,target)=>{
+        if (!writable && target===b.path) throw new Error('locked');
+        return rename(tmp,target);
+    });
+    const failed=await b.invoke('share',true);
+    assert.ok(failed.shareError);
+    assert.equal(failed.shareEnabled,false);
+    assert.equal(failed.sharing,false);
+    assert.deepEqual(attempts,[]);
+    writable=true;
+    assert.equal((await b.invoke('share',true)).sharing,true);
+    writable=false;
+    const disabled=await b.invoke('share',false);
+    assert.equal(disabled.shareEnabled,false);
+    assert.equal(disabled.sharing,false);
+    assert.ok(disabled.shareError);
+    await assert.rejects(fetch(base()+'/v1/models'));
+    writable=true;
+    await b.invoke('quit');
+    const again=make();
+    assert.equal((await again.invoke('scan')).shareEnabled,false);
+    assert.equal((await again.invoke('start')).sharing,false);
+});
+
+test('局域网按成功调用计量，流式统计帧按客户端要求透传，鉴权失败不计入',async t=>{
+    const {b,chat,send}=await local(t,(body,res)=>{
+        const usage={prompt_tokens:100,completion_tokens:20,prompt_tokens_details:{cached_tokens:80}};
+        if (!body.stream) return res.end(JSON.stringify({choices:[{message:{content:'ok'}}],usage}));
+        assert.deepEqual(body.stream_options,{include_usage:true});
+        res.write('data: {"choices":[{"delta":{"content":"答"}}]}\n\ndata: {"choices":[],"usa');
+        res.end('ge":'+JSON.stringify(usage)+'}\r\n\r\ndata: [DONE]\n\n');
+    });
+    await b.invoke('share',true);
+    assert.equal((await send('/v1/models',{token:'bad'})).status,401);
+    await (await chat({stream:false})).text();
+    for (const include_usage of [false,true]) {
+        const result=await (await chat({stream:true,stream_options:{include_usage}})).text();
+        assert.match(result,/答/);
+        assert.match(result,/\[DONE\]/);
+        assert.equal(result.includes('usage'),include_usage);
+    }
+    await wait(()=>b.usage.rows.some(r=>r.source==='lan' && r.values.calls===3));
+    const report=(await b.usageReport(false)).periods[0];
+    assert.deepEqual(report.lan,{calls:3,reported:3,input:60,output:60,cache:240,timedTokens:0,seconds:0});
+    assert.equal(report.local.calls,0);
+});

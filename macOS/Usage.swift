@@ -1,0 +1,307 @@
+import Foundation
+import Combine
+import SQLite3
+
+// Input here excludes cache hits. Both Ollama and OpenAI include them in prompt tokens.
+struct UsageCount: Codable, Equatable {
+    var calls=0, reported=0, input=0, output=0, cache=0
+    var timedTokens=0, seconds=0.0
+    var total:Int { input+output+cache }
+    var speed:Double? { seconds>0 ? Double(timedTokens)/seconds : nil }
+
+    mutating func add(_ other:Self) {
+        calls+=other.calls; reported+=other.reported
+        input+=other.input; output+=other.output; cache+=other.cache
+        timedTokens+=other.timedTokens; seconds+=other.seconds
+    }
+
+    static func response(_ obj:[String:Any])->Self? {
+        func number(_ value:Any?)->Int? {
+            guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  let value=Int(exactly:n),value>=0,value<=Int32.max else{return nil}
+            return value
+        }
+        let usage=obj["usage"] as? [String:Any]
+        let details=usage?["prompt_tokens_details"] as? [String:Any]
+        guard let prompt=number(usage?["prompt_tokens"] ?? obj["prompt_eval_count"]),
+              let output=number(usage?["completion_tokens"] ?? obj["eval_count"]) else{return nil}
+        let cached=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
+        var result=Self(calls:1,reported:1,input:prompt-cached,output:output,cache:cached)
+        let timing=obj["timings"] as? [String:Any]
+        let duration=(obj["eval_duration"] as? Double).map{$0/1e9} ?? (timing?["predicted_ms"] as? Double ?? 0)/1000
+        if output>0,duration.isFinite,duration>0,duration<86400 {
+            result.timedTokens=output; result.seconds=duration
+        }
+        return result
+    }
+}
+
+// Keep at most one bounded SSE line, or a bounded, non-streaming JSON reply.
+// A client that didn't request usage must not receive an extra choices:[] event.
+struct ReplyMeter {
+    var streaming=false, includeUsage=false
+    private var buffer=Data(), overflow=false
+    private var measured:UsageCount?
+    private var finished=false, failed=false
+
+    mutating func receive(_ data:Data)->Data {
+        let limit=streaming ? 262144:4194304
+        if !streaming {
+            if buffer.count+data.count>limit {overflow=true;buffer.removeAll()}
+            if !overflow {buffer.append(data)}
+            return data
+        }
+        var output=Data()
+        var remaining=data[...]
+        while !remaining.isEmpty {
+            let end=remaining.firstIndex(of:10).map{$0+1}
+            let part=remaining[..<(end ?? remaining.endIndex)]
+            if overflow || buffer.count+part.count>limit {
+                output.append(buffer);buffer.removeAll()
+                output.append(part);overflow=end==nil
+            }else{
+                buffer.append(part)
+                if end != nil {
+                    if !consumeLine() {output.append(buffer)}
+                    buffer.removeAll(keepingCapacity:true)
+                }
+            }
+            remaining=remaining[part.endIndex...]
+        }
+        return output
+    }
+
+    private func hasError(_ obj:[String:Any])->Bool {
+        guard let error=obj["error"] else{return false}
+        return !(error is NSNull)
+    }
+
+    private mutating func consumeLine()->Bool {
+        guard buffer.starts(with:"data:".utf8) else{return false}
+        let payload=buffer.dropFirst(5)
+        if payload.starts(with:" [DONE]".utf8) || payload.starts(with:"[DONE]".utf8) {finished=true;return false}
+        guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? [String:Any] else{return false}
+        if hasError(obj) {failed=true}
+        let choices=obj["choices"] as? [[String:Any]]
+        if choices?.first?["finish_reason"] is String {finished=true}
+        if let count=UsageCount.response(obj) {
+            measured=count
+            return !includeUsage && choices?.isEmpty==true
+        }
+        return false
+    }
+
+    mutating func finish()->(tail:Data,usage:UsageCount?) {
+        var tail=Data()
+        if streaming {
+            if !buffer.isEmpty && !consumeLine() {tail=buffer}
+        }else if overflow {
+            finished=true
+        }else if let obj=(try? JSONSerialization.jsonObject(with:buffer)) as? [String:Any],!hasError(obj) {
+            finished=true; measured=UsageCount.response(obj)
+        }
+        buffer.removeAll()
+        return (tail,finished && !failed ? measured ?? UsageCount(calls:1):nil)
+    }
+}
+
+struct UsageRow: Codable, Equatable {
+    let day:String, model:String, source:String
+    var values:UsageCount
+    var modelID:String?
+
+    static func day(_ date:Date)->String {
+        var calendar=Calendar(identifier:.gregorian)
+        calendar.timeZone = .current
+        let c=calendar.dateComponents([.year,.month,.day],from:date)
+        return String(format:"%04d-%02d-%02d",c.year!,c.month!,c.day!)
+    }
+}
+
+extension LocalModel {
+    func readsOpenCode(in models:[LocalModel])->Bool {
+        if backend == .external {return true}
+        return backend == .ollama && !models.contains {
+            $0.name==name && $0.id != id && ($0.backend == .ollama || $0.backend == .external)
+        }
+    }
+}
+
+struct UsageReport {
+    var total=UsageCount(), local=UsageCount(), lan=UsageCount(), openCode=UsageCount()
+    init(_ rows:[UsageRow],period:Int,selected:LocalModel?,models:[LocalModel],now:Date=Date()) {
+        guard let selected else{return}
+        let id=selected.usageID
+        let external=selected.readsOpenCode(in:models)
+        // Older local rows only have a name. Never charge them to two same-named models.
+        let unique = !models.contains{$0.name==selected.name && $0.id != selected.id}
+        let day=UsageRow.day(now)
+        let prefix=day.prefix(period==0 ? 10:period==1 ? 7:0)
+        for row in rows where row.model==selected.name && row.day.hasPrefix(prefix) {
+            if row.source=="opencode" {
+                guard external else{continue}
+                openCode.add(row.values)
+            } else if let modelID=row.modelID {
+                guard modelID==id else{continue}
+            } else if !unique {continue}
+            total.add(row.values)
+            if row.source=="lan" {lan.add(row.values)} else {local.add(row.values)}
+        }
+    }
+}
+
+struct UsageSchedule:Equatable {
+    let name:String?
+    let visible:Bool
+    var interval:Duration {visible ? .seconds(3):.seconds(60)}
+}
+
+@MainActor final class UsageBook:ObservableObject {
+    private let defaults:UserDefaults
+    @Published private(set) var rows=[UsageRow]()
+    @Published private(set) var failed=false
+    @Published private(set) var external=OpenCodeUsage.Snapshot()
+    @Published private(set) var refreshing=false
+    private let reader:OpenCodeUsage
+    private var schedule=UsageSchedule(name:nil,visible:false)
+    private var polling:Task<Void,Never>?
+
+    init(_ defaults:UserDefaults,reader:OpenCodeUsage=OpenCodeUsage()) {
+        self.defaults=defaults
+        self.reader=reader
+        if let data=defaults.data(forKey:"usage.v1") {
+            do {rows=try JSONDecoder().decode([UsageRow].self,from:data)}
+            catch {failed=true}
+        }
+    }
+    deinit {polling?.cancel()}
+
+    func refresh() {watch(schedule,manual:true)}
+
+    func watch(_ plan:UsageSchedule,manual:Bool=false) {
+        polling?.cancel()
+        if plan.name != schedule.name && (external.unavailable || !external.rows.isEmpty) {
+            external=OpenCodeUsage.Snapshot()
+        }
+        schedule=plan
+        if refreshing != manual {refreshing=manual}
+        guard plan.visible || plan.name != nil || manual else{return}
+        polling=Task(priority:.utility) { [weak self,reader] in
+            var force=manual
+            var delay:Duration = plan.visible || force ? .zero : plan.interval
+            while !Task.isCancelled {
+                if delay > .zero {
+                    do {try await Task.sleep(for:delay)} catch {return}
+                }
+                let result=await reader.load(plan.name,force:force)
+                guard !Task.isCancelled,let self else{return}
+                if self.external != result {self.external=result}
+                if force {self.refreshing=false;force=false}
+                delay=result.unavailable ? .seconds(60):plan.interval
+            }
+        }
+    }
+
+    func record(_ count:UsageCount,model:LocalModel,lan:Bool=false,now:Date=Date()) {
+        guard !failed else{return}
+        let day=UsageRow.day(now), source=lan ? "lan":"chat", id=model.usageID
+        if let i=rows.lastIndex(where:{$0.day==day && $0.modelID==id && $0.source==source}) {
+            rows[i].values.add(count)
+        }else{
+            rows.append(UsageRow(day:day,model:model.name,source:source,values:count,modelID:id))
+        }
+        do {defaults.set(try JSONEncoder().encode(rows),forKey:"usage.v1")}
+        catch {failed=true}
+    }
+}
+
+// Only query numeric aggregates. Never merge OpenCode totals into persisted counters.
+actor OpenCodeUsage {
+    struct Snapshot:Equatable {
+        var rows=[UsageRow]()
+        var unavailable=false
+        var day=UsageRow.day(Date())
+    }
+    private struct Stamp:Equatable {
+        let file:UInt64, size:Int64, seconds:Int, nanoseconds:Int
+        init?(_ path:String) {
+            var info=stat()
+            guard stat(path,&info)==0 else{return nil}
+            file=info.st_ino; size=info.st_size
+            seconds=info.st_mtimespec.tv_sec; nanoseconds=info.st_mtimespec.tv_nsec
+        }
+    }
+    private let database:String
+    private var cached:(name:String,files:[Stamp?],zone:TimeZone,rows:[UsageRow])?
+    init(path:String=OpenCodeUsage.path) {database=path}
+
+    func load(_ name:String?,force:Bool=false)->Snapshot {
+        var result=Snapshot()
+        guard let name,!Task.isCancelled else{return result}
+        // A commit can change only the WAL. Stamp before reading so writes during
+        // a query are still picked up at the next check.
+        let files=[Stamp(database),Stamp(database+"-wal")]
+        let zone=TimeZone.current
+        if !force,let cached,cached.name==name,cached.files==files,cached.zone==zone {
+            result.rows=cached.rows
+            return result
+        }
+        do {
+            result.rows=try Self.read(name,path:database)
+            cached=(name,files,zone,result.rows)
+        } catch {
+            if cached?.name==name {
+                result.rows=cached?.rows ?? []
+                cached?.files=[] // Retry even if a manual read failed with the same stamps.
+            }
+            result.unavailable=true
+        }
+        return result
+    }
+
+    enum Failure:Error {case unavailable}
+    static var path:String {
+        let env=ProcessInfo.processInfo.environment
+        let root=env["XDG_DATA_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path+"/.local/share"
+        return env["OPENCODE_DB"] ?? root+"/opencode/opencode.db"
+    }
+    static func read(_ model:String,path:String=path) throws->[UsageRow] {
+        guard !model.isEmpty,path.hasPrefix("/"),FileManager.default.fileExists(atPath:path) else{return []}
+        var db:OpaquePointer?, stmt:OpaquePointer?
+        defer {sqlite3_finalize(stmt);sqlite3_close(db)}
+        guard sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY,nil)==SQLITE_OK else{throw Failure.unavailable}
+        sqlite3_busy_timeout(db,250)
+        sqlite3_progress_handler(db,10000,{_ in Task.isCancelled ? 1:0},nil)
+        sqlite3_exec(db,"PRAGMA trusted_schema=OFF",nil,nil,nil)
+        let sql="""
+        WITH samples AS (
+            SELECT date(time_created/1000,'unixepoch','localtime') day,
+                json_extract(data,'$.tokens.input') prompt,json_extract(data,'$.tokens.output') generated,
+                coalesce(json_extract(data,'$.tokens.cache.read'),0) cached,
+                json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
+            FROM session_message
+            WHERE type IN ('assistant','compaction') AND json_extract(data,'$.model.providerID')='ollama'
+              AND json_extract(data,'$.model.id')=?
+              AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
+        )
+        SELECT day,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
+            sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
+            sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
+        FROM samples WHERE prompt+generated+cached>0 GROUP BY day
+        """
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK else{throw Failure.unavailable}
+        let copy=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt,1,model,-1,copy)==SQLITE_OK else{throw Failure.unavailable}
+        var result=[UsageRow]()
+        while true {
+            let rc=sqlite3_step(stmt)
+            if rc==SQLITE_DONE {return result}
+            guard rc==SQLITE_ROW else{throw Failure.unavailable}
+            guard let date=sqlite3_column_text(stmt,0) else{continue}
+            let values=(1...6).map{Int(sqlite3_column_int64(stmt,Int32($0)))}
+            guard values.allSatisfy({$0>=0 && $0<1_000_000_000_000}) else{continue}
+            let count=UsageCount(calls:values[0],reported:values[0],input:values[1],output:values[2],cache:values[3],timedTokens:values[4],seconds:Double(values[5])/1000)
+            result.append(UsageRow(day:String(cString:date),model:model,source:"opencode",values:count))
+        }
+    }
+}

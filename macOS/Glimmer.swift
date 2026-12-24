@@ -1,0 +1,1155 @@
+import SwiftUI
+import AppKit
+import Combine
+import Metal
+
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Glimmer.log")
+let accent = Color(red:1,green:0.73,blue:0.35)
+enum Phase:String {
+    case off = "已停止", starting = "正在启动", loading = "加载中", ready = "运行中", stopping = "正在停止"
+}
+struct Issue:LocalizedError {
+    let message:String
+    init(_ text:String){message=text}
+    var errorDescription:String? {message}
+}
+final class LocalOnly:NSObject,URLSessionTaskDelegate {
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping (URLRequest?)->Void){completionHandler(nil)}
+}
+func freePort(_ first:Int)throws->Int {
+    for port in first...first+90 {
+        let fd=socket(AF_INET,SOCK_STREAM,0)
+        guard fd>=0 else{break}
+        defer{close(fd)}
+        var reuse:Int32=1
+        setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,socklen_t(MemoryLayout<Int32>.size))
+        var a=sockaddr_in()
+        a.sin_len=UInt8(MemoryLayout<sockaddr_in>.size);a.sin_family=sa_family_t(AF_INET)
+        a.sin_port=UInt16(port).bigEndian;a.sin_addr.s_addr=inet_addr("127.0.0.1")
+        let result=withUnsafePointer(to:&a){ptr in ptr.withMemoryRebound(to:sockaddr.self,capacity:1){Darwin.bind(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))}}
+        if result==0{return port}
+    }
+    throw Issue("没有可用的本地端口")
+}
+@MainActor final class Model:ObservableObject {
+    private(set) var readySince:ContinuousClock.Instant?
+    @Published var phase = Phase.off {
+        didSet {
+            if phase == .ready && oldValue != .ready {readySince=borrowed ? nil:.now}
+            if phase == .off {readySince=nil}
+            updateDisplayPhase()
+            if phase == .ready {
+                restoringShare = shareEnabled && (oldValue == .loading || oldValue == .starting)
+                startSharingIfNeeded()
+            }
+            else { closeShare() }
+            changed?()
+        }
+    }
+    // The service always uses phase. Only the labels coalesce short-lived states.
+    @Published private(set) var displayPhase = Phase.off
+    private var stopLabel: Task<Void, Never>?
+    private func updateDisplayPhase() {
+        stopLabel?.cancel()
+        stopLabel = nil
+        if phase == .stopping {
+            stopLabel = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                guard let self, self.phase == .stopping else { return }
+                self.displayPhase = .stopping
+                self.changed?()
+            }
+        } else {
+            let next: Phase = phase == .starting ? .loading : phase
+            if next != displayPhase { displayPhase = next }
+        }
+    }
+    enum Page {case navigation, sharing, usage}
+    @Published var page:Page?
+    lazy var usage=UsageBook(preferences)
+    @Published private(set) var shareEnabled=false
+    @Published private(set) var access:LANAccess?
+    @Published private(set) var shareError=""
+    @Published private(set) var needsShareAuthorization=false
+    @Published private(set) var resettingKey=false
+    @Published private(set) var keyRevision=0
+    private let server=LANServer()
+    private let shareKeys:LANKeyStore
+    let preferences:UserDefaults
+    private var shareID=UUID()
+    private var shareRequested=false
+    private var restoringShare=false
+    var showSharedModelLoading:Bool {
+        shareEnabled && (phase == .starting || phase == .loading || (restoringShare && shareRequested))
+    }
+    #if DEBUG
+    var testingHost=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
+    #endif
+
+    init(shareKeys:LANKeyStore=LANKeyStore(), preferences:UserDefaults?=nil) {
+        self.shareKeys=shareKeys
+        #if DEBUG
+        self.preferences=preferences ?? UserDefaults(suiteName:"local.mooebing.glimmer.test."+UUID().uuidString)!
+        #else
+        self.preferences=preferences ?? .standard
+        if preferences == nil { Self.migratePreferences(to:self.preferences,from:"local.weiguang.Halo") }
+        #endif
+        folders=self.preferences.stringArray(forKey:"folders") ?? []
+    }
+
+    static func migratePreferences(to defaults:UserDefaults,from oldDomain:String) {
+        let marker="didImportHaloPreferences"
+        guard !defaults.bool(forKey:marker) else {return}
+        let keys:Set<String>=["folders","modelCatalog","lastModel","lastName","lastSelection","context","hasShareKey","usage.v1"]
+        for (key,value) in defaults.persistentDomain(forName:oldDomain) ?? [:] {
+            guard keys.contains(key) || key.hasPrefix("ctx.") || key.hasPrefix("share.") else {continue}
+            if defaults.object(forKey:key)==nil {defaults.set(value,forKey:key)}
+        }
+        defaults.set(true,forKey:marker)
+    }
+
+    // Ending a session must not erase the user's choice for this model.
+    private func closeShare(){
+        shareID=UUID()
+        restoringShare=false
+        needsShareAuthorization=false
+        shareRequested=false
+        server.stop()
+        if access != nil {access=nil;changed?()}
+        if !shareError.isEmpty {shareError=""}
+    }
+
+    func setSharing(_ enabled:Bool){
+        guard let model=selected else{return}
+        preferences.set(enabled,forKey:"share."+model.id)
+        shareEnabled=enabled
+        if enabled {startSharingIfNeeded()} else {closeShare()}
+    }
+
+    func authorizeSharing() {
+        guard needsShareAuthorization, !shareRequested else {return}
+        startSharingIfNeeded(authorize:true)
+    }
+
+    private func startSharingIfNeeded(authorize:Bool=false){
+        guard phase == .ready, shareEnabled, access == nil, !chatName.isEmpty else {return}
+        shareRequested=true
+        guard !resettingKey else{return}
+        shareError=""
+        #if DEBUG
+        let network:LANHost?=testingHost
+        #else
+        let network=LANHost.current()
+        #endif
+        guard let host=network else {
+            shareRequested=false
+            shareError="未找到局域网地址，请先连接 Wi-Fi 或以太网。"
+            return
+        }
+        let id=UUID()
+        shareID=id
+        Task { [self] in
+            do {
+                guard id==shareID else{return}
+                let verifier=try await shareKeys.verifier(allowCreation:!preferences.bool(forKey:"hasShareKey"),authorize:authorize)
+                guard id==shareID, phase == .ready, shareEnabled, !resettingKey else{return}
+                shareRequested=false
+                needsShareAuthorization = verifier == nil
+                guard let verifier, let model=selected else{return}
+                preferences.set(true,forKey:"hasShareKey")
+                access=try server.start(host:host,backendPort:port,model:chatName,verifier:verifier,onUsage:{ [weak self] count in
+                    Task { @MainActor in self?.usage.record(count,model:model,lan:true) }
+                }){ [weak self] in
+                    Task { @MainActor in
+                        guard let self,self.shareID==id else{return}
+                        self.closeShare()
+                        self.shareError="网络地址已改变，请确认网络后关闭再打开共享。"
+                    }
+                }
+                changed?()
+            }catch{
+                if id==shareID {shareRequested=false;shareError=error.localizedDescription}
+            }
+        }
+    }
+
+    func shareKeyForCopy() async -> String? {
+        guard let active=access, !resettingKey else{return nil}
+        let id=shareID
+        do {
+            let key=try await shareKeys.keyForCopy(active.verifier)
+            guard id==shareID, !resettingKey, access?.verifier==active.verifier else{return nil}
+            shareError=""
+            return key
+        } catch {
+            if id==shareID {shareError=error.localizedDescription}
+            return nil
+        }
+    }
+
+    func resetShareKey(){
+        guard !resettingKey else{return}
+        resettingKey=true
+        if access == nil {shareID=UUID()}
+        Task {
+            do {
+                let verifier=try await shareKeys.reset()
+                preferences.set(true,forKey:"hasShareKey")
+                if let active=access {
+                    server.replaceKey(verifier)
+                    access=LANAccess(url:active.url,verifier:verifier,model:active.model)
+                }
+                keyRevision+=1
+                resettingKey=false
+                if shareRequested || needsShareAuthorization {needsShareAuthorization=false;startSharingIfNeeded()}
+                else if access != nil || !shareEnabled {shareError=""}
+                else if phase == .ready {shareError="密钥已重置，请确认网络后关闭再打开共享。"}
+            }catch{
+                resettingKey=false
+                shareError=error.localizedDescription
+            }
+        }
+    }
+    @Published var error = ""
+    @Published var chat = false
+    @Published var draft = ""
+    @Published var turns = [[String:String]]()
+    @Published var generating = false
+    @Published var context = 32.0
+    var contextTokens:Int {Int(context*1024)}
+    @Published var models=[LocalModel]()
+    @Published var selected:LocalModel?
+    @Published var browsing=false
+    @Published var choosingContext=false
+    private(set) var scanning=false
+    private var scanID=UUID()
+    private(set) var hasCatalog=false
+    private func saveCatalog(){
+        if let data=try? JSONEncoder().encode(models) {
+            preferences.set(data,forKey:"modelCatalog")
+            hasCatalog=true
+        }
+    }
+    func restoreSelection(){
+        let defaults=preferences
+        if let data=defaults.data(forKey:"modelCatalog"),
+           let cached=try? JSONDecoder().decode([LocalModel].self,from:data) {
+            hasCatalog=true
+            models=cached
+            let last=defaults.string(forKey:"lastModel")
+            apply(cached.first{$0.id==last} ?? cached.first)
+        }else if let data=defaults.data(forKey:"lastSelection"),
+           let item=try? JSONDecoder().decode(LocalModel.self,from:data){
+            models=[item];apply(item)
+        }
+    }
+    @Published var port=11434
+    @Published var borrowed=false
+    @Published var actualContext:Int?
+    @Published var folders=[String]()
+    var endpoint:String {"http://127.0.0.1:\(port)"}
+    var hardware:String {
+        let gib=ProcessInfo.processInfo.physicalMemory/1073741824
+        return (MTLCreateSystemDefaultDevice()?.name ?? "Mac")+" · "+String(gib)+" GB"
+    }
+    var memoryHint:String? {
+        guard let m=selected, m.size>0, UInt64(m.size)>ProcessInfo.processInfo.physicalMemory*7/10 else{return nil}
+        return "模型文件较大，建议先用较短的上下文。"
+    }
+    var base=Bundle.main.resourceURL!.appendingPathComponent("Engine")
+    var changed:(()->Void)?
+    var process:Process?
+    var work:Task<Void,Never>?
+    var reply:Task<Void,Never>?
+    var pending:LocalModel?
+    var instance=""
+    var loadedHere=false
+    private var awaitingLoad=false
+    var tag:String {selected?.name ?? ""}
+    var ollama:Bool {selected?.backend == .ollama || selected?.backend == .external}
+    var chatName:String {selected?.backend == .mlx ? "default_model" : (instance.isEmpty ? tag : instance)}
+    var histories=[String:[[String:String]]]()
+    var selectable:Bool { !generating && (phase == .ready || phase == .off) }
+    let session:URLSession = {
+        let cfg=URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary=[:];cfg.timeoutIntervalForRequest=300
+        return URLSession(configuration:cfg,delegate:LocalOnly(),delegateQueue:nil)
+    }()
+    func request(_ path:String,_ body:Object?=nil,at address:String?=nil) throws->URLRequest{
+        var r=URLRequest(url:URL(string:(address ?? endpoint)+path)!)
+        if let body{
+            r.httpMethod="POST";r.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            r.httpBody=try JSONSerialization.data(withJSONObject:body)
+        }
+        return r
+    }
+    private func serviceError(_ obj:Object?)->String? {
+        (obj?["error"] as? Object)?["message"] as? String ?? obj?["error"] as? String
+    }
+    func json(_ path:String,_ body:Object?=nil,at address:String?=nil,timeout:Double=300)async throws->Object{
+        var r=try request(path,body,at:address);r.timeoutInterval=timeout
+        let (data,res)=try await session.data(for:r)
+        let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object ?? [:]
+        if let msg=serviceError(obj){throw Issue(msg)}
+        guard (res as? HTTPURLResponse)?.statusCode == 200 else{throw Issue("服务未响应，请检查模型和日志。")}
+        return obj
+    }
+    func scan(folder:String?=nil){
+        guard phase == .off,!scanning,!generating else{return}
+        scanning=true
+        let ticket=UUID()
+        scanID=ticket
+        let paths=folders
+        Task{
+            var updated:[LocalModel]
+            if let folder {
+                let disk=await Task.detached {Catalog.files([folder],defaults:false)}.value
+                let ids=Set(models.map(\.id))
+                updated=Catalog.merge(models+disk.filter{!ids.contains($0.id)},nil,nil)
+            }else{
+                async let ol=try? json("/api/tags",at:"http://127.0.0.1:11434",timeout:1.5)
+                async let lm=try? json("/api/v1/models",at:"http://127.0.0.1:1234",timeout:1.5)
+                let disk=await Task.detached{Catalog.files(paths)}.value
+                updated=await Catalog.merge(disk,ol,lm)
+            }
+            guard scanID==ticket else{return}
+            let last=preferences.string(forKey:"lastModel")
+            let prior=preferences.string(forKey:"lastName")
+            let index=updated.firstIndex{$0.id==last} ?? updated.firstIndex{$0.name==prior}
+                ?? updated.firstIndex{$0.name=="qwen4:35b-a3b-dflash2-nvfp4"} ?? updated.indices.first
+            if let index,folder==nil {updated[index]=await serviceDetails(updated[index])}
+            guard scanID==ticket else{return}
+            scanning=false
+            guard phase == .off else{return}
+            guard paths==folders else{return}
+            let chosen=last==preferences.string(forKey:"lastModel") ? index:updated.firstIndex{$0.id==selected?.id}
+            let changedList=models != updated
+            if changedList { models=updated }
+            saveCatalog()
+            let next=chosen.map{updated[$0]}
+            if selected != next {apply(next)}
+            else if changedList {changed?()}
+        }
+    }
+    func manageFolder(_ remove:String?=nil){
+        guard !scanning,phase == .off else{return}
+        if let remove {
+            folders.removeAll{$0==remove}
+            let root=URL(fileURLWithPath:remove).resolvingSymlinksInPath().path
+            models.removeAll { item in
+                (item.path==root || item.path.hasPrefix(root+"/")) &&
+                !folders.contains{item.path==$0 || item.path.hasPrefix($0+"/")}
+            }
+            if !models.contains(where:{$0.id==selected?.id}) {apply(models.first)}
+            saveCatalog()
+        }else{
+            let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false
+            panel.prompt="添加目录"
+            guard panel.runModal() == .OK,let url=panel.url else{return}
+            if url.path=="/" || url.path==home.path {error="请选择具体的模型目录";return}
+            if !folders.contains(url.path){folders.append(url.path)}
+            scan(folder:url.path)
+        }
+        preferences.set(folders,forKey:"folders")
+    }
+    private func serviceDetails(_ model:LocalModel)async->LocalModel {
+        guard model.backend == .external,model.maxContext==nil || model.capabilities==nil,
+              let show=try? await json("/api/show",["model":model.name],at:"http://127.0.0.1:11434",timeout:1.5) else{return model}
+        var result=model
+        result.readMetadata(show)
+        result.maxContext=Catalog.contextLimit(show["model_info"] as? Object) ?? model.maxContext
+        return result
+    }
+    private func restoreContext(_ model:LocalModel){
+        let options=model.contexts
+        let saved=preferences.double(forKey:"ctx."+model.id)
+        let prior=model.name=="qwen4:35b-a3b-dflash2-nvfp4" ? preferences.double(forKey:"context") : 0
+        let fallback:Double=memoryHint != nil || ProcessInfo.processInfo.physicalMemory < 32*1024*1024*1024 ? 8:32
+        let preferred=saved>0 ? saved:prior
+        let target=options.contains(preferred) ? preferred : (preferred>0 ? min(preferred,fallback):fallback)
+        context=options.last{$0<=target} ?? options[0]
+    }
+    private func updateDetails(_ model:LocalModel){
+        guard selected?.id==model.id,selected != model else{return}
+        let limitChanged=selected?.maxContext != model.maxContext
+        selected=model
+        if let i=models.firstIndex(where:{$0.id==model.id}) {models[i]=model;saveCatalog()}
+        preferences.set(try? JSONEncoder().encode(model),forKey:"lastSelection")
+        if limitChanged {restoreContext(model)}
+    }
+    func apply(_ next:LocalModel?){
+        if selected?.id != next?.id {
+            choosingContext=false
+            closeShare()
+            shareEnabled=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false
+        }
+        if let old=selected { histories[old.id]=turns }
+        if selected?.id != next?.id {draft="";turns=next.flatMap{histories[$0.id]} ?? []}
+        selected=next;error="";actualContext=nil;borrowed=false;instance=""
+        port=next?.backend == .studio ? 1234:11434
+        if let next{
+            let d=preferences
+            d.set(try? JSONEncoder().encode(next),forKey:"lastSelection")
+            d.set(next.id,forKey:"lastModel");d.set(next.name,forKey:"lastName")
+            restoreContext(next)
+        }
+        else {preferences.removeObject(forKey:"lastSelection")}
+        changed?()
+    }
+    func select(_ model:LocalModel){
+        guard selectable,model.id != selected?.id else{return}
+        if model.backend == .mlx && Catalog.mlxServer == nil && phase == .ready {
+            error="未找到 mlx_lm.server，已保留当前模型。也可在 LM Studio 开启本地服务后刷新。";return
+        }
+        if phase == .ready {error="";pending=model;stop();return}
+        apply(model)
+        if model.backend == .external && (model.maxContext==nil || model.capabilities==nil) {
+            Task {
+                guard phase == .off,selected==model else{return}
+                let details=await serviceDetails(model)
+                if phase == .off,selected==model {updateDetails(details)}
+            }
+        }
+    }
+    func start(){
+        guard phase == .off,!generating,let model=selected else{return}
+        scanID=UUID();scanning=false;browsing=false;choosingContext=false
+        error="";phase = .starting
+        work=Task{
+            do{
+                guard phase == .starting else{return}
+                switch model.backend {
+                case .studio:try await loadStudio()
+                case .external:try await loadOllama(external:true)
+                default:
+                    port=try freePort(11434)
+                    try launch(model)
+                    try await waitForService()
+                    try Task.checkCancellation()
+                    if ollama {try await loadOllama(external:false)}
+                    else{
+                        phase = .loading
+                        _=try await json("/v1/chat/completions",["model":chatName,"messages":[["role":"user","content":"Hi"]],"max_tokens":1,"stream":false])
+                    }
+                }
+                try Task.checkCancellation()
+                guard phase != .stopping else{return}
+                phase = .ready
+            }catch{
+                if Task.isCancelled || phase == .stopping{return}
+                self.error=error.localizedDescription
+                stop()
+            }
+        }
+    }
+    func launch(_ model:LocalModel)throws{
+        let p=Process()
+        var env=ProcessInfo.processInfo.environment
+        for key in env.keys where key.hasPrefix("OLLAMA_") || key.hasPrefix("LLAMA_ARG_") || key.lowercased().hasSuffix("_proxy"){env[key]=nil}
+        env["LLAMA_ARG_CORS_ORIGINS"]="localhost";env["NO_PROXY"]="*";env["HF_HUB_OFFLINE"]="1";env["TRANSFORMERS_OFFLINE"]="1"
+        let local=["--host","127.0.0.1","--port",String(port)]
+        switch model.backend{
+        case .ollama:
+            let native=["/Applications/Ollama.app/Contents/Resources/ollama","/opt/homebrew/bin/ollama","/usr/local/bin/ollama"].first(where:fm.isExecutableFile(atPath:))
+            if #available(macOS 27,*){p.executableURL=base.appendingPathComponent("ollama")}
+            else if let native {p.executableURL=URL(fileURLWithPath:native)}
+            else {throw Issue("内置引擎需要 macOS 27，当前系统请使用已安装的 Ollama 服务。")}
+            p.arguments=["serve"]
+            env.merge(["OLLAMA_MODELS":model.path,"OLLAMA_HOST":"127.0.0.1:\(port)","OLLAMA_NO_CLOUD":"1","OLLAMA_NOPRUNE":"1","OLLAMA_CONTEXT_LENGTH":"\(contextTokens)","OLLAMA_KEEP_ALIVE":"-1","OLLAMA_MAX_LOADED_MODELS":"1","OLLAMA_NUM_PARALLEL":"1"]){_,v in v}
+        case .gguf:
+            if #available(macOS 27,*) {p.executableURL=base.appendingPathComponent("lib/ollama/llama-server")}
+            else if let path=["/opt/homebrew/bin/llama-server","/usr/local/bin/llama-server"].first(where:fm.isExecutableFile(atPath:)){p.executableURL=URL(fileURLWithPath:path)}
+            else{throw Issue("内置 GGUF 引擎需要 macOS 27，或使用本机 llama-server。")}
+            p.arguments=local+["--offline","-m",model.path,"--alias",model.name,"-c",String(contextTokens),"-np","1"]
+        case .mlx:
+            guard let path=Catalog.mlxServer else{throw Issue("此目录需要 mlx_lm.server，或在 LM Studio 中开启本地服务后刷新。")}
+            p.executableURL=URL(fileURLWithPath:path)
+            p.arguments=local+["--model",model.path]
+        default:throw Issue("服务配置无效")
+        }
+        p.environment=env
+        fm.createFile(atPath:logURL.path,contents:nil,attributes:[.posixPermissions:0o600])
+        if let file=try? FileHandle(forWritingTo:logURL){p.standardOutput=file;p.standardError=file}
+        p.terminationHandler={ [weak self] child in Task{@MainActor in
+            guard let self,self.process === child else{return}
+            if self.phase != .stopping && self.error.isEmpty {self.error="本机引擎退出，请检查模型格式、内存和运行日志。"}
+            self.work?.cancel();self.reply?.cancel();self.process=nil
+            self.finish()
+        }}
+        try p.run();process=p
+    }
+    func waitForService()async throws{
+        for _ in 0..<500{
+            try await Task.sleep(nanoseconds:400_000_000)
+            guard process?.isRunning==true else{throw Issue("引擎启动失败，请查看日志。")}
+            if (try? await json(ollama ? "/api/version":"/v1/models",timeout:2)) != nil {return}
+        }
+        throw URLError(.timedOut)
+    }
+    func running()async throws->Object?{
+        let ps=try await json("/api/ps")
+        guard let models=ps["models"] as? [Object] else{throw Issue("未能确认已加载的模型，请检查 Ollama 服务。")}
+        return models.first{($0["name"] as? String)==tag || ($0["model"] as? String)==tag}
+    }
+    private func requestLoad(_ path:String,_ body:Object)async throws->Object{
+        try Task.checkCancellation()
+        awaitingLoad=true
+        defer {awaitingLoad=false}
+        let result=try await json(path,body)
+        try Task.checkCancellation()
+        return result
+    }
+    func loadOllama(external:Bool)async throws{
+        phase = .loading
+        let info=try await json("/api/show",["model":tag])
+        if info["remote_host"] != nil || info["remote_model"] != nil {throw Issue("仅可启动本地模型")}
+        if let caps=info["capabilities"] as? [String],!caps.contains("completion"){throw Issue("该模型不支持文字对话")}
+        if var model=selected {
+            model.readMetadata(info)
+            model.maxContext=Catalog.contextLimit(info["model_info"] as? Object) ?? model.maxContext
+            updateDetails(model)
+        }
+        if external,let live=try await running(){
+            borrowed=true;actualContext=live["context_length"] as? Int;return
+        }
+        _=try await requestLoad("/api/generate",["model":tag,"stream":false,"keep_alive":external ? 300 : -1,"options":["num_ctx":contextTokens]])
+        loadedHere=true
+        guard phase == .loading else{return}
+        guard let live=try await running() else{throw Issue("模型未驻留，请查看日志。")}
+        actualContext=live["context_length"] as? Int
+    }
+    func loadStudio()async throws{
+        phase = .loading
+        let list=try await json("/api/v1/models")
+        guard let item=(list["models"] as? [Object])?.first(where:{$0["key"] as? String==tag}) else{throw Issue("模型已变更，请刷新列表。")}
+        if var model=selected {
+            model.readMetadata(item)
+            model.maxContext=Catalog.contextLimit(item) ?? model.maxContext
+            updateDetails(model)
+        }
+        if let live=(item["loaded_instances"] as? [Object])?.first,let key=live["id"] as? String {
+            instance=key;borrowed=true;actualContext=(live["config"] as? Object)?["context_length"] as? Int;return
+        }
+        let res=try await requestLoad("/api/v1/models/load",["model":tag,"context_length":contextTokens])
+        guard let key=res["instance_id"] as? String else{throw Issue("未能加载 LM Studio 模型")}
+        instance=key;loadedHere=true
+        actualContext=(res["load_config"] as? Object)?["context_length"] as? Int
+    }
+    func stop(){
+        guard phase != .off,phase != .stopping else{return}
+        phase = .stopping;reply?.cancel()
+        if let p=process {work?.cancel();if p.isRunning{p.terminate()};return}
+        let opening=work
+        // Cancel probes immediately, but keep an external load's reply so we can unload our instance.
+        if !awaitingLoad {opening?.cancel()}
+        Task {
+            await opening?.value
+            if loadedHere {
+                do {
+                    if ollama {_=try await json("/api/generate",["model":tag,"keep_alive":0],timeout:20)}
+                    else {_=try await json("/api/v1/models/unload",["instance_id":instance],timeout:20)}
+                }catch{self.error="未确认卸载，请检查本地服务。";pending=nil}
+            }
+            finish()
+        }
+    }
+    func finish(){
+        loadedHere=false;borrowed=false;actualContext=nil;instance=""
+        port=selected?.backend == .studio ? 1234:11434
+        phase = .off
+        if let next=pending {pending=nil;apply(next);start()}
+    }
+    func send(){
+        let original=draft
+        let input=original.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !input.isEmpty, phase == .ready, !generating, let model=selected else{return}
+        error="";draft="";generating=true
+        turns.append(["role":"user","content":input])
+        let messages=turns
+        turns.append(["role":"assistant","content":""])
+        reply=Task {
+            var answer=""
+            var nextUpdate=ContinuousClock.now
+            let interrupted="模型回复中断，请重试。"
+            defer {
+                if answer.isEmpty {
+                    turns.removeLast(2)
+                    if !Task.isCancelled && draft.isEmpty {draft=original}
+                } else if turns.last?["content"] != answer {
+                    turns[turns.count-1]["content"]=answer
+                }
+                generating=false
+            }
+            do {
+                try Task.checkCancellation()
+                var body:Object=["model":chatName,"messages":messages,"stream":true]
+                if ollama {
+                    if !borrowed {body["keep_alive"]=process == nil ? 300 : -1;body["options"]=["num_ctx":contextTokens]}
+                    if tag.lowercased().contains("qwen4"){body["think"]="high"}
+                }else{
+                    body["stream_options"]=["include_usage":true]
+                }
+                let req=try request(ollama ? "/api/chat":"/v1/chat/completions",body)
+                let (stream,response)=try await session.bytes(for:req)
+                let status=(response as? HTTPURLResponse)?.statusCode ?? 0
+                if !(200...299).contains(status) {
+                    var data=Data()
+                    for try await byte in stream {
+                        data.append(byte)
+                        if data.count>=8192 {break}
+                    }
+                    let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object
+                    throw Issue(serviceError(obj) ?? "模型请求失败（HTTP \(status)），请检查本机服务。")
+                }
+                var complete=false
+                var measured:UsageCount?
+                for try await line in stream.lines {
+                    try Task.checkCancellation()
+                    if line.isEmpty || line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {continue}
+                    let raw=line.hasPrefix("data:") ? String(line.dropFirst(5)).trimmingCharacters(in:.whitespaces) : line
+                    if raw=="[DONE]" {complete=true;break}
+                    if raw.isEmpty {continue}
+                    guard let obj=(try? JSONSerialization.jsonObject(with:Data(raw.utf8))) as? Object else{throw Issue(interrupted)}
+                    if let msg=serviceError(obj) {throw Issue(msg)}
+                    if let count=UsageCount.response(obj) {measured=count}
+                    let choice=(obj["choices"] as? [Object])?.first
+                    let msg=(obj["message"] as? Object) ?? (choice?["delta"] as? Object)
+                    if let text=msg?["content"] as? String,!text.isEmpty {
+                        answer+=text
+                        // Publish the first text immediately, then coalesce bursts of tokens.
+                        if ContinuousClock.now >= nextUpdate {
+                            turns[turns.count-1]["content"]=answer
+                            nextUpdate = .now + .milliseconds(33)
+                        }
+                    }
+                    if obj["done"] as? Bool == true {complete=true;break}
+                    // Compatible engines can send usage after the final content delta.
+                    if choice?["finish_reason"] is String {complete=true}
+                }
+                guard complete else{throw Issue(interrupted)}
+                if answer.isEmpty {throw Issue("未收到文本回复，请重试。")}
+                try Task.checkCancellation()
+                usage.record(measured ?? UsageCount(calls:1),model:model)
+            } catch {
+                if !Task.isCancelled {self.error=error is Issue || answer.isEmpty ? error.localizedDescription : interrupted}
+            }
+        }
+    }
+}
+
+struct Panel:View {
+    private static let icon:NSImage = NSImage(contentsOf:Bundle.main.resourceURL!.appendingPathComponent("icon_128x128.png")) ?? NSApp.applicationIconImage
+    @ObservedObject var m:Model
+    let panelWindow: () -> NSWindow?
+    @State private var copyEvent: (port: Int, id: UUID)?
+    @FocusState private var writing:Bool
+    @State private var resumeDraft=false
+    @State private var followingReply=true
+    private var choosing:Bool {m.browsing || m.choosingContext || m.page != nil}
+    private var canWrite:Bool {m.chat && !choosing && m.phase == .ready}
+    private var stopAppearance:Bool { m.displayPhase == .ready || m.displayPhase == .stopping }
+    private var actionTitle:String {
+        switch m.displayPhase {
+        case .off: return "启动模型"
+        case .ready: return m.borrowed ? "断开连接" : "停止模型"
+        case .starting, .loading: return "加载中"
+        case .stopping: return "正在停止"
+        }
+    }
+    private func submit(){
+        guard canWrite,!m.generating else{return}
+        m.send()
+        writing=true
+    }
+    private func header(navigating:Bool)->some View {
+        HStack(spacing:10){
+            Button {m.page=navigating ? nil:.navigation} label:{
+                Image(nsImage:Self.icon).resizable().frame(width:46,height:46).clipShape(HaloShape.control)
+            }.buttonStyle(QuietButton())
+            .accessibilityLabel(navigating ? "返回主界面":"选择界面")
+            .help(navigating ? "返回主界面":"网络共享与用量统计")
+            VStack(alignment:.leading,spacing:3){
+                Text("GLIMMER").tracking(0.6).centeredText(.modelTitle).frame(height:27)
+                Text("智能助手启动器").tracking(3.8).centeredText(.glimmer(11,500)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if navigating {
+                Button {m.page=nil} label:{
+                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
+                        .frame(width:26,height:26).haloSurface(HaloShape.compact)
+                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
+            } else {
+                if m.needsShareAuthorization {
+                    Button {m.page = .sharing} label:{
+                        Text("共享待授权").centeredText(.glimmer(11,500)).foregroundStyle(accent)
+                            .frame(height:26).contentShape(Rectangle())
+                    }.buttonStyle(QuietButton()).accessibilityLabel("授权恢复网络共享")
+                }
+                HStack(spacing:6){
+                    Circle().fill(m.displayPhase == .ready ? Color.green : (m.displayPhase == .off ? .gray : .orange)).frame(width:7,height:7)
+                    Text(m.displayPhase.rawValue).centeredText(.glimmer(12,500))
+                }.padding(.horizontal,11).frame(height:26).haloSurface(HaloShape.compact)
+            }
+        }
+    }
+    private var navigation:some View {
+        VStack(spacing:18){
+            header(navigating:true)
+            VStack(spacing:14){
+                PageCard(title:"网络共享",subtitle:"API 地址与访问密钥",artwork:"Share",expanded:m.chat){m.page = .sharing}
+                PageCard(title:"用量统计",subtitle:"调用次数与 Token 用量",artwork:"Usage",expanded:m.chat){m.page = .usage}
+            }
+        }
+        .padding(.horizontal,23).padding(.top,5).padding(.bottom,23)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        .onExitCommand {m.page=nil}
+    }
+    var body:some View{
+        VStack(spacing:18){
+            header(navigating:false)
+            VStack(alignment:.leading,spacing:13){
+                HStack {
+                    Button{m.browsing=true}label:{
+                        Text(m.selected?.title ?? "选择本机模型")
+                            .centeredText(.modelTitle)
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!m.selectable)
+                    .accessibilityHint("打开本机模型列表")
+                    RefreshIcon(m:m)
+                }.frame(height:26)
+                let badges=m.selected?.badges ?? ["点击名称添加模型目录"]
+                ModelBadges(labels:badges)
+                Divider()
+                HStack {
+                    Label {Text("上下文").centeredBody()} icon:{Image(systemName:"text.alignleft")}.foregroundStyle(.secondary)
+                    Spacer()
+                    if m.selected?.backend == .mlx {Text(m.selected?.maxContext.map{"引擎管理 · 最高 "+contextLabel(Double($0)/1024)} ?? "引擎管理").centeredBody().foregroundStyle(.secondary)}
+                    else if m.borrowed || (m.actualContext != nil && m.actualContext != m.contextTokens) {Text(m.actualContext.map{contextLabel(Double($0)/1024)} ?? "已有服务").centeredBody().frame(minWidth:80)}
+                    else {
+                        ContextButton(value:m.context){m.choosingContext=true}.disabled(m.phase != .off || m.selected == nil)
+                    }
+                }.font(.contextText)
+                HStack {
+                    Label("本地服务",systemImage:"network").foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        if NSPasteboard.general.setString(m.endpoint,forType:.string) {copyEvent=(m.port,UUID())}
+                    } label: {
+                        CopyLabel(text:"127.0.0.1:\(String(m.port))",copied:copyEvent?.port == m.port)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(QuietButton()).help("复制本地服务地址")
+                    .onChange(of:m.port) { _,_ in copyEvent=nil }
+                    .task(id:copyEvent?.id) {
+                        guard copyEvent != nil else{return}
+                        try? await Task.sleep(for:.milliseconds(1500))
+                        if !Task.isCancelled {copyEvent=nil}
+                    }
+                }.frame(height:16)
+            }.padding(18).haloSurface(HaloShape.panel)
+            if let hint=m.memoryHint,m.phase == .off,m.error.isEmpty{Text(hint).font(.glimmer(11)).foregroundStyle(accent)}
+            if !m.error.isEmpty{
+                HStack{Text(m.error).lineLimit(3).font(.glimmer(11)).foregroundStyle(.red).textSelection(.enabled);Spacer();Button("日志"){NSWorkspace.shared.open(logURL)}.buttonStyle(QuietButton()).foregroundStyle(accent)}
+            }
+            HStack(spacing:10){
+                Button{if m.phase == .off { m.start() } else {m.stop()}}label:{
+                    HStack {
+                        Group {
+                            if m.displayPhase == .loading || m.displayPhase == .stopping {ProgressView().controlSize(.small)}
+                            else if m.displayPhase == .off {lucideIcon("play")}
+                            else {lucideIcon("square",size:14)}
+                        }.frame(width:16,height:16)
+                        Text(actionTitle).centeredBody(600)
+                        if m.displayPhase == .ready,let start=m.readySince {
+                            ModelRuntime(start:start)
+                        }
+                    }.frame(maxWidth:.infinity).frame(height:44)
+                        .foregroundStyle(stopAppearance ? Color.white : Color.black)
+                        .background(stopAppearance ? Color.clear : accent.opacity(0.88),in:HaloShape.control)
+                        .contentShape(HaloShape.control)
+                        .haloSurface(HaloShape.control,tint:stopAppearance ? Color.gray.opacity(0.3):accent)
+                }.buttonStyle(QuietButton(dimWhenDisabled:m.phase == .off)).disabled(m.phase == .stopping || m.selected == nil || (m.phase == .off && m.generating))
+                .accessibilityHint(m.displayPhase == .loading ? "点击取消加载" : "")
+                .help(m.displayPhase == .loading ? "点击取消加载" : "")
+                Button{
+                    if m.chat {writing=false}
+                    m.chat.toggle()
+                }label:{
+                    Label {Text(m.chat ? "收起":"对话").centeredBody()} icon:{
+                        lucideIcon(m.chat ? "chevron-up":"message-square").offset(y:m.chat ? -0.5:-1)
+                    }.frame(width:78,height:44).contentShape(Rectangle()).haloSurface(HaloShape.control)
+                }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(m.phase != .ready && !m.chat).acceptChatClick()
+                Button {m.page = .navigation} label:{
+                    Label {Text("设置").centeredBody()} icon:{
+                        lucideIcon("settings").offset(y:-0.5)
+                    }.frame(width:78,height:44).contentShape(Rectangle()).haloSurface(HaloShape.control)
+                }.buttonStyle(QuietButton()).help("网络共享与用量统计")
+            }
+            if m.chat {
+                HStack{Text("本地对话").font(.glimmer(13,500));Spacer();Button("清空"){m.turns=[];writing=canWrite}.disabled(m.generating).buttonStyle(QuietButton()).foregroundStyle(.secondary)}
+                ScrollViewReader{reader in
+                    ScrollView{
+                        VStack(alignment:.leading,spacing:10){
+                            if m.turns.isEmpty{Text("对话仅保留在本次应用会话中").foregroundStyle(.secondary).frame(maxWidth:.infinity).padding(.top,55)}
+                            ForEach(m.turns.indices,id:\.self){i in
+                                let mine=m.turns[i]["role"] == "user"
+                                let text=m.turns[i]["content"] ?? ""
+                                Text(text.isEmpty ? "正在生成…":text).textSelection(.enabled).centeredBody().padding(10).haloSurface(HaloShape.control,tint:mine ? accent.opacity(0.15):nil).frame(maxWidth:.infinity,alignment:mine ? .trailing:.leading)
+                                    .scrollEntry(start:nil)
+                            }
+                            Color.clear.frame(height:1).id("end")
+                                .onGeometryChange(for:Bool.self){proxy in
+                                    guard let viewport=proxy.bounds(of:.scrollView) else{return true}
+                                    return viewport.maxY >= proxy.size.height-24
+                                } action:{followingReply=$0}
+                        }.coordinateSpace(name:"entryList")
+                    }.frame(height:170)
+                    .onAppear{reader.scrollTo("end",anchor:.bottom)}
+                    .onChange(of:m.turns){old,new in
+                        if followingReply || new.count>old.count {reader.scrollTo("end",anchor:.bottom)}
+                    }
+                }
+                HStack(spacing:0){
+                    TextField(m.phase == .ready ? "输入消息":"模型就绪后可输入",text:$m.draft)
+                        .textFieldStyle(.plain).centeredBody().focused($writing).onSubmit{submit()}
+                        .padding(.leading,12).frame(maxWidth:.infinity,minHeight:40)
+                        .contentShape(Rectangle())
+                        .onTapGesture{writing=true}.acceptChatClick()
+                    Button{
+                        if let event=NSApp.currentEvent,event.type == .leftMouseUp,event.clickCount>1 {return}
+                        if m.generating {m.reply?.cancel();writing=true}
+                        else {submit()}
+                    }label:{
+                        Image(systemName:m.generating ? "stop.circle.fill":"arrow.up.circle.fill")
+                            .font(.system(size:20)).foregroundStyle(accent)
+                            .frame(width:40,height:40).contentShape(Rectangle())
+                    }.buttonStyle(QuietButton())
+                    .accessibilityLabel(m.generating ? "停止生成":"发送")
+                }.haloSurface(HaloShape.control).disabled(!canWrite)
+                .task(id:canWrite){
+                    guard canWrite else{writing=false;return}
+                    await Task.yield()
+                    guard !Task.isCancelled else{return}
+                    resumeDraft = !m.draft.isEmpty
+                    writing=true
+                }
+                .onChange(of:writing){_,focused in
+                    guard focused,resumeDraft else{return}
+                    resumeDraft=false
+                    // AppKit selects the whole draft on programmatic focus.
+                    // Only collapse this automatic selection, never a user's click.
+                    DispatchQueue.main.async {
+                        guard writing,canWrite,let editor=panelWindow()?.firstResponder as? NSTextView,
+                              editor.isFieldEditor,!editor.hasMarkedText(),editor.string==m.draft,
+                              editor.selectedRange().length==editor.string.utf16.count else{return}
+                        editor.setSelectedRange(NSRange(location:editor.string.utf16.count,length:0))
+                    }
+                }
+            }
+        }.padding(.horizontal,23).padding(.bottom,23).padding(.top,5).frame(width:390)
+        .opacity(choosing ? 0:1).allowsHitTesting(!choosing).accessibilityHidden(choosing)
+        .overlay {
+            if m.page == .navigation {navigation}
+            else if m.page == .usage {UsagePanel(book:m.usage,selected:m.selected,models:m.models,expanded:m.chat){m.page=nil}}
+            else if m.page == .sharing {SharingPanel(m:m)}
+            else if m.browsing {ModelBrowser(m:m)}
+            else if m.choosingContext,let model=m.selected {
+                ContextBrowser(value:m.context,model:model,choose:{n in
+                    guard m.phase == .off,model==m.selected,model.contexts.contains(n) else{return}
+                    m.context=n
+                    m.preferences.set(n,forKey:"ctx."+model.id)
+                    m.choosingContext=false
+                },close:{m.choosingContext=false})
+            }
+        }
+        .background(WindowSurface(uniform:m.choosingContext))
+        .scrollIndicators(.never)
+        .font(.glimmer(13))
+    }
+}
+
+// Keep one clock per run. Only the small readout redraws each second.
+struct ModelRuntime:View {
+    let start:ContinuousClock.Instant
+    @State private var seconds:Int64=0
+
+    static func label(_ seconds:Int64)->String {
+        String(format:"%02lld:%02lld:%02lld",seconds/3600,seconds/60%60,seconds%60)
+    }
+
+    var body:some View {
+        Text(Self.label(seconds)).monospacedDigit().tracking(0.5).centeredText(.glimmer(12,500))
+            .frame(minWidth:56)
+            .foregroundStyle(.white.opacity(0.76)).lineLimit(1)
+            .accessibilityLabel("已运行 "+Self.label(seconds))
+            .task(id:start){
+                while !Task.isCancelled {
+                    seconds=start.duration(to:.now).components.seconds
+                    do {try await Task.sleep(until:start + .seconds(seconds+1),clock:.continuous)}
+                    catch {return}
+                }
+            }
+    }
+}
+
+private struct RefreshIcon:View {
+    @ObservedObject var m:Model
+    var body:some View {
+        RefreshButton(title:"刷新本机模型",busy:{m.scanning}) {m.scan()}
+            .font(.system(size:16,weight:.medium)).foregroundStyle(accent)
+            .disabled(m.phase != .off || m.generating)
+    }
+}
+
+private struct ModelRow:View {
+    let item:LocalModel
+    let current:Bool
+    let choose:()->Void
+    var body:some View {
+        Button(action:choose) {
+            HStack(spacing:12){
+                Image(systemName:"cube").font(.system(size:17,weight:.medium))
+                    .foregroundStyle(current ? accent : .secondary)
+                    .frame(width:34,height:34).background(.white.opacity(0.055),in:HaloShape.compact)
+                VStack(alignment:.leading,spacing:item.capabilities==nil ? 4:2){
+                    Text(item.title).centeredText(.pickerOption)
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(detail).centeredText(.glimmer(11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    if let caps=item.capabilities {
+                        Text(caps.joined(separator:"  ·  ")).centeredText(.glimmer(11)).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
+                    }
+                }
+                Spacer(minLength:2)
+                if current {Image(systemName:"checkmark.circle.fill").font(.system(size:17)).foregroundStyle(accent)}
+            }.padding(.horizontal,12).padding(.vertical,7).frame(minHeight:item.capabilities==nil ? 62:74)
+            .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15) : nil)
+            .contentShape(Rectangle())
+        }.buttonStyle(QuietButton())
+            .help(item.path.isEmpty ? item.menuTitle : item.path)
+            .accessibilityValue(current ? "已选择" : "")
+    }
+    var detail:String {
+        var parts=item.badges
+        parts[0]=item.backend.rawValue
+        if item.size>0 {
+            let size=ByteCountFormatter.string(fromByteCount:item.size,countStyle:.file)
+            if !parts.contains(size){parts.append(size)}
+        }
+        return parts.joined(separator:"  ·  ")
+    }
+}
+
+private struct ModelBrowser:View {
+    @ObservedObject var m:Model
+    @State private var search=""
+    @State private var folders=false
+    @FocusState private var typing:Bool
+    var results:[LocalModel]{
+        let q=search.trimmingCharacters(in:.whitespacesAndNewlines)
+        var items=m.models.filter{q.isEmpty || ([$0.title,$0.menuTitle]+$0.badges+($0.capabilities ?? [])).joined(separator:" ").localizedCaseInsensitiveContains(q)}
+        if let i=items.firstIndex(where:{$0.id==m.selected?.id}),i>0{
+            let current=items.remove(at:i)
+            items.insert(current,at:0)
+        }
+        return items
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:15){
+            HStack(spacing:10){
+                Text(folders ? "模型目录":"选择模型").centeredText(.modelTitle)
+                if !folders{
+                    Text(String(m.models.count)).monospacedDigit().centeredText(.glimmer(12,500))
+                        .foregroundStyle(accent).padding(.horizontal,8).frame(minWidth:24).frame(height:24).background(accent.opacity(0.10),in:HaloShape.badge)
+                }
+                Spacer()
+                Button{close()}label:{
+                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
+                        .frame(width:26,height:26).haloSurface(HaloShape.compact)
+                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
+            }
+            if folders{
+                Text("移除目录不会删除模型文件").font(.glimmer(11)).foregroundStyle(.secondary)
+                ScrollView{
+                    VStack(spacing:8){
+                        ForEach(m.folders,id:\.self){p in
+                            HStack{
+                                Image(systemName:"folder").foregroundStyle(accent)
+                                Text(p).centeredBody().lineLimit(1).truncationMode(.middle).help(p)
+                                Spacer()
+                                Button{m.manageFolder(p);if m.folders.isEmpty{folders=false}}label:{
+                                    Image(systemName:"minus.circle")
+                                }.buttonStyle(QuietButton()).help("从列表移除")
+                            }.padding(12).haloSurface(HaloShape.row).scrollEntry()
+                        }
+                    }.coordinateSpace(name:"entryList")
+                }
+            }else{
+                HStack(spacing:9){
+                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                    TextField("",text:$search).accessibilityLabel("搜索名称、格式或能力").textFieldStyle(.plain).centeredBody().focused($typing)
+                        .onSubmit{if results.count==1,let first=results.first{choose(first)}}
+                    if !search.isEmpty {Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(QuietButton())}
+                }.padding(.horizontal,12).frame(height:36).haloSurface(HaloShape.control)
+                if results.isEmpty {
+                    Text(m.models.isEmpty ? "未找到本机模型，可添加模型目录":"没有匹配的模型")
+                        .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
+                } else {
+                    ScrollView{
+                        VStack(spacing:7){
+                            ForEach(results){item in
+                                ModelRow(item:item,current:m.selected?.id==item.id){choose(item)}.scrollEntry()
+                            }
+                        }.padding(1).coordinateSpace(name:"entryList")
+                    }.scrollBounceBehavior(.basedOnSize)
+                }
+            }
+            Divider()
+            HStack(spacing:12){
+                if m.phase == .off{
+                    Button{m.manageFolder();search=""}label:{Label {Text("添加目录").centeredBody()} icon:{Image(systemName:"folder.badge.plus")}}.buttonStyle(QuietButton()).foregroundStyle(accent)
+                    if m.folders.isEmpty { Spacer();Text(m.hardware).centeredText(.glimmer(11)).foregroundStyle(.secondary).lineLimit(1) }
+                    else {
+                        Button(folders ? "返回列表":"管理目录"){folders.toggle()}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    RefreshIcon(m:m)
+                }else{
+                    Text(m.borrowed ? "切换时会断开连接，原模型继续运行":"选择其他模型将停止当前模型并切换").font(.glimmer(11)).foregroundStyle(.secondary)
+                }
+            }.frame(height:26)
+        }.padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+        .onAppear{typing=false}
+        .onExitCommand {close()}
+    }
+    func close(){m.browsing=false}
+    func choose(_ model:LocalModel){
+        guard m.selectable else{return}
+        m.select(model);close()
+    }
+}
+
+@MainActor final class Delegate:NSObject,NSApplicationDelegate {
+    let m=Model()
+    var window:NSWindow!
+    var status:NSStatusItem!
+    private var modelItems=[NSMenuItem]()
+    private var sharingItems=[NSMenuItem]()
+
+    private var usageUpdates:AnyCancellable?
+    private func watchUsage() {
+        // Closing the window keeps the application alive. Check visibility even
+        // when another app has keyboard focus.
+        let visible=NotificationCenter.default.publisher(for:NSWindow.didChangeOcclusionStateNotification,object:window)
+            .map { [weak window] _ in window?.occlusionState.contains(.visible)==true }
+            .prepend(window.occlusionState.contains(.visible))
+        usageUpdates=m.$page.combineLatest(m.$selected,m.$models,visible)
+            .map {page,selected,models,shown in
+                let name=selected.flatMap {$0.readsOpenCode(in:models) ? $0.name:nil}
+                return UsageSchedule(name:name,visible:shown && page == .usage)
+            }
+            .removeDuplicates()
+            .sink { [weak self] plan in self?.m.usage.watch(plan) }
+    }
+
+    private func actionsMenu(application:Bool)->NSMenu {
+        let menu=NSMenu(title:application ? "Glimmer":"")
+        menu.autoenablesItems=false
+        func add(_ title:String,_ action:Selector,_ key:String="")->NSMenuItem {
+            let item=menu.addItem(withTitle:title,action:action,keyEquivalent:key)
+            item.target=self
+            return item
+        }
+        _=add("显示窗口",#selector(show))
+        modelItems.append(add("启动模型",#selector(toggle)))
+        sharingItems.append(add("网络共享",#selector(openSharing)))
+        _=add("用量统计",#selector(openUsage))
+        _=add("退出软件",#selector(quit),application ? "q":"")
+        return menu
+    }
+    var quitting=false
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let main=NSMenu()
+        main.addItem(withTitle:"Glimmer",action:nil,keyEquivalent:"").submenu=actionsMenu(application:true)
+        let edit=NSMenu(title:"编辑")
+        for (s,a,k) in [("撤销","undo:","z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+            edit.addItem(withTitle:s,action:NSSelectorFromString(a),keyEquivalent:k)
+        }
+        main.addItem(withTitle:"编辑",action:nil,keyEquivalent:"").submenu=edit
+        NSApp.mainMenu=main
+        m.restoreSelection()
+        let host=NSHostingController(rootView:Panel(m:m,panelWindow:{[weak self] in self?.window}))
+        host.sizingOptions=[.preferredContentSize,.intrinsicContentSize]
+        window=NSWindow(contentViewController:host)
+        window.styleMask=[.titled,.closable,.miniaturizable,.fullSizeContentView]
+        window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=true
+        window.appearance=NSAppearance(named:.darkAqua);window.title="Glimmer";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true
+        window.isReleasedWhenClosed=false;window.isMovableByWindowBackground=true
+        watchUsage()
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        window.center()
+        status=NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
+        status.button?.toolTip="Glimmer"
+        status.menu=actionsMenu(application:false)
+        m.changed={ [weak self] in self?.refresh() }
+        refresh()
+        if CommandLine.arguments.contains("--background") {window.orderFront(nil)}
+        else {show()}
+        if !m.hasCatalog {m.scan()}
+        if CommandLine.arguments.contains("--start"){Task {while m.scanning {try? await Task.sleep(nanoseconds:100_000_000)};m.start()}}
+        #if DEBUG
+        if CommandLine.arguments.contains("--ui-test"){runUITest()}
+        #endif
+    }
+    func refresh(){
+        if quitting && m.phase == .off {NSApp.reply(toApplicationShouldTerminate:true);return}
+        let image=m.displayPhase == .ready ? MenuBarIcon.running : MenuBarIcon.idle
+        if status.button?.image !== image { status.button?.image=image }
+        let title:String
+        switch m.displayPhase {
+        case .off: title="启动模型"
+        case .starting, .loading: title="正在加载"
+        case .ready: title="停止模型"
+        case .stopping: title="正在停止"
+        }
+        let tip=m.displayPhase == .loading ? "取消加载" : nil
+        for item in modelItems where item.title != title || item.toolTip != tip {
+            item.title=title
+            item.toolTip=tip
+            item.isEnabled=m.displayPhase != .stopping
+        }
+        let checked:NSControl.StateValue=m.access == nil ? .off : .on
+        if sharingItems.first?.state != checked {
+            for item in sharingItems {item.state=checked}
+            status.button?.toolTip=m.access == nil ? "Glimmer":"Glimmer · 网络共享中"
+        }
+    }
+    @objc func openSharing(){
+        m.browsing=false;m.choosingContext=false;m.page = .sharing
+        show()
+    }
+    @objc func openUsage(){
+        m.browsing=false;m.choosingContext=false;m.page = .usage
+        show()
+    }
+    @objc func quit(){NSApp.terminate(nil)}
+    @objc func toggle(){if m.phase == .off{if m.selected != nil{m.start()};show()}else{m.stop()}}
+    @objc func show(){NSApp.activate(ignoringOtherApps:true);window.makeKeyAndOrderFront(nil)}
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
+        if m.phase != .off {quitting=true;m.pending=nil;m.stop();return .terminateLater}
+        return .terminateNow
+    }
+}
+@main struct Entry { @MainActor static func main() {
+let app=NSApplication.shared
+let delegate=Delegate()
+app.delegate=delegate
+app.setActivationPolicy(.regular)
+app.run()
+withExtendedLifetime(delegate){} }}

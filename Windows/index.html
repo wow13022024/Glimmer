@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Glimmer</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="renderer.js"></script>
+</head>
+<body>
+  <svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+    <symbol id="i-minimize" viewBox="0 0 24 24"><path d="M3 12h18"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M12 4a8.4 8.4 0 1 0 8.3 8.3M11 1l3 3-3 3"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.25" ry="9.5"/><path d="M3.5 8.4h17m-17 7.2h17"/></symbol>
+    <symbol id="i-context" viewBox="0 0 24 24"><path d="M3 5h18M3 10h12M3 15h18M3 20h10"/></symbol>
+    <symbol id="i-ok" viewBox="0 0 24 24"><path d="m5 12 5 5L20 6"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><path d="m15.5 15.5 5.5 5.5"/><circle cx="10" cy="10" r="7.5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 7V5a1 1 0 0 1 1-1h6l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zm0 2h20m-10 3v5m-2.5-2.5h5"/></symbol>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m11 2.5-7.4 4A1.7 1.7 0 0 0 3 8v8a2 2 0 0 0 1 1.75l7 3.75a2 2 0 0 0 2 0l7-3.75A2 2 0 0 0 21 16V8a1.7 1.7 0 0 0-.6-1.5l-7.4-4a2 2 0 0 0-2 0ZM3.5 7 12 12l8.5-5M12 12v9"/></symbol>
+  </svg>
+  <div id="titlebar">
+    <button id="minimize" aria-label="最小化"><svg><use href="#i-minimize"/></svg></button>
+    <button id="close" aria-label="关闭窗口"><svg><use href="#i-close"/></svg></button>
+  </div>
+  <main id="main">
+    <header>
+      <button id="appIcon" aria-label="选择界面" aria-controls="shortcuts" aria-expanded="false" title="网络共享与用量统计">
+        <img src="Icon.png" alt="" width="46" height="46" draggable="false">
+      </button>
+      <div><h1>GLIMMER</h1><div class="brand">智能助手启动器</div></div>
+      <div id="status" role="status" class="glass"><span id="phase">已停止</span></div>
+      <button id="dismissShortcuts" class="glass" aria-label="返回主界面" hidden><svg><use href="#i-close"/></svg></button>
+    </header>
+    <nav id="shortcuts" aria-label="选择界面" hidden>
+      <button id="showShare" class="glass" aria-haspopup="dialog" aria-controls="sharePanel">
+        <span><strong>网络共享<svg aria-hidden="true"><use href="#i-next"/></svg></strong>API 地址与访问密钥</span>
+        <img src="Share.svg" alt="" width="134" height="110" draggable="false">
+      </button>
+      <button id="showUsage" class="glass" aria-haspopup="dialog" aria-controls="usagePanel">
+        <span><strong>用量统计<svg aria-hidden="true"><use href="#i-next"/></svg></strong>调用次数与 Token 用量</span>
+        <img src="Usage.svg" alt="" width="134" height="110" draggable="false">
+      </button>
+    </nav>
+    <section class="card glass">
+      <div class="row">
+        <button id="model" title="选择模型" aria-haspopup="dialog" aria-controls="picker">选择本机模型</button>
+        <button class="refresh" aria-label="刷新本机模型"><svg><use href="#i-refresh"/></svg></button>
+      </div>
+      <div id="badges"><span>点击名称添加模型目录</span></div>
+      <div class="line"></div>
+      <div class="row">
+        <span class="label"><svg><use href="#i-context"/></svg>上下文</span>
+        <button id="contextControl" aria-haspopup="dialog" aria-controls="contextPicker" disabled>
+          <span id="contextText">32K</span>
+        </button>
+        <span id="actual" hidden></span>
+      </div>
+      <div class="row">
+        <span class="label"><svg><use href="#i-network"/></svg>本地服务</span>
+        <button id="copy" title="复制本地服务地址">127.0.0.1:11434</button>
+      </div>
+    </section>
+    <div id="hint" hidden></div>
+    <div id="error" hidden><span role="alert"></span><button id="log">日志</button></div>
+    <div class="actions">
+      <button id="toggle" disabled><img class="play" src="Lucide/play.svg" alt=""><img class="stop" src="Lucide/square.svg" alt=""><svg aria-hidden="true"><use href="#i-refresh"/></svg><span>启动模型</span><time id="runtime" hidden></time></button>
+      <button id="chatToggle" class="glass" aria-expanded="false" aria-controls="chat" disabled><img class="openChat" src="Lucide/message-square.svg" alt=""><img class="collapse" src="Lucide/chevron-up.svg" alt=""><span>对话</span></button>
+      <button id="settings" class="glass" aria-controls="shortcuts" title="网络共享与用量统计"><img src="Lucide/settings.svg" alt="">设置</button>
+    </div>
+    <section id="chat" hidden>
+      <div class="row"><h2>本地对话</h2><button id="clear">清空</button></div>
+      <div id="turns" role="log" aria-label="对话内容"><div id="messages"></div></div>
+      <div id="composer" class="glass">
+        <textarea id="message" rows="1" placeholder="输入消息" aria-label="输入消息" spellcheck="false"></textarea>
+        <button id="send" aria-label="发送"><svg><use href="#i-send"/></svg></button>
+      </div>
+    </section>
+  </main>
+  <section id="usagePanel" role="dialog" aria-labelledby="usageTitle" hidden>
+    <div class="row">
+      <h2 id="usageTitle">用量统计</h2>
+      <div id="usagePeriod" role="group" aria-label="统计周期">
+        <button aria-pressed="true"><span>今日</span></button><button aria-pressed="false"><span>本月</span></button><button aria-pressed="false"><span>累计</span></button>
+      </div>
+      <button id="refreshUsage" title="刷新用量" aria-label="刷新用量"><svg><use href="#i-refresh"/></svg></button>
+      <button id="dismissUsage" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="usageSummary" class="glass">
+      <div id="usageHeadline">
+        <div><strong id="tokenSum">—</strong><span id="tokenUnit">M Token</span></div>
+        <span aria-label="平均生成速度"><img src="Lucide/gauge.svg" alt=""><b id="speedMark">—</b><b id="usageSpeed"></b><span>Token / s</span></span>
+      </div>
+      <div id="usageDial" role="img" aria-label="用量分布">
+        <svg viewBox="0 0 74 74" aria-hidden="true">
+          <circle cx="37" cy="37" r="33.5" stroke="#ffffff19"/>
+          <g id="usageRing" transform="rotate(-90 37 37)" visibility="hidden">
+            <circle cx="37" cy="37" r="33.5" pathLength="100"/>
+            <circle cx="37" cy="37" r="33.5" pathLength="100"/>
+            <circle cx="37" cy="37" r="33.5" pathLength="100"/>
+          </g>
+        </svg>
+      </div>
+      <div id="tokenParts">
+        <div>输入<b id="inputSum">—</b></div><div>输出<b id="outputSum">—</b></div><div>命中<b id="cacheSum">—</b></div>
+      </div>
+    </div>
+    <div id="usageDetails">
+      <div class="usageRow usageHeader"><span>调用明细</span><span>次数</span><span>用量</span></div>
+      <div id="usageRows" aria-live="polite" tabindex="0"></div>
+    </div>
+  </section>
+  <section id="sharePanel" role="dialog" aria-labelledby="shareTitle" hidden>
+    <div class="row">
+      <h2 id="shareTitle">网络共享</h2>
+      <button id="dismissShare" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="shareControls" class="glass row">
+      <button id="shareToggle" role="switch" aria-checked="false" disabled>
+        <svg><use href="#i-network"/></svg>
+        <span class="title">启用共享</span>
+        <span id="shareTrack" aria-hidden="true"><span id="shareThumb"></span></span>
+      </button>
+      <button id="shareReset" disabled>重置密钥</button>
+    </div>
+    <div id="shareFields" class="glass">
+      <div class="row">API 地址<button id="shareURL" data-copy="url" aria-label="复制 API 地址" disabled></button></div>
+      <div class="row">模型 ID<button id="shareModel" data-copy="model" aria-label="复制模型 ID" disabled></button></div>
+      <div class="row">访问密钥<button id="shareKeyMask" data-copy="key" aria-label="复制访问密钥" disabled></button></div>
+    </div>
+    <div id="shareError" role="alert" hidden></div>
+  </section>
+  <section id="contextPicker" role="dialog" aria-labelledby="contextTitle" hidden>
+    <div class="row">
+      <h2 id="contextTitle">上下文</h2>
+      <span id="contextLimit" hidden></span>
+      <button id="dismissContext" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="sizes"><div id="contextGrid"></div></div>
+  </section>
+  <section id="picker" role="dialog" aria-label="选择模型" hidden>
+    <div class="row">
+      <h2 id="pickerTitle">选择模型</h2>
+      <span id="count"><span>0</span></span>
+      <button id="dismiss" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="searchRow" class="glass">
+      <svg><use href="#i-search"/></svg>
+      <input id="search" spellcheck="false" aria-label="搜索名称、格式或能力">
+      <button id="erase" hidden aria-label="清除搜索"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="foldersHelp" hidden>移除目录不会删除模型文件</div>
+    <div id="list"><div id="items"></div></div>
+    <div id="footer">
+      <button id="add"><svg><use href="#i-folder"/></svg>添加目录</button>
+      <button id="manage" hidden>管理目录</button>
+      <span id="info"></span>
+      <button class="refresh" aria-label="刷新本机模型"><svg><use href="#i-refresh"/></svg></button>
+    </div>
+  </section>
+</body>
+</html>

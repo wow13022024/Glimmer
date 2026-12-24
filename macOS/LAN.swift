@@ -1,0 +1,694 @@
+import Foundation
+import Darwin
+import Security
+import CryptoKit
+import LocalAuthentication
+
+// Limit sharing to one active Ethernet/Wi-Fi address and its directly attached subnet.
+struct LANHost: Equatable {
+    let ip: String
+    let mask: String
+    let interface: String
+
+    private static func number(_ address: String) -> UInt32? {
+        var a = in_addr()
+        guard !address.utf8.contains(0), inet_pton(AF_INET, address, &a) == 1 else { return nil }
+        return UInt32(bigEndian: a.s_addr)
+    }
+
+    private static func isPrivate(_ a: UInt32) -> Bool {
+        a >> 24 == 10 || a >> 20 == 0xac1 || a >> 16 == 0xc0a8
+    }
+
+    func accepts(_ peer: String) -> Bool {
+        guard let a = Self.number(ip), let b = Self.number(peer), let m = Self.number(mask),
+              m != 0, (~m & (~m &+ 1)) == 0, a & m == b & m else { return false }
+        #if DEBUG
+        if interface == "lo0", ip == "127.0.0.1" { return b == a }
+        #endif
+        return Self.isPrivate(a) && Self.isPrivate(b) && (~m) <= 0xffffff && b & ~m != 0 && b & ~m != ~m
+    }
+
+    static func current() -> LANHost? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return nil }
+        defer { freeifaddrs(list) }
+        var cursor = list
+        while let entry = cursor?.pointee {
+            cursor = entry.ifa_next
+            let name = String(cString: entry.ifa_name)
+            guard name.hasPrefix("en"), Int(name.dropFirst(2)) != nil,
+                  entry.ifa_flags & UInt32(IFF_UP | IFF_RUNNING) == UInt32(IFF_UP | IFF_RUNNING),
+                  let addr = entry.ifa_addr, addr.pointee.sa_family == AF_INET,
+                  let mask = entry.ifa_netmask else { continue }
+            func address(_ ptr: UnsafeMutablePointer<sockaddr>) -> String {
+                var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var ip = ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                inet_ntop(AF_INET, &ip, &text, socklen_t(text.count))
+                return String(cString: text)
+            }
+            let host = LANHost(ip: address(addr), mask: address(mask), interface: name)
+            if host.accepts(host.ip) { return host }
+        }
+        return nil
+    }
+
+    var available: Bool {
+        #if DEBUG
+        if interface == "lo0" { return ip == "127.0.0.1" }
+        #endif
+        return LANHost.current() == self
+    }
+}
+
+struct LANAccess {
+    let url: String
+    let verifier: LANVerifier
+    let model: String
+}
+
+private enum ShareError: LocalizedError {
+    case network, listener, secret, keychain, missing
+    var errorDescription: String? {
+        switch self {
+        case .network: return "未找到可用的局域网，请连接 Wi-Fi 或以太网。"
+        case .listener: return "无法开启共享，请检查本地网络权限和可用端口。"
+        case .secret: return "生成访问密钥失败，请重试。"
+        case .keychain: return "无法访问共享密钥，请检查钥匙串权限。"
+        case .missing: return "未找到已保存的密钥，请检查钥匙串或手动重置密钥。"
+        }
+    }
+}
+
+// Only this verifier, never the bearer token, is needed to accept a request.
+struct LANVerifier: Equatable {
+    let digest: Data
+    init(_ key: String) {
+        digest = Data(SHA256.hash(data: Data(key.utf8)))
+    }
+    init?(stored: Data) {
+        guard stored.count == SHA256.byteCount else {return nil}
+        digest = stored
+    }
+    func accepts(_ token: Substring) -> Bool {
+        guard token.utf8.count == 64 else {return false}
+        let actual = SHA256.hash(data: Data(token.utf8))
+        return zip(actual,digest).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+}
+
+actor LANKeyStore {
+    private var sessionKey: String?
+    private let label = "Glimmer · 网络共享"
+    #if DEBUG
+    private var testKey: Data?
+    private var testVerifier: Data?
+    private(set) var secretReads = 0
+    init(legacyKey: Data? = nil) {testKey = legacyKey}
+    #endif
+
+    // The Keychain service identifies the existing credential independently of the app bundle ID.
+    private var item: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "local.weiguang.Halo.network-sharing",
+         kSecAttrAccount as String: "api-key"]
+    }
+
+    // The verifier is a non-secret attribute on the same item as the 256-bit random
+    // key. Updating or deleting the item cannot leave a stale verifier in preferences.
+    func verifier(allowCreation: Bool, authorize: Bool = false) throws -> LANVerifier? {
+        let stored: Data?
+        #if DEBUG
+        let missing = testKey == nil
+        stored = testVerifier
+        #else
+        var query = item
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = context
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let missing = status == errSecItemNotFound
+        guard missing || status == errSecSuccess else { throw ShareError.keychain }
+        stored = (result as? [String:Any])?[kSecAttrGeneric as String] as? Data
+        #endif
+        if missing {
+            guard allowCreation else { throw ShareError.missing }
+            return try generate(replace:false)
+        }
+        if let stored, let verifier = LANVerifier(stored: stored) {return verifier}
+        // Legacy items have no verifier. Only an explicit click can migrate one.
+        guard authorize else { return nil }
+        let key = try readSecret()
+        let verifier = LANVerifier(key)
+        try update(verifier, secret:nil)
+        sessionKey = key
+        return verifier
+    }
+
+    private func readSecret() throws -> String {
+        #if DEBUG
+        secretReads += 1
+        guard let data = testKey else {throw ShareError.missing}
+        #else
+        var query = item
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {throw ShareError.missing}
+        guard status == errSecSuccess, let data = result as? Data else {throw ShareError.keychain}
+        #endif
+        guard data.count == 32 else {throw ShareError.keychain}
+        return data.map {String(format:"%02x",$0)}.joined()
+    }
+
+    func keyForCopy(_ verifier: LANVerifier) throws -> String {
+        if let sessionKey, verifier.accepts(sessionKey[...]) {return sessionKey}
+        let key = try readSecret()
+        guard verifier.accepts(key[...]) else {throw ShareError.keychain}
+        sessionKey = key
+        return key
+    }
+
+    private func update(_ verifier: LANVerifier, secret: Data?) throws {
+        #if DEBUG
+        guard testKey != nil else {throw ShareError.missing}
+        if let secret {testKey = secret}
+        testVerifier = verifier.digest
+        #else
+        var changes: [String:Any] = [kSecAttrLabel as String:label, kSecAttrGeneric as String:verifier.digest]
+        if let secret {changes[kSecValueData as String] = secret}
+        let status = SecItemUpdate(item as CFDictionary,changes as CFDictionary)
+        if status == errSecItemNotFound {throw ShareError.missing}
+        guard status == errSecSuccess else {throw ShareError.keychain}
+        #endif
+    }
+
+    func reset() throws -> LANVerifier {try generate(replace:true)}
+
+    private func generate(replace: Bool) throws -> LANVerifier {
+        var bytes = [UInt8](repeating:0,count:32)
+        guard SecRandomCopyBytes(kSecRandomDefault,bytes.count,&bytes) == errSecSuccess else {throw ShareError.secret}
+        let key = bytes.map {String(format:"%02x",$0)}.joined()
+        let verifier = LANVerifier(key)
+        var create = !replace
+        if replace {
+            do {try update(verifier,secret:Data(bytes))}
+            catch ShareError.missing {create = true}
+        }
+        if create {
+            #if DEBUG
+            testKey = Data(bytes)
+            testVerifier = verifier.digest
+            #else
+            var record = item
+            record[kSecAttrLabel as String] = label
+            record[kSecAttrGeneric as String] = verifier.digest
+            record[kSecValueData as String] = Data(bytes)
+            guard SecItemAdd(record as CFDictionary,nil) == errSecSuccess else {throw ShareError.keychain}
+            #endif
+        }
+        sessionKey = key
+        return verifier
+    }
+}
+
+// The UI only starts/stops a session. All sockets, queue mutations and callbacks
+// for that session are serialized on its private queue.
+final class LANServer {
+    private var relay: LANRelay?
+    func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier,
+               onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
+        stop()
+        guard host.available, host.accepts(host.ip), (1...65535).contains(backendPort), !model.isEmpty else {
+            throw ShareError.network
+        }
+        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, onUsage:onUsage)
+        let access = try next.listen(onLoss)
+        relay = next
+        return access
+    }
+    func replaceKey(_ verifier: LANVerifier) {
+        relay?.replaceKey(verifier)
+    }
+    func stop() {
+        relay?.stop()
+        relay = nil
+    }
+    deinit { stop() }
+}
+
+private final class LANSocket {
+    let fd: Int32
+    init?(_ fd: Int32) {
+        guard fd >= 0 else { return nil }
+        var yes: Int32 = 1
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1, fcntl(fd, F_SETFD, FD_CLOEXEC) != -1,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4) == 0 else {
+            close(fd)
+            return nil
+        }
+        self.fd = fd
+    }
+    deinit { close(fd) }
+    // A dispatch source must keep its descriptor alive until cancellation completes.
+    func watch(_ source: DispatchSourceProtocol, _ action: @escaping () -> Void) {
+        source.setCancelHandler { [self] in withExtendedLifetime(self) {} }
+        source.setEventHandler(handler: action)
+        source.resume()
+    }
+}
+
+private final class Client {
+    let socket: LANSocket
+    let reader: DispatchSourceRead
+    var writer: DispatchSourceWrite?
+    var input = Data()
+    var output = Data()
+    var header: ChatHeader?
+    var body: Data?
+    var meter=ReplyMeter()
+    var received = false
+    var responding = false
+    var finished = false
+    var deadline = DispatchTime.now() + 15
+    init(_ socket: LANSocket, queue: DispatchQueue) {
+        self.socket = socket
+        reader = DispatchSource.makeReadSource(fileDescriptor: socket.fd, queue: queue)
+    }
+}
+
+private struct ChatHeader {
+    let length: Int
+    let list: Bool
+
+    // Exactly one HTTP request per connection. No client header is forwarded.
+    static func parse(_ data: Data, verifier: LANVerifier) throws -> ChatHeader {
+        guard let raw = String(data: data, encoding: .ascii) else { throw Rejection.bad }
+        var lines = raw.components(separatedBy: "\r\n")
+        let request = lines.removeFirst().split(separator: " ")
+        guard request.count == 3, ["HTTP/1.0", "HTTP/1.1"].contains(request[2]) else { throw Rejection.bad }
+        var headers = [String: String]()
+        for line in lines {
+            guard let sep = line.firstIndex(of: ":"), sep != line.startIndex else { throw Rejection.bad }
+            let name = line[..<sep].lowercased()
+            guard !name.contains(where: { $0.isWhitespace }), !line.contains("\n"), !line.contains("\r"),
+                  headers[name] == nil else { throw Rejection.bad }
+            headers[name] = line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)
+        }
+        let auth = headers["authorization"]?.split(separator: " ") ?? []
+        guard auth.count == 2, auth[0].lowercased() == "bearer", verifier.accepts(auth[1]) else {
+            throw Rejection.unauthorized
+        }
+        guard headers["transfer-encoding"] == nil, headers["content-encoding"] == nil else { throw Rejection.bad }
+        let list = request[0] == "GET" && request[1] == "/v1/models"
+        guard list || (request[0] == "POST" && request[1] == "/v1/chat/completions") else { throw Rejection.route }
+        let size = headers["content-length"] ?? "0"
+        guard size.utf8.allSatisfy({ (48...57).contains($0) }), let length = Int(size),
+              list ? length == 0 : length > 0 else { throw Rejection.bad }
+        if !list {
+            let type = headers["content-type"]?.components(separatedBy: ";").first
+            guard type?.trimmingCharacters(in:.whitespaces).lowercased() == "application/json" else { throw Rejection.bad }
+        }
+        guard length <= 1_048_576 else { throw Rejection.large }
+        return ChatHeader(length: length, list: list)
+    }
+
+    private typealias JSON = [String: Any]
+
+    // Only local schema references are needed for a client-side function.
+    private static func validate(_ value: Any, depth: Int = 0) throws {
+        guard depth <= 64 else { throw Rejection.bad }
+        if let fields = value as? JSON {
+            for (k,v) in fields {
+                if ["$ref", "$recursiveRef", "$dynamicRef"].contains(k),
+                   (v as? String)?.hasPrefix("#") != true { throw Rejection.bad }
+                try validate(v, depth:depth+1)
+            }
+        } else if let array = value as? [Any] {
+            for v in array { try validate(v, depth:depth+1) }
+        }
+    }
+
+    private static func function(_ obj: JSON, call: Bool = false) throws -> JSON {
+        guard obj["type"] as? String == "function", let info = obj["function"] as? JSON,
+              let name = info["name"] as? String, !name.isEmpty else { throw Rejection.bad }
+        var fn: JSON = ["name":name]
+        var result: JSON = ["type":"function"]
+        if call {
+            guard let arguments = info["arguments"] as? String, let id = obj["id"] as? String else { throw Rejection.bad }
+            result["id"] = id
+            fn["arguments"] = arguments
+        } else {
+            fn["description"] = info["description"] as? String
+            fn["strict"] = info["strict"] as? Bool
+            if let schema = info["parameters"] as? JSON {
+                try validate(schema)
+                fn["parameters"] = schema
+            }
+        }
+        result["function"] = fn
+        return result
+    }
+
+    private static func message(_ item: JSON) throws -> JSON {
+        guard let role = item["role"] as? String, ["system","user","assistant","tool","developer"].contains(role),
+              Set(item.keys).isDisjoint(with: ["images","file","image_url","audio","video_url","attachments"])
+        else { throw Rejection.bad }
+        var result: JSON = ["role":role]
+        result["name"] = item["name"] as? String
+        if role == "tool" {
+            guard let id = item["tool_call_id"] as? String else { throw Rejection.bad }
+            result["tool_call_id"] = id
+        }
+        if role == "assistant" {
+            result["reasoning_content"] = item["reasoning_content"] as? String
+            if let calls = item["tool_calls"] as? [JSON] {
+                guard calls.count <= 256 else { throw Rejection.bad }
+                result["tool_calls"] = try calls.map { try function($0, call:true) }
+            }
+        }
+        if let text = item["content"] as? String { result["content"] = text }
+        else if let parts = item["content"] as? [JSON], !parts.isEmpty {
+            result["content"] = try parts.map { part -> String in
+                guard part["type"] as? String == "text", let text = part["text"] as? String else { throw Rejection.bad }
+                return text
+            }.joined(separator:"\n")
+        } else if result["tool_calls"] != nil { result["content"] = "" }
+        else { throw Rejection.bad }
+        return result
+    }
+
+    static func payload(_ input: Data, model: String, meter: inout ReplyMeter) throws -> Data {
+        guard let obj = (try? JSONSerialization.jsonObject(with: input)) as? JSON,
+              obj["model"] as? String == model, let messages = obj["messages"] as? [JSON],
+              (1...4096).contains(messages.count),
+              Set(obj.keys).isDisjoint(with: ["images","files","image_url","audio","input_audio","video_url","attachments","web_search_options"])
+        else { throw Rejection.bad }
+        // Never hand a remote URL, arbitrary header or model management option to the local engine.
+        var clean: JSON = ["model":model, "messages":try messages.map(message)]
+        for key in ["stream","parallel_tool_calls"] {
+            if let flag = obj[key] as? Bool { clean[key] = flag }
+        }
+        for key in ["temperature","top_p","frequency_penalty","presence_penalty"] {
+            if let number = obj[key] as? Double { clean[key] = number }
+        }
+        for key in ["max_tokens","max_completion_tokens"] {
+            if let tokens = obj[key] as? Int {
+                guard (1...131072).contains(tokens) else { throw Rejection.bad }
+                clean[key] = tokens
+            }
+        }
+        if let stop = obj["stop"] as? String { clean["stop"] = stop }
+        if let stop = obj["stop"] as? [String], stop.count <= 16 { clean["stop"] = stop }
+        if let effort = obj["reasoning_effort"] as? String { clean["reasoning_effort"] = effort }
+        if let tools = obj["tools"], !(tools is NSNull) {
+            guard let functions = tools as? [JSON], functions.count <= 256 else { throw Rejection.bad }
+            clean["tools"] = try functions.map { try function($0) }
+        }
+        if let choice = obj["tool_choice"] as? JSON { clean["tool_choice"] = try function(choice) }
+        if let choice = obj["tool_choice"] as? String, ["auto","none","required"].contains(choice) {
+            clean["tool_choice"] = choice
+        }
+        if clean["stream"] as? Bool == true {
+            meter.includeUsage = (obj["stream_options"] as? JSON)?["include_usage"] as? Bool == true
+            clean["stream_options"] = ["include_usage":true]
+        }
+        return try JSONSerialization.data(withJSONObject: clean)
+    }
+}
+
+private enum Rejection: Int, Error {
+    case bad = 400, unauthorized = 401, route = 404, large = 413, busy = 429, backend = 502
+    var message: String {
+        switch self {
+        case .busy: return "排队已满，请稍后再试。"
+        case .bad: return "请使用当前模型的文本对话或函数工具。"
+        case .route: return "不支持该接口。"
+        case .unauthorized: return "请提供有效的访问密钥。"
+        case .large: return "请求过大，请缩短对话。"
+        case .backend: return "本机模型未完成请求。"
+        }
+    }
+}
+
+private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let host: LANHost
+    let endpoint: URL
+    let model: String
+    private var verifier: LANVerifier
+    private let queue = DispatchQueue(label: "local.mooebing.glimmer.share")
+    private var listener: DispatchSourceRead?
+    private var timer: DispatchSourceTimer?
+    private var clients = [Int32: Client]()
+    private var waiting = [Client]()
+    private var active: Client?
+    private var task: URLSessionDataTask?
+    private var session: URLSession?
+
+    private let onUsage:(UsageCount)->Void
+    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, onUsage:@escaping (UsageCount)->Void) {
+        self.onUsage=onUsage
+        self.host = host
+        endpoint = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
+        self.model = model
+        self.verifier = verifier
+    }
+
+    func listen(_ onLoss: @escaping () -> Void) throws -> LANAccess {
+        try queue.sync {
+            guard let socket = LANSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0)) else { throw ShareError.listener }
+            var reuse: Int32 = 1
+            setsockopt(socket.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, 4)
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_addr.s_addr = inet_addr(host.ip)
+            var first = 11434
+            #if DEBUG
+            if host.interface == "lo0" { first = 11500 }
+            #endif
+            let bound = (first...11524).first { port in
+                address.sin_port = UInt16(port).bigEndian
+                return withUnsafePointer(to: &address) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(socket.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    }
+                }
+            }
+            guard let bound, Darwin.listen(socket.fd, 16) == 0 else { throw ShareError.listener }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.connectionProxyDictionary = [:]
+            cfg.timeoutIntervalForRequest = 300
+            cfg.timeoutIntervalForResource = 900
+            cfg.httpCookieStorage = nil
+            cfg.urlCredentialStorage = nil
+            cfg.urlCache = nil
+            let callbacks = OperationQueue()
+            callbacks.maxConcurrentOperationCount = 1
+            callbacks.underlyingQueue = queue
+            session = URLSession(configuration: cfg, delegate: self, delegateQueue: callbacks)
+            let source = DispatchSource.makeReadSource(fileDescriptor: socket.fd, queue: queue)
+            listener = source
+            socket.watch(source) { [weak self] in self?.accept(socket.fd) }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            self.timer = timer
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in
+                guard let self, listener != nil else { return }
+                guard host.available else { shutdownRelay(); onLoss(); return }
+                for c in clients.values where c.deadline <= .now() { drop(c) }
+            }
+            timer.resume()
+            return LANAccess(url: "http://\(host.ip):\(bound)/v1", verifier: verifier, model: model)
+        }
+    }
+
+    func stop() { queue.sync { shutdownRelay() } }
+
+    func replaceKey(_ next: LANVerifier) {
+        queue.sync {
+            guard verifier != next else { return }
+            verifier = next
+            // Withdraw existing authorizations without moving the listening port.
+            disconnectClients()
+        }
+    }
+
+    private func disconnectClients() {
+        waiting.removeAll()
+        for c in clients.values { drop(c) }
+    }
+
+    private func shutdownRelay() {
+        listener?.cancel()
+        listener = nil
+        timer?.cancel()
+        timer = nil
+        disconnectClients()
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    private func accept(_ fd: Int32) {
+        guard listener != nil else { return }
+        var peer = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let descriptor = withUnsafeMutablePointer(to: &peer) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(fd, $0, &length) }
+        }
+        guard let socket = LANSocket(descriptor) else { return }
+        var address = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard clients.count < 16, inet_ntop(AF_INET, &peer.sin_addr, &address, socklen_t(address.count)) != nil,
+              host.accepts(String(cString: address)), host.available else { return }
+        let client = Client(socket, queue: queue)
+        clients[descriptor] = client
+        socket.watch(client.reader) { [weak self, weak client] in
+            if let client { self?.read(client) }
+        }
+    }
+
+    private func drop(_ c: Client) {
+        guard clients[c.socket.fd] === c else { return }
+        clients.removeValue(forKey: c.socket.fd)
+        c.reader.cancel()
+        c.writer?.cancel()
+        shutdown(c.socket.fd, SHUT_RDWR)
+        waiting.removeAll { $0 === c }
+        if active === c {
+            task?.cancel()
+            task = nil
+            active = nil
+            next()
+        }
+    }
+
+    private func read(_ c: Client) {
+        var bytes = [UInt8](repeating: 0, count: 16384)
+        let n = recv(c.socket.fd, &bytes, bytes.count, 0)
+        if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
+        guard n > 0, !c.received else { drop(c); return }
+        c.input.append(bytes, count: n)
+        do {
+            if c.header == nil {
+                guard let end = c.input.range(of: Data("\r\n\r\n".utf8)) else {
+                    if c.input.count > 16384 { throw Rejection.large }
+                    return
+                }
+                guard end.lowerBound <= 16384 else { throw Rejection.large }
+                c.header = try ChatHeader.parse(c.input[..<end.lowerBound], verifier: verifier)
+                c.input.removeSubrange(..<end.upperBound)
+            }
+            guard let header = c.header, c.input.count >= header.length else { return }
+            guard c.input.count == header.length else { throw Rejection.bad }
+            c.received = true
+            if header.list {
+                let item: [String: Any] = ["id":model, "object":"model", "created":0, "owned_by":"glimmer"]
+                let data = try JSONSerialization.data(withJSONObject: ["object":"list", "data":[item]])
+                sendJSON(c, 200, data)
+                return
+            }
+            guard waiting.count < 3 else { throw Rejection.busy }
+            c.body = try ChatHeader.payload(c.input, model: model, meter:&c.meter)
+            c.input = Data()
+            c.deadline = .now() + 300
+            waiting.append(c)
+            next()
+        } catch { reject(c, error as? Rejection ?? .bad) }
+    }
+
+    private func next() {
+        guard active == nil, !waiting.isEmpty, let session, listener != nil else { return }
+        let c = waiting.removeFirst()
+        active = c
+        c.deadline = .now() + 310
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = c.body
+        c.body = nil
+        task = session.dataTask(with: request)
+        task?.resume()
+    }
+
+    // Responses are close-delimited to support SSE without buffering a whole generation.
+    private func begin(_ c: Client, _ code: Int, _ type: String) {
+        let title = code == 200 ? "OK" : "Error"
+        c.responding = true
+        c.output = Data("HTTP/1.1 \(code) \(title)\r\nContent-Type: \(type)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+    }
+
+    private func reject(_ c: Client, _ cause: Rejection) {
+        let obj = ["error": ["message":cause.message, "type":"request_error"]]
+        sendJSON(c, cause.rawValue, (try? JSONSerialization.data(withJSONObject: obj)) ?? Data())
+    }
+
+    private func sendJSON(_ c: Client, _ code: Int, _ data: Data) {
+        c.received = true
+        begin(c, code, "application/json")
+        c.output.append(data)
+        c.finished = true
+        flush(c)
+    }
+
+    private func flush(_ c: Client) {
+        guard clients[c.socket.fd] === c else { return }
+        if c.output.count > 4_194_304 { drop(c); return }
+        while !c.output.isEmpty {
+            let n = c.output.withUnsafeBytes { send(c.socket.fd, $0.baseAddress, $0.count, 0) }
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 && errno == EAGAIN {
+                if c.writer == nil {
+                    let writer = DispatchSource.makeWriteSource(fileDescriptor: c.socket.fd, queue: queue)
+                    c.writer = writer
+                    c.socket.watch(writer) { [weak self, weak c] in
+                        if let c { self?.flush(c) }
+                    }
+                }
+                return
+            }
+            guard n > 0 else { drop(c); return }
+            c.output.removeFirst(n)
+        }
+        c.writer?.cancel()
+        c.writer = nil
+        if c.finished { drop(c) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard task === dataTask, let c = active else { completionHandler(.cancel); return }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            completionHandler(.cancel)
+            reject(c, .backend)
+            return
+        }
+        c.meter.streaming=response.mimeType == "text/event-stream"
+        begin(c, 200, c.meter.streaming ? "text/event-stream" : "application/json")
+        completionHandler(.allow)
+        flush(c)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard task === dataTask, let c = active, !c.finished else { return }
+        c.deadline = .now() + 310
+        c.output.append(c.meter.receive(data))
+        flush(c)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard self.task === task, let c = active, !c.finished else { return }
+        if !c.responding { reject(c, .backend); return }
+        let result=c.meter.finish()
+        c.output.append(result.tail)
+        if error==nil,let count=result.usage { onUsage(count) }
+        c.finished = true
+        flush(c)
+    }
+}

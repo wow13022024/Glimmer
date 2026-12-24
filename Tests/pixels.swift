@@ -1,0 +1,97 @@
+import AppKit
+
+// Glass changes brightness when another app gains focus. Compare the shape
+// of the title and launch label separately from the material underneath.
+func pixels(_ name:String)->NSBitmapImageRep {
+    let folder=CommandLine.arguments.dropFirst().first ?? NSTemporaryDirectory()
+    let path=URL(fileURLWithPath:folder).appendingPathComponent(name+".png")
+    return NSBitmapImageRep(data:try! Data(contentsOf:path))!
+}
+let checkingShare=ProcessInfo.processInfo.environment["CHAT_TEST"]=="share"
+let before=pixels(checkingShare ? "HaloBeforeStart" : "HaloMain")
+let after=pixels(checkingShare ? "HaloStarting" : "HaloRefresh")
+precondition(before.pixelsWide==after.pixelsWide && before.pixelsHigh==after.pixelsHigh)
+let scale=before.pixelsWide/390
+precondition(scale>0)
+func check(_ label:String,_ bounds:NSRect,light:Bool,comparedTo target:NSBitmapImageRep=after,reference:NSBitmapImageRep=before) {
+    precondition(reference.pixelsWide==target.pixelsWide && reference.pixelsHigh==target.pixelsHigh)
+    var ink=0,delta=0
+    for y in Int(bounds.minY)*scale..<Int(bounds.maxY)*scale {
+        for x in Int(bounds.minX)*scale..<Int(bounds.maxX)*scale {
+            func foreground(_ rep:NSBitmapImageRep)->Bool {
+                let color=rep.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
+                return light ? color.greenComponent>0.76 : color.redComponent<0.45
+            }
+            let a=foreground(reference),b=foreground(target)
+            if a {ink+=1}
+            if a != b {delta+=1}
+        }
+    }
+    print(label,"changed",delta,"of",ink)
+    precondition(ink>10 && delta*20<ink)
+}
+if checkingShare {
+    let loading=pixels("HaloLoading")
+    for frame in [after,loading] {
+        check("model during start",NSRect(x:40,y:116,width:263,height:32),light:true,comparedTo:frame)
+        check("context during start",NSRect(x:273,y:211,width:72,height:22),light:true,comparedTo:frame)
+    }
+    check("loading action",NSRect(x:96,y:307,width:48,height:32),light:false,comparedTo:loading,reference:after)
+    let active=pixels("HaloShare")
+    let inactive=pixels("HaloClosedShare")
+    for name in ["HaloShareOff","HaloClosingShare","HaloClosedShare","HaloOpeningShare"] {
+        let frame=pixels(name)
+        check(name+" toggle label",NSRect(x:70,y:99,width:98,height:22),light:true,comparedTo:frame,reference:active)
+        for y in [170,221,272] {
+            check(name+" field \(y)",NSRect(x:38,y:y,width:57,height:24),light:true,comparedTo:frame,reference:active)
+        }
+    }
+    // The switch can still be moving, but the values must already be a single, legible layer.
+    let values=NSRect(x:104,y:165,width:248,height:137)
+    check("closed fields",values,light:true,comparedTo:pixels("HaloClosingShare"),reference:inactive)
+    check("opened fields",values,light:true,comparedTo:pixels("HaloOpeningShare"),reference:active)
+    exit(0)
+}
+check("model title",NSRect(x:40,y:116,width:263,height:32),light:true)
+check("launch label",NSRect(x:55,y:307,width:104,height:32),light:false)
+check("model held down",NSRect(x:40,y:116,width:263,height:32),light:true,comparedTo:pixels("HaloPressed"))
+
+// Measure the ink, since a centered text frame can still have a low baseline.
+func checkCenter(_ image:NSBitmapImageRep,_ name:String,_ columns:Range<Int>) {
+    var ink=CGRect.null
+    for y in (44*scale)..<(62*scale) {
+        for x in (columns.lowerBound*scale)..<(columns.upperBound*scale) {
+            if image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.redComponent>0.58 {
+                ink=ink.union(CGRect(x:x,y:y,width:1,height:1))
+            }
+        }
+    }
+    let dy=ink.midY/CGFloat(scale)-53
+    print(name,"vertical offset",dy)
+    precondition(!ink.isNull && abs(dy)<=1/CGFloat(scale))
+}
+let usage=pixels("HaloUsage")
+for center in [187,231,276] {
+    checkCenter(usage,"usage period "+String(center),(center-15)..<(center+15))
+}
+checkCenter(pixels("HaloPicker"),"model count",117..<180)
+
+// Check that the value is centered in the whole capsule with no arrow.
+// The 80 × 26 pt control occupies x 269…349, y 209…235 in the panel.
+for n in [8,16,32,64] {
+    let image=pixels("HaloContext"+String(n))
+    var box=CGRect.null, arrow=CGRect.null
+    for y in (212*scale)..<(232*scale) {
+        for x in (278*scale)..<(344*scale) {
+            let green=image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.greenComponent
+            let pixel=CGRect(x:x,y:y,width:1,height:1)
+            if x < 325*scale && green>0.8 {box=box.union(pixel)}
+            if x >= 325*scale && green>0.53 {arrow=arrow.union(pixel)}
+        }
+    }
+    let left=box.minX/CGFloat(scale)-269
+    let right=349-box.maxX/CGFloat(scale)
+    let dy=box.midY/CGFloat(scale)-222
+    print("context",n,"left/right space",left,right,"vertical offset",dy)
+    precondition(!box.isNull && arrow.isNull && abs(left-right)<=1.5 && abs(dy)<=1)
+}

@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "Glimmer";
+"CFBundleName" = "Glimmer";
+"NSLocalNetworkUsageDescription" = "开启局域网共享后，允许同一网络中持有访问密钥的设备使用当前模型。";

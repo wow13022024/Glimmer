@@ -1,0 +1,47 @@
+# Desktop metadata and local workspaces
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.xcuserstate
+xcuserdata/
+# Release artifacts and dependencies
+*.app/
+*.dmg
+*.exe
+*.zip
+*.pkg
+*.icns
+*.ico
+.build/
+dist/
+node_modules/
+BuildDependencies/
+DerivedData/
+__pycache__/
+*.py[cod]
+# Personal data, credentials and model libraries
+.env
+.env.*
+!.env.example
+*.p12
+*.pem
+*.key
+*.keychain*
+*.pfx
+*.log
+*.db
+*.db-*
+*.sqlite*
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+.ollama/
+models/
+usage.json
+local-models.json

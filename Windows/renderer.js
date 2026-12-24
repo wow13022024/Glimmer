@@ -1,0 +1,893 @@
+'use strict';
+const api = window.glimmer;
+const $ = id => document.getElementById(id);
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const labels = {off:'已停止', loading:'加载中', ready:'运行中', stopping:'正在停止'};
+const displayPhase = phase => phase === 'starting' ? 'loading' : phase;
+const selectable = () => !state.generating && ['off','ready'].includes(state.phase);
+const contextLabel = k => k%1024===0 ? k/1024+'M' : Number.isInteger(k) ? k+'K' : String(k*1024);
+let state = {phase:'off', models:[], folders:[], turns:[], endpoint:'http://127.0.0.1:11434'};
+let folders = false, feedback, lastHeight, revision = 0;
+
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+function setAttr(el,name,value) {
+  if (el.getAttribute(name) !== value) el.setAttribute(name,value);
+}
+function node(name, css, text) {
+  const el = document.createElement(name);
+  el.className = css;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function icon(id, css) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  if (css) svg.classList.add(css);
+  svg.append(document.createElementNS(svg.namespaceURI,'use'));
+  use(svg,id);
+  return svg;
+}
+function use(el,id) {
+  const child = el.querySelector('use');
+  if (child.getAttribute('href') !== '#i-'+id) child.setAttribute('href','#i-'+id);
+}
+function infoError(message) {
+  $('error').toggleAttribute('hidden',!message);
+  setText($('error').querySelector('span'),message || '');
+}
+function failure(error) {
+  setShortcuts(false);
+  if (!$('usagePanel').hidden) closeUsage();
+  if (!$('picker').hidden) closePicker();
+  if (!$('contextPicker').hidden) closeContext();
+  if (!$('sharePanel').hidden) closeShare();
+  infoError(error.message || '操作失败，请重试');
+}
+async function invoke(name,arg) {
+  const current = revision;
+  try {
+    const result = await api.invoke(name,arg);
+    // Notifications delivered while a call is pending supersede its return value.
+    if (current === revision && result?.phase) update(result);
+    return result;
+  } catch (error) { failure(error); }
+}
+function command(name,arg) {
+  return api.window(name,arg).catch(failure);
+}
+const copied = '已复制';
+function clearFeedback(animate = false) {
+  if (!feedback) return;
+  const {button,text,timer} = feedback;
+  clearTimeout(timer);
+  feedback = null;
+  if (button === $('shareReset')) setText(button,text);
+  else if (animate) {
+    button.firstElementChild.textContent = text;
+    button.lastElementChild.textContent = '';
+  } else copyLabel(button,text);
+}
+function showFeedback(button) {
+  if (button === feedback?.button) clearTimeout(feedback.timer);
+  else {
+    clearFeedback(true);
+    feedback = {button,text:button.textContent};
+    if (button === $('shareReset')) setText(button,'已重置');
+    else {
+      button.firstElementChild.textContent = '';
+      button.lastElementChild.textContent = copied;
+    }
+  }
+  feedback.timer = setTimeout(()=>clearFeedback(true),1500);
+}
+function copyLabel(button,text) {
+  if (button === feedback?.button) {
+    if (text === feedback.text) return;
+    clearTimeout(feedback.timer);
+    feedback = null;
+  }
+  if (button.firstElementChild?.textContent === text) return;
+  // Keep both layers in the same grid cell, but expose only the active text.
+  const original = node('span','',text), note = node('span','');
+  original.dataset.label = text;
+  note.dataset.label = copied;
+  button.replaceChildren(original,note);
+}
+for (const button of document.querySelectorAll('#copy, [data-copy]')) {
+  button.onclick = async () => {
+    const field = button.dataset.copy;
+    const original = button.firstElementChild;
+    if (!original || button.disabled) return;
+    const ok = await (field ? command('shareCopy',field) : command('copy',state.endpoint));
+    if (!ok || button.disabled || button.firstElementChild !== original || (field && $('sharePanel').hidden)) return;
+    showFeedback(button);
+  };
+}
+function renderChat(changed) {
+  const log = $('messages'), viewport = $('turns');
+  if (changed) {
+    $('message').value = '';
+    log.replaceChildren();
+  }
+  if ($('chat').hidden) return;
+  const {turns} = state;
+  const count = log.childElementCount;
+  // Completed turns are immutable. Only the last reply can grow during streaming.
+  if (count !== turns.length || (count && log.lastElementChild.textContent !== (turns.at(-1).content || '正在生成…'))) {
+    const stick = count < turns.length || viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 24;
+    while (log.childElementCount > turns.length) log.lastElementChild.remove();
+    for (let i = Math.max(0,count - 1); i < turns.length; i++) {
+      const turn = turns[i];
+      if (!log.children[i]) log.append(node('div',turn.role==='user' ? 'bubble user' : 'bubble'));
+      setText(log.children[i],turn.content || '正在生成…');
+    }
+    if (stick) {
+      viewport.scrollTop = viewport.scrollHeight;
+      trackScrollEntries(viewport);
+    }
+  }
+  $('message').toggleAttribute('disabled',state.phase !== 'ready');
+  $('clear').toggleAttribute('disabled',state.generating || !turns.length);
+  $('send').toggleAttribute('disabled',state.phase !== 'ready');
+  setAttr($('send'),'aria-label',state.generating ? '停止生成' : '发送');
+  use($('send'),state.generating ? 'stop' : 'send');
+}
+let runtimeTimer, runtimeStart;
+function showRuntime(start) {
+  if (start === runtimeStart) return;
+  runtimeStart = start;
+  clearTimeout(runtimeTimer);
+  const el = $('runtime');
+  el.hidden = !start;
+  if (!start) return setText(el,'');
+  function tick() {
+    const elapsed = Math.max(0, Date.now() - start);
+    const seconds = Math.floor(elapsed / 1000);
+    const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+    setText(el,parts.map(n => String(n).padStart(2,'0')).join(':'));
+    runtimeTimer = setTimeout(tick,1000 - elapsed % 1000);
+  }
+  tick();
+}
+let stopTimer;
+function renderPhase() {
+  const phase = displayPhase(state.phase);
+  const toggle = $('toggle');
+  toggle.toggleAttribute('disabled',!state.selected || phase === 'stopping' || (phase === 'off' && state.generating));
+  setAttr(toggle,'title',phase === 'loading' ? '取消加载' : '');
+  // Keep the last painted action during a quick stop. The underlying action is already disabled.
+  if (phase === 'stopping' && document.body.dataset.phase !== 'stopping') {
+    stopTimer ??= setTimeout(()=>paintPhase('stopping'),300);
+    return;
+  }
+  clearTimeout(stopTimer);
+  stopTimer = null;
+  paintPhase(phase);
+}
+function paintPhase(phase) {
+  if (document.body.dataset.phase !== phase) document.body.dataset.phase = phase;
+  setText($('phase'),labels[phase]);
+  const label = phase === 'off' ? '启动模型' : phase === 'ready' ?
+    (state.borrowed ? '断开连接' : '停止模型') : labels[phase];
+  setText($('toggle').querySelector('span'),label);
+  showRuntime(phase === 'ready' && !state.borrowed ? state.readySince : null);
+}
+function fitBadges() {
+  const row = $('badges');
+  if (!row.clientWidth || !row.dataset.content) return;
+  const labels = JSON.parse(row.dataset.content);
+  const chips = labels.slice(0,3).map(value=>node('span','',value));
+  row.replaceChildren(...chips);
+  const right = row.getBoundingClientRect().right;
+  if (!chips.length || (labels.length <= 3 && chips.at(-1).getBoundingClientRect().right <= right)) return;
+  const mark = node('span','badgeMark','···');
+  mark.setAttribute('aria-label','已省略部分特性');
+  row.append(mark);
+  const limit = right - mark.getBoundingClientRect().width - parseFloat(getComputedStyle(row).columnGap);
+  for (const chip of chips) {
+    if (chip.getBoundingClientRect().right > limit) chip.remove();
+  }
+}
+function update(next) {
+  const old = state;
+  state = next;
+  const {phase, selected, borrowed, actualContext, context, generating} = state;
+  const off = phase === 'off';
+  const ready = phase === 'ready';
+  const changed = old.selected?.id !== selected?.id;
+  renderPhase();
+  $('model').toggleAttribute('disabled',!selectable());
+  setText($('model'),selected?.title || '选择本机模型');
+  setAttr($('model'),'title',selected ? selected.name+' · 选择模型' : '选择模型');
+  const badges = selected?.badges || ['点击名称添加模型目录'];
+  if (JSON.stringify(badges) !== $('badges').dataset.content) {
+    $('badges').dataset.content = JSON.stringify(badges);
+    fitBadges();
+  }
+  for (const button of document.querySelectorAll('.refresh')) button.toggleAttribute('disabled',!off || generating);
+  $('contextControl').toggleAttribute('hidden',Boolean(borrowed || (actualContext && actualContext !== context*1024)));
+  $('contextControl').toggleAttribute('disabled',!off || !selected);
+  setAttr($('contextControl'),'aria-label','选择上下文，当前 '+contextLabel(context));
+  if (!$('contextPicker').hidden) {
+    if (!off || changed) closeContext();
+    else if (old.selected?.maxContext !== selected?.maxContext || old.context !== context) openContext();
+  }
+  setText($('contextText'),contextLabel(context));
+  $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
+  setText($('actual'),actualContext ? contextLabel(actualContext/1024) : '已有服务');
+  copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
+  $('hint').toggleAttribute('hidden',!(state.memoryHint && off && !state.error));
+  setText($('hint'),state.memoryHint || '');
+  infoError(state.error);
+  $('chatToggle').toggleAttribute('disabled',!ready && $('chat').hidden);
+  renderChat(changed);
+  const usageChanged=changed || old.selected?.usageID!==selected?.usageID;
+  if (usageChanged) {
+    usageTicket++;
+    usageData=null;
+    $('refreshUsage').disabled=false;
+  }
+  if (usageVisible() && (usageChanged || old.scanning && !state.scanning)) {
+    if (usageChanged) renderUsage();
+    loadUsage();
+  }
+  if (!$('sharePanel').hidden || (old.sharing && !state.sharing)) renderShare();
+  if (!$('picker').hidden) {
+    if (!selectable() || state.error && state.error !== old.error) closePicker();
+    else if (changed || JSON.stringify([state.models,state.folders,phase]) !== JSON.stringify([old.models,old.folders,old.phase])) renderPicker();
+  }
+}
+function renderPicker() {
+  folders = folders && state.folders.length > 0;
+  const off = state.phase === 'off';
+  setText($('pickerTitle'),folders ? '模型目录' : '选择模型');
+  $('count').hidden = folders;
+  setText($('count').firstElementChild,String(state.models.length));
+  $('foldersHelp').hidden = !folders;
+  $('searchRow').hidden = folders;
+  $('erase').hidden = !$('search').value;
+  $('add').hidden = !off;
+  $('manage').hidden = !off || !state.folders.length;
+  setText($('manage'),folders ? '返回列表' : '管理目录');
+  $('footer').querySelector('.refresh').hidden = !off;
+  const hint = state.borrowed ? '切换时会断开连接，原模型继续运行' : '选择其他模型将停止当前模型并切换';
+  setText($('info'), off ? (state.folders.length ? '' : state.hardware || '') : hint);
+  $('info').title = $('info').textContent;
+  if (folders) {
+    $('items').replaceChildren(...state.folders.map(path => {
+      const row = node('div','folder');
+      const remove = node('button','','移除');
+      row.title = path;
+      remove.onclick = () => invoke('removeFolder',path);
+      row.append(node('span','path',path),remove);
+      return row;
+    }));
+  } else {
+    const q = $('search').value.trim().toLowerCase();
+    const items = state.models.filter(m =>
+      [m.title,m.name,m.backend,...m.badges,...(m.capabilities || [])].join(' ').toLowerCase().includes(q)
+    );
+    const index = items.findIndex(m => m.id === state.selected?.id);
+    if (index > 0) items.unshift(items.splice(index,1)[0]);
+    const empty = state.models.length ? '没有匹配的模型' : '未找到本机模型，可添加模型目录';
+    $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
+  }
+  $('list').scrollTop = 0;
+  trackScrollEntries($('list'));
+}
+function modelRow(m) {
+  const current = m.id === state.selected?.id;
+  const row = node('button',current ? 'entry current' : 'entry');
+  row.setAttribute('aria-pressed',String(current));
+  row.title = m.path || m.name;
+  const box = node('span','cube');
+  box.append(icon('cube'));
+  const detail = node('span','details');
+  const parts = new Set([m.backend,...m.badges]);
+  if (m.size > 0 && ![...parts].some(text => /[0-9]\s*[KMGT]?i?B\b/i.test(text))) {
+    parts.add((m.size/1e9).toLocaleString('zh-CN',{maximumFractionDigits:2})+' GB');
+  }
+  detail.append(node('span','title',m.title),node('span','description',[...parts].join(' · ')));
+  if (m.capabilities?.length) detail.append(node('span','description capabilities',m.capabilities.join(' · ')));
+  row.append(box,detail);
+  if (current) row.append(icon('ok','check'));
+  row.onclick = () => {
+    if (!selectable()) return;
+    closePicker();
+    if (!current) invoke('select',m.id);
+  };
+  return row;
+}
+function openPicker() {
+  if (!selectable()) return;
+  setShortcuts(false);
+  if (!$('usagePanel').hidden) closeUsage();
+  if (!$('contextPicker').hidden) closeContext();
+  if (!$('sharePanel').hidden) closeShare();
+  folders = false;
+  $('search').value = '';
+  $('main').inert = true;
+  $('picker').hidden = false;
+  renderPicker();
+  $('search').focus({preventScroll:true});
+}
+function closePicker() {
+  $('list').onscroll=null;
+  $('picker').hidden = true;
+  $('main').inert = false;
+  $('model').focus({preventScroll:true});
+}
+function focusMessage() {
+  if (!$('chat').hidden && !$('message').disabled) $('message').focus({preventScroll:true});
+}
+function returnHome() {
+  const target=$('chat').hidden || $('message').disabled ? 'appIcon':'message';
+  $(target).focus({preventScroll:true});
+}
+function setShortcuts(open) {
+  if ($('shortcuts').hidden===!open) return;
+  $('status').hidden=open;
+  $('shortcuts').hidden=$('dismissShortcuts').hidden=!open;
+  $('appIcon').setAttribute('aria-expanded',String(open));
+  $('appIcon').setAttribute('aria-label',open ? '返回主界面':'选择界面');
+  $('appIcon').title=open ? '返回主界面':'网络共享与用量统计';
+}
+function toggleShortcuts() {
+  setShortcuts($('shortcuts').hidden);
+  if ($('shortcuts').hidden) returnHome();
+  else $('showShare').focus({preventScroll:true});
+}
+$('appIcon').onclick=$('settings').onclick=$('dismissShortcuts').onclick=toggleShortcuts;
+$('showShare').onclick=openShare;
+$('showUsage').onclick=openUsage;
+const shareToggle = $('shareToggle'), shareTrack = $('shareTrack');
+let shareIntent = null, resetPending = false, shareDrag = null, suppressClick = false;
+function renderShare() {
+  const enabled = shareIntent ?? Boolean(state.shareEnabled);
+  const active = enabled && state.phase === 'ready' && state.sharing && !state.shareBusy;
+  const loading = enabled && (displayPhase(state.phase) === 'loading' ||
+    (state.phase === 'ready' && !active && !state.shareError && $('shareModel').textContent === '加载中'));
+  shareToggle.toggleAttribute('disabled',!state.selected || (state.shareBusy && shareIntent === null));
+  if (shareDrag && (shareToggle.disabled || shareDrag.model !== state.selected?.id ||
+      shareDrag.enabled !== state.shareEnabled)) finishShareDrag(false);
+  setAttr(shareToggle,'aria-checked',String(enabled));
+  shareToggle.classList.toggle('active',Boolean(active));
+  $('shareReset').toggleAttribute('disabled',resetPending);
+  const url = active ? state.shareURL : '';
+  const model = active ? state.shareModel : '';
+  $('shareURL').toggleAttribute('disabled',!url);
+  $('shareModel').toggleAttribute('disabled',!model);
+  $('shareKeyMask').toggleAttribute('disabled',!active);
+  copyLabel($('shareURL'),url || '—');
+  copyLabel($('shareModel'),loading ? '加载中' : model || '—');
+  copyLabel($('shareKeyMask'),active ? '••••••••••••' : '—');
+  setAttr($('shareURL'),'title',url);
+  setAttr($('shareModel'),'title',model);
+  $('shareError').toggleAttribute('hidden',!state.shareError);
+  setText($('shareError'),state.shareError || '');
+}
+let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted;
+const usageVisible=()=>!document.hidden && !$('usagePanel').hidden;
+const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.title,usagePeriod,
+  usageData?.periods[usagePeriod],usageData?.failed,usageData?.unavailable]);
+const number=new Intl.NumberFormat('zh-CN');
+const precision={minimumFractionDigits:2,maximumFractionDigits:2};
+const compactCalls=new Intl.NumberFormat('zh-CN',{...precision,notation:'compact'});
+const scientific=new Intl.NumberFormat('zh-CN',{...precision,notation:'scientific'});
+const quantity=new Intl.NumberFormat('zh-CN',precision);
+const display=n=>number.format(n);
+const sum=v=>v.input+v.output+v.cache;
+
+function usageValue(el,text) {
+  setText(el,text);
+  el.style.setProperty('--digits',String(text.length));
+  return el;
+}
+function tokenValue(el,count,key) {
+  const n=key ? count[key] : sum(count);
+  const unknown=count.calls && !count.reported;
+  const billions=n>=999_995_000;
+  const unit=billions ? 'B':'M';
+  const value=n/(billions ? 1e9:1e6);
+  const text=quantity.format(value);
+  const headline=el.id==='tokenSum';
+  if (headline) setText($('tokenUnit'),unit+' Token');
+  const exact=unknown ? '未返回 Token 数':display(n)+' Token';
+  setAttr(el,'title',exact);
+  setAttr(el,'aria-description',exact);
+  return usageValue(el,unknown ? '—':text+(headline ? '':' '+unit));
+}
+function renderUsageRing(total) {
+  const tokens=sum(total);
+  const perimeter=67*Math.PI, unit=100/perimeter, minimum=7+3;
+  const parts=['input','output','cache'].map(key=>tokens ? perimeter*total[key]/tokens : 0);
+  const multiple=parts.filter(n=>n>0).length>1;
+  // Borrow only from the largest arc so that even adjacent tiny dots stay separate.
+  if (multiple) {
+    const largest=parts.indexOf(Math.max(...parts));
+    for (const [i,length] of parts.entries()) {
+      if (length>0 && length<minimum) {
+        parts[largest]-=minimum-length;
+        parts[i]=minimum;
+      }
+    }
+  }
+  let start=0;
+  parts.forEach((length,i)=>{
+    const arc=$('usageRing').children[i];
+    // A zero-length dash with round caps is a dot exactly as wide as the stroke.
+    const dash=Math.max(0,length-minimum);
+    setAttr(arc,'stroke-dasharray',multiple ? (dash*unit)+' 100':'none');
+    setAttr(arc,'stroke-dashoffset',String(-(start+minimum/2)*unit));
+    setAttr(arc,'visibility',length?'visible':'hidden');
+    start+=length;
+  });
+}
+function renderUsage() {
+  usagePainted=usageKey();
+  [...$('usagePeriod').children].forEach((button,i)=>setAttr(button,'aria-pressed',String(usagePeriod===i)));
+  if (!periodPress) positionPeriod(usagePeriod);
+  const empty={input:0,output:0,cache:0,calls:0};
+  const {total=empty,local=empty,lan=empty,openCode=empty}=usageData?.periods[usagePeriod] ?? {};
+  tokenValue($('tokenSum'),total);
+  setAttr($('usageDial'),'aria-label','用量分布，'+display(total.calls)+' 次调用');
+  renderUsageRing(total);
+  const estimate=openCode.timedTokens>0;
+  setText($('speedMark'),total.seconds ? (estimate?'≈':''):'—');
+  usageValue($('usageSpeed'),total.seconds ? (total.timedTokens/total.seconds).toFixed(1):'');
+  $('usageSpeed').parentElement.title=estimate ? '平均生成速度，含从首个 Token 到输出结束的估算':'平均生成速度，仅统计有生成时长的请求';
+  for (const key of ['input','output','cache']) tokenValue($(key+'Sum'),total,key);
+  const list=document.createDocumentFragment();
+  function row(symbol,title,count) {
+    const el=node('div','usageRow');
+    el.classList.toggle('inactive',!count.calls);
+    const label=node('span','usageName');
+    const image = node('img','');
+    image.alt = '';
+    image.src = 'Lucide/'+symbol+'.svg';
+    label.append(image,document.createTextNode(title));
+    const n=count.calls;
+    const calls=usageValue(node('span',''),n<1e8 ? display(n).padStart(2,'0'):(n>=1e15 ? scientific:compactCalls).format(n));
+    calls.title=display(n)+' 次调用';
+    calls.setAttribute('aria-label',calls.title);
+    el.append(label,calls,tokenValue(node('span',''),count));
+    list.append(el);
+    return el;
+  }
+  const notice=text=>list.append(node('div','usageNotice',text));
+  if (usageData?.failed) notice('用量记录读写失败，统计可能不完整');
+  if (usageData?.unavailable) notice('暂时无法读取部分本机用量');
+  if (total.reported<total.calls) notice('有 '+display(total.calls-total.reported)+' 次调用未返回 Token 数');
+  row('monitor','本机',local);
+  row('globe','网络',lan);
+  list.append(node('div','line'));
+  if (state.selected) row('box',state.selected.title,total).title=state.selected.name;
+  else list.append(node('div','usageEmpty','未选择模型'));
+  $('usageRows').replaceChildren(list);
+}
+async function loadUsage(force=false) {
+  const ticket=++usageTicket;
+  if (force) $('refreshUsage').disabled=true;
+  let data;
+  try {data=await api.window('usage',force);}
+  catch (error) {
+    if (force && ticket===usageTicket && usageVisible()) failure(error);
+  }
+  if (ticket!==usageTicket) return;
+  $('refreshUsage').disabled=false;
+  if (data) usageData=data;
+  if (usageVisible() && usagePainted!==usageKey()) renderUsage();
+}
+function watchUsage() {
+  clearInterval(usageTimer);
+  const visible=usageVisible();
+  if (visible) loadUsage();
+  usageTimer=setInterval(()=>{if (state.selected) loadUsage();},visible ? 3000:60000);
+}
+document.addEventListener('visibilitychange',watchUsage);
+function openUsage() {
+  setShortcuts(false);
+  if (!$('contextPicker').hidden) closeContext();
+  if (!$('picker').hidden) closePicker();
+  if (!$('sharePanel').hidden) closeShare();
+  $('main').inert=true;
+  $('usagePanel').hidden=false;
+  usagePeriod=0;
+  $('usageRows').scrollTop=0;
+  renderUsage();
+  $('usagePeriod').children[usagePeriod].focus({preventScroll:true});
+  watchUsage();
+}
+function closeUsage() {
+  finishPeriod(true);
+  $('usagePanel').hidden=true;
+  watchUsage();
+  $('main').inert=false;
+  returnHome();
+}
+const periodBar=$('usagePeriod');
+let periodPress, periodTimer;
+function positionPeriod(index) {
+  const step=periodBar.clientWidth/3;
+  if (!step) return;
+  const x=(index+.5)*step;
+  periodBar.style.setProperty('--center',x+'px');
+  periodBar.style.setProperty('--lift',Math.min(step+4,2*x,2*(3*step-x))+'px');
+  [...periodBar.children].forEach((button,i)=>button.classList.toggle('preview',!!periodPress && i===Math.ceil(index-.5)));
+}
+function choosePeriod(index) {
+  usagePeriod=index;
+  $('usageRows').scrollTop=0;
+  renderUsage();
+}
+function settlePeriod() {
+  clearTimeout(periodTimer);
+  periodBar.classList.remove('pressing','scrubbing');
+  positionPeriod(usagePeriod);
+}
+function finishPeriod(immediate=false) {
+  const press=periodPress;
+  periodPress=null;
+  if (press) {
+    if (periodBar.hasPointerCapture(press.id)) periodBar.releasePointerCapture(press.id);
+    choosePeriod(press.target);
+    if (!immediate && !press.drag && !reduceMotion.matches && performance.now()-press.time<280) {
+      periodBar.style.setProperty('--motion','100ms');
+      periodBar.style.setProperty('--surface','100ms');
+      periodTimer=setTimeout(()=>{
+        periodBar.style.setProperty('--motion','160ms');
+        settlePeriod();
+      },140);
+      return;
+    }
+  }
+  settlePeriod();
+}
+periodBar.onpointerdown=e=>{
+  if (!e.isPrimary || e.button!==0) return;
+  clearTimeout(periodTimer);
+  const rect=periodBar.getBoundingClientRect();
+  const localX=(e.clientX-rect.left)*periodBar.offsetWidth/rect.width-periodBar.clientLeft;
+  const anchor=Math.max(0,Math.min(2,Math.ceil(localX/(periodBar.clientWidth/3))-1));
+  periodPress={anchor,target:anchor,id:e.pointerId,x:e.clientX,y:e.clientY,time:performance.now()};
+  periodBar.setPointerCapture(e.pointerId);
+  periodBar.style.removeProperty('--motion');
+  periodBar.style.removeProperty('--surface');
+  periodBar.classList.remove('scrubbing');
+  periodBar.classList.add('pressing');
+  positionPeriod(anchor);
+};
+function movePeriod(e) {
+  const press=periodPress;
+  if (!press || press.id!==e.pointerId) return;
+  const dx=e.clientX-press.x;
+  if (!press.drag && (Math.abs(dx)<6 || Math.abs(dx)<Math.abs(e.clientY-press.y))) return;
+  press.drag=true;
+  periodBar.classList.add('scrubbing');
+  const scale=periodBar.getBoundingClientRect().width/periodBar.offsetWidth;
+  const index=Math.min(2,Math.max(0,press.anchor+dx/scale*3/periodBar.clientWidth));
+  press.target=Math.ceil(index-.5);
+  positionPeriod(index);
+}
+periodBar.onpointermove=e=>{
+  if (periodPress?.id===e.pointerId && e.pointerType==='mouse' && !(e.buttons&1)) finishPeriod();
+  else movePeriod(e);
+};
+periodBar.onpointerup=e=>{
+  if (periodPress?.id!==e.pointerId) return;
+  movePeriod(e);
+  finishPeriod();
+};
+periodBar.onlostpointercapture=periodBar.onpointercancel=e=>{
+  if (periodPress?.id===e.pointerId) finishPeriod(true);
+};
+window.addEventListener('blur',()=>finishPeriod(true));
+// Pointer capture handles the mouse. Keep keyboard and accessibility activation.
+[...periodBar.children].forEach((button,i)=>button.onclick=e=>{
+  if (!e.detail) choosePeriod(i);
+});
+$('refreshUsage').onclick=event=>{
+  spinRefresh(event.currentTarget);
+  loadUsage(true);
+};
+$('dismissUsage').onclick=closeUsage;
+function openShare() {
+  setShortcuts(false);
+  if (!$('usagePanel').hidden) closeUsage();
+  if (!$('contextPicker').hidden) closeContext();
+  if (!$('picker').hidden) closePicker();
+  $('main').inert = true;
+  $('sharePanel').hidden = false;
+  renderShare();
+  $('dismissShare').focus({preventScroll:true});
+}
+function closeShare() {
+  finishShareDrag(false);
+  clearFeedback();
+  $('sharePanel').hidden = true;
+  $('main').inert = false;
+  returnHome();
+}
+$('dismissShare').onclick = closeShare;
+async function setShare(enabled) {
+  if (shareToggle.disabled || shareIntent !== null || state.shareEnabled === enabled) return;
+  shareIntent = enabled;
+  renderShare();
+  try { await invoke('share',enabled); }
+  finally { shareIntent = null; renderShare(); }
+}
+shareToggle.onclick = e => {
+  // A captured pointer still dispatches a click after a drag. Keyboard clicks have detail 0.
+  if (!shareDrag && (!e.detail || !suppressClick)) setShare(!state.shareEnabled);
+};
+shareToggle.onpointerdown = e => {
+  if (!e.isPrimary || e.button !== 0 || shareDrag) return;
+  suppressClick = false;
+  if (e.target !== shareTrack || shareToggle.disabled || shareIntent !== null) return;
+  shareTrack.setPointerCapture(e.pointerId);
+  const bounds = shareTrack.getBoundingClientRect();
+  const start = Number(getComputedStyle(shareTrack).getPropertyValue('--share-progress'));
+  shareDrag = {id:e.pointerId,x:e.clientX,y:e.clientY,start,position:start,
+    travel:bounds.width-bounds.height,enabled:state.shareEnabled,model:state.selected.id};
+};
+function moveShareDrag(e) {
+  const drag = shareDrag;
+  if (!drag || drag.id !== e.pointerId) return;
+  const dx = e.clientX - drag.x;
+  if (!drag.moved && Math.hypot(dx,e.clientY-drag.y) < 3) return;
+  drag.moved = true;
+  const raw = drag.start + dx / drag.travel;
+  drag.position = Math.max(0, Math.min(1,raw));
+  const excess = Math.abs(raw - drag.position);
+  const stretch = excess / (excess + .8);
+  shareTrack.classList.add('dragging');
+  shareTrack.style.setProperty('--share-progress',drag.position);
+  shareTrack.style.transformOrigin = raw < 0 ? 'right center' : 'left center';
+  shareTrack.style.transform = 'scale('+(1 + .09*stretch)+','+(1 - .06*stretch)+')';
+}
+function finishShareDrag(commit) {
+  const drag = shareDrag;
+  if (!drag) return;
+  shareDrag = null;
+  suppressClick = !commit || drag.moved;
+  if (shareTrack.hasPointerCapture(drag.id)) shareTrack.releasePointerCapture(drag.id);
+  if (!drag.moved) return;
+  // Start the return transition at the final tracked position, even on a fast flick.
+  void shareTrack.offsetWidth;
+  shareTrack.classList.remove('dragging');
+  shareTrack.style.removeProperty('--share-progress');
+  shareTrack.style.removeProperty('transform');
+  if (commit && drag.position !== .5) setShare(drag.position > .5);
+}
+shareTrack.onpointermove = moveShareDrag;
+shareTrack.onpointerup = e => {
+  if (shareDrag?.id !== e.pointerId) return;
+  moveShareDrag(e);
+  finishShareDrag(true);
+};
+shareTrack.onpointercancel = shareTrack.onlostpointercapture = e => {
+  if (shareDrag?.id === e.pointerId) finishShareDrag(false);
+};
+window.addEventListener('blur',()=>finishShareDrag(false));
+$('shareReset').onclick = async () => {
+  if (resetPending) return;
+  resetPending = true;
+  clearFeedback();
+  renderShare();
+  try {
+    // The main process returns no snapshot when the native confirmation is cancelled.
+    const result = await invoke('resetShareKey');
+    if (result?.phase && !result.shareKeyError && !$('sharePanel').hidden) showFeedback($('shareReset'));
+  }
+  finally { resetPending = false; renderShare(); }
+};
+let sending = false;
+async function submit() {
+  if (state.phase !== 'ready' || state.generating || sending) return;
+  const field = $('message'), draft = field.value, text = draft.trim();
+  if (!text) return;
+  const model = state.selected?.id, count = state.turns.length;
+  field.value = '';
+  sending = true;
+  try {
+    const result = await invoke('send',text);
+    if ((!result || result.error) && state.selected?.id === model && state.turns.length === count && !field.value) {
+      field.value = draft;
+    }
+  }
+  finally { sending = false; }
+}
+$('model').onclick = openPicker;
+$('dismiss').onclick = closePicker;
+$('search').oninput = renderPicker;
+$('erase').onclick = () => { $('search').value = ''; renderPicker(); $('search').focus(); };
+$('manage').onclick = () => { folders = !folders; renderPicker(); };
+$('add').onclick = async () => {
+  const path = await command('folder');
+  if (!path) return;
+  $('search').value = '';
+  await invoke('addFolder',path);
+  if (!$('picker').hidden) renderPicker();
+};
+document.addEventListener('keydown',e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (!$('usagePanel').hidden) {
+    if (e.key==='Escape') {e.preventDefault();closeUsage();}
+    return;
+  }
+  if (!$('sharePanel').hidden) {
+    if (e.key === 'Escape') { e.preventDefault(); shareDrag ? finishShareDrag(false) : closeShare(); }
+    return;
+  }
+  const sizes = !$('contextPicker').hidden, shortcuts = !$('shortcuts').hidden;
+  if (!sizes && !shortcuts && $('picker').hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); shortcuts ? toggleShortcuts() : sizes ? closeContext() : closePicker(); return; }
+  const rows = [...document.querySelectorAll(shortcuts ? '#shortcuts button' : sizes ? '#sizes button' : '#list .entry')];
+  if (e.key === 'Enter' && e.target === $('search') && rows.length===1) rows[0].click();
+  const horizontal = sizes && ['ArrowLeft','ArrowRight'].includes(e.key);
+  if (rows.length && (horizontal || ['ArrowUp','ArrowDown'].includes(e.key))) {
+    e.preventDefault();
+    const i = rows.indexOf(e.target), down = e.key === 'ArrowDown';
+    if (sizes) {
+      let next=i;
+      if (i<0) next=rows.findIndex(el=>el.getAttribute('aria-pressed')==='true');
+      else if (horizontal) next=i%2 ? i-1 : Math.min(i+1,rows.length-1);
+      else {
+        const count=Math.ceil(rows.length/2);
+        const line=(Math.floor(i/2)+(down ? 1:-1)+count)%count;
+        next=Math.min(2*line+i%2,rows.length-1);
+      }
+      const target=rows[next] || rows[0];
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:'nearest'});
+      return;
+    }
+    const next = i < 0 ? (down ? 0 : rows.length-1) : (i + (down ? 1 : -1) + rows.length) % rows.length;
+    rows[next].focus();
+  }
+});
+$('minimize').onclick = () => command('minimize');
+$('close').onclick = () => command('close');
+$('log').onclick = () => command('log');
+function closeContext() {
+  $('sizes').onscroll = null;
+  $('contextPicker').hidden = true;
+  $('main').inert = false;
+  $('contextControl').focus({preventScroll:true});
+}
+$('dismissContext').onclick = closeContext;
+$('contextControl').onclick = openContext;
+function openContext() {
+  if (state.phase !== 'off' || !state.selected) return;
+  const options = state.contextOptions;
+  const captions = ['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位'];
+  const limit=state.selected.maxContext;
+  $('contextLimit').hidden=!limit;
+  setText($('contextLimit'),limit ? '最高 '+contextLabel(limit/1024) : '');
+  $('contextGrid').replaceChildren(...options.map((size,index) => {
+    const depth=Math.min(index+1,8);
+    const label=limit && index===options.length-1 ? '最大档位' : captions[Math.min(index,captions.length-1)];
+    const current = state.context === size;
+    const row = node('button','glass');
+    row.setAttribute('aria-pressed',String(current));
+    const stack = node('span','contextStack');
+    stack.setAttribute('aria-hidden','true');
+    stack.style.gridAutoRows=Math.min(7,21/Math.max(1,depth-1))+'px';
+    for (let i=0; i<depth; i++) {
+      const sheet=document.createElement('i');
+      sheet.style.zIndex=depth-i;
+      stack.append(sheet);
+    }
+    const caption = node('span','contextCaption');
+    caption.append(node('span','sizeValue',contextLabel(size)),node('span','',label));
+    row.append(stack,caption);
+    if (current) row.append(icon('ok','check'));
+    row.onclick = () => {
+      closeContext();
+      if (!current && state.phase === 'off') invoke('context',size);
+    };
+    return row;
+  }));
+  $('main').inert = true;
+  $('contextPicker').hidden = false;
+  $('sizes').scrollTop=0;
+  const current=$('sizes').querySelector('[aria-pressed="true"]');
+  current?.focus({preventScroll:true});
+  current?.scrollIntoView({block:'nearest'});
+  trackScrollEntries($('sizes'));
+}
+function trackScrollEntries(grid) {
+  // Sample only after the selected row has been positioned. Layout offsets ignore the animation itself.
+  let y=grid.scrollTop, at=0, speed=0;
+  grid.onscroll=()=>{
+    const previous=y;
+    y=grid.scrollTop;
+    if (previous===y || reduceMotion.matches) return;
+    const height=grid.clientHeight;
+    if (!height) return;
+    const distance=Math.abs(y-previous)/height;
+    const now=performance.now(), elapsed=Math.max(1,now-at);
+    // Smooth the number of viewports per second over 150 ms, resetting between gestures.
+    speed=elapsed>120 ? distance/.15 : speed+(distance*1000/elapsed-speed)*-Math.expm1(-elapsed/150);
+    at=now;
+    const fast=speed>=2;
+    for (const card of grid.firstElementChild.children) {
+      const top=card.offsetTop, bottom=top+card.offsetHeight;
+      if (bottom<=y || top>=y+height) {
+        for (const motion of card.getAnimations()) motion.cancel();
+      } else if (bottom<=previous || top>=previous+height) {
+        const frames=fast ? [{opacity:.8},{opacity:1,offset:.35},{opacity:1}] :
+          [{opacity:0,transform:y>previous ? 'translateY(16px)' : 'translateY(-16px)'},{opacity:1,transform:'none'}];
+        card.animate(frames,{duration:fast ? 100:300,easing:'ease-out',fill:'backwards'});
+      } else if (fast) {
+        for (const motion of card.getAnimations()) {
+          if (motion.effect.getTiming().duration>100) motion.updatePlaybackRate(10);
+        }
+      }
+    }
+  };
+}
+function spinRefresh(button) {
+  if (!reduceMotion.matches) {
+    button.querySelector('svg').animate([{transform:'rotate(0turn)'},{transform:'rotate(1turn)'}],{duration:480,easing:'ease-in-out'});
+  }
+}
+for (const button of document.querySelectorAll('.refresh')) {
+  button.onclick = () => {
+    if (state.scanning) return;
+    spinRefresh(button);
+    invoke('scan');
+  };
+}
+$('toggle').onclick = () => invoke(state.phase==='off' ? 'start' : 'stop');
+$('chatToggle').onclick = () => {
+  const visible = $('chat').hidden;
+  $('chat').hidden = !visible;
+  $('chatToggle').setAttribute('aria-expanded',String(visible));
+  $('chatToggle').disabled = !visible && state.phase !== 'ready';
+  setText($('chatToggle').querySelector('span'),visible ? '收起' : '对话');
+  if (visible) {
+    renderChat(false);
+    $('message').focus({preventScroll:true});
+    $('turns').scrollTop = $('turns').scrollHeight;
+    trackScrollEntries($('turns'));
+  } else $('turns').onscroll=null;
+};
+$('clear').onclick = () => { focusMessage(); invoke('clear'); };
+$('composer').onclick = e => {
+  if (e.target === $('composer')) focusMessage();
+};
+// Capture the intent before a response can change the button under a pressed pointer.
+let pointerAction;
+$('send').onpointerdown = () => { pointerAction = state.generating ? 'cancel' : 'send'; };
+$('send').onclick = e => {
+  focusMessage();
+  const action = state.generating ? 'cancel' : 'send';
+  if (e.detail > 1 || (e.detail && action !== pointerAction)) return;
+  if (action === 'cancel') invoke('cancel');
+  else submit();
+};
+$('message').onkeydown = e => {
+  // Some Chinese IMEs send the commit key after compositionend with keyCode 229.
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (!e.repeat) submit();
+};
+new ResizeObserver(fitBadges).observe($('badges'));
+document.fonts.ready.then(fitBadges);
+new ResizeObserver(() => {
+  const height = Math.ceil($('main').getBoundingClientRect().height + $('titlebar').offsetHeight);
+  if (height !== lastHeight) { lastHeight = height; command('height',height); }
+}).observe($('main'));
+document.documentElement.classList.toggle('mica',api.glass===true);
+api.on((event,data) => {
+  if (event === 'state') { revision++; update(data); }
+  if (event === 'browse') openPicker();
+  if (event === 'sharePanel') openShare();
+  if (event === 'usagePanel') openUsage();
+  if (event === 'usageChanged' && usageVisible()) loadUsage();
+});
+watchUsage();
+invoke('initialize');
