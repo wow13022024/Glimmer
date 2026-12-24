@@ -76,7 +76,19 @@ extension Delegate {
                         precondition(NSImage(named:name+".svg") != nil,"缺少图标 "+name)
                     }
                     snapshot("HaloBeforeStart")
+                    m.error="此架构不受支持，请更换 MLX 环境。"
+                    await pause()
+                    precondition(w.frame.height==height)
+                    snapshot("HaloStartFailure")
+                    m.error=""
                     m.phase = .starting
+                    m.phase = .stopping
+                    m.phase = .off
+                    await pause()
+                    precondition(m.displayPhase == .off && w.frame.height==height)
+                    expectMenu("启动模型")
+                    m.phase = .starting
+                    await pause()
                     expectMenu("正在加载")
                     precondition(m.displayPhase == .loading)
                     await pause();snapshot("HaloStarting")
@@ -170,7 +182,6 @@ extension Delegate {
                 }
                 let live=test=="live"
                 if live {
-                    m.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
                     guard let qwen=m.models.first(where:{$0.name=="qwen4:35b-a3b-dflash2-nvfp4" && $0.backend == .ollama}) else {fatalError("需要本机 Qwen4 模型")}
                     m.select(qwen)
                     status.menu!.performActionForItem(at:1)

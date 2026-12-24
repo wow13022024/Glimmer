@@ -100,7 +100,7 @@ function candidates(kind,env,defaults,found,configured) {
     if (kind==='compatible') {
         const explicit=(env.GLIMMER_API_PORTS || '').split(',').map(Number);
         const ports=found.filter(s=>s.startsWith('compatible:')).map(s=>Number(s.split(':')[1]));
-        return [...new Set([...explicit,...ports].filter(valid))].slice(0,12);
+        return [...new Set([...explicit,...ports,...configured].filter(valid))].slice(0,12);
     }
     const hint=kind==='ollama' ? localPort(env.OLLAMA_HOST) :
         localPort(env.LM_STUDIO_HOST || env.LMSTUDIO_HOST) || Number(env.LM_STUDIO_PORT || env.LMSTUDIO_PORT);

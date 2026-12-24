@@ -107,6 +107,7 @@ struct UsagePanel:View {
     let selected:LocalModel?
     let models:[LocalModel]
     let expanded:Bool
+    let notify:(String)->Void
     let close:()->Void
     @State private var period=0
     private let colors=[Color(red:1,green:0.765,blue:0.45),Color(red:0.443,green:0.843,blue:0.74),Color(red:0.655,green:0.71,blue:0.98)]
@@ -128,6 +129,9 @@ struct UsagePanel:View {
         }
         .font(.glimmer(13)).monospacedDigit()
         .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
+        .onChange(of:book.failed || book.external.unavailable,initial:true){_,failed in
+            if failed {notify(book.failed ? "用量记录读写失败，统计可能不完整。":"暂时无法读取部分本机用量。")}
+        }
         .onExitCommand(perform:close)
     }
 
@@ -248,8 +252,6 @@ struct UsagePanel:View {
             row("调用明细")
             ScrollView {
                 VStack(spacing:0){
-                    if book.failed {notice("用量记录读写失败，统计可能不完整")}
-                    if book.external.unavailable {notice("暂时无法读取部分本机用量")}
                     if report.total.reported<report.total.calls {
                         notice("有 "+amount(report.total.calls-report.total.reported)+" 次调用未返回 Token 数")
                     }

@@ -8,7 +8,6 @@ d="$app/Contents"
 mkdir -p "$d/MacOS" "$d/Resources"
 swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift -o "$d/MacOS/Glimmer"
 ditto "$cache/Engine" "$d/Resources/Engine"
-python3 -B BuildTools/mlx_runtime.py --stage "$d/Resources/Engine/MLX"
 cp "$work/Halo.icns" "$work/Halo.iconset/icon_128x128.png" "$cache/"*-LICENSE "$d/Resources/"
 cp Resources/Lucide/* Resources/{Share,Usage}.svg Resources/ChironGoRoundTCVF.ttf Resources/ChironGoRoundTC-LICENSE.md "$d/Resources/"
 cp -R macOS/zh-Hans.lproj "$d/Resources/"
@@ -24,7 +23,5 @@ with open(sys.argv[1],"wb") as f:
         NSLocalNetworkUsageDescription="开启局域网共享后，允许同一网络中持有访问密钥的设备使用当前模型。"),f)
 PY
 codesign -fs - --deep "$app"
-mlx="$d/Resources/Engine/MLX"
-"$mlx/bin/python3.12" -I -B Tests/mlx_smoke.py "$mlx/server.py"
 codesign --verify --deep --strict "$app"
 swift Tests/Language.swift "$app"

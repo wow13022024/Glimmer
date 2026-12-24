@@ -95,7 +95,10 @@ async function local(t, answer, autostart=true) {
     assert.equal(b.snapshot().shareEnabled,false);
     assert.equal(b.snapshot().sharing,false);
     assert.equal(b.shareKey(),'');
-    if (autostart) assert.equal((await b.invoke('start')).phase,'ready');
+    if (autostart) {
+        const running=await b.invoke('start');
+        assert.equal(running.phase,'ready',running.error);
+    }
     assert.equal(vault.size,0);
     const send=(route,{method,body,token=b.shareKey(),headers={},signal}={})=>fetch(base+route,{
         method:method || (body?'POST':'GET'),
@@ -473,7 +476,20 @@ test('同名不同来源模型不继承共享偏好，加载中关停可阻止�
     const a=b.snapshot().selected;
     await b.invoke('share',true);
     fs.mkdirSync(path.join(dir,'Models'));
-    fs.writeFileSync(path.join(dir,'Models',a.name+'.gguf'),'GGUF');
+    b.resources=dir;
+    fs.mkdirSync(path.join(dir,'Engine'));
+    fs.writeFileSync(path.join(dir,'Engine','llama-server.exe'),'MZ',{mode:0o755});
+    const gguf=Buffer.alloc(128);
+    gguf.write('GGUF');
+    gguf.writeUInt32LE(3,4);
+    gguf.writeBigUInt64LE(1n,8);
+    gguf.writeBigUInt64LE(1n,16);
+    gguf.writeBigUInt64LE(20n,24);
+    gguf.write('general.architecture',32);
+    gguf.writeUInt32LE(8,52);
+    gguf.writeBigUInt64LE(5n,56);
+    gguf.write('llama',64);
+    fs.writeFileSync(path.join(dir,'Models',a.name+'.gguf'),gguf);
     const {models}=await b.invoke('scan');
     const other=models.find(m=>m.name===a.name && m.id!==a.id);
     assert.equal((await b.invoke('select',other.id)).shareEnabled,false);

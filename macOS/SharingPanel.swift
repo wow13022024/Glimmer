@@ -135,11 +135,6 @@ struct SharingPanel: View {
             }
             .padding(.horizontal, 16)
             .haloSurface(HaloShape.row)
-
-            if !m.shareError.isEmpty {
-                spacedText(m.shareError).font(.glimmer(12)).foregroundStyle(accent)
-                    .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
-            }
         }
         .padding(.horizontal, 23).padding(.top, 6).padding(.bottom, 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

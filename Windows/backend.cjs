@@ -12,7 +12,8 @@ const {randomBytes,createHash} = require('node:crypto');
 const {spawn} = require('node:child_process');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
-const {LANShare,openLocal}=require('./lan.cjs');
+const {locations,localPath}=require('./discovery.cjs');
+const {LANShare,openLocal,NoticeError}=require('./lan.cjs');
 const {UsageBook,responseCounts}=require('./usage.cjs');
 const HOST = '127.0.0.1';
 const OL = 'Ollama', LIVE = 'Ollama 服务', LM = 'LM Studio', GG = 'GGUF', API = '本机 API';
@@ -20,15 +21,17 @@ const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['v
 const saveError = '未能保存模型偏好，请检查应用数据目录权限。';
 const interruptedReply = '模型回复中断，请重试。';
 const memory = os.totalmem();
-const localPath = value => typeof value === 'string' && path.isAbsolute(value) &&
-    !/^[\\/]{2}/.test(value) && !value.includes('\0');
 const cleanName = name => typeof name === 'string' && !!name.trim() &&
     !/([:-]cloud|:cloud-.+)$/i.test(name) && !/[\r\n\0]/.test(name);
 const key = value => process.platform === 'win32' ? value.toLowerCase() : value;
+// Only display our own short messages, never file paths or raw service errors.
 const errorText = e => {
-    if (e?.code === 'ECONNREFUSED') return '无法连接本机服务，请检查引擎是否运行并刷新模型列表。';
+    if (e instanceof NoticeError) return e.message;
+    if (e?.code === 'ECONNREFUSED') return '无法连接本机服务，请启动引擎后刷新。';
     if (e?.code === 'ENOENT') return '找不到本机引擎或模型，请检查路径后刷新。';
-    return String(e?.message || '本机服务出错').slice(0, 300);
+    if (e?.code === 'EADDRINUSE') return '本地端口被占用，请释放后重试。';
+    if (e?.code === 'EACCES' || e?.code === 'EPERM') return '无法访问本机资源，请检查权限后重试。';
+    return '操作未完成，请检查模型和本机引擎后重试。';
 };
 
 // Keep the SKU (including X3D, HX, v4, etc.) in both the picker and its tooltip.
@@ -122,12 +125,17 @@ function contextOptions(limit) {
 }
 
 // Only inspect a bounded GGUF header. Skip strings and arrays, including tokenizer data.
-async function ggufHeader(file) {
+async function ggufHeader(file,limit=1024*1024) {
     const fd=await fsp.open(file,'r');
     try {
-        const buf=Buffer.allocUnsafe(1024*1024);
+        const stat=await fd.stat();
+        if (!stat.isFile() || stat.size<24) return;
+        const buf=Buffer.allocUnsafe(Math.min(limit,stat.size));
         const {bytesRead}=await fd.read(buf,0,buf.length,0);
-        if (bytesRead>=4 && buf.toString('utf8',0,4)==='GGUF') return buf.subarray(0,bytesRead);
+        if (bytesRead<24 || buf.toString('utf8',0,4)!=='GGUF' || ![2,3].includes(buf.readUInt32LE(4))) return;
+        const tensors=Number(buf.readBigUInt64LE(8)), fields=Number(buf.readBigUInt64LE(16));
+        if (!tensors || !fields || 24+tensors*24+fields*13>stat.size) return;
+        return buf.subarray(0,bytesRead);
     } finally {await fd.close();}
 }
 function readGGUF(buf,m) {
@@ -137,65 +145,103 @@ function readGGUF(buf,m) {
     const str=()=>{const n=u64();if(n>buf.length-offset)throw new RangeError();offset+=n;return buf.toString('utf8',offset-n,offset);};
     const widths=[1,1,2,2,4,4,4,1,0,0,8,8,8];
     try {
-        if (![2,3].includes(u32())) return null;
+        if (![2,3].includes(u32())) return false;
         u64(); // tensor count
         const count=u64();
         for (let i=0;i<count;i++) {
             const key=str();
             let type=u32(), length=1;
-            if (key==='general.architecture' && type===8) {arch=str();continue;}
+            if (key==='general.type' && type===8) {
+                if (['adapter','imatrix'].includes(str())) return false;
+                continue;
+            }
+            if (key==='general.architecture' && type===8) {
+                arch=str();
+                if (!arch || /^(?:clip|bert|nomic-bert|jina-bert|t5encoder|wavtokenizer-dec)$/i.test(arch)) return false;
+                continue;
+            }
             if (/^[^.]+\.context_length$/.test(key) && (!arch || key===arch+'.context_length') && [4,5,10,11].includes(type)) {
                 const n=type<10 ? u32():u64();
                 if (validLimit(n)) m.maxContext=n;
-                if (m.capabilities.length) return;
                 continue;
             }
             if (key==='tokenizer.chat_template' && type===8) {
                 const template=str();
                 if (!m.capabilities.length) readMetadata(m,{chat_template:template});
-                if (m.maxContext) return;
                 continue;
             }
             if (type===9) {type=u32();length=u64();}
             if (type===8) {
                 for (let j=0;j<length;j++) {const n=u64();offset+=n;}
             } else if (widths[type]) offset+=widths[type]*length;
-            else return null;
+            else return false;
+            if (offset>buf.length) throw new RangeError();
         }
-    } catch (e) {if (!(e instanceof RangeError)) throw e;}
-    return null;
+        if (!arch) return false;
+    } catch (e) {
+        if (!(e instanceof RangeError)) throw e;
+        if (buf.length<1024*1024) return false;
+    }
+    return true;
 }
 
-async function diskModels(roots, active) {
-    const entries = new Map(), visited = new Set();
+async function inspectGGUF(file,active=()=>true) {
+    const name=path.basename(file);
+    if (!cleanName(name.slice(0,-5)) || /mmproj|dflash2-draft/i.test(name)) return;
+    const split=name.match(/-(\d{5})-of-(\d{5})\.gguf$/i);
+    const count=split ? Number(split[2]):1;
+    if (!count || count>512 || (split && split[1]!=='00001')) return;
+    const model=entry(GG,name.slice(0,-5),file);
+    for (let n=1;n<=count;n++) {
+        if (!active()) return;
+        const part=n===1 ? file:file.replace(/-00001-of-(?=\d{5}\.gguf$)/i,'-'+String(n).padStart(5,'0')+'-of-');
+        const real=await fsp.realpath(part);
+        if (!localPath(real)) return;
+        const stat=await fsp.stat(real);
+        if (!stat.isFile()) return;
+        const header=await ggufHeader(real,n===1 ? undefined:24);
+        if (!header || (n===1 && !readGGUF(header,model))) return;
+        model.size+=stat.size;
+    }
+    return model;
+}
+
+async function diskModels(roots, active, indexed=[]) {
+    const entries = new Map(), visited = new Set(), seenFiles = new Set();
+    let remaining=100000,headers=2048;
+    async function add(file) {
+        if (!active() || headers<=0) return;
+        const real=await fsp.realpath(file).catch(()=>null);
+        if (!localPath(real) || seenFiles.has(key(real))) return;
+        if (/-((?!00001)\d{5})-of-\d{5}\.gguf$/i.test(file)) return;
+        headers--;
+        const m=await inspectGGUF(file,active).catch(()=>null);
+        if (m) {seenFiles.add(key(real));entries.set(m.id,m);}
+    }
     async function walk(dir, depth, manifests) {
-        if (depth > 10 || !active()) return;
-        const visitKey = key(dir);
+        if (depth>10 || !active() || visited.size>=4096 || remaining<=0) return;
+        const real=await fsp.realpath(dir).catch(()=>null);
+        if (!localPath(real) || real===path.parse(real).root) return;
+        const visitKey = key(real);
         if (visited.has(visitKey)) return;
         visited.add(visitKey);
-        let children;
-        try {children = await fsp.readdir(dir, {withFileTypes:true});} catch {return;}
-        for (const child of children) {
-            if (!active()) return;
+        if (dir===manifests) {
+            const blobs=await fsp.stat(path.join(path.dirname(dir),'blobs')).catch(()=>null);
+            if (!blobs?.isDirectory()) return;
+        }
+        const children=await fsp.opendir(dir).catch(()=>null);
+        if (!children) return;
+        for await (const child of children) {
+            if (!active() || --remaining<0) return;
             const file = path.join(dir, child.name);
             if (child.isDirectory()) {
                 if (child.name.startsWith('.') || ['blobs','venv','node_modules'].includes(child.name)) continue;
                 const base = /^manifests(-v2)?$/i.test(child.name) ? file : manifests;
-                await walk(file, depth+1, base);
+                await walk(file, depth+1, base).catch(()=>{});
                 continue;
             }
             if (!manifests && /\.gguf$/i.test(child.name)) {
-                if (/mmproj|dflash2-draft|-(?!00001)\d{5}-of-\d{5}\.gguf$/i.test(child.name)) continue;
-                try {
-                    const real = await fsp.realpath(file);
-                    if (!localPath(real)) continue;
-                    const header=await ggufHeader(real);
-                    if (!header) continue;
-                    const size = /-00001-of-/i.test(file) ? 0 : (await fsp.stat(real)).size;
-                    const m = entry(GG, child.name.slice(0,-5), file, size);
-                    readGGUF(header,m);
-                    entries.set(m.id,m);
-                } catch { /* Removed or locked while scanning. */ }
+                await add(file);
                 continue;
             }
             if (!manifests || !child.isFile()) continue;
@@ -211,12 +257,13 @@ async function diskModels(roots, active) {
             if (!cleanName(name)) continue;
             const parsed=await readObject(file,true);
             const manifest=parsed?.data;
-            if (!Array.isArray(manifest?.layers) || !manifest.layers.length) continue;
+            if (!Array.isArray(manifest?.layers) || !manifest.layers.length || manifest.layers.length>20000 || /^mlx$/i.test(manifest.runner) ||
+                manifest.remote_host || manifest.remote_model) continue;
             const blob=layer=>typeof layer?.digest==='string' && /^sha256:[0-9a-f]{64}$/i.test(layer.digest) ?
                 path.join(repo, 'blobs', layer.digest.replace(':','-')) : null;
             const config=blob(manifest.config);
             const info=config ? await readObject(config):null;
-            if (info?.remote_host || info?.remote_model ||
+            if ((config && !info) || /^mlx$/i.test(info?.runner) || info?.remote_host || info?.remote_model ||
                 (Array.isArray(info?.capabilities) && info.capabilities.length && !info.capabilities.includes('completion'))) continue;
             // /api/tags includes the configuration blob in the total size.
             const bytes = manifest.layers.reduce((s,l)=>s+(Number(l?.size)||0), Number(manifest.config?.size)||0);
@@ -227,18 +274,26 @@ async function diskModels(roots, active) {
             if (primary) readMetadata(m,primary);
             if (info) readMetadata(m,info);
             m.maxContext=contextLimit(primary) ?? contextLimit(info);
-            if (!m.maxContext) {
-                const model=blob(manifest.layers.find(l=>l?.mediaType==='application/vnd.ollama.image.model'));
-                const header=model && await ggufHeader(model).catch(()=>null);
-                if (header) readGGUF(header,m);
+            const model=blob(manifest.layers.find(l=>l?.mediaType==='application/vnd.ollama.image.model'));
+            const gguf=/^gguf$/i.test(info?.model_format || manifest.format);
+            if (gguf && !model) continue;
+            if (model && (gguf || !m.maxContext)) {
+                const header=await ggufHeader(model).catch(()=>null);
+                if (header ? !readGGUF(header,m) : gguf) continue;
             }
-            if (!entries.has(m.id)) entries.set(m.id, m);
+            if (!entries.has(m.id) && await localRepository(m,parsed,()=>active() && --remaining>=0)) entries.set(m.id,m);
         }
     }
     for (const p of roots) {
         if (!localPath(p)) continue;
         const root = path.resolve(p);
-        if (root !== path.parse(root).root) await walk(root, 0, null);
+        const base=/^manifests(?:-v2)?$/i.test(path.basename(root)) ? root:null;
+        if (root !== path.parse(root).root) await walk(root,0,base).catch(()=>{});
+        if (!active()) return [];
+    }
+    for (const file of indexed) {
+        if (!active()) return [];
+        await add(file);
     }
     return [...entries.values()];
 }
@@ -248,21 +303,22 @@ function digestOf(item) {
 }
 
 // Only the exact manifest can authorize reusing another process or falling back to disk.
-async function localRepository(item) {
+async function localRepository(item,manifest,active=()=>true) {
     const {file,digest}=item.manifest || {};
     if (!localPath(file) || !digest) return;
     const pos=file.search(/[\\/]manifests(?:-v2)?[\\/]/i);
     if (pos<1) return;
     const repo=file.slice(0,pos);
     if (entry(OL,item.name,repo).id!==(item.usageID || item.id)) return;
-    const parsed=await readObject(file,true);
-    if (parsed?.digest!==digest || !parsed.data?.layers?.length) return;
-    for (const part of [parsed.data.config,...parsed.data.layers]) {
-        if (!part?.digest) continue;
-        if (!/^sha256:[0-9a-f]{64}$/i.test(part.digest)) return;
+    const parsed=manifest || await readObject(file,true);
+    if (parsed?.digest!==digest || /^mlx$/i.test(parsed.data?.runner) ||
+        !Array.isArray(parsed.data?.layers) || !parsed.data.layers.length || parsed.data.layers.length>20000) return;
+    const parts=parsed.data.config ? [parsed.data.config,...parsed.data.layers]:parsed.data.layers;
+    for (const part of parts) {
+        if (!active() || typeof part?.digest!=='string' || !/^sha256:[0-9a-f]{64}$/i.test(part.digest)) return;
         const blob=path.join(repo,'blobs',part.digest.replace(':','-'));
         const stat=await fsp.stat(blob).catch(()=>null);
-        if (!stat?.isFile() || (part.size>0 && stat.size!==part.size)) return;
+        if (!stat?.isFile() || !stat.size || (part.size!=null && stat.size!==part.size)) return;
     }
     return repo;
 }
@@ -330,7 +386,7 @@ function combine(files, api, studio, compatible, previous=[]) {
         }
     }
     for (const item of lm) {
-        if (item.type !== 'llm' || !cleanName(item.key) || item.remote_host) continue;
+        if (item.type !== 'llm' || !cleanName(item.key) || item.remote_host || item.remote_model) continue;
         const m = entry(LM, item.key, '', item.size_bytes);
         setService(m,item,lmByName.get(m.name).length>1);
         m.maxContext=contextLimit(item);
@@ -366,7 +422,7 @@ function request(port, route, body, {signal, timeout=240000, stream}={}) {
                 res.setEncoding('utf8');
                 for await (const part of res) {
                     buffer += part;
-                    if (buffer.length > 16*1024*1024) throw new Error('本机服务返回内容过大。');
+                    if (buffer.length > 16*1024*1024) throw new NoticeError('本机服务返回内容过大。');
                     if (ok && stream) {
                         const lines = buffer.split('\n'); buffer = lines.pop();
                         for (const line of lines) if (stream(line)) return resolve();
@@ -375,18 +431,15 @@ function request(port, route, body, {signal, timeout=240000, stream}={}) {
                 if (ok && stream) {
                     if (buffer.trim() && stream(buffer)) return resolve();
                     if (stream.finished) return resolve();
-                    throw new Error(interruptedReply);
+                    throw new NoticeError(interruptedReply);
                 }
                 let parsed;
                 try {parsed = JSON.parse(buffer);} catch {}
-                if (!ok || !parsed) {
-                    const msg = parsed?.error?.message || parsed?.error;
-                    throw new Error(typeof msg === 'string' ? msg : '本机服务未响应，请检查模型与引擎。');
-                }
+                if (!ok || !parsed) throw new NoticeError('本机服务未正常响应，请检查模型与引擎。');
                 resolve(parsed);
             } catch (e) {reject(e);}
         });
-        req.setTimeout(timeout,()=>req.destroy(new Error('本机模型响应超时。')));
+        req.setTimeout(timeout,()=>req.destroy(new NoticeError('本机模型响应超时。')));
         req.on('error',reject);
         req.end(body ? JSON.stringify(body) : undefined);
     });
@@ -402,9 +455,9 @@ async function freePort(start,preferred,locked,excluding) {
             server.listen(port,HOST,()=>server.close(()=>resolve(true)));
         });
         if (available) return port;
-        if (locked) throw new Error('本地端口 '+port+' 被占用，请释放后重试。');
+        if (locked) throw new NoticeError('本地端口 '+port+' 被占用，请释放后重试。');
     }
-    throw new Error('没有可用的本机端口。');
+    throw new NoticeError('没有可用的本地端口。');
 }
 
 function findEngine(backend, resources, env) {
@@ -419,6 +472,8 @@ function findEngine(backend, resources, env) {
     const product=backend===GG ? 'llama.cpp':'Ollama';
     if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA,'Programs',product));
     if (env.ProgramFiles) dirs.push(path.join(env.ProgramFiles,product));
+    const scoop=env.SCOOP || (env.USERPROFILE && path.join(env.USERPROFILE,'scoop'));
+    if (scoop) dirs.push(path.join(scoop,'apps',product,'current'));
     for (const folder of (env.PATH || env.Path || '').split(path.delimiter)) {
         dirs.push(folder.replace(/^"|"$/g,''));
     }
@@ -427,10 +482,20 @@ function findEngine(backend, resources, env) {
     for (const dir of dirs) {
         if (!localPath(dir)) continue;
         const full=path.join(dir,exe);
-        try {if(fs.statSync(full).isFile()) return full;} catch {}
+        try {
+            const stat=fs.statSync(full);
+            if (!stat.isFile() || stat.size<2) continue;
+            fs.accessSync(full,fs.constants.X_OK);
+            if (process.platform==='win32') {
+                const fd=fs.openSync(full,'r'),signature=Buffer.alloc(2);
+                try {fs.readSync(fd,signature);} finally {fs.closeSync(fd);}
+                if (signature.toString()!=='MZ') continue;
+            }
+            return full;
+        } catch {}
     }
-    if (backend===GG) throw new Error('未找到 llama-server.exe。请使用已安装的 llama.cpp，或开启 LM Studio 本地服务后刷新。');
-    throw new Error('未找到 Ollama。请安装 Windows 版 Ollama，或开启本地服务后刷新。');
+    if (backend===GG) throw new NoticeError('未找到 llama-server.exe，请检查 llama.cpp。');
+    throw new NoticeError('未找到 Ollama，请安装或启动后刷新。');
 }
 
 class Backend {
@@ -439,7 +504,6 @@ class Backend {
         this.path=path.join(dataDir,'local-models.json');
         this.keyPath=path.join(dataDir,'share-key.bin');
         this.safeStorage=safeStorage;
-        this.logfile=path.join(dataDir,'Glimmer.log');
         this.resources=resourcesDir;
         this.notify=notify;
         this.usage=new UsageBook(dataDir,home,env,notify);
@@ -467,8 +531,12 @@ class Backend {
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
             Array.isArray(m.badges) && Array.isArray(m.capabilities))
             ? saved.catalog.map(m=>readMetadata(m)):null;
+        // Keep explicitly added ports even when a manual refresh finds their service offline.
+        const portsSaved=Array.isArray(saved?.apiPorts) ? saved.apiPorts :
+            (catalog || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
+        this.apiPorts=new Set(portsSaved.filter(portsAPI.valid).slice(-12));
         this.s={
-            catalogReady:catalog!==null,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
+            catalogReady:catalog!==null && saved?.catalogVersion===2,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
             borrowed:false, folders:Array.isArray(saved?.folders) ? saved.folders.filter(localPath):[],
             endpoint:'http://'+HOST+':'+ports.ollama, error:'', turns:[],
             shareEnabled:false, sharing:false, shareBusy:false, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
@@ -487,7 +555,7 @@ class Backend {
     shareKey() {return this.s.sharing && this.lan ? this.lan.key() : '';}
     #storedKey(reset=false) {
         // Electron protects this separate blob with the Windows user's DPAPI.
-        // No storage exception (which may include secrets) is exposed to IPC or logs.
+        // Do not send storage exception details through IPC.
         const storage=this.safeStorage;
         let available=false;
         try {available=storage?.isEncryptionAvailable();} catch {}
@@ -498,13 +566,13 @@ class Backend {
             try {encrypted=fs.readFileSync(this.keyPath);}
             catch (e) {
                 if (e.code!=='ENOENT' || this.hasShareKey)
-                    throw new Error('无法读取已保存的密钥，请检查权限或手动重置密钥。');
+                    throw new Error('密钥读取失败，请检查权限或手动重置密钥。');
             }
             if (encrypted) {
                 try {token=storage.decryptString(encrypted);} catch {}
                 if (typeof token!=='string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || encrypted.includes(token) ||
                     Buffer.from(token,'base64url').toString('base64url')!==token)
-                    throw new Error('无法解密已保存的密钥，请使用原 Windows 账户或手动重置密钥。');
+                    throw new Error('密钥解密失败，请使用原账户或重置密钥。');
             }
         }
         if (!token) {
@@ -520,7 +588,7 @@ class Backend {
                 fs.renameSync(tmp,this.keyPath);
             } catch (e) {
                 if (tmp && e?.code!=='EEXIST') try {fs.unlinkSync(tmp);} catch {}
-                throw new Error('无法安全保存密钥，请检查 Windows 安全存储和应用数据目录权限。');
+                throw new Error('密钥保存失败，请检查安全存储和目录权限。');
             }
         }
         // A missing blob after first use must not silently replace a known key.
@@ -551,7 +619,7 @@ class Backend {
         if (!saved) this.sharedModels.delete(id);
         this.s.shareEnabled=enabled && saved;
         if (!saved) return this.closeShare(enabled ? saveError :
-            '共享已停止，但未能保存关闭设置。下次启动可能恢复共享，请检查应用数据目录权限。');
+            '共享已停止但设置未保存，下次启动可能恢复共享。');
         if (!enabled) return this.closeShare();
         this.networkError='';
         if (this.s.phase!=='ready') return this.push({shareError:'',shareKeyError:''});
@@ -567,7 +635,7 @@ class Backend {
         const model=track.instance || track.item.name;
         const share=this.lan=new LANShare({model,secret,port:track.port,
             onUsage:count=>this.usage.record(track.item,'lan',count),onLost:()=>{
-            if (this.lan===share) this.closeShare('网络已变化或连接中断，共享已暂停。请确认网络后重新开启。');
+            if (this.lan===share) this.closeShare('网络变化导致共享暂停，请检查网络后重新开启。');
         }});
         this.push({shareBusy:true,shareError:'',shareKeyError:''});
         try {
@@ -577,26 +645,16 @@ class Backend {
             if (this.sharePort!==bound) {this.sharePort=bound;this.save();}
             this.push({sharing:true,shareBusy:false,shareURL,shareModel:model});
         } catch (e) {
-            if (this.lan===share) this.closeShare(e.message || '无法开启局域网共享。');
+            if (this.lan===share) this.closeShare(e instanceof NoticeError ? e.message : '无法开启局域网共享，请检查网络连接。');
         }
     }
-    log(line) {
-        try {
-            fs.mkdirSync(path.dirname(this.logfile),{recursive:true});
-            if (fs.statSync(this.logfile,{throwIfNoEntry:false})?.size>1024*1024)
-                fs.truncateSync(this.logfile);
-            fs.appendFileSync(this.logfile,new Date().toISOString()+' '+line+'\n',{mode:0o600});
-        } catch {}
-    }
     push(patch={}) {
-        if (patch.phase && patch.phase!==this.s.phase)
-            this.log([patch.phase, this.s.selected?.backend, this.s.selected?.name, this.s.endpoint].join(' '));
         Object.assign(this.s, patch);
         this.notify('state',this.snapshot());
     }
     save() {
-        const prefs={catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,contexts:[...this.contexts],folders:this.s.folders,
-            legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
+        const prefs={catalogVersion:2,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,contexts:[...this.contexts],folders:this.s.folders,
+            apiPorts:[...this.apiPorts],legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
         try {
             fs.mkdirSync(path.dirname(this.path),{recursive:true});
             fs.writeFileSync(this.path+'.tmp',JSON.stringify(prefs),{mode:0o600});
@@ -619,7 +677,8 @@ class Backend {
     }
     async services(kind,found,entries,signal,singlePort,skipPort) {
         const studio=kind==='studio', compatible=kind==='compatible';
-        const configured=entries.filter(e=>e.kind===kind).map(e=>e.port);
+        const configured=entries.filter(e=>compatible ? !e.kind && e.models.length && e.base && !/\/api\/?$/i.test(e.base) :
+            e.kind===kind).map(e=>e.port);
         const candidates=singlePort ? [singlePort]:portsAPI.candidates(kind,this.env,this.ports,found,configured);
         // Both local listeners disappear when switching away from the current managed process.
         const ports=candidates.filter(port=>port!==skipPort &&
@@ -678,43 +737,50 @@ class Backend {
         if (this.s.phase!=='off' || this.closed) return;
         const ticket=++this.revision;
         const active=()=>ticket===this.revision;
-        const roots=[...this.s.folders, ...['.ollama/models','.lmstudio/models','.cache/lm-studio/models',
-            '.cache/huggingface/hub','.cache/modelscope/hub','.cache/llama.cpp','Models','模型'].map(folder=>path.join(this.home,folder)),
-            this.env.LLAMA_CACHE,this.env.MODELSCOPE_CACHE,this.env.OLLAMA_MODELS,this.env.HF_HUB_CACHE,this.env.HUGGINGFACE_HUB_CACHE];
-        if (this.env.HF_HOME) roots.push(path.join(this.env.HF_HOME,'hub'));
-        if (this.env.XDG_CACHE_HOME) roots.push(path.join(this.env.XDG_CACHE_HOME,'huggingface/hub'),path.join(this.env.XDG_CACHE_HOME,'llama.cpp'));
-        if (this.env.APPDATA) roots.push(path.join(this.env.APPDATA,'LM Studio/models'),path.join(this.env.APPDATA,'Jan/data/models'));
-        if (this.env.LOCALAPPDATA) roots.push(path.join(this.env.LOCALAPPDATA,'llama.cpp'),path.join(this.env.LOCALAPPDATA,'nomic.ai/GPT4All'));
-        this.push({scanning:true});
+        this.push({scanning:true,error:''});
         try {
-            let models;
+            let models,notice='';
             if (apiPort) {
                 const listing=await this.services('compatible',[],[],undefined,apiPort);
                 const added=combine([],null,null,listing);
                 if (!active() || !added.length) return false;
                 if (this.s.models.some(m=>m.servicePort===apiPort && m.backend!==API)) return true;
                 models=combine([...this.s.models.filter(m=>m.backend!==API || m.servicePort!==apiPort),...added]);
+                this.apiPorts.add(apiPort);
+                if (this.apiPorts.size>12) this.apiPorts.delete(this.apiPorts.values().next().value);
             } else if (folder) {
                 const within=(file,dir)=>key(file)===key(dir) || key(file).startsWith(key(dir)+path.sep);
                 const removed=file=>remove && file && within(file,folder) && !this.s.folders.some(dir=>within(file,dir));
-                const retained=this.s.models.filter(m=>!removed(m.path));
+                const retained=this.s.models.filter(m=>!m.path || (remove ? !removed(m.path):!within(m.path,folder)));
                 for (const m of retained) {
                     if (m.backend===LIVE && removed(m.manifest?.file)) delete m.manifest;
                 }
                 const added=remove ? []:await diskModels([folder],active);
+                if (!remove && !added.length) notice='目录中未找到可加载的模型。';
                 models=combine([...retained,...added]);
             } else {
                 const entries=portsAPI.configs(this.home,this.env);
                 const found=portsAPI.listeners();
-                const cached=this.s.models.filter(m=>m.backend===API && !m.apiEngine).map(m=>'compatible:'+m.servicePort);
+                const cached=[...this.apiPorts].map(port=>'compatible:'+port);
                 models=combine(...await Promise.all([
-                    diskModels(roots,active),
+                    locations(this.home,this.env,active).then(({roots,files})=>
+                        diskModels([...this.s.folders,...roots],active,files)),
                     found.then(list=>this.services('ollama',list,entries)),
                     found.then(list=>this.services('studio',list,entries)),
-                    found.then(list=>this.services('compatible',[...list,...cached],entries))
+                    found.then(list=>this.services('compatible',[...cached,...list],entries))
                 ]),this.s.models);
             }
             if (!active()) return;
+            // Service models can still run without a separately installed local executable.
+            const engines=new Map();
+            models=models.filter(m=>{
+                if (m.backend!==GG && m.backend!==OL) return true;
+                if (!engines.has(m.backend)) {
+                    try {engines.set(m.backend,findEngine(m.backend,this.resources,this.env));}
+                    catch (error) {notice=errorText(error);engines.set(m.backend,null);}
+                }
+                return engines.get(m.backend);
+            });
             const prior=this.s.selected;
             const linked=prior && models.find(m=>prior.id===m.usageID || prior.usageID===m.id ||
                 (prior.servicePort && prior.servicePort===m.servicePort && prior.name===m.name && prior.backend===m.backend));
@@ -731,6 +797,7 @@ class Backend {
                 this.s.selected=next;this.restoreContext(next);
                 this.s.endpoint='http://'+HOST+':'+this.portFor(next,this.clientFor(next));
             }
+            if (notice) this.s.error=notice;
             this.save();
             return true;
         } finally {if (active()) this.push({scanning:false});}
@@ -759,12 +826,11 @@ class Backend {
         track.child=child;
         track.closed=new Promise(resolve=>{
             const ended=(code)=>{
-                this.log('engine exit '+(code?.code || code));
                 resolve();
                 if (this.track === track && !signal.aborted) {
                     this.s.error=(code>>>0)===0xc0000135 ?
-                        '运行依赖缺失，请检查 Microsoft Visual C++ 运行库 x64。' :
-                        '推理引擎已退出，请检查模型格式、运行环境和可用内存。';
+                        '缺少运行依赖，请检查 Visual C++ x64 运行库。' :
+                        '推理引擎已退出，请检查模型格式和可用内存。';
                     void this.stop();
                 }
             };
@@ -779,13 +845,13 @@ class Backend {
                 {signal,timeout:1600}).catch(()=>null);
             if (ok && child.exitCode===null && child.pid) return;
         }
-        throw new Error('本机推理引擎启动超时。');
+        throw new NoticeError('本机推理引擎启动超时。');
     }
     // Resolve once, without launching or unloading. A switch can validate its target
     // while the previous model is still serving requests.
     async resolveEngine(item,signal) {
         if (item.backend===GG) {
-            if (!await ggufHeader(item.path).catch(()=>null)) throw new Error('找不到有效的 GGUF 文件，请刷新模型列表。');
+            if (!await inspectGGUF(item.path,()=>!signal.aborted).catch(()=>null)) throw new NoticeError('找不到完整的 GGUF 文件，请刷新模型列表。');
             return {exe:findEngine(GG,this.resources,this.env)};
         }
         const port=this.servicePort(item);
@@ -804,7 +870,7 @@ class Backend {
                 const options=lists.flatMap(list=>list.models.filter(matches));
                 if (options.length===1) return {port:options[0].servicePort};
             }
-            throw new Error('未找到此模型，请检查本机 API 服务并刷新。');
+            throw new NoticeError('未找到此模型，请检查本机 API 服务并刷新。');
         }
         const disk=item.backend===OL, studio=item.backend===LM;
         const kind=studio?'studio':'ollama';
@@ -815,8 +881,8 @@ class Backend {
             const digest=disk ? item.manifest?.digest:item.digest;
             return digest ? digest===digestOf(m):!disk;
         };
-        if (disk && item.manifest && !await localRepository(item))
-            throw new Error('本机模型清单已变更或文件缺失，请刷新模型列表。');
+        if (disk && item.manifest && !await localRepository(item,null,()=>!signal.aborted))
+            throw new NoticeError('本机模型清单已变更或文件缺失，请刷新模型列表。');
         signal.throwIfAborted();
         if (!disk) {
             const current=await this.services(kind,[],[],signal,port);
@@ -833,9 +899,9 @@ class Backend {
             const options=listing.models.filter(matches);
             if (options.length===1) return {port:options[0].servicePort,meta:options[0]};
         }
-        const repo=disk ? item.path:await localRepository(item);
+        const repo=disk ? item.path:await localRepository(item,null,()=>!signal.aborted);
         if (!repo || !(await fsp.stat(repo).catch(()=>null))?.isDirectory())
-            throw new Error('找不到此模型的本机服务或文件，请刷新模型列表。');
+            throw new NoticeError('找不到此模型的本机服务或文件，请刷新模型列表。');
         return {repo,exe:findEngine(OL,this.resources,this.env)};
     }
     async load(track,prepared) {
@@ -869,7 +935,7 @@ class Backend {
         if (item.backend===API) {
             track.borrowed=true;
             const result=await query('/v1/chat/completions',{model:name,messages:[{role:'user',content:'Hi'}],max_tokens:1,stream:false});
-            if (!Array.isArray(result.choices)) throw new Error('本机 API 不支持聊天补全。');
+            if (!Array.isArray(result.choices)) throw new NoticeError('本机 API 不支持聊天补全。');
         } else if (item.backend===LM) {
             const {meta}=plan;
             readMetadata(item,meta);
@@ -881,7 +947,7 @@ class Backend {
                 track.actual=existing.config?.context_length || null;
             } else {
                 const result=await loadModel('/api/v1/models/load',{model:name,context_length:track.ctx});
-                if (!result.instance_id) throw new Error('未能加载 LM Studio 模型。');
+                if (!result.instance_id) throw new NoticeError('未能加载 LM Studio 模型。');
                 track.instance=result.instance_id;
                 track.loaded=true;
                 track.actual=result.load_config?.context_length || track.ctx;
@@ -891,9 +957,9 @@ class Backend {
             track.actual=meta?.default_generation_settings?.n_ctx || track.ctx;
         } else {
             const show=await query('/api/show',{model:name});
-            if (show.remote_host || show.remote_model) throw new Error('仅支持本机模型。');
+            if (show.remote_host || show.remote_model) throw new NoticeError('仅支持本机模型。');
             if (Array.isArray(show.capabilities) && !show.capabilities.includes('completion'))
-                throw new Error('该模型不支持文字对话。');
+                throw new NoticeError('该模型不支持文字对话。');
             readMetadata(item,show);
             updateLimit(contextLimit(show.model_info));
             const running=async()=>{
@@ -907,7 +973,7 @@ class Backend {
                 track.loaded=true;
                 signal.throwIfAborted();
                 model=await running();
-                if (!model) throw new Error('模型未驻留，请检查本机 Ollama。');
+                if (!model) throw new NoticeError('模型未驻留，请检查本机 Ollama。');
             }
             track.actual=model.context_length || null;
         }
@@ -918,7 +984,7 @@ class Backend {
             ollama:item.backend===LIVE || item.backend===OL,onUsage:count=>this.usage.record(item,'chat',count)});
         signal.throwIfAborted();
         this.enginePort=track.clientPort;
-        if (!portsAPI.sync(track.client,track.clientPort)) this.s.error='模型已启动，OpenCode 地址未同步，请检查共享配置或文件权限。';
+        if (!portsAPI.sync(track.client,track.clientPort)) this.s.error='模型已启动，但未能同步 OpenCode 地址。';
         delete track.client;
         this.save();
         this.push({phase:'ready',endpoint:'http://'+HOST+':'+track.clientPort,borrowed:track.borrowed,actualContext:track.actual,
@@ -938,7 +1004,6 @@ class Backend {
         track.loading=this.load(track,prepared);
         return track.loading.catch(async error=>{
             if (track.signal.aborted || this.track!==track) return track.closing;
-            this.log('load failed '+errorText(error).replace(/[\r\n]+/g,' '));
             this.s.error=errorText(error);
             await this.stop();
         });
@@ -1040,7 +1105,7 @@ class Backend {
             if (raw==='[DONE]') return true;
             if (!raw || raw.startsWith(':') || /^(event|id|retry)(:|$)/.test(raw)) return false;
             const obj=JSON.parse(raw);
-            if (obj.error) throw new Error(obj.error.message || obj.error);
+            if (obj.error) throw new NoticeError('模型回复失败，请检查本机服务后重试。');
             measured=responseCounts(obj) ?? measured;
             const text=ollama ? obj.message?.content : obj.choices?.[0]?.delta?.content;
             if (typeof text==='string' && text && !chat.signal.aborted) {
@@ -1091,7 +1156,7 @@ class Backend {
                     const folder=path.resolve(arg);
                     if (action==='addFolder') {
                         if (folder===path.parse(folder).root || key(folder)===key(this.home) || !fs.statSync(folder).isDirectory())
-                            throw new Error('请选择具体的本机模型目录。');
+                            throw new NoticeError('请选择具体的本机模型目录。');
                         if (!this.s.folders.some(p=>key(p)===key(folder))) this.s.folders.push(folder);
                     } else {
                         this.s.folders=this.s.folders.filter(p=>key(p)!==key(folder));
@@ -1118,10 +1183,9 @@ class Backend {
                     ++this.revision;
                     if (this.savePending) this.save();
                     await this.stop();break;
-                default:throw new Error('未知操作。');
+                default:throw new NoticeError('未知操作。');
             }
         } catch (error) {
-            this.log('request failed '+errorText(error).replace(/[\r\n]+/g,' '));
             this.push({error:errorText(error)});
         }
         return this.snapshot();

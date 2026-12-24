@@ -250,6 +250,71 @@ async function checkStableLabels(page){
   assert.equal(result.clearWrites,1);
   assert.deepEqual(result.cleared,Array(3).fill([true,'—','']));
 }
+async function checkRetry(page){
+  const error='未找到 llama-server.exe，请检查 llama.cpp。';
+  const update=patch=>page.evaluate(patch=>window.setState(patch),patch);
+  const layout=()=>page.evaluate(()=>['main','model','contextControl','toggle'].map(id=>{
+    const {x,y,width,height}=document.getElementById(id).getBoundingClientRect();
+    return [x,y,width,height];
+  }));
+  await update({phase:'off'});
+  const baseline=await layout();
+  assert.equal(await page.evaluate(()=>window.resizeTarget),366);
+  assert.equal(await page.locator('#hint,#error,#shareError,#log').count(),0);
+  const notice=page.locator('#notice');
+  await update({phase:'starting'});
+  assert.equal(await page.textContent('#phase'),'加载中');
+  assert.deepEqual(await layout(),baseline);
+  await update({phase:'stopping',error});
+  await update({phase:'off'});
+  assert.deepEqual(await layout(),baseline);
+  await page.waitForTimeout(200);
+  assert(await page.isVisible('header') && await page.isVisible('#titlebar'));
+  assert.equal(await page.locator('header').evaluate(el=>getComputedStyle(el).opacity),'1');
+  assert(await notice.evaluate(el=>{
+    const s=getComputedStyle(el),rect=el.getBoundingClientRect();
+    return s.position==='fixed' && s.fontSize==='12.5px' && s.fontWeight==='500' &&
+      document.fonts.check('12.5px "Chiron GoRound TC VF"',el.textContent) &&
+      el.scrollWidth<=el.clientWidth && rect.height===34 && rect.top===43 &&
+      rect.width<=344 && Math.abs(rect.x+rect.width/2-innerWidth/2)<1;
+  }));
+  const width=(await notice.boundingBox()).width;
+  const appearance=()=>page.evaluate(()=>['#toggle','main .refresh'].map(selector=>{
+    const {color,opacity}=getComputedStyle(document.querySelector(selector));
+    return [color,opacity];
+  }));
+  const painted=await appearance();
+  for (const phase of ['starting','loading','stopping','off']) {
+    await update({phase,error:['starting','loading'].includes(phase)?'':error});
+    assert.equal(await page.textContent('#phase'),'已停止');
+    assert.equal(await page.textContent('#toggle'),'启动模型');
+    assert.equal(await notice.textContent(),'未找到 llama-server.exe 请检查 llama.cpp');
+    assert(await notice.isVisible());
+    assert.equal(await notice.evaluate(el=>el.getAnimations().length),0);
+    assert.equal(await page.isDisabled('#toggle'),phase!=='off');
+    assert.deepEqual(await layout(),baseline);
+    assert.deepEqual(await appearance(),painted);
+  }
+  await update({phase:'starting',error:''});
+  await update({phase:'loading'});
+  await page.waitForFunction(()=>document.getElementById('phase').textContent==='加载中');
+  assert(await page.isEnabled('#toggle'));
+  assert.equal(await page.getAttribute('#toggle','title'),'取消加载');
+  await page.click('#toggle');
+  assert.equal(await page.textContent('#phase'),'已停止');
+  assert.deepEqual(await layout(),baseline);
+  await update({error:'MLX-LM： 请选择「添加目录」！'});
+  assert.equal(await notice.textContent(),'MLX-LM 请选择「添加目录」');
+  await update({error:'模型未启动。'});
+  assert((await notice.boundingBox()).width<width);
+  await update({phase:'starting',error:''});
+  await update({phase:'ready'});
+  await page.waitForTimeout(350);
+  assert.equal(await page.textContent('#phase'),'运行中');
+  assert(await notice.isHidden() && await page.isVisible('header'));
+  assert.deepEqual(await layout(),baseline);
+  assert.equal(await page.getAttribute('#toggle','title'),'');
+}
 async function checkUsageUpdates(browser,url){
   const page=await browser.newPage({viewport:{width:390,height:370},locale:'zh-CN'});
   const errors=[];
@@ -316,6 +381,38 @@ async function checkUsageUpdates(browser,url){
   assert.equal((await polls()).length,before);
   await page.clock.fastForward(1);
   assert.equal((await polls()).length,before+1);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  const notice=page.locator('#notice');
+  const memoryHint='模型文件较大，建议先用较短的上下文。';
+  await page.evaluate(async memoryHint=>{
+    window.setState({memoryHint});
+    await window.glimmer.invoke('select','q');
+  },memoryHint);
+  assert.equal(await notice.textContent(),'模型文件较大 建议先用较短的上下文');
+  await page.clock.fastForward(4001);
+  await page.evaluate(()=>{window.setState({phase:'starting'});window.setState({phase:'off'});});
+  assert(await notice.isHidden(),'重试不重复弹出内存提示');
+  await page.evaluate(()=>window.setState({error:'模型未启动。'}));
+  await notice.hover();
+  await page.clock.fastForward(4500);
+  assert(await notice.isVisible(),'悬停时暂停通知计时');
+  await page.mouse.move(0,0);
+  await page.clock.fastForward(3500);
+  await page.evaluate(()=>{window.setState({error:'',phase:'starting'});window.setState({error:'模型未启动。',phase:'off'});});
+  await page.clock.fastForward(3500);
+  assert(await notice.isVisible(),'重试失败刷新同一通知的计时');
+  await page.clock.fastForward(501);
+  assert(await notice.isHidden());
+  await page.evaluate(()=>window.setState({}));
+  assert(await notice.isHidden(),'状态刷新不重发通知');
+  await page.evaluate(()=>{window.totals.failed=true;window.notify('usagePanel');});
+  assert.match(await notice.textContent(),/用量记录读写失败/);
+  await page.clock.fastForward(3000);
+  await page.clock.fastForward(1100);
+  assert(await notice.isHidden(),'持续读取失败不反复弹出');
+  await page.evaluate(()=>{window.totals.failed=false;window.totals.unavailable=true;});
+  await page.clock.fastForward(3000);
+  assert.match(await notice.textContent(),/无法读取部分本机用量/);
   assert.deepEqual(errors,[]);
   await page.close();
 }
@@ -335,7 +432,7 @@ async function run(){
     page.setDefaultTimeout(4000);
     await page.addInitScript(preload);
     await page.goto(pathToFileURL(path.join(tmp,'index.html')).href);
-    assert(await page.locator('html,body,#sizes,#turns,#list,#message,#usageRows,#sharePanel,#error span')
+    assert(await page.locator('html,body,#sizes,#turns,#list,#message,#usageRows,#sharePanel')
       .evaluateAll(elements=>elements.every(el=>getComputedStyle(el).scrollbarWidth==='none')));
     const view=async name=>{
       const height=await page.evaluate(()=>window.resizeTarget);
@@ -364,6 +461,8 @@ async function run(){
     await page.waitForFunction(()=>window.resizeTarget && window.calls.length>1);
     await page.waitForTimeout(340);
     await checkStableLabels(page);
+    await page.keyboard.press('Escape');
+    await checkRetry(page);
     await page.reload();
     await page.waitForFunction(()=>window.resizeTarget && window.calls.length>1);
     await page.waitForTimeout(340);
@@ -845,7 +944,8 @@ async function run(){
     await updateUsage({periods:[missing],failed:true,unavailable:true});
     assert.equal(await page.textContent('#tokenSum'),'—');
     assert.equal(await arcs.count(),0);
-    assert.equal(await usageRows.locator('.usageNotice').count(),3);
+    assert.equal(await usageRows.locator('.usageNotice').count(),1);
+    assert.match(await page.textContent('#notice'),/用量记录读写失败/);
     assert(!/OpenCode/.test(await page.innerHTML('#usagePanel')));
     assert(await usageRows.evaluate(el=>{el.scrollTop=el.scrollHeight;return el.scrollTop>0;}));
     assert.deepEqual(await page.locator('.usageHeader').boundingBox(),detailHeader);
@@ -901,7 +1001,9 @@ async function run(){
     await page.keyboard.press('Enter');
     assert(await page.isDisabled('.connectLocal'));
     await page.evaluate(()=>{window.connected=false; window.finishService();});
-    assert.equal(await page.textContent('.connectLocal .title'),'未找到模型，点击重试');
+    assert.equal(await page.textContent('.connectLocal .title'),'接入本机');
+    assert.match(await page.textContent('#notice'),/未找到模型/);
+    assert(await page.isVisible('#picker'));
     await page.click('.connectLocal');
     await page.evaluate(()=>{window.connected=true; window.finishService();});
     assert.equal(await page.inputValue('#search'),'');
@@ -988,17 +1090,17 @@ async function run(){
     await page.evaluate(()=>{window.cancelReset=false;window.resetError='密钥保存失败。';});
     await page.click('#shareReset');
     assert.equal(await page.textContent('#shareReset'),'重置密钥');
-    assert.equal(await page.textContent('#shareError'),'密钥保存失败。');
+    assert.equal(await page.textContent('#notice'),'密钥保存失败');
     await page.evaluate(()=>window.resetError='');
     await page.click('#shareReset');
     assert.equal(await page.textContent('#shareReset'),'已重置');
-    assert(await page.isHidden('#shareError'));
+    await page.locator('#notice').waitFor({state:'hidden'});
     await page.evaluate(()=>window.setState({shareBusy:true}));
     assert(await page.isDisabled('#shareToggle'));
     await page.evaluate(()=>window.setState({shareBusy:false,shareError:'未找到可用的局域网地址。'}));
-    assert.equal(await page.textContent('#shareError'),'未找到可用的局域网地址。');
+    assert.equal(await page.textContent('#notice'),'未找到可用的局域网地址');
     await page.click('#shareToggle');
-    assert(await page.isHidden('#shareError'));
+    await page.locator('#notice').waitFor({state:'hidden'});
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'true');
     assert.equal(await page.locator('#shareFields button:disabled').count(),3);
     await page.keyboard.press('Escape');
@@ -1210,12 +1312,14 @@ async function run(){
     await page.click('#toggle');
     await page.evaluate(()=>window.setState({selected:null,models:[],borrowed:false,actualContext:null,error:''}));
     assert(await page.locator('#toggle').isDisabled());
+    assert.equal(await page.textContent('#badges'),'点击刷新查找本机模型');
     await openShare();
     assert(await page.isDisabled('#shareToggle'));
     assert(await page.isEnabled('#shareReset'));
     await page.keyboard.press('Escape');
     await page.click('#model');
     assert(await page.locator('.empty').isVisible());
+    assert.equal(await page.textContent('.empty'),'未发现可启动的本机模型');
     await page.keyboard.press('Escape');
     await page.click('#minimize');
     await page.click('#close');

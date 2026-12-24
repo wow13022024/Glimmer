@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.1/Glimmer-v1.0.1-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.1/Glimmer-v1.0.1-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.1">v1.0.1 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.3/Glimmer-v1.0.3-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.3/Glimmer-v1.0.3-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.3">v1.0.3 发布说明</a>
 </p>
 
 <p align="center">
@@ -23,11 +23,11 @@
 
 ## 快速上手
 
-安装包附带运行组件，**模型权重需自行准备**。如果你已经在用 Ollama 或 LM Studio，首次打开 Glimmer 时会自动查找本机已有的模型。
+安装包附带运行组件，**模型权重需自行准备**。首次打开和手动刷新时，Glimmer 会查找本机模型，匹配可用的引擎和已运行的本机服务。
 
 | 平台 | 安装方式 |
 | :--- | :--- |
-| **macOS 14+** · Apple Silicon | 打开 DMG，将 Glimmer 拖入「应用程序」。内置 MLX-LM 需要 macOS 15+，内置 Ollama 和 GGUF 引擎需要 macOS 27+。较早系统可使用已安装的兼容引擎或本机服务。 |
+| **macOS 14+** · Apple Silicon | 打开 DMG，将 Glimmer 拖入「应用程序」。内置 Ollama 和 GGUF 引擎需要 macOS 27+。较早系统可使用已安装的兼容引擎或本机服务。独立 MLX 模型使用本机已有的 MLX-LM 或兼容服务。 |
 | **Windows** · x64 | 运行 EXE，按向导安装。可使用本机 Ollama 或随附的 CPU 运行组件。 |
 
 <details>
@@ -41,7 +41,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ### 开始第一次对话
 
-1. **选择模型**　点击模型名，从列表中选择已安装的模型。找不到时，点击「添加目录」指定模型所在的文件夹。
+1. **选择模型**　点击模型名，从列表中选择已安装的模型。新安装模型或引擎后，点击模型名右侧的刷新按钮。未被索引的模型库可通过「添加目录」补充。
 2. **设定上下文**　可先保留默认档位。内存紧张时，停止模型后点击上下文数字调低一档。显示「引擎管理」时无需在这里设置。
 3. **启动并对话**　点击「启动模型」，等状态变为「运行中」，打开「对话」即可发送消息。
 

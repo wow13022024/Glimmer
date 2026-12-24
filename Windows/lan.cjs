@@ -297,6 +297,7 @@ async function openLocal({port,backendPort,name,model,ollama,onUsage}) {
     return ()=>{server.close();server.closeAllConnections();};
 }
 
+class NoticeError extends Error {}
 class LANShare {
     #secret='';
     constructor({model,port,onLost,secret,onUsage}) {
@@ -327,7 +328,7 @@ class LANShare {
     }
     async open(preferredPort) {
         this.nic=network();
-        if (!this.nic) throw new Error('未找到局域网 IPv4 地址，请先连接可信的 Wi-Fi 或有线网络。');
+        if (!this.nic) throw new NoticeError('未找到 IPv4 地址，请连接可信的局域网。');
         const server=this.server=http.createServer({headersTimeout:8000,requestTimeout:20000,
             connectionsCheckingInterval:2000,maxHeaderSize:8192},(req,res)=>{
             this.receive(req,res).catch(()=>fail(res,400,'请求无效。'));
@@ -350,9 +351,9 @@ class LANShare {
                     server.listen({host:this.nic.address,port,exclusive:true});
                 });
             } catch(e) {
-                if (fixed && e.code==='EADDRINUSE') throw new Error('共享端口 '+preferredPort+' 被占用，请释放后重新开启共享。');
+                if (fixed && e.code==='EADDRINUSE') throw new NoticeError('共享端口 '+preferredPort+' 被占用，请释放后重新开启共享。');
                 if (e.code==='EADDRINUSE' || e.code==='EACCES') continue;
-                throw new Error('无法使用当前局域网地址。');
+                throw new NoticeError('无法使用当前局域网地址。');
             }
             if (this.closed) {server.close();return;}
             server.on('error',()=>this.lost());
@@ -360,7 +361,7 @@ class LANShare {
             this.watch.unref();
             return 'http://'+this.nic.address+':'+port+'/v1';
         }
-        if (!this.closed) throw new Error('未找到可用的局域网端口。');
+        if (!this.closed) throw new NoticeError('未找到可用的局域网端口。');
     }
     close() {
         this.closed=true;
@@ -433,4 +434,4 @@ class LANShare {
         } finally {this.busy=false;}
     }
 }
-module.exports={LANShare,openLocal,network,onSubnet};
+module.exports={LANShare,openLocal,network,onSubnet,NoticeError};

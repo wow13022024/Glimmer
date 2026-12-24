@@ -16,6 +16,27 @@ function file(root,rel,bytes) {
     return p;
 }
 
+function engineFile(home,exe='llama-server.exe') {
+    const engine=file(home,'Engine/'+exe,'MZ');
+    fs.chmodSync(engine,0o755);
+    return engine;
+}
+function gguf(arch='llama') {
+    const b=Buffer.alloc(128);
+    b.write('GGUF');
+    b.writeUInt32LE(3,4);
+    b.writeBigUInt64LE(1n,8);
+    b.writeBigUInt64LE(1n,16);
+    b.writeBigUInt64LE(20n,24);
+    b.write('general.architecture',32);
+    b.writeUInt32LE(8,52);
+    b.writeBigUInt64LE(BigInt(arch.length),56);
+    b.write(arch,64);
+    return b;
+}
+function layer(size) {return {size,digest:'sha256:'+'b'.repeat(64)};}
+function blob(repo,size) {file(repo,'blobs/sha256-'+'b'.repeat(64),Buffer.alloc(size));}
+
 async function service(t, respond) {
     const server=http.createServer(async (req,res)=>{
         let body='';
@@ -67,18 +88,25 @@ test('Windows 底栏保留精简后的处理器型号和系统总内存',async t
 test('本机目录、分卷、云端过滤、刷新不闪、偏好、无引擎时给出提示',async t=>{
     const {b,home,opts}=await fixture(t);
     const folder=path.join(home,'自选资料');
-    file(folder,'a.gguf','GGUFtest');
-    file(folder,'mmproj-vision.gguf','GGUF');
+    file(folder,'a.gguf',gguf());
+    file(folder,'mmproj-vision.gguf',gguf());
     file(folder,'garbage.gguf','text');
-    file(folder,'b-00001-of-00002.gguf','GGUF');
-    file(folder,'b-00002-of-00002.gguf','GGUF');
+    file(folder,'b-00001-of-00002.gguf',gguf());
+    file(folder,'b-00002-of-00002.gguf',gguf());
+    engineFile(home,'ollama.exe');
+    blob(path.join(home,'.ollama/models'),70);
     for (const tag of ['latest','cloud','8b-cloud']) {
         file(home,'.ollama/models/manifests/registry.ollama.ai/library/qwen/'+tag,
-            JSON.stringify({layers:[{size:7000000000}]}));
+            JSON.stringify({layers:[layer(70)]}));
     }
     const state=await b.invoke('scan');
     assert.deepEqual(state.models.map(i=>i.name),['qwen:latest']);
+    const unavailable=await b.invoke('addFolder',folder);
+    assert.match(unavailable.error,/llama-server/);
+    assert.deepEqual(unavailable.models.map(m=>m.name),['qwen:latest']);
+    const engine=engineFile(home);
     const added=await b.invoke('addFolder',folder);
+    assert.equal(added.error,'');
     assert.deepEqual(added.models.map(m=>m.name),['a','b-00001-of-00002','qwen:latest']);
     const item=added.models[0];
     await b.invoke('select',item.id);
@@ -92,7 +120,16 @@ test('本机目录、分卷、云端过滤、刷新不闪、偏好、无引擎�
     b2.notify=(_,s)=>states.push(s);
     await b2.invoke('scan');
     assert.ok(states.every(s=>s.selected.id===item.id && s.phase==='off'));
-    assert.match((await b2.invoke('start')).error,/llama-server/);
+    fs.unlinkSync(engine);
+    const previous=file(opts.dataDir,'Glimmer.log','之前的记录');
+    const failed=await b2.invoke('start');
+    assert.match(failed.error,/llama-server/);
+    states.length=0;
+    const retry=b2.invoke('start');
+    await b2.invoke('start');
+    assert.equal((await retry).error,failed.error);
+    assert.deepEqual(states.map(s=>s.phase),['starting','stopping','off']);
+    assert.equal(fs.readFileSync(previous,'utf8'),'之前的记录');
     await b2.invoke('removeFolder',folder);
     assert.ok(fs.existsSync(item.path));
     await b2.invoke('quit');
@@ -103,12 +140,14 @@ test('Ollama 总大小含配置层，同名同大小只出现一次，同名不�
     const {b,home}=await fixture(t,(url,_,json)=>json({models:online ? [
         {name:'local:a',size:1409},{name:'local:b',size:1500}
     ]:[]}));
+    engineFile(home,'ollama.exe');
+    file(home,'.ollama/models/blobs/sha256-'+'b'.repeat(64),'{}'.padEnd(419));
     const digest='a'.repeat(64);
     file(home,'.ollama/models/blobs/sha256-'+digest,
-        JSON.stringify({max_position_embeddings:4096,text_config:{max_position_embeddings:1048576}}));
+        JSON.stringify({max_position_embeddings:4096,text_config:{max_position_embeddings:1048576}}).padEnd(990));
     for(const tag of ['a','b']) {
         file(home,'.ollama/models/manifests/registry.ollama.ai/library/local/'+tag,
-            JSON.stringify({config:{size:409},layers:[{name:'draft/config.json',size:10},
+            JSON.stringify({config:layer(419),layers:[
                 {name:'config.json',size:990,digest:'sha256:'+digest}]}));
     }
     const {models,contextOptions,context}=await b.invoke('scan');
@@ -124,20 +163,23 @@ test('Ollama 总大小含配置层，同名同大小只出现一次，同名不�
     }
 });
 
-test('GGUF 读取上下文时跳过字符串数组，截断的头部回退原四档',async t=>{
+test('GGUF 读取上下文时跳过字符串数组，截断时排除，未知上限回退原四档',async t=>{
     const {b,home}=await fixture(t);
     const u32=n=>{const buf=Buffer.alloc(4);buf.writeUInt32LE(n);return buf;};
     const u64=n=>Buffer.concat([u32(n),u32(0)]);
     const str=s=>Buffer.concat([u64(s.length),Buffer.from(s)]);
-    const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(0),u64(3),
+    const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(1),u64(3),
         str('general.architecture'),u32(8),str('llama'),
         str('tokenizer.ggml.tokens'),u32(9),u32(8),u64(1),str('llama.context_length'),
         str('llama.context_length'),u32(4),u32(4096)]);
     const tagged=Buffer.concat([header,str('tokenizer.chat_template'),u32(8),str('tools tool_calls enable_thinking')]);
     tagged.writeBigUInt64LE(4n,16);
+    engineFile(home);
     file(home,'Models/a.gguf',tagged);
     file(home,'Models/b.gguf',header.subarray(0,-1));
+    file(home,'Models/c.gguf',gguf());
     const first=await b.invoke('scan');
+    assert.deepEqual(first.models.map(m=>m.name),['a','c']);
     assert.deepEqual(first.contextOptions,[4]);
     assert.deepEqual(first.selected.capabilities,['文本','工具','思考']);
     assert.equal(first.context,4);
@@ -249,7 +291,7 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
     assert.equal(done.turns[1].content,'早安');
     assert.equal(calls.filter(p=>p==='/api/v1/models/unload').length,1);
     assert.ok(!calls.includes('/api/generate'));
-    assert.ok(!fs.readFileSync(path.join(opts.dataDir,'Glimmer.log'),'utf8').includes('私密消息'));
+    assert.equal(fs.existsSync(path.join(opts.dataDir,'Glimmer.log')),false);
 });
 
 test('Ollama 本地服务加载、取消对话和停止实例',async t=>{
@@ -282,6 +324,10 @@ test('Ollama 本地服务加载、取消对话和停止实例',async t=>{
 test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空回复和手动停止各自处理', {timeout:5000},async t=>{
     const reply=(data,res,ollama)=>{
         const prompt=data.messages.at(-1).content;
+        if (prompt==='服务异常') {
+            const raw=JSON.stringify({error:{message:'私密内容\n'+('文件路径'.repeat(100))}});
+            return ollama ? res.end(raw) : res.writeHead(500).end(raw);
+        }
         const done=prompt==='重试' || prompt==='空';
         const content=prompt==='空'?'':done?'完整':'半截';
         if (ollama) {
@@ -322,6 +368,10 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
         const empty=await b.invoke('send','空');
         assert.match(empty.error,/未收到文本回复/);
         assert.deepEqual(empty.turns,completed.turns);
+        const failed=await b.invoke('send','服务异常');
+        assert.match(failed.error,/^[^\r\n]{1,25}。$/);
+        assert.doesNotMatch(failed.error,/私密内容|文件路径/);
+        assert.deepEqual(failed.turns,completed.turns);
         const partial=new Promise(resolve=>{
             b.notify=(_,state)=>{if (state.generating && state.turns.at(-1)?.content==='半截') resolve();};
         });
@@ -383,7 +433,7 @@ if (!process.argv.includes('--offline') || process.env.HF_HUB_OFFLINE !== '1') p
 http.createServer((req,res)=>res.end(JSON.stringify({default_generation_settings:{n_ctx:8192}}))).listen(port,'127.0.0.1')`);
     fs.chmodSync(engine,0o755);
     opts.env.PATH=path.dirname(process.execPath);
-    file(home,'Models/test.gguf','GGUF');
+    file(home,'Models/test.gguf',gguf());
     const client=file(home,'.config/opencode/opencode.json',JSON.stringify({providers:{
         local:{settings:{baseURL:'http://127.0.0.1:'+opts.ports.ollama+'/v1'},models:{test:{}}}
     }}));
@@ -540,14 +590,15 @@ test('同名文件独立计量，旧记录仅在同名唯一时合并，切回�
     const {home,opts}=await fixture(t);
     const values={calls:1,reported:1,input:500,output:10,cache:0,seconds:0,timedTokens:0};
     file(opts.dataDir,'usage.json',JSON.stringify([{day:'2026-01-01',model:'local',source:'chat',values}]));
-    file(home,'Models/one/local.gguf','GGUFtest');
+    engineFile(home);
+    file(home,'Models/one/local.gguf',gguf());
     const app=new Backend(opts);
     t.after(()=>app.invoke('quit'));
     const read=async()=> (await app.usageReport(true)).periods[2];
     const {selected:first}=await app.invoke('scan');
     assert.equal((await read()).total.input,500);
     app.usage.record(first,'lan',values);
-    file(home,'Models/two/local.gguf','GGUFtest');
+    file(home,'Models/two/local.gguf',gguf());
     const second=(await app.invoke('scan')).models.find(m=>m.id!==first.id);
     assert.equal((await read()).local.calls,0);
     assert.equal((await read()).lan.calls,1);
@@ -565,11 +616,12 @@ test('首次扫描后缓存空列表，仅手动刷新重新发现，单独添�
     let queries=0;
     const {b,home,opts}=await fixture(t,(_url,_data,json)=>{queries++;json({models:[]});});
     assert.equal((await b.invoke('initialize')).models.length,0);
-    file(home,'.cache/modelscope/hub/added-Q4_K_M.gguf','GGUFtest');
+    engineFile(home);
+    file(home,'.cache/modelscope/hub/added-Q4_K_M.gguf',gguf());
     const restored=new Backend(opts);
     assert.equal((await restored.invoke('initialize')).models.length,0);
     const dir=path.join(home,'fixture');
-    file(dir,'manual.gguf','GGUFtest');
+    file(dir,'manual.gguf',gguf());
     assert.equal((await restored.invoke('addFolder',dir)).models.length,1);
     assert.equal((await restored.invoke('removeFolder',dir)).models.length,0);
     assert.equal(queries,1);
@@ -581,13 +633,147 @@ test('首次扫描后缓存空列表，仅手动刷新重新发现，单独添�
     assert.equal(queries,2);
 });
 
+test('Windows 索引只纳入本地目标文件和清单，不递归展开文件所在的其他资料目录',async t=>{
+    const {locations}=require('../Windows/discovery.cjs');
+    const {home}=await fixture(t);
+    const dir=path.join(home,'private'),repo=path.join(dir,'cache/manifests');
+    const target=file(dir,'x.gguf',gguf());
+    const cloud=file(home,'OneDrive - Company/x.gguf',gguf());
+    const {roots,files}=await locations(home,{},()=>true,()=>[target,cloud,repo,path.join(dir,'unknown')]);
+    assert.deepEqual(files,[target]);
+    assert(roots.includes(repo));
+    assert(!roots.includes(dir));
+    assert(!roots.includes(home));
+});
+
+test('旧缓存升级只重新识别一次，保留手动添加的目录和非默认服务地址',async t=>{
+    const {b,home,opts}=await fixture(t);
+    let calls=0;
+    const port=await service(t,(_url,_,json)=>{calls++;json({data:[{id:'local'}]});});
+    engineFile(home);
+    const dir=path.join(home,'explicit');
+    file(dir,'manual.gguf',gguf());
+    await b.invoke('addFolder',dir);
+    await b.invoke('addService',port);
+    const legacy=JSON.parse(fs.readFileSync(b.path));
+    delete legacy.catalogVersion;
+    delete legacy.apiPorts;
+    fs.writeFileSync(b.path,JSON.stringify(legacy));
+    file(home,'Downloads/new.gguf',gguf());
+    for (let n=0;n<2;n++) {
+        const app=new Backend(opts);
+        t.after(()=>app.invoke('quit'));
+        const state=await app.invoke('initialize');
+        assert.deepEqual(state.models.map(m=>m.name),['local','manual','new']);
+        assert.deepEqual(state.folders,[dir]);
+        assert.equal(state.models[0].servicePort,port);
+        assert.equal(calls,2);
+    }
+});
+
+test('用户常用目录与 LM Studio 自定下载库自动发现，去除重复、缺失分卷、非生成模型和损坏文件',async t=>{
+    const {b,home,opts}=await fixture(t);
+    const dir=path.join(home,'.custom','archive');
+    file(home,'.lmstudio/settings.json',JSON.stringify({downloadsFolder:dir}));
+    opts.env.HF_HUB_CACHE=dir;
+    file(dir,'vendor/model/alpha.gguf',gguf());
+    file(home,'Downloads/from-hub/beta.gguf',gguf());
+    file(home,'Documents/我的模型/deep/vendor/gamma.gguf',gguf());
+    file(home,'Desktop/split-00001-of-00003.gguf',gguf());
+    file(home,'Desktop/split-00002-of-00003.gguf',gguf());
+    file(home,'Desktop/corrupt.gguf','GGUF');
+    file(home,'Desktop/image-only.gguf',gguf('clip'));
+    file(home,'Desktop/embed.gguf',gguf('bert'));
+    file(home,'OneDrive/Models/online.gguf',gguf());
+    const unsafe=file(dir,'llama-server.exe','#!/bin/sh\nexit 1');
+    fs.chmodSync(unsafe,0o755);
+    const first=await b.invoke('initialize');
+    assert.equal(first.models.length,0);
+    assert.match(first.error,/llama-server/);
+    opts.env.SCOOP=path.join(home,'.scoop');
+    const engine=file(opts.env.SCOOP,'apps/llama.cpp/current/llama-server.exe','MZ');
+    fs.chmodSync(engine,0o755);
+    const names=s=>s.models.map(m=>m.name);
+    assert.deepEqual(names(await b.invoke('scan')),['alpha','beta','gamma']);
+    delete opts.env.HF_HUB_CACHE;
+    file(home,'Desktop/split-00003-of-00003.gguf',gguf());
+    const complete=await b.invoke('scan');
+    assert.deepEqual(names(complete),['alpha','beta','gamma','split-00001-of-00003']);
+    assert.equal(complete.models.at(-1).size,384);
+    assert.deepEqual(complete.folders,[]);
+    fs.unlinkSync(path.join(home,'Desktop/split-00002-of-00003.gguf'));
+    await b.invoke('select',complete.models.at(-1).id);
+    assert.match((await b.invoke('start')).error,/完整/);
+    assert.deepEqual(names(await b.invoke('scan')),['alpha','beta','gamma']);
+});
+
+test('Ollama 桌面设置指向任意仓库，过滤缺少权重、缺少分层、仅支持 MLX 的清单',async t=>{
+    const {b,home,opts}=await fixture(t);
+    opts.env.LOCALAPPDATA=path.join(home,'AppData/Local');
+    const dir=path.join(opts.env.LOCALAPPDATA,'Ollama');
+    fs.mkdirSync(dir,{recursive:true});
+    const repo=path.join(home,'.warehouse');
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(path.join(dir,'db.sqlite'));
+    db.exec('CREATE TABLE settings(id INTEGER PRIMARY KEY,models TEXT)');
+    db.prepare('INSERT INTO settings VALUES(1,?)').run(repo);
+    db.close();
+    engineFile(home,'ollama.exe');
+    const add=(tag,manifest)=>file(repo,'manifests/registry.ollama.ai/library/test/'+tag,JSON.stringify(manifest));
+    add('a',{layers:[layer(48)]});
+    add('b',{layers:[layer(49)]});
+    add('c',{layers:[layer(48),{digest:'sha256:'+'c'.repeat(64)}]});
+    add('d',{layers:[layer(48)],runner:'mlx',format:'safetensors'});
+    add('e',{layers:[layer(48)],remote_model:'cloud'});
+    add('f',{layers:[{...layer(48),mediaType:'application/vnd.ollama.image.model'}],format:'gguf'});
+    assert.deepEqual((await b.invoke('initialize')).models,[]);
+    blob(repo,48);
+    assert.deepEqual((await b.invoke('scan')).models.map(m=>m.name),['test:a']);
+    fs.unlinkSync(path.join(dir,'db.sqlite'));
+    file(dir,'config.json',JSON.stringify({settings:{Models:repo}}));
+    assert.deepEqual((await b.invoke('scan')).models.map(m=>m.name),['test:a']);
+    blob(repo,15);
+    assert.deepEqual((await b.invoke('scan')).models,[]);
+});
+
+test('只询问明确配置的本机兼容 API，离线目录不妨碍现有服务，重启不再次查询',async t=>{
+    const {b,home,opts}=await fixture(t);
+    const requests=[];
+    const port=await service(t,(url,body,json)=>{
+        requests.push([url,body]);
+        json({data:[{id:'available'},{id:'cloud',remote_model:'another'},{id:'embed',type:'embedding'}]});
+    });
+    const provider=baseURL=>({options:{baseURL},models:{available:{}}});
+    file(home,'.config/opencode/opencode.json',JSON.stringify({provider:{
+        local:provider('http://localhost:'+port+'/v1'),
+        unsafe:provider('http://127.0.0.1:'+port+'/unexpected'),
+        cloud:provider('https://remote.invalid:'+port+'/v1')
+    }}));
+    file(home,'Models/unavailable.gguf',gguf());
+    const state=await b.invoke('initialize');
+    assert.deepEqual(state.models.map(m=>m.name),['available']);
+    assert.equal(state.selected.servicePort,port);
+    const again=new Backend(opts);
+    t.after(()=>again.invoke('quit'));
+    assert.equal((await again.invoke('initialize')).selected.id,state.selected.id);
+    assert.deepEqual(requests,[['/v1/models',null]]);
+    const dir=path.join(home,'manual');
+    fs.mkdirSync(dir);
+    assert.match((await again.invoke('addFolder',dir)).error,/未找到可加载/);
+    assert.deepEqual(requests,[['/v1/models',null]]);
+    assert.deepEqual((await again.invoke('scan')).folders,[dir]);
+    assert.equal(requests.length,2);
+});
+
 test('读取磁盘和已选服务模型的功能，去重并保留 LM Studio 的量化和推理信息',async t=>{
     const {b,home}=await fixture(t,(route,_data,json)=>json(route==='/api/tags' ?
         {models:[{name:'a',size:125,max_context_length:4096}]} : {capabilities:['completion','tools','tools','thinking']}),
         (_url,_data,json)=>json({models:[{key:'studio',type:'llm',quantization:{name:'q4_k_m'},
             capabilities:{vision:true,trained_for_tool_use:true,reasoning:{options:['on','off']}}}]}));
+    engineFile(home,'ollama.exe');
+    blob(path.join(home,'Models/nested'),140);
     file(home,'Models/nested/manifests/registry.ollama.ai/library/local/latest',
-        JSON.stringify({config:{digest:'sha256:'+'a'.repeat(64)},layers:[{size:140}]}));
+        JSON.stringify({config:{digest:'sha256:'+'a'.repeat(64)},layers:[layer(140)]}));
     file(home,'Models/nested/blobs/sha256-'+'a'.repeat(64),JSON.stringify({capabilities:['completion','vision','audio']}));
     const {selected,models}=await b.invoke('initialize');
     assert.deepEqual(selected.capabilities,['文本','工具','思考']);
@@ -761,7 +947,9 @@ test('选中磁盘 Ollama 时只复用清单摘要一致的服务，复用不改
         if (url==='/api/ps') {borrowed++;return json({models:[model]});}
         assert.fail('不应卸载借用的模型');
     });
-    const contents=JSON.stringify({layers:[{size:37}]});
+    const contents=JSON.stringify({layers:[layer(37)]});
+    const engine=engineFile(home,'ollama.exe');
+    blob(path.join(home,'.ollama/models'),37);
     const manifest=file(home,'.ollama/models/manifests/registry.ollama.ai/library/local/latest',contents);
     const digest=require('node:crypto').createHash('sha256').update(contents).digest('hex');
     model={name:'local:latest',size:37,digest};
@@ -769,7 +957,7 @@ test('选中磁盘 Ollama 时只复用清单摘要一致的服务，复用不改
     const disk=(await b.invoke('initialize')).selected;
     assert.equal(disk.backend,'Ollama');
     await b.invoke('context',16);
-    file(home,'Models/not-rescanned.gguf','GGUFtest');
+    file(home,'Models/not-rescanned.gguf',gguf());
     online=true;
     const run=await b.invoke('start');
     assert.equal(run.phase,'ready',run.error);
@@ -783,6 +971,7 @@ test('选中磁盘 Ollama 时只复用清单摘要一致的服务，复用不改
     model.digest='b'.repeat(64);
     assert.equal((await b.invoke('scan')).models.filter(m=>m.name===model.name).length,2);
     await b.invoke('select',disk.id);
+    fs.unlinkSync(engine);
     assert.match((await b.invoke('start')).error,/ollama/i);
     model.digest=digest;
     fs.writeFileSync(manifest,contents+'\n');
@@ -791,10 +980,11 @@ test('选中磁盘 Ollama 时只复用清单摘要一致的服务，复用不改
 });
 
 test('已关联的 Ollama 服务离线时复用原始仓库，从 WinGet 找到可执行文件', {skip:process.platform==='win32'},async t=>{
-    const contents=JSON.stringify({layers:[{size:37}]});
+    const contents=JSON.stringify({layers:[layer(37)]});
     const digest=require('node:crypto').createHash('sha256').update(contents).digest('hex');
     let online=true;
     const {b,home,opts}=await fixture(t,(_url,_body,json)=>json({models:online?[{name:'local:latest',size:37,digest}]:[]}));
+    blob(path.join(home,'.ollama/models'),37);
     file(home,'.ollama/models/manifests/registry.ollama.ai/library/local/latest',contents);
     const engine=file(home,'Microsoft/WinGet/Links/ollama.exe',[
         '#!/usr/bin/env node',
@@ -856,13 +1046,17 @@ test('重新接入已关闭的本机 API，缓存不会被误判为本次连接�
     assert.equal(failed.addedService,false);
     assert.equal(failed.models.length,1);
     assert.equal(b.snapshot().addedService,undefined);
+    assert.deepEqual((await b.invoke('scan')).models,[]);
+    online=true;
+    assert.equal((await b.invoke('scan')).selected.servicePort,port);
 });
 
 test('补加模型仓库时复用目录中的服务，移除后解除离线回退',async t=>{
-    const content=JSON.stringify({layers:[{size:70}]});
+    const content=JSON.stringify({layers:[layer(70)]});
     const digest=require('node:crypto').createHash('sha256').update(content).digest('hex');
     const {b,home}=await fixture(t,(_,__,json)=>json({models:[{name:'test:latest',size:70,digest}]}));
     const folder=path.join(home,'manual');
+    blob(folder,70);
     file(folder,'manifests/registry.ollama.ai/library/test/latest',content);
     const {models}=await b.invoke('initialize');
     assert.equal(models.length,1);
@@ -882,7 +1076,8 @@ test('切换前核验目标，服务离线或磁盘文件已删除时保留运�
             queries++;
             json({models:online?[{key:'target',type:'llm',loaded_instances:[{id:'loaded'}]}]:[]});
         });
-    const removed=file(home,'Models/removed.gguf','GGUFtest');
+    engineFile(home);
+    const removed=file(home,'Models/removed.gguf',gguf());
     const {models}=await b.invoke('initialize');
     const pick=name=>b.invoke('select',models.find(m=>m.name===name).id);
     await pick('current');

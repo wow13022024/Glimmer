@@ -113,7 +113,8 @@ import Combine
         try await sharedSelection()
         let model=Model()
         model.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
-        model.folders=[CommandLine.arguments[1]]
+        // Keep client configuration isolated while using the installed Qwen fixture.
+        model.folders=[CommandLine.arguments[1]]+Catalog.files([]).filter{$0.backend == .ollama && $0.name.hasPrefix("qwen4:")}.map(\.path)
         func wait(_ test:()->Bool) async throws{
             for _ in 0..<900 {
                 if test(){return}

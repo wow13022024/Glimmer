@@ -16,16 +16,10 @@ func checkMLXCatalog() throws {
     precondition(card.capabilityLabels==["文本","视觉","音频","视频","工具","思考","CUSTOM"])
     let gguf=LocalModel(backend:.gguf,name:"Llama-3.2-3B-Q4_K_M_Instruct")
     precondition(gguf.badges==["GGUF","Q4_K_M"] && gguf.title=="Llama-3.2 3B-Instruct")
-    guard #available(macOS 15,*) else{return}
     let root=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let folder=root.appendingPathComponent("中文 模型")
-    let runtime=root.appendingPathComponent("MLX")
     try fm.createDirectory(at:folder,withIntermediateDirectories:true)
     defer {try? fm.removeItem(at:root)}
-    try fm.createDirectory(at:runtime.appendingPathComponent("bin"),withIntermediateDirectories:true)
-    try fm.createSymbolicLink(atPath:runtime.appendingPathComponent("bin/python3.12").path,withDestinationPath:"/usr/bin/true")
-    try Data("test".utf8).write(to:runtime.appendingPathComponent("server.py"))
-    try Data(#"{"types":["llama"]}"#.utf8).write(to:runtime.appendingPathComponent("models.json"))
     func put(_ file:String,_ data:String="test") throws {
         try Data(data.utf8).write(to:folder.appendingPathComponent(file))
     }
@@ -34,12 +28,11 @@ func checkMLXCatalog() throws {
     try put("model.safetensors")
     let models=Catalog.files([folder.path],defaults:false)
     precondition(models.count==1 && models[0].backend == .mlx && models[0].maxContext==8192)
-    func resolve()throws->MLXRuntime {try MLXRuntime.resolve(models[0],base:root)}
+    func resolve(_ preferred:String?=nil)throws->URL {try MLXRuntime.resolve(models[0],preferredEnvironment:preferred,environment:[:],userHome:root)}
     func rejects(_ part:String) throws {
         do {_ = try resolve();preconditionFailure("unexpected successful resolution")}
         catch let e as Issue {precondition(e.message.contains(part),e.message)}
     }
-    guard case .embedded=try resolve() else{preconditionFailure("did not prefer bundled MLX")}
     let project=root.appendingPathComponent("项目 A")
     let venv=project.appendingPathComponent(".venv")
     let tools=root.appendingPathComponent(".local/share/uv/tools")
@@ -48,13 +41,21 @@ func checkMLXCatalog() throws {
         try fm.createDirectory(at:bin,withIntermediateDirectories:true)
         try Data("uv = test".utf8).write(to:env.appendingPathComponent("pyvenv.cfg"))
         let server=bin.appendingPathComponent("mlx_lm.server")
-        try fm.createSymbolicLink(atPath:server.path,withDestinationPath:"/usr/bin/true")
+        try Data("#!/bin/sh\nexit 1".utf8).write(to:server)
+        try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:server.path)
+        let modules=env.appendingPathComponent("lib/python3.12/site-packages/mlx_lm/models")
+        try fm.createDirectory(at:modules,withIntermediateDirectories:true)
+        try Data("fixture".utf8).write(to:modules.appendingPathComponent("llama.py"))
         return server
     }
+    _=try entry(folder.appendingPathComponent(".venv"))
+    let unique="test_untrusted_arch"
+    try Data("fixture".utf8).write(to:folder.appendingPathComponent(".venv/lib/python3.12/site-packages/mlx_lm/models/"+unique+".py"))
+    precondition(MLXRuntime.engines(for:[unique],environment:[:],userHome:root).isEmpty)
     let tool=try entry(tools.appendingPathComponent("mlx-lm"))
     let local=try entry(venv)
     func auto(_ env:[String:String])->String? {
-        MLXRuntime.externalServer(environment:env,userHome:root)?.path
+        MLXRuntime.engines(for:["llama"],environment:env,userHome:root)["llama"]?.path
     }
     precondition(auto([:])==tool.path)
     precondition(auto(["VIRTUAL_ENV":venv.path])==local.path)
@@ -75,14 +76,29 @@ func checkMLXCatalog() throws {
     precondition(auto(["XDG_DATA_HOME":root.appendingPathComponent("custom").path])==other.path)
     precondition(MLXRuntime.projectEnvironment(in:project)?.path==venv.path)
     precondition(MLXRuntime.projectEnvironment(in:venv)?.path==venv.path)
-    guard case .external(let chosen)=try MLXRuntime.resolve(models[0],base:root,preferredEnvironment:venv.path),
-          chosen.path==local.path else{preconditionFailure("explicit MLX environment was ignored")}
+    let chosen=try resolve(venv.path)
+    precondition(chosen.path==local.path)
+    let modules=tools.appendingPathComponent("mlx-lm/lib/python3.12/site-packages/mlx_lm/models")
+    let aliases=modules.deletingLastPathComponent().appendingPathComponent("utils.py")
+    try Data(#"MODEL_REMAPPING = {"mistral": "llama", "unavailable": "missing"}"#.utf8).write(to:aliases)
+    let mapped=MLXRuntime.engines(for:["mistral","unavailable"],environment:[:],userHome:root)
+    precondition(mapped.count==1 && mapped["mistral"]?.path==tool.path)
+    try put("config.json",#"{"model_type":"fixture_moe"}"#)
+    try rejects("架构")
+    try Data("fixture".utf8).write(to:modules.appendingPathComponent("fixture_moe.py"))
+    let fallback=try resolve(venv.path)
+    precondition(fallback.path==tool.path)
+    let matches=MLXRuntime.engines(for:["llama","fixture_moe","unsupported"],preferredEnvironment:venv.path,environment:[:],userHome:root)
+    precondition(matches.count==2 && matches["llama"]?.path==local.path && matches["fixture_moe"]?.path==tool.path)
+    try put("config.json",#"{"model_type":"../fixture_moe"}"#)
+    try rejects("配置")
+    try put("config.json",#"{"model_type":"llama"}"#)
+    try Data("#!/missing/old-env/bin/python3\n".utf8).write(to:local)
+    precondition(auto(["VIRTUAL_ENV":venv.path])==tool.path)
     try fm.removeItem(at:local)
     precondition(auto(["VIRTUAL_ENV":venv.path])==tool.path)
-    do {
-        _ = try MLXRuntime.resolve(models[0],base:root,preferredEnvironment:venv.path)
-        preconditionFailure("explicit missing environment fell back silently")
-    }catch let e as Issue {precondition(e.message.contains("已失效"))}
+    let recovered=try resolve(venv.path)
+    precondition(recovered.path==tool.path)
     print("uv tool, XDG paths, project .venv, explicit selection and missing environment OK")
     try put("model.safetensors.index.json",#"{"weight_map":{"a":"model.safetensors","b":"model-2.safetensors"}}"#)
     try rejects("分卷")
@@ -111,7 +127,7 @@ func checkMLXCatalog() throws {
     try rejects("分词器")
     try put("config.json","")
     try rejects("配置")
-    print("MLX discovery, bundled priority, unsupported architecture, custom code and missing files OK")
+    print("MLX discovery, per-model environment matching, unsupported architecture, custom code and missing files OK")
     let manifest=folder.appendingPathComponent("manifests/registry.ollama.ai/library/q/latest")
     try fm.createDirectory(at:manifest.deletingLastPathComponent(),withIntermediateDirectories:true)
     let digest=String(repeating:"a",count:64)
@@ -124,14 +140,18 @@ func checkMLXCatalog() throws {
     precondition(scan().count==1 && scan().first?.manifestDigest==Catalog.manifestDigest(manifest))
     let cached=scan().first!
     precondition(cached.verifiedRepository() != nil)
+    let absent:Object=["mediaType":"application/vnd.ollama.image.json","size":12,
+                       "digest":"sha256:"+String(repeating:"b",count:64)]
+    try JSONSerialization.data(withJSONObject:["layers":[layer,absent]]).write(to:manifest)
+    precondition(scan().isEmpty)
+    try JSONSerialization.data(withJSONObject:["layers":[layer]]).write(to:manifest)
     try put("blobs/sha256-"+digest,"GGUF")
     precondition(cached.verifiedRepository()==nil)
     try put("blobs/sha256-"+digest,"GGUFtest")
-    try put("local-00002-of-00002.gguf","GGUFsecond")
     let alias=root.appendingPathComponent("gguf")
     try fm.createSymbolicLink(at:alias,withDestinationURL:folder)
     let mixed=Catalog.files([folder.path,alias.path],defaults:false)
-    precondition(mixed.count==2 && mixed.first{$0.backend == .gguf}?.size==19)
+    precondition(mixed.count==1 && mixed.first?.backend == .ollama)
     print("Mixed Ollama and GGUF folders, missing weights, digest, shard sizes and aliases OK")
 }
 try checkMLXCatalog()

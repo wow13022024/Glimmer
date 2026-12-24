@@ -72,11 +72,11 @@ private enum ShareError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .network: return "未找到可用的局域网，请连接 Wi-Fi 或以太网。"
-        case .portBusy(let port): return "共享端口 \(port) 被占用，请释放后重新开启共享。"
+        case .portBusy(let port): return "共享端口 \(port) 被占用，请释放后重试。"
         case .listener: return "无法开启共享，请检查本地网络权限和可用端口。"
         case .secret: return "生成访问密钥失败，请重试。"
         case .keychain: return "无法访问共享密钥，请检查钥匙串权限。"
-        case .missing: return "未找到已保存的密钥，请检查钥匙串或手动重置密钥。"
+        case .missing: return "未找到共享密钥，请检查钥匙串或重置密钥。"
         }
     }
 }

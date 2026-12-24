@@ -1,5 +1,5 @@
 'use strict';
-const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, dialog, shell, nativeImage, safeStorage}=require('electron');
+const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, dialog, nativeImage, safeStorage}=require('electron');
 const path=require('node:path');
 const {existsSync}=require('node:fs');
 const {pathToFileURL}=require('node:url');
@@ -67,7 +67,7 @@ function shapeWindow(){
         rects.push(row,{...row,y:height-1-y});
     }
     // Native window regions may be unavailable. Keep the CSS corners and the window usable.
-    try {win.setShape?.(rects);} catch (error) {console.warn('无法设置窗口圆角',error.message);}
+    try {win.setShape?.(rects);} catch {}
 }
 function resize(height){
     if(!Number.isFinite(height)) return;
@@ -100,7 +100,6 @@ function bind(){
             case 'minimize':win.minimize();break;
             case 'close':win.hide();break;
             case 'height':resize(value);break;
-            case 'log':return shell.openPath(backend.logfile);
             case 'copy':clipboard.writeText(backend.snapshot().endpoint);return true;
             case 'shareCopy':{
                 const state=backend.snapshot();
@@ -162,5 +161,5 @@ else {
         clearTimeout(trayStopTimer);
         backend.invoke('quit').finally(()=>{finished=true;tray?.destroy();app.quit();});
     });
-    app.whenReady().then(launch).catch(err=>{dialog.showErrorBox(name+' 启动失败',err.message);app.quit();});
+    app.whenReady().then(launch).catch(()=>{dialog.showErrorBox(name+' 启动失败','请检查应用文件和访问权限后重试。');app.quit();});
 }

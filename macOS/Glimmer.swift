@@ -3,7 +3,6 @@ import AppKit
 import Combine
 import Metal
 
-let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Glimmer.log")
 let accent = Color(red:1,green:0.73,blue:0.35)
 enum Phase:String {
     case off = "已停止", starting = "正在启动", loading = "加载中", ready = "运行中", stopping = "正在停止"
@@ -26,7 +25,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if result==0{return port}
     }
     if locked {throw Issue("本地端口 \(preferred) 被占用，请释放后重试。")}
-    throw Issue("没有可用的本地端口")
+    throw Issue("没有可用的本地端口。")
 }
 @MainActor final class Model:ObservableObject {
     private(set) var readySince:ContinuousClock.Instant?
@@ -45,20 +44,26 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     // The service always uses phase. Only the labels coalesce short-lived states.
     @Published private(set) var displayPhase = Phase.off
-    private var stopLabel: Task<Void, Never>?
+    private var phaseLabel: Task<Void, Never>?
     private func updateDisplayPhase() {
-        stopLabel?.cancel()
-        stopLabel = nil
-        if phase == .stopping {
-            stopLabel = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-                guard let self, self.phase == .stopping else { return }
-                self.displayPhase = .stopping
-                self.changed?()
-            }
-        } else {
-            let next: Phase = phase == .starting ? .loading : phase
-            if next != displayPhase { displayPhase = next }
+        let next:Phase = phase == .starting ? .loading : phase
+        // Starting and loading share a single deadline. Fast failures never paint either state.
+        if phase == .loading && phaseLabel != nil {return}
+        phaseLabel?.cancel()
+        phaseLabel=nil
+        guard next != displayPhase else{return}
+        guard next == .loading || next == .stopping else {
+            displayPhase=next
+            return
+        }
+        let previousNotice=notice?.id
+        phaseLabel = Task { [weak self] in
+            do { try await Task.sleep(for:.milliseconds(next == .stopping ? 300:180)) } catch {return}
+            guard let self,!Task.isCancelled else{return}
+            self.phaseLabel=nil
+            if next == .loading,let previousNotice,self.notice?.id==previousNotice {self.notice=nil}
+            self.displayPhase=next
+            self.changed?()
         }
     }
     enum Page {case navigation, sharing, usage}
@@ -66,7 +71,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     lazy var usage=UsageBook(preferences)
     @Published private(set) var shareEnabled=false
     @Published private(set) var access:LANAccess?
-    @Published private(set) var shareError=""
+    private(set) var shareError="" {
+        didSet {
+            if !shareError.isEmpty {showNotice(shareError)}
+            else if notice?.message==oldValue {notice=nil}
+        }
+    }
     @Published private(set) var needsShareAuthorization=false
     @Published private(set) var resettingKey=false
     @Published private(set) var keyRevision=0
@@ -212,7 +222,23 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }
         }
     }
-    @Published var error = ""
+    struct Notice:Identifiable {
+        let id=UUID()
+        let message:String
+        var text:String {
+            message.split { $0.isWhitespace || "，。！？、；：,!?;".contains($0) }.joined(separator:" ")
+        }
+    }
+    @Published var notice:Notice?
+    func showNotice(_ text:String) {
+        notice=Notice(message:text)
+    }
+    var error="" {
+        didSet {
+            if !error.isEmpty {showNotice(error)}
+            else if phase != .starting && notice?.message==oldValue {notice=nil}
+        }
+    }
     @Published var chat = false
     @Published var draft = ""
     @Published var turns = [[String:String]]()
@@ -229,6 +255,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     private func saveCatalog(){
         if let data=try? JSONEncoder().encode(models) {
             preferences.set(data,forKey:"modelCatalog")
+            preferences.set(true,forKey:"checkedModelEngines")
             hasCatalog=true
         }
     }
@@ -236,7 +263,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let defaults=preferences
         if let data=defaults.data(forKey:"modelCatalog"),
            let cached=try? JSONDecoder().decode([LocalModel].self,from:data) {
-            hasCatalog=true
+            // Recheck catalogs from releases that stored files without a compatible engine.
+            hasCatalog=defaults.bool(forKey:"checkedModelEngines")
+            if !hasCatalog && defaults.object(forKey:"apiPorts")==nil {
+                let ports=cached.filter{$0.backend == .compatible}.compactMap(\.servicePort)
+                defaults.set(Array(Set(ports.filter(OpenCodeEndpoint.valid)).sorted().prefix(12)),forKey:"apiPorts")
+            }
             models=cached
             let last=defaults.string(forKey:"lastModel")
             apply(cached.first{$0.id==last} ?? cached.first)
@@ -295,7 +327,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     private enum Target {
         case service(Int)
-        case local(LocalModel)
+        case local(LocalModel,URL?=nil)
     }
     private var checking:Task<Void,Never>?
 
@@ -303,11 +335,15 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     private func resolve(_ model:LocalModel,_ entries:[OpenCodeEndpoint])async throws->Target {
         let kind=model.backend
         if kind == .mlx {
-            _=try MLXRuntime.resolve(model,base:base,preferredEnvironment:mlxEnvironment)
-            return .local(model)
+            let runtime=try await Task.detached { [mlxEnvironment,portEnvironment,portHome] in
+                try MLXRuntime.resolve(model,preferredEnvironment:mlxEnvironment,
+                                       environment:portEnvironment,userHome:portHome)
+            }.value
+            return .local(model,runtime)
         }
         if kind == .gguf {
-            guard Catalog.validGGUF(model) else {throw Issue("GGUF 文件已变更或分卷不完整，请刷新模型列表。")}
+            let valid=await Task.detached{Catalog.validGGUF(model)}.value
+            guard valid else {throw Issue("GGUF 文件异常，请刷新模型列表。")}
             _=try engine(.gguf)
             return .local(model)
         }
@@ -316,7 +352,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let root=await Task.detached{model.verifiedRepository()}.value
         try Task.checkCancellation()
         if disk && model.manifestPath != nil && root==nil {
-            throw Issue("本机模型清单已变更或文件不完整，请刷新模型列表。")
+            throw Issue("模型清单或文件已变更，请刷新列表。")
         }
         func matches(_ ports:[Int])async throws->[LocalModel] {
             // Never borrow the public entry point or a process we are about to stop.
@@ -347,7 +383,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             if disk {return .local(model)}
             if let root {return .local(LocalModel(backend:.ollama,name:model.name,path:root))}
         }
-        throw Issue("找不到此模型的本机服务，请启动服务或刷新模型列表。")
+        throw Issue("未找到模型服务，请启动后刷新列表。")
     }
     @Published var borrowed=false
     @Published var actualContext:Int?
@@ -360,6 +396,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     var memoryHint:String? {
         guard let m=selected, m.size>0, UInt64(m.size)>ProcessInfo.processInfo.physicalMemory*7/10 else{return nil}
+        if m.backend == .mlx || m.backend == .compatible {return "模型较大，建议先释放一些内存。"}
         return "模型文件较大，建议先用较短的上下文。"
     }
     var base=Bundle.main.resourceURL!.appendingPathComponent("Engine")
@@ -389,15 +426,21 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         return r
     }
-    private func serviceError(_ obj:Object?)->String? {
-        (obj?["error"] as? Object)?["message"] as? String ?? obj?["error"] as? String
+    private func serviceError(_ obj:Object?)->Issue? {
+        // Backends may echo prompts, tokens or private paths in their errors.
+        let text=(obj?["error"] as? Object)?["message"] as? String ?? obj?["error"] as? String
+        guard let text else{return nil}
+        if text.contains("上下文") || text.lowercased().contains("context length") {
+            return Issue("已超出上下文限制，请缩短对话。")
+        }
+        return Issue("本机服务请求失败，请检查模型状态。")
     }
     func json(_ path:String,_ body:Object?=nil,at address:String?=nil,timeout:Double=300)async throws->Object{
         var r=try request(path,body,at:address);r.timeoutInterval=timeout
         let (data,res)=try await session.data(for:r)
         let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object ?? [:]
-        if let msg=serviceError(obj){throw Issue(msg)}
-        guard (res as? HTTPURLResponse)?.statusCode == 200 else{throw Issue("服务未响应，请检查模型和日志。")}
+        if let issue=serviceError(obj){throw issue}
+        guard (res as? HTTPURLResponse)?.statusCode == 200 else{throw Issue("服务未响应，请检查模型状态。")}
         return obj
     }
     func addService(_ port:Int)async->Bool {
@@ -411,6 +454,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let found=Catalog.merge([],nil,nil,listing)
         guard !found.isEmpty else{return false}
         if models.contains(where:{$0.servicePort==port && $0.backend != .compatible}) {return true}
+        let saved=preferences.array(forKey:"apiPorts") as? [Int] ?? []
+        preferences.set(Array(([port]+saved.filter{$0 != port}).prefix(12)),forKey:"apiPorts")
         let updated=models.filter{$0.backend != .compatible || $0.servicePort != port}+found
         models=updated
         saveCatalog()
@@ -424,21 +469,39 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         scanID=ticket
         let paths=folders
         Task{
-            var updated:[LocalModel]
-            if let folder {
-                let disk=await Task.detached {Catalog.files([folder],defaults:false)}.value
-                let ids=Set(models.map(\.usageID))
-                updated=Catalog.merge(models+disk.filter{!ids.contains($0.usageID)},nil,nil)
-            }else{
-                async let disk=Task.detached{Catalog.files(paths)}.value
-                let entries=clientEntries()
-                let found=await Task.detached{LocalPorts.listeners()}.value
-                async let ol=services(.external,LocalPorts.candidates(.external,env:portEnvironment,entries:entries,found:found))
-                async let lm=services(.studio,LocalPorts.candidates(.studio,env:portEnvironment,entries:entries,found:found))
-                let cached=models.filter{$0.backend == .compatible}.compactMap(\.servicePort)
-                let ports=LocalPorts.candidates(.compatible,env:portEnvironment,entries:entries,found:found)
-                async let api=services(.compatible,Array(Set(ports+cached).filter(OpenCodeEndpoint.valid).sorted().prefix(12)))
-                updated=await Catalog.merge(disk,ol,lm,api,previous:models)
+            // Adding a folder rechecks known locations without repeating a Spotlight search.
+            let previous=models
+            let roots=folder.map{[$0]+previous.compactMap{$0.repository ?? ($0.path.isEmpty ? nil:$0.path)}} ?? []
+            async let disk=Task.detached { [base,mlxEnvironment,portEnvironment,portHome] in
+                let files=Catalog.files(paths+roots,defaults:folder==nil,environment:portEnvironment,
+                                        userHome:portHome,useIndex:portHome==home)
+                let types=Set(files.compactMap(\.mlxType))
+                let engines=MLXRuntime.engines(for:types,preferredEnvironment:mlxEnvironment,
+                                               environment:portEnvironment,userHome:portHome)
+                let ollama=Self.executable(.ollama,base:base,env:portEnvironment,home:portHome)
+                let gguf=Self.executable(.gguf,base:base,env:portEnvironment,home:portHome)
+                return (files,Set(engines.keys),ollama != nil,gguf != nil)
+            }.value
+            let entries=clientEntries()
+            let found=await Task.detached{LocalPorts.listeners()}.value
+            @MainActor func ports(_ kind:Backend)->[Int] {
+                let saved=kind == .compatible ? (preferences.array(forKey:"apiPorts") as? [Int] ?? []):[]
+                let cached=saved+previous.filter{$0.backend==kind}.compactMap(\.servicePort)
+                return LocalPorts.candidates(kind,env:portEnvironment,entries:entries,found:found,cached:cached)
+            }
+            let ollamaPorts=ports(.external),studioPorts=ports(.studio),apiPorts=ports(.compatible)
+            async let ol=services(.external,ollamaPorts)
+            async let lm=services(.studio,studioPorts)
+            async let api=services(.compatible,apiPorts)
+            let (files,types,ollama,gguf)=await disk
+            // Merge first so a live service can supply a model even without a local executable.
+            var updated=await Catalog.merge(files,ol,lm,api,previous:previous).filter { model in
+                switch model.backend {
+                case .ollama:return ollama
+                case .gguf:return gguf
+                case .mlx:return model.mlxType.map(types.contains) ?? false
+                default:return true
+                }
             }
             guard scanID==ticket else{return}
             let last=preferences.string(forKey:"lastModel")
@@ -448,7 +511,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             let sameService=sameName.first{selected?.servicePort != nil && selected?.backend==updated[$0].backend && selected?.servicePort==updated[$0].servicePort}
             let index=updated.firstIndex{$0.id==last} ?? linked ?? sameService ??
                 (sameName.count==1 ? sameName[0]:nil) ?? updated.firstIndex{$0.name=="qwen4:35b-a3b-dflash2-nvfp4"} ?? updated.indices.first
-            if let index,folder==nil {updated[index]=await serviceDetails(updated[index])}
+            if let index {updated[index]=await serviceDetails(updated[index])}
             guard scanID==ticket else{return}
             scanning=false
             guard phase == .off else{return}
@@ -456,14 +519,26 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             let chosen=last==preferences.string(forKey:"lastModel") ? index:updated.firstIndex{$0.id==selected?.id}
             let changedList=models != updated
             if changedList { models=updated }
-            saveCatalog()
+            if changedList || !hasCatalog {saveCatalog()}
             let next=chosen.map{updated[$0]}
             if selected != next {apply(next)}
-            else {port=portFor(next);if changedList {changed?()}}
+            else {
+                let target=portFor(next)
+                if port != target {port=target}
+                if changedList {changed?()}
+            }
+            if let folder {
+                let prefix=URL(fileURLWithPath:folder).resolvingSymlinksInPath().path+"/"
+                if !updated.contains(where:{(($0.repository ?? $0.path)+"/").hasPrefix(prefix)}) {
+                    showNotice("此目录没有可直接启动的模型")
+                }
+            }else if updated.isEmpty && !files.isEmpty {
+                showNotice("已找到模型 但没有匹配的本机引擎")
+            }
         }
     }
     func chooseMLXEnvironment(automatic:Bool=false){
-        guard phase == .off else{return}
+        guard phase == .off,!scanning else{return}
         if automatic {
             mlxEnvironment=nil
             preferences.removeObject(forKey:"mlxEnvironment")
@@ -474,16 +549,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             panel.message="请选择已安装 MLX-LM 的虚拟环境或含 .venv 或 venv 的项目。独立 MLX 模型将使用其中的程序，请只选择可信目录。"
             guard panel.runModal() == .OK,phase == .off,let folder=panel.url else{return}
             guard let root=MLXRuntime.projectEnvironment(in:folder) else {
-                let alert=NSAlert()
-                alert.messageText="未找到可用的 MLX 环境"
-                alert.informativeText="请确认虚拟环境中有 pyvenv.cfg 和可执行的 bin/mlx_lm.server。原设置已保留。"
-                alert.runModal()
+                showNotice("请选择已安装 MLX-LM 的虚拟环境。")
                 return
             }
             mlxEnvironment=root.path
             preferences.set(root.path,forKey:"mlxEnvironment")
         }
         if selected?.backend == .mlx {error=""}
+        scan()
     }
     func manageFolder(_ remove:String?=nil){
         guard !scanning,phase == .off else{return}
@@ -508,7 +581,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false
             panel.prompt="添加目录"
             guard panel.runModal() == .OK,let url=panel.url else{return}
-            if url.path=="/" || url.path==home.path {error="请选择具体的模型目录";return}
+            if url.path=="/" || url.path==home.path {showNotice("请选择具体的模型目录。");return}
             if !folders.contains(url.path){folders.append(url.path)}
             scan(folder:url.path)
         }
@@ -540,13 +613,15 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if limitChanged {restoreContext(model)}
     }
     func apply(_ next:LocalModel?){
-        if selected?.id != next?.id {
+        let switching=selected?.id != next?.id
+        if switching {
+            notice=nil
             choosingContext=false
             closeShare()
             shareEnabled=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false
         }
         if let old=selected { histories[old.id]=turns }
-        if selected?.id != next?.id {draft="";turns=next.flatMap{histories[$0.id]} ?? []}
+        if switching {draft="";turns=next.flatMap{histories[$0.id]} ?? []}
         selected=next;error="";actualContext=nil;borrowed=false;instance=""
         port=portFor(next)
         if let next{
@@ -554,6 +629,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             d.set(try? JSONEncoder().encode(next),forKey:"lastSelection")
             d.set(next.id,forKey:"lastModel");d.set(next.name,forKey:"lastName")
             restoreContext(next)
+            if switching,let hint=memoryHint {showNotice(hint)}
         }
         else {preferences.removeObject(forKey:"lastSelection")}
         changed?()
@@ -571,7 +647,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     pending=model
                     stop()
                 }catch{
-                    if !Task.isCancelled,phase == .ready {self.error=error.localizedDescription+" 已保留当前模型。"}
+                    if !Task.isCancelled,phase == .ready {
+                        self.error="模型切换失败，已保留当前模型。"
+                    }
                 }
             }
             return
@@ -588,7 +666,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     func start(){
         guard phase == .off,!generating,let model=selected else{return}
         scanID=UUID();scanning=false;browsing=false;choosingContext=false
-        error="";phase = .starting
+        phase = .starting;error=""
         work=Task{
             do{
                 guard phase == .starting else{return}
@@ -614,11 +692,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                         borrowed=true
                         try await warmup()
                     }else {try await loadOllama(external:true)}
-                case .local(let local):
+                case .local(let local,let runtime):
                     let preferred=client?.port ?? managedPort(model) ?? 11434
                     port=try freePort(preferred,locked:client.map{$0.models.count != 1} ?? false)
                     upstream=try freePort(11525,excluding:port)
-                    try launch(local)
+                    try launch(local,runtime:runtime)
                     try await waitForService()
                     try Task.checkCancellation()
                     if ollama {try await loadOllama(external:false)}
@@ -634,18 +712,18 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     Task { @MainActor in book.record(count,model:model) }
                 }
                 preferences.set(port,forKey:"enginePort")
-                if let client,!client.sync(to:port) {error="模型已启动，OpenCode 地址未同步，请检查共享配置或文件权限。"}
+                notice=nil
+                if let client,!client.sync(to:port) {error="模型已启动，OpenCode 地址未同步。"}
                 phase = .ready
             }catch{
                 if Task.isCancelled || phase == .stopping{return}
-                if model.backend == .mlx && !(error is Issue) {
-                    self.error="MLX 模型加载失败，请检查权重、分词器和可用内存。"
-                } else {self.error=error.localizedDescription}
+                let hint=model.backend == .mlx ? "MLX 加载失败，请检查模型文件和内存。" : "启动失败，请检查模型文件和本机服务。"
+                self.error=(error as? Issue)?.message ?? hint
                 stop()
             }
         }
     }
-    private func engine(_ kind:Backend)throws->URL {
+    nonisolated private static func executable(_ kind:Backend,base:URL,env:[String:String],home:URL)->URL? {
         let gguf=kind == .gguf
         let binary=gguf ? "llama-server":"ollama"
         if #available(macOS 27,*) {
@@ -654,15 +732,20 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         var dirs=["/opt/homebrew/bin","/usr/local/bin",home.path+"/.local/bin"]
         if !gguf {dirs=["/Applications/Ollama.app/Contents/Resources",home.path+"/Applications/Ollama.app/Contents/Resources"]+dirs}
-        dirs+=(portEnvironment["PATH"] ?? "").split(separator:":").map(String.init)
+        if gguf {dirs+=["/opt/homebrew/opt/llama.cpp/bin","/usr/local/opt/llama.cpp/bin"]}
+        dirs+=(env["PATH"] ?? "").split(separator:":").map(String.init)
         for dir in dirs where dir.hasPrefix("/") {
             let url=URL(fileURLWithPath:dir).appendingPathComponent(binary)
             if fm.isExecutableFile(atPath:url.path),
                (try? url.resolvingSymlinksInPath().resourceValues(forKeys:[.isRegularFileKey]).isRegularFile)==true {return url}
         }
-        throw Issue(gguf ? "未找到 llama-server，请检查 llama.cpp 或开启 LM Studio 服务。":"未找到 Ollama，请检查本机引擎或启动 Ollama 服务。")
+        return nil
     }
-    func launch(_ model:LocalModel)throws{
+    private func engine(_ kind:Backend)throws->URL {
+        if let url=Self.executable(kind,base:base,env:portEnvironment,home:portHome) {return url}
+        throw Issue("本机引擎已不可用 请刷新模型列表")
+    }
+    private func launch(_ model:LocalModel,runtime:URL?)throws{
         let p=Process()
         var env=ProcessInfo.processInfo.environment
         for key in env.keys where key.hasPrefix("OLLAMA_") || key.hasPrefix("LLAMA_ARG_") || key.lowercased().hasSuffix("_proxy"){env[key]=nil}
@@ -677,30 +760,21 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             p.executableURL=try engine(.gguf)
             p.arguments=local+["--offline","-m",model.path,"--alias",model.name,"-c",String(contextTokens),"-np","1"]
         case .mlx:
-            switch try MLXRuntime.resolve(model,base:base,preferredEnvironment:mlxEnvironment) {
-            case let .embedded(python,script):
-                p.executableURL=python
-                p.currentDirectoryURL=script.deletingLastPathComponent()
-                p.arguments=["-I","-B",script.path,String(upstream),model.path,String(contextTokens)]
-                // The private interpreter must not inherit user modules, service credentials or remote hosts.
-                env=env.filter{["HOME","TMPDIR","LANG","LC_ALL","USER","NO_PROXY"].contains($0.key)}
-                env["PATH"]="/usr/bin:/bin"
-            case .external(let executable):
-                // Use the entry point's own interpreter even if Glimmer inherited another Python environment.
-                env["PYTHONHOME"]=nil
-                env["PYTHONPATH"]=nil
-                p.executableURL=executable
-                p.arguments=local+["--model",model.path]
-            }
+            guard let runtime else{throw Issue("未选择 MLX 引擎")}
+            // Use the entry point's own interpreter even if the app inherited another environment.
+            env["PYTHONHOME"]=nil
+            env["PYTHONPATH"]=nil
+            p.executableURL=runtime
+            p.arguments=local+["--model",model.path]
         default:throw Issue("服务配置无效")
         }
         p.environment=env
-        fm.createFile(atPath:logURL.path,contents:nil,attributes:[.posixPermissions:0o600])
-        if let file=try? FileHandle(forWritingTo:logURL){p.standardOutput=file;p.standardError=file}
+        p.standardOutput=FileHandle.nullDevice
+        p.standardError=FileHandle.nullDevice
         p.terminationHandler={ [weak self] child in Task{@MainActor in
             guard let self,self.process === child else{return}
             if self.phase != .stopping && self.error.isEmpty {
-                self.error=model.backend == .mlx ? "MLX 引擎已退出，请检查模型格式、分词器和可用内存。":"本机引擎退出，请检查模型格式、内存和运行日志。"
+                self.error="引擎已退出，请检查模型格式和可用内存。"
             }
             self.work?.cancel();self.reply?.cancel();self.process=nil
             self.finish()
@@ -714,7 +788,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     func waitForService()async throws{
         for _ in 0..<500{
             try await Task.sleep(nanoseconds:400_000_000)
-            guard process?.isRunning==true else{throw Issue("引擎启动失败，请查看日志。")}
+            guard process?.isRunning==true else{throw Issue("引擎未能启动，请检查模型格式和可用内存。")}
             // Recent MLX-LM scans the entire HF cache on /v1/models, which can also fail on a fresh Mac.
             if selected?.backend == .mlx, (try? await json("/health",timeout:2))?["status"] as? String == "ok" {return}
             if (try? await json(ollama ? "/api/version":"/v1/models",timeout:2)) != nil {return}
@@ -750,7 +824,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         _=try await requestLoad("/api/generate",["model":tag,"stream":false,"keep_alive":external ? 300 : -1,"options":["num_ctx":contextTokens]])
         loadedHere=true
         guard phase == .loading else{return}
-        guard let live=try await running() else{throw Issue("模型未驻留，请查看日志。")}
+        guard let live=try await running() else{throw Issue("模型未驻留，请检查可用内存。")}
         actualContext=live["context_length"] as? Int
     }
     func loadStudio()async throws{
@@ -795,7 +869,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 do {
                     if ollama {_=try await json("/api/generate",["model":tag,"keep_alive":0],timeout:20)}
                     else {_=try await json("/api/v1/models/unload",["instance_id":instance],timeout:20)}
-                }catch{self.error="未确认卸载，请检查本地服务。";pending=nil}
+                }catch{self.error="未确认卸载，请检查本机服务。";pending=nil}
             }
             finish()
         }
@@ -847,8 +921,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                         data.append(byte)
                         if data.count>=8192 {break}
                     }
+                    if status==429 || status==503 {throw Issue("服务繁忙，请稍后重试。")}
                     let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object
-                    throw Issue(serviceError(obj) ?? "模型请求失败（HTTP \(status)），请检查本机服务。")
+                    throw serviceError(obj) ?? Issue("HTTP \(status) 请求失败，请重试。")
                 }
                 var complete=false
                 var measured:UsageCount?
@@ -859,7 +934,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     if raw=="[DONE]" {complete=true;break}
                     if raw.isEmpty {continue}
                     guard let obj=(try? JSONSerialization.jsonObject(with:Data(raw.utf8))) as? Object else{throw Issue(interrupted)}
-                    if let msg=serviceError(obj) {throw Issue(msg)}
+                    if let issue=serviceError(obj) {throw issue}
                     if let count=UsageCount.response(obj) {measured=count}
                     let choice=(obj["choices"] as? [Object])?.first
                     let msg=(obj["message"] as? Object) ?? (choice?["delta"] as? Object)
@@ -880,7 +955,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 try Task.checkCancellation()
                 usage.record(measured ?? UsageCount(calls:1),model:model)
             } catch {
-                if !Task.isCancelled {self.error=error is Issue || answer.isEmpty ? error.localizedDescription : interrupted}
+                if !Task.isCancelled {
+                    self.error=(error as? Issue)?.message ?? interrupted
+                }
             }
         }
     }
@@ -957,7 +1034,7 @@ struct Panel:View {
             header(navigating:false)
             VStack(alignment:.leading,spacing:13){
                 GeometryReader { proxy in
-                    let badges=ModelBadges(labels:m.selected?.badges.map{$0.uppercased()} ?? ["点击名称添加模型目录"],width:proxy.size.width,scale:displayScale)
+                    let badges=ModelBadges(labels:m.selected?.badges.map{$0.uppercased()} ?? ["点击刷新查找本机模型"],width:proxy.size.width,scale:displayScale)
                     VStack(alignment:.leading,spacing:13) {
                         HStack {
                             Button{m.browsing=true}label:{
@@ -1011,10 +1088,6 @@ struct Panel:View {
                     }
                 }.frame(height:16)
             }.padding(18).haloSurface(HaloShape.panel)
-            if let hint=m.memoryHint,m.phase == .off,m.error.isEmpty{spacedText(hint).font(.glimmer(11)).foregroundStyle(accent)}
-            if !m.error.isEmpty{
-                HStack{spacedText(m.error).lineLimit(3).font(.glimmer(11)).foregroundStyle(.red).textSelection(.enabled);Spacer();Button("日志"){NSWorkspace.shared.open(logURL)}.buttonStyle(QuietButton()).foregroundStyle(accent)}
-            }
             HStack(spacing:10){
                 Button{if m.phase == .off { m.start() } else {m.stop()}}label:{
                     HStack {
@@ -1101,7 +1174,7 @@ struct Panel:View {
         .opacity(choosing ? 0:1).allowsHitTesting(!choosing).accessibilityHidden(choosing)
         .overlay {
             if m.page == .navigation {navigation}
-            else if m.page == .usage {UsagePanel(book:m.usage,selected:m.selected,models:m.models,expanded:m.chat){m.page=nil}}
+            else if m.page == .usage {UsagePanel(book:m.usage,selected:m.selected,models:m.models,expanded:m.chat,notify:m.showNotice){m.page=nil}}
             else if m.page == .sharing {SharingPanel(m:m)}
             else if m.browsing {ModelBrowser(m:m)}
             else if m.choosingContext,let model=m.selected {
@@ -1113,10 +1186,42 @@ struct Panel:View {
                 },close:{m.choosingContext=false})
             }
         }
+        .overlay(alignment:.top) {
+            // Align with the 46 pt icon row, independent of the page or chat height.
+            NoticeBanner(m:m).frame(height:46).padding(.top,5)
+        }
         .background(WindowSurface(uniform:m.choosingContext))
         .scrollIndicators(.never)
         .font(.glimmer(13))
         .tracking(dataTracking)
+    }
+}
+
+private struct NoticeBanner:View {
+    @ObservedObject var m:Model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering=false
+    var body:some View {
+        ZStack {
+            if let item=m.notice {
+                Button {m.notice=nil} label:{
+                    spacedText(item.text).centeredBody(500).lineLimit(1).fixedSize()
+                        .foregroundStyle(.white).padding(.horizontal,16).frame(height:34)
+                        .background(Color(red:0.215,green:0.212,blue:0.22),in:HaloShape.control)
+                        .overlay(HaloShape.control.strokeBorder(.white.opacity(0.16),lineWidth:0.5))
+                        .shadow(color:.black.opacity(0.22),radius:8,y:3)
+                }.buttonStyle(QuietButton()).accessibilityHint("点击收起提示")
+                .onHover {hovering=$0}
+                .task(id:hovering ? nil:item.id){
+                    guard !hovering else{return}
+                    do {try await Task.sleep(for:.seconds(4))} catch {return}
+                    if m.notice?.id==item.id {m.notice=nil}
+                }
+                .onDisappear {hovering=false}
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:m.notice != nil)
     }
 }
 
@@ -1147,7 +1252,7 @@ struct ModelRuntime:View {
 private struct RefreshIcon:View {
     @ObservedObject var m:Model
     var body:some View {
-        RefreshButton(title:"刷新本机模型",busy:{m.scanning}) {m.scan()}
+        RefreshButton(title:"刷新本机模型",busy:{m.scanning || (m.displayPhase == .off && m.phase != .off)}) {m.scan()}
             .font(.system(size:16,weight:.medium)).foregroundStyle(accent)
             .disabled(m.phase != .off || m.generating)
     }
@@ -1186,7 +1291,6 @@ private struct ModelBrowser:View {
     @ObservedObject var m:Model
     @State private var search=""
     @State private var connecting=false
-    @State private var failedPort:Int?
     var pastedPort:Int? {
         let address=search.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
         guard m.phase == .off,address.range(of:#"^(?:http://)?(?:127\.0\.0\.1|localhost):[0-9]{1,5}(?:/v1)?/?$"#,options:.regularExpression) != nil else{return nil}
@@ -1195,12 +1299,11 @@ private struct ModelBrowser:View {
     func connect(_ port:Int) {
         guard !connecting else{return}
         connecting=true
-        failedPort=nil
         Task {
             let ok=await m.addService(port)
             connecting=false
-            guard pastedPort==port else{return}
-            if ok {search=""}else{failedPort=port}
+            guard m.browsing,pastedPort==port else{return}
+            if ok {search=""}else{m.showNotice("未找到模型，请检查本机 API 地址。")}
         }
     }
     @State private var folders=false
@@ -1254,12 +1357,12 @@ private struct ModelBrowser:View {
                 }.padding(.horizontal,12).frame(height:36).haloSurface(HaloShape.control)
                 if let port=pastedPort {
                     Button{connect(port)}label:{
-                        Label(connecting ? "正在连接":failedPort==port ? "未找到模型，点击重试":"接入本机",systemImage:"network")
+                        Label(connecting ? "正在连接":"接入本机",systemImage:"network")
                             .frame(maxWidth:.infinity).padding(14).haloSurface(HaloShape.row)
                     }.buttonStyle(QuietButton()).foregroundStyle(accent).disabled(connecting)
                     Spacer()
                 }else if results.isEmpty {
-                    Text(m.models.isEmpty ? "未找到本机模型，可添加模型目录":"没有匹配的模型")
+                    Text(m.models.isEmpty ? "未发现可启动的本机模型":"没有匹配的模型")
                         .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
                     ScrollView{
@@ -1352,6 +1455,13 @@ private struct ModelBrowser:View {
         }
         main.addItem(withTitle:"编辑",action:nil,keyEquivalent:"").submenu=edit
         NSApp.mainMenu=main
+        #if DEBUG
+        if CommandLine.arguments.contains("--ui-test"),let path=ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"] {
+            m.base=URL(fileURLWithPath:path)
+            m.portHome=home
+            m.portEnvironment=["OPENCODE_CONFIG":"/dev/null"]
+        }
+        #endif
         m.restoreSelection()
         let host=NSHostingController(rootView:Panel(m:m))
         host.sizingOptions=[.preferredContentSize,.intrinsicContentSize]

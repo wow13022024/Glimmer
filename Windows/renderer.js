@@ -58,17 +58,36 @@ function use(el,id) {
   const child = el.querySelector('use');
   if (child.getAttribute('href') !== '#i-'+id) child.setAttribute('href','#i-'+id);
 }
-function infoError(message) {
-  $('error').toggleAttribute('hidden',!message);
-  setText($('error').querySelector('span'),message || '');
+const notice = $('notice');
+let noticeTimer, noticeUntil, remaining, noticeSource;
+function dismissNotice() {
+  clearTimeout(noticeTimer);
+  noticeSource = '';
+  if (!notice.hidden) notice.hidden = true;
 }
-function failure(error) {
-  setShortcuts(false);
-  if (!$('usagePanel').hidden) closeUsage();
-  if (!$('picker').hidden) closePicker();
-  if (!$('contextPicker').hidden) closeContext();
-  if (!$('sharePanel').hidden) closeShare();
-  infoError(error.message || '操作失败，请重试');
+function resumeNotice() {
+  clearTimeout(noticeTimer);
+  noticeUntil = null;
+  if (notice.hidden || notice.matches(':hover')) return;
+  noticeUntil = performance.now()+remaining;
+  noticeTimer = setTimeout(dismissNotice,remaining);
+}
+function showNotice(text) {
+  noticeSource = text;
+  // Keep identifiers such as llama.cpp and 127.0.0.1:11434 intact.
+  setText(notice,text.replace(/[，。！？：；、…,!?;]|[.:](?![a-z0-9])/gi,' ').replace(/\s+/g,' ').trim());
+  if (notice.hidden) notice.hidden = false;
+  remaining = 4000;
+  resumeNotice();
+}
+notice.onpointerenter = () => {
+  clearTimeout(noticeTimer);
+  if (noticeUntil) remaining = Math.max(0,noticeUntil-performance.now());
+};
+notice.onpointerleave = resumeNotice;
+notice.onclick = dismissNotice;
+function failure() {
+  showNotice('操作未完成，请重试。');
 }
 async function invoke(name,arg) {
   const current = revision;
@@ -176,12 +195,24 @@ function showRuntime(start) {
   }
   tick();
 }
-let stopTimer;
-function renderPhase() {
+let stopTimer, retryTimer;
+function renderPhase(retry = false) {
   const phase = displayPhase(state.phase);
   const toggle = $('toggle');
-  toggle.toggleAttribute('disabled',!state.selected || phase === 'stopping' || (phase === 'off' && state.generating));
-  setAttr(toggle,'title',phase === 'loading' ? '取消加载' : '');
+  const pending = phase === 'loading' && (retry || retryTimer != null);
+  toggle.toggleAttribute('disabled',pending || !state.selected || phase === 'stopping' || (phase === 'off' && state.generating));
+  setAttr(toggle,'aria-busy',String(phase === 'loading' || phase === 'stopping'));
+  setAttr(toggle,'title',phase === 'loading' && !pending ? '取消加载' : '');
+  // A repeated preflight failure can finish before the loading label is readable.
+  if (pending) {
+    retryTimer ??= setTimeout(()=>{
+      retryTimer = null;
+      renderPhase();
+    },300);
+    return;
+  }
+  clearTimeout(retryTimer);
+  retryTimer = null;
   // Keep the last painted action during a quick stop. The underlying action is already disabled.
   if (phase === 'stopping' && document.body.dataset.phase !== 'stopping') {
     stopTimer ??= setTimeout(()=>paintPhase('stopping'),300);
@@ -315,10 +346,10 @@ function update(next) {
   const off = phase === 'off';
   const ready = phase === 'ready';
   const changed = old.selected?.id !== selected?.id;
-  renderPhase();
+  renderPhase(!changed && old.phase === 'off' && !!old.error);
   $('model').toggleAttribute('disabled',!selectable());
   setAttr($('model'),'title',selected ? selected.name+' · 选择模型' : '选择模型');
-  const badges = selected?.badges || ['点击名称添加模型目录'];
+  const badges = selected?.badges || ['点击刷新查找本机模型'];
   if (old.selected?.name !== selected?.name || JSON.stringify(badges) !== $('badges').dataset.content) {
     $('badges').dataset.content = JSON.stringify(badges);
     fitBadges();
@@ -335,15 +366,18 @@ function update(next) {
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
   setContextValue($('actual'),selected?.backend==='本机 API' ? '引擎管理' : actualContext ? contextLabel(actualContext/1024) : '已有服务');
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
-  $('hint').toggleAttribute('hidden',!(state.memoryHint && off && !state.error));
-  setText($('hint'),state.memoryHint || '');
-  infoError(state.error);
+  if (state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
+  else if (state.error && state.error !== old.error) showNotice(state.error);
+  else if (changed && selected && state.memoryHint) showNotice(state.memoryHint);
+  else if (changed || (ready && old.phase!==phase) ||
+           (old.shareError && !state.shareError && noticeSource===old.shareError)) dismissNotice();
   $('chatToggle').toggleAttribute('disabled',!ready && $('chat').hidden);
   renderChat(changed);
   const usageChanged=changed || old.selected?.usageID!==selected?.usageID;
   if (usageChanged) {
     usageTicket++;
     usageData=null;
+    usageWarning='';
     $('refreshUsage').disabled=false;
   }
   if (usageVisible() && (usageChanged || old.scanning && !state.scanning)) {
@@ -352,7 +386,7 @@ function update(next) {
   }
   if (!$('sharePanel').hidden || (old.sharing && !state.sharing)) renderShare();
   if (!$('picker').hidden) {
-    if (!selectable() || state.error && state.error !== old.error) closePicker();
+    if (!selectable()) closePicker();
     else if (changed || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB || old.borrowed!==state.borrowed || JSON.stringify([state.models,state.folders,phase]) !== JSON.stringify([old.models,old.folders,old.phase])) renderPicker();
     else if (old.scanning!==state.scanning) {
       const connect=$('items').querySelector('.connectLocal');
@@ -401,13 +435,15 @@ function renderPicker() {
         const result=await invoke('addService',port);
         if ($('picker').hidden || folders || $('search').value.trim().toLowerCase()!==q) return;
         if (result?.addedService) {
+          dismissNotice();
           setInput($('search'),'');
           renderPicker();
         } else {
           const retry=$('items').querySelector('.connectLocal');
           if (!retry) return;
           retry.disabled=state.scanning;
-          setText(retry.querySelector('.title'),'未找到模型，点击重试');
+          setText(retry.querySelector('.title'),'接入本机');
+          if (result?.addedService===false) showNotice('未找到模型，请检查本机服务后重试。');
         }
       };
       $('items').replaceChildren(row);
@@ -418,7 +454,7 @@ function renderPicker() {
     );
     const index = items.findIndex(m => m.id === state.selected?.id);
     if (index > 0) items.unshift(items.splice(index,1)[0]);
-    const empty = state.models.length ? '没有匹配的模型' : '未找到本机模型，可添加模型目录';
+    const empty = state.models.length ? '没有匹配的模型' : '未发现可启动的本机模型';
     $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
   }
   fitPanelNames();
@@ -513,10 +549,8 @@ function renderShare() {
   copyLabel($('shareKeyMask'),active ? '••••••••••••' : '—');
   setAttr($('shareURL'),'title',url);
   setAttr($('shareModel'),'title',model);
-  $('shareError').toggleAttribute('hidden',!state.shareError);
-  setText($('shareError'),state.shareError || '');
 }
-let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted;
+let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted, usageWarning='';
 const usageVisible=()=>!document.hidden && !$('usagePanel').hidden;
 const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.badges,usagePeriod,
   usageData?.periods[usagePeriod],usageData?.failed,usageData?.unavailable]);
@@ -610,10 +644,10 @@ function renderUsage() {
     list.append(el);
     return el;
   }
-  const notice=text=>list.append(node('div','usageNotice',text));
-  if (usageData?.failed) notice('用量记录读写失败，统计可能不完整');
-  if (usageData?.unavailable) notice('暂时无法读取部分本机用量');
-  if (total.reported<total.calls) notice('有 '+display(total.calls-total.reported)+' 次调用未返回 Token 数');
+  if (total.reported<total.calls) {
+    const missing=total.calls-total.reported;
+    list.append(node('div','usageNotice','有 '+(missing>=1e15 ? scientific.format(missing):display(missing))+' 次调用未返回 Token 数'));
+  }
   row('monitor','本机',local);
   row('globe','网络',lan);
   list.append(node('div','line'));
@@ -637,7 +671,13 @@ async function loadUsage(force=false) {
   }
   if (ticket!==usageTicket) return;
   $('refreshUsage').disabled=false;
-  if (data) usageData=data;
+  if (data) {
+    const warning=data.failed ? '用量记录读写失败，统计可能不完整。' : data.unavailable ? '暂时无法读取部分本机用量。' : '';
+    if (usageVisible() && warning && warning!==usageWarning) showNotice(warning);
+    if (!warning && usageWarning && noticeSource===usageWarning) dismissNotice();
+    if (usageVisible() || !warning) usageWarning=warning;
+    usageData=data;
+  }
   if (usageVisible() && usagePainted!==usageKey()) renderUsage();
 }
 function watchUsage() {
@@ -839,7 +879,8 @@ $('shareReset').onclick = async () => {
   try {
     // The main process returns no snapshot when the native confirmation is cancelled.
     const result = await invoke('resetShareKey');
-    if (result?.phase && !result.shareKeyError && !$('sharePanel').hidden) showFeedback($('shareReset'));
+    if (result?.shareKeyError) showNotice(result.shareKeyError);
+    else if (result?.phase && !$('sharePanel').hidden) showFeedback($('shareReset'));
   }
   finally { resetPending = false; renderShare(); }
 };
@@ -913,7 +954,6 @@ document.addEventListener('keydown',e => {
 });
 $('minimize').onclick = () => command('minimize');
 $('close').onclick = () => command('close');
-$('log').onclick = () => command('log');
 function closeContext() {
   $('sizes').onscroll = null;
   $('contextPicker').hidden = true;

@@ -53,8 +53,17 @@ import SQLite3
         let blobs=root.appendingPathComponent("blobs")
         try fm.createDirectory(at:blobs,withIntermediateDirectories:true)
         try Data(#"{"max_position_embeddings":4096,"text_config":{"max_position_embeddings":1048576}}"#.padding(toLength:990,withPad:" ",startingAt:0).utf8).write(to:blobs.appendingPathComponent("sha256-"+digest))
+        func part(_ char:String,_ bytes:Int)throws->Object {
+            let hash=String(repeating:char,count:64)
+            try Data(repeating:32,count:bytes).write(to:blobs.appendingPathComponent("sha256-"+hash))
+            return ["size":bytes,"digest":"sha256:"+hash]
+        }
+        let config=try part("b",401)
+        var weight=try part("c",8),draft=try part("d",10)
+        weight["mediaType"]="application/vnd.ollama.image.tensor"
+        draft["name"]="draft/config.json"
         for tag in ["a","b"] {
-            let manifest:Object=["config":["size":409],"layers":[["name":"draft/config.json","size":10],
+            let manifest:Object=["config":config,"layers":[draft,weight,
                 ["name":"config.json","digest":"sha256:"+digest,"size":990]]]
             try JSONSerialization.data(withJSONObject:manifest).write(to:dir.appendingPathComponent(tag))
         }
@@ -98,6 +107,9 @@ import SQLite3
         precondition(ambiguous.count==3 && Set(ambiguous.map(\.usageID)).count==3)
         let studios=Catalog.merge([],nil,["models":[15101,15102].map{["key":"same","type":"llm","servicePort":$0] as Object}])
         precondition(studios.count==2 && Set(studios.map(\.id)).count==2)
+        let cloud:Object=["name":"cloud:cloud","servicePort":13000]
+        let otherAPI:Object=["models":[["id":"cloud","servicePort":13000],["id":"embed","type":"embedding","servicePort":13001]]]
+        precondition(Catalog.merge([],["models":[cloud]],nil,otherAPI).isEmpty)
         print("Ollama digest matching, ambiguous copies and same-name service isolation OK")
         return file
     }
@@ -119,6 +131,9 @@ import SQLite3
         precondition(read()?.port==11435 && !original.sync(to:11436))
         let shared=#"{"provider":{"x":{"options":{"baseURL":"http://localhost:12000/v1"},"models":{"qwen:4b":{},"other":{}}}}}"#
         try Data(shared.utf8).write(to:config)
+        let compatible=LocalPorts.candidates(.compatible,env:env,entries:OpenCodeEndpoint.read(home:root,env:env),
+                                             found:[.compatible:[12001]],cached:[12000,12002])
+        precondition(compatible==[12000,12002,12001])
         precondition(read()?.sync(to:11435)==false)
         let unmodified=try String(contentsOf:config,encoding:.utf8)
         precondition(unmodified==shared)
@@ -127,14 +142,31 @@ import SQLite3
         print("OpenCode default, conflict, edit protection, shared/remote exclusions and listener filters OK")
     }
     @MainActor static func main()async throws {
+        let retry=Model()
+        retry.showNotice("未找到 llama.cpp， 请检查 MLX-LM 环境。")
+        precondition(retry.notice?.text=="未找到 llama.cpp 请检查 MLX-LM 环境")
+        retry.apply(LocalModel(backend:.mlx,name:"missing",path:retry.portHome.path))
+        var labels=[Phase]()
+        let observed=retry.$displayPhase.sink{labels.append($0)}
+        for _ in 0..<3 {
+            let last=retry.notice?.id
+            retry.start()
+            precondition(retry.notice?.id==last)
+            for _ in 0..<100 where retry.phase != .off {try await Task.sleep(for:.milliseconds(10))}
+            precondition(retry.phase == .off && retry.notice?.text.contains("配置")==true && retry.notice?.id != last && retry.process==nil)
+        }
+        try await Task.sleep(for:.milliseconds(350))
+        observed.cancel()
+        precondition(labels == [.off])
+        print("Fast MLX retries preserve the failure message and never paint a transient phase")
         let m=Model()
         m.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
         m.folders=[CommandLine.arguments[1]]
         let signals=URL(fileURLWithPath:CommandLine.arguments[2])
         let ollamaPort=Int(CommandLine.arguments[3])!,studioPort=Int(CommandLine.arguments[4])!
         m.portEnvironment=["GLIMMER_API_PORTS":CommandLine.arguments[5],"OLLAMA_HOST":"http://localhost:\(ollamaPort)","LM_STUDIO_PORT":String(studioPort)]
-        m.portHome=signals
-        let config=signals.appendingPathComponent(".config/opencode/opencode.jsonc")
+        m.portHome=signals.appendingPathComponent(".home")
+        let config=m.portHome.appendingPathComponent(".config/opencode/opencode.jsonc")
         try fm.createDirectory(at:config.deletingLastPathComponent(),withIntermediateDirectories:true)
         let before="""
         { // keep comments, names and other settings
@@ -187,11 +219,33 @@ import SQLite3
         m.models=[file];m.apply(file);m.start();try await wait{m.phase == .ready}
         precondition(m.borrowed && m.actualContext==2048 && m.selected?.usageID==file.usageID)
         m.stop();try await wait{m.phase == .off}
+        m.base=engine
+        let fixturePath=m.portHome.appendingPathComponent("Models/auto-test")
+        try fm.createDirectory(at:fixturePath,withIntermediateDirectories:true)
+        for name in ["config.json","tokenizer.json","model.safetensors"] {
+            try Data(#"{"model_type":"glimmer_test_only"}"#.utf8).write(to:fixturePath.appendingPathComponent(name))
+        }
         m.folders.append(signals.path)
         m.scan();try await wait{!m.scanning}
+        precondition(!m.models.contains{$0.name=="auto-test"})
         precondition(m.selected?.backend == .external && m.selected?.usageID==file.usageID)
         precondition(m.selected?.verifiedRepository()==file.path)
+        let env=m.portHome.appendingPathComponent(".venvs/compatible")
+        let server=env.appendingPathComponent("bin/mlx_lm.server")
+        let module=env.appendingPathComponent("lib/python3.12/site-packages/mlx_lm/models/glimmer_test_only.py")
+        try fm.createDirectory(at:server.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try fm.createDirectory(at:module.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try Data("fixture".utf8).write(to:module)
+        try Data("#!/bin/sh\nexit 1".utf8).write(to:server)
+        try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:server.path)
+        m.scan();try await wait{!m.scanning}
+        precondition(m.models.filter{$0.name=="auto-test"}.count==1 && !m.folders.contains(fixturePath.path))
         m.scan(folder:signals.path);try await wait{!m.scanning}
+        precondition(m.models.filter{$0.name=="auto-test"}.count==1)
+        try fm.removeItem(at:server)
+        m.scan(folder:fixturePath.path);try await wait{!m.scanning}
+        precondition(!m.models.contains{$0.name=="auto-test"} && m.notice?.text.contains("此目录")==true)
+        print("First scan, newly installed environment, manual folder and engine removal OK")
         precondition(m.models.filter{$0.usageID==file.usageID}.count==1)
         func rejectedSwitch(_ target:LocalModel) async throws {
             let id=m.selected?.id,endpoint=m.endpoint
@@ -208,6 +262,9 @@ import SQLite3
         let empty=Model()
         empty.preferences.set(Data("[]".utf8),forKey:"modelCatalog")
         empty.restoreSelection()
+        precondition(!empty.hasCatalog)
+        empty.preferences.set(true,forKey:"checkedModelEngines")
+        empty.restoreSelection()
         precondition(empty.hasCatalog && empty.models.isEmpty && !empty.scanning)
         func client(_ path:String,_ body:Object) async throws -> String {
             let req=try m.request(path,body,at:m.endpoint)
@@ -219,13 +276,16 @@ import SQLite3
         precondition(api.maxContext==8192)
         let attached=await m.addService(api.servicePort!)
         precondition(attached && m.models.filter{$0.id==api.id}.count==1)
+        precondition(m.preferences.array(forKey:"apiPorts") as? [Int] == [api.servicePort!])
+        m.portEnvironment["GLIMMER_API_PORTS"]=nil
+        m.scan();try await wait{!m.scanning}
+        precondition(m.models.contains{$0.id==api.id})
         m.select(api);m.start();try await wait{m.phase == .ready}
         precondition(m.borrowed && m.port != api.servicePort && m.usage.rows.isEmpty)
         let stale=m.models.first{$0.backend == .ollama && $0.name=="local:b" && $0.path==file.path}!
         try Data("{}".utf8).write(to:URL(fileURLWithPath:stale.manifestPath!))
         precondition(stale.verifiedRepository()==nil)
         try await rejectedSwitch(stale)
-        m.base=engine
         _=try await client("/v1/chat/completions",["model":api.name,"messages":[["role":"user","content":"hello"]]])
         try await wait{!m.usage.rows.isEmpty}
         precondition(m.usage.rows.first?.values==UsageCount(calls:1,reported:1,input:12,output:2))
@@ -258,7 +318,7 @@ import SQLite3
         m.draft="empty";m.send();try await wait{!m.generating}
         precondition(m.error=="未收到文本回复，请重试。" && m.draft=="empty" && m.turns.isEmpty)
         m.draft="bad";m.send();m.draft="new";try await wait{!m.generating}
-        precondition(m.error=="服务繁忙" && m.draft=="new" && m.turns.isEmpty)
+        precondition(m.error=="服务繁忙，请稍后重试。" && m.draft=="new" && m.turns.isEmpty)
         m.draft="cancel";m.send();m.reply?.cancel();try await wait{!m.generating}
         precondition(m.error.isEmpty && m.turns.isEmpty)
         var updates=0
@@ -302,7 +362,7 @@ import SQLite3
         m.stop();try await wait{m.phase == .off}
         precondition(m.port==assigned && m.preferences.integer(forKey:"enginePort")==assigned)
         let restored=Model(preferences:m.preferences)
-        restored.portHome=signals
+        restored.portHome=m.portHome
         restored.restoreSelection()
         precondition(restored.port==assigned)
         print("borrowed Ollama, Studio load/chat/unload and conflict port OK")

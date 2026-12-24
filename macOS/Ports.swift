@@ -116,18 +116,20 @@ enum LocalPorts {
         }
         return result
     }
-    static func candidates(_ kind:Backend,env:[String:String],entries:[OpenCodeEndpoint],found:[Backend:[Int]])->[Int] {
+    static func candidates(_ kind:Backend,env:[String:String],entries:[OpenCodeEndpoint],found:[Backend:[Int]],cached:[Int]=[])->[Int] {
+        var seen=Set<Int>()
+        func candidates(_ hints:[Int])->[Int] {
+            let ports=hints+cached+(found[kind] ?? [])
+            return Array(ports.filter{OpenCodeEndpoint.valid($0) && seen.insert($0).inserted}.prefix(12))
+        }
         if kind == .compatible {
             let configured=(env["GLIMMER_API_PORTS"] ?? "").split(separator:",").compactMap{Int($0.trimmingCharacters(in:.whitespaces))}
-            let ports=configured+(found[kind] ?? [])
-            return Array(Set(ports.filter(OpenCodeEndpoint.valid)).sorted().prefix(12))
+            return candidates(configured+entries.filter{$0.backend==nil}.map(\.port))
         }
         let studio=kind == .studio
         let address=studio ? env["LM_STUDIO_HOST"] ?? env["LMSTUDIO_HOST"]:env["OLLAMA_HOST"]
         let hint=OpenCodeEndpoint.localPort(address) ?? (studio ? Int(env["LM_STUDIO_PORT"] ?? env["LMSTUDIO_PORT"] ?? ""):nil)
         let configured=entries.filter{$0.backend==kind}.map(\.port)
-        var seen=Set<Int>()
-        let ports=[hint].compactMap{$0}+configured+[studio ? 1234:11434]+(found[kind] ?? [])
-        return Array(ports.filter{OpenCodeEndpoint.valid($0) && seen.insert($0).inserted}.prefix(12))
+        return candidates([hint].compactMap{$0}+configured+[studio ? 1234:11434])
     }
 }
