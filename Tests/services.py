@@ -1,7 +1,7 @@
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from threading import Thread
 from pathlib import Path
-import json,sqlite3,subprocess,sys,tempfile,time
+import hashlib,json,sqlite3,subprocess,sys,tempfile,time
 posts=[]
 def pause(stage):
  (signals/stage).touch()
@@ -11,7 +11,17 @@ def pause(stage):
  raise TimeoutError(stage)
 class Echo(BaseHTTPRequestHandler):
  def do_GET(self):
-  data={'/api/tags':{'models':[{'name':'qwen4:fixture','size':2000}]},'/api/ps':{'models':[{'name':'qwen4:fixture','context_length':4096}]},'/api/v1/models':{'models':[{'key':'lm/fixture','type':'llm','max_context_length':4096,'loaded_instances':[]}]}}
+  if self.path=='/test/stop' and str(self.server.server_port)==ports[2]:
+   self.server.shutdown()
+   self.server.server_close()
+   return self.answer('{}')
+  data={'/api/tags':{'models':[{'name':'qwen4:fixture','size':2000},{'name':'checking:fixture','size':100,'max_context_length':8192,'capabilities':['completion']}]},'/api/ps':{'models':[{'name':'qwen4:fixture','context_length':4096}]},'/api/v1/models':{'models':[{'key':'lm/fixture','type':'llm','max_context_length':4096,'loaded_instances':[]}]}}
+  if self.path=='/api/tags':
+   manifest=signals/'manifests/registry.ollama.ai/library/local/a'
+   digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
+   data['/api/tags']['models'].append({'name':'local:a','size':1409,'digest':'sha256:'+digest})
+  data['/api/ps']['models'].append({'name':'local:a','context_length':2048})
+  data['/v1/models']={'data':[{'id':'other-model','object':'model','max_model_len':8192}]}
   self.answer(json.dumps(data[self.path]))
  def do_POST(self):
   body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -34,6 +44,8 @@ class Echo(BaseHTTPRequestHandler):
    else:
     assert prompt=='hello' and len(body['messages'])==1
     self.answer('{"message":{"thinking":"test","content":""}}\n'+'{"message":{"content":"答"}}\n'*255+'{"message":{"content":"答"},"done":true,"prompt_eval_count":100,"prompt_eval_cached_count":70,"eval_count":20,"eval_duration":500000000}\n')
+  elif self.path=='/v1/chat/completions' and body['model']=='other-model':
+   self.answer('{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}')
   elif self.path=='/v1/chat/completions':
    assert 'think' not in body and body['stream_options']['include_usage']
    assert body['model']=='test-instance'
@@ -42,9 +54,14 @@ class Echo(BaseHTTPRequestHandler):
    else:self.answer(': heartbeat\nid: 1\nretry: 1000\nevent: message\ndata: {"choices":[{"delta":{"content":"test-ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
   else:self.answer('{"instance_id":"test-instance"}')
  def answer(self,msg,status=200):
-  self.send_response(status);self.end_headers();self.wfile.write(msg.encode())
-for port in [11434,1234]:
+  self.send_response(status)
+  if self.path=='/api/chat':self.send_header("Content-Type","application/x-ndjson")
+  if msg.startswith((":","data:")):self.send_header("Content-Type","text/event-stream")
+  self.end_headers();self.wfile.write(msg.encode())
+ports=[]
+for port in [0,0,0]:
  server=ThreadingHTTPServer(('127.0.0.1',port),Echo)
+ ports.append(str(server.server_port))
  Thread(target=server.serve_forever,daemon=True).start()
 d=sys.argv[1]
 with tempfile.TemporaryDirectory() as tmp:
@@ -57,7 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
   db.execute('INSERT INTO session_message VALUES (?,?,?)',(kind,1767441600000,json.dumps(data)))
  db.commit()
  db.close()
- subprocess.run([d+'/Services',d,tmp],check=True,timeout=30)
+ subprocess.run([d+'/Services',d,tmp,*ports],check=True,timeout=30)
 assert not any(path=='/api/generate' for path,_ in posts)
 assert [b['context_length'] for path,b in posts if path=='/api/v1/models/load']==[4096,4096]
 assert [b['instance_id'] for path,b in posts if path=='/api/v1/models/unload']==['cancelled-instance','test-instance']

@@ -159,20 +159,31 @@ function payload(raw,model) {
 
 // Forward ordinary data immediately. Only the final usage-only SSE event is
 // private when the client did not request it. Bound buffered JSON and SSE lines.
-async function* meter(source,stream,include,onUsage) {
+async function* meter(source,stream,include,onUsage,native=false) {
     let measured=null,complete=false,failed=false,overflow=false;
     function keep(line) {
-        if (!line.startsWith('data:')) return true;
-        const data=line.slice(5).trim();
+        if (!native && !line.startsWith('data:')) return true;
+        const data=(native ? line:line.slice(5)).trim();
         if (data==='[DONE]') {complete=true;return true;}
         let obj;
         try {obj=JSON.parse(data);} catch {return true;}
-        if (obj?.error) failed=true;
-        if (obj?.choices?.[0]?.finish_reason) complete=true;
+        return consume(obj);
+    }
+    function consume(obj) {
+        if (!object(obj)) return true;
+        const status=obj.response?.status ?? obj.status;
+        if (obj.error || obj.response?.error || ['failed','cancelled','canceled'].includes(status) ||
+            ['response.failed','response.cancelled','response.canceled','error'].includes(obj.type)) failed=true;
         const counts=responseCounts(obj);
-        if (!counts) return true;
-        measured=counts;
-        return include || obj.choices?.length!==0;
+        if (counts) measured=counts;
+        // Responses can stop at the token limit without a separate [DONE] event.
+        if (status==='incomplete' || obj.type==='response.incomplete') {
+            if (!measured) failed=true;
+            complete=true;
+        } else if (!stream) complete=status!=='queued' && status!=='in_progress';
+        else if (obj.done===true || obj.choices?.[0]?.finish_reason || status==='completed' || obj.type==='response.completed')
+            complete=true;
+        return !counts || include || obj.choices?.length!==0;
     }
     if (stream) {
         let pending='';
@@ -200,33 +211,90 @@ async function* meter(source,stream,include,onUsage) {
         else {
             let obj;
             try {obj=JSON.parse(Buffer.concat(parts).toString('utf8'));} catch {return;}
-            if (obj && !obj.error) {complete=true;measured=responseCounts(obj);}
+            consume(obj);
         }
     }
     if (complete && !failed) onUsage?.(measured);
 }
 
-async function forward(port,body,res,signal,onUsage) {
-    const include=body.stream_options?.include_usage===true;
-    if (body.stream) body.stream_options={include_usage:true};
+async function forward(port,body,res,signal,onUsage,localRoute) {
+    const route=localRoute || '/v1/chat/completions';
+    const include=body?.stream_options?.include_usage===true;
+    if (body?.stream && route.endsWith('/completions')) body.stream_options={...body.stream_options,include_usage:true};
     const upstream=await new Promise((resolve,reject)=>{
         const req=http.request({host:'127.0.0.1',family:4,port,agent:false,signal,
-            method:'POST',path:'/v1/chat/completions',headers:{'Content-Type':'application/json'}},resolve);
+            method:body?'POST':'GET',path:route,headers:{'Content-Type':'application/json'}},resolve);
         req.once('error',reject);
         req.setTimeout(240000,()=>req.destroy(new Error('upstream timeout')));
         req.end(JSON.stringify(body));
     });
-    if (upstream.statusCode!==200) {
+    if (!localRoute && upstream.statusCode!==200) {
         upstream.destroy();
         // Native error bodies may contain model paths. Never relay them.
         return fail(res,502,'本地模型未完成请求。');
     }
-    res.writeHead(200,{
-        'Content-Type':body.stream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
+    const mime=upstream.headers['content-type']?.split(';')[0];
+    const native=localRoute && mime==='application/x-ndjson';
+    const stream=localRoute ? (native || mime==='text/event-stream') : body.stream;
+    res.writeHead(upstream.statusCode,{
+        'Content-Type':native ? 'application/x-ndjson' : stream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
         'Connection':'close','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'
     });
-    if (body.stream) res.flushHeaders();
-    await pipeline(upstream,source=>meter(source,body.stream,include,onUsage),res,{signal});
+    if (stream) res.flushHeaders();
+    if (!body || route==='/api/show' || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
+    await pipeline(upstream,source=>meter(source,stream,include,onUsage,native),res,{signal});
+}
+
+// Only the launcher-selected model is reachable. The LAN listener below remains authenticated.
+async function openLocal({port,backendPort,name,model,ollama,onUsage}) {
+    const calls=['/v1/chat/completions','/v1/completions','/v1/responses'];
+    if (ollama) calls.push('/api/chat','/api/generate','/api/show');
+    const server=http.createServer(async (req,res)=>{
+        const abort=new AbortController();
+        res.once('close',()=>abort.abort());
+        try {
+            if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.origin!==undefined ||
+                !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '')) return fail(res,403,'仅限本机访问。');
+            const route=['/chat/completions','/completions'].includes(req.url)?'/v1'+req.url:req.url;
+            let body;
+            if (req.method==='GET') {
+                if (route==='/health') return json(res,200,{status:'ok'});
+                if (route==='/v1/models') return json(res,200,{object:'list',data:[{id:name,object:'model',created:0,owned_by:'glimmer'}]});
+                if (ollama && route==='/api/tags') return json(res,200,{models:[{name,model:name}]});
+                if (!ollama || !['/api/ps','/api/version'].includes(route)) return fail(res,404,'接口不可用。');
+            } else {
+                if (req.method!=='POST' || !calls.includes(route)) return fail(res,404,'接口不可用。');
+                if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '') || req.headers['content-encoding'])
+                    return fail(res,415,'需要 JSON。');
+                const parts=[];
+                let size=0;
+                for await (const part of req) {
+                    if ((size+=part.length)>32*maxBody) return fail(res,413,'请求过大。');
+                    parts.push(part);
+                }
+                body=JSON.parse(Buffer.concat(parts));
+                requireValid(object(body));
+                const id=body.model ?? body.name ?? name;
+                if (id!==name && id!==model && !(ollama && (id+':latest'===name || name+':latest'===id)))
+                    return fail(res,404,'请使用当前模型。');
+                body.model=model;
+                if (route==='/api/show') body.name=model;
+                if (route.startsWith('/api/')) delete body.keep_alive;
+            }
+            await forward(backendPort,body,res,abort.signal,onUsage,route);
+        } catch(e) {
+            if (res.headersSent) res.destroy();
+            else if (!res.destroyed) fail(res,e instanceof SyntaxError || e instanceof Invalid ? 400:502,'本机请求失败。');
+        }
+    });
+    server.maxConnections=16;
+    server.requestTimeout=15000;
+    await new Promise((resolve,reject)=>{
+        server.once('error',reject);
+        server.once('listening',resolve);
+        server.listen({port,host:'127.0.0.1',exclusive:true});
+    });
+    return ()=>{server.close();server.closeAllConnections();};
 }
 
 class LANShare {
@@ -257,7 +325,7 @@ class LANShare {
         this.close();
         this.onLost();
     }
-    async open() {
+    async open(preferredPort) {
         this.nic=network();
         if (!this.nic) throw new Error('未找到局域网 IPv4 地址，请先连接可信的 Wi-Fi 或有线网络。');
         const server=this.server=http.createServer({headersTimeout:8000,requestTimeout:20000,
@@ -271,7 +339,8 @@ class LANShare {
             this.sockets.add(socket);
             socket.once('close',()=>this.sockets.delete(socket));
         });
-        for (let port=11434;port<=11524 && !this.closed;port++) {
+        const fixed=Number.isInteger(preferredPort) && preferredPort>=11434 && preferredPort<=11524;
+        for (let port=fixed?preferredPort:11434;port<=(fixed?preferredPort:11524) && !this.closed;port++) {
             try {
                 await new Promise((resolve,reject)=>{
                     const failed=e=>{server.off('listening',started);reject(e);};
@@ -281,6 +350,7 @@ class LANShare {
                     server.listen({host:this.nic.address,port,exclusive:true});
                 });
             } catch(e) {
+                if (fixed && e.code==='EADDRINUSE') throw new Error('共享端口 '+preferredPort+' 被占用，请释放后重新开启共享。');
                 if (e.code==='EADDRINUSE' || e.code==='EACCES') continue;
                 throw new Error('无法使用当前局域网地址。');
             }
@@ -363,4 +433,4 @@ class LANShare {
         } finally {this.busy=false;}
     }
 }
-module.exports={LANShare,network,onSubnet};
+module.exports={LANShare,openLocal,network,onSubnet};

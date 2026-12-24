@@ -21,10 +21,10 @@ struct UsageCount: Codable, Equatable {
                   let value=Int(exactly:n),value>=0,value<=Int32.max else{return nil}
             return value
         }
-        let usage=obj["usage"] as? [String:Any]
-        let details=usage?["prompt_tokens_details"] as? [String:Any]
-        guard let prompt=number(usage?["prompt_tokens"] ?? obj["prompt_eval_count"]),
-              let output=number(usage?["completion_tokens"] ?? obj["eval_count"]) else{return nil}
+        let usage=obj["usage"] as? [String:Any] ?? (obj["response"] as? [String:Any])?["usage"] as? [String:Any]
+        let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? [String:Any]
+        guard let prompt=number(usage?["prompt_tokens"] ?? usage?["input_tokens"] ?? obj["prompt_eval_count"]),
+              let output=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) else{return nil}
         let cached=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
         var result=Self(calls:1,reported:1,input:prompt-cached,output:output,cache:cached)
         let timing=obj["timings"] as? [String:Any]
@@ -39,7 +39,7 @@ struct UsageCount: Codable, Equatable {
 // Keep at most one bounded SSE line, or a bounded, non-streaming JSON reply.
 // A client that didn't request usage must not receive an extra choices:[] event.
 struct ReplyMeter {
-    var streaming=false, includeUsage=false
+    var streaming=false, includeUsage=false, native=false
     private var buffer=Data(), overflow=false
     private var measured:UsageCount?
     private var finished=false, failed=false
@@ -77,18 +77,31 @@ struct ReplyMeter {
     }
 
     private mutating func consumeLine()->Bool {
-        guard buffer.starts(with:"data:".utf8) else{return false}
-        let payload=buffer.dropFirst(5)
+        guard native || buffer.starts(with:"data:".utf8) else{return false}
+        let payload=buffer.dropFirst(native ? 0:5)
         if payload.starts(with:" [DONE]".utf8) || payload.starts(with:"[DONE]".utf8) {finished=true;return false}
         guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? [String:Any] else{return false}
-        if hasError(obj) {failed=true}
+        return consume(obj)
+    }
+
+    private mutating func consume(_ obj:[String:Any])->Bool {
+        let response=obj["response"] as? [String:Any] ?? obj
+        let status=response["status"] as? String ?? ""
+        let event=obj["type"] as? String ?? ""
+        if hasError(obj) || hasError(response) || ["failed","cancelled","canceled"].contains(status)
+            || ["response.failed","response.cancelled","response.canceled","error"].contains(event) {failed=true}
         let choices=obj["choices"] as? [[String:Any]]
-        if choices?.first?["finish_reason"] is String {finished=true}
-        if let count=UsageCount.response(obj) {
-            measured=count
-            return !includeUsage && choices?.isEmpty==true
-        }
-        return false
+        let count=UsageCount.response(obj)
+        if let count {measured=count}
+        // Responses can stop at the token limit without a separate [DONE] event.
+        if status=="incomplete" || event=="response.incomplete" {
+            if measured==nil {failed=true}
+            finished=true
+        }else if !streaming {
+            finished=status != "queued" && status != "in_progress"
+        }else if obj["done"] as? Bool == true || choices?.first?["finish_reason"] is String ||
+                    status=="completed" || event=="response.completed" {finished=true}
+        return count != nil && !includeUsage && choices?.isEmpty==true
     }
 
     mutating func finish()->(tail:Data,usage:UsageCount?) {
@@ -97,8 +110,8 @@ struct ReplyMeter {
             if !buffer.isEmpty && !consumeLine() {tail=buffer}
         }else if overflow {
             finished=true
-        }else if let obj=(try? JSONSerialization.jsonObject(with:buffer)) as? [String:Any],!hasError(obj) {
-            finished=true; measured=UsageCount.response(obj)
+        }else if let obj=(try? JSONSerialization.jsonObject(with:buffer)) as? [String:Any] {
+            _=consume(obj)
         }
         buffer.removeAll()
         return (tail,finished && !failed ? measured ?? UsageCount(calls:1):nil)
@@ -120,6 +133,7 @@ struct UsageRow: Codable, Equatable {
 
 extension LocalModel {
     func readsOpenCode(in models:[LocalModel])->Bool {
+        if separateService==true {return false}
         if backend == .external {return true}
         return backend == .ollama && !models.contains {
             $0.name==name && $0.id != id && ($0.backend == .ollama || $0.backend == .external)
@@ -166,9 +180,12 @@ struct UsageSchedule:Equatable {
     private var schedule=UsageSchedule(name:nil,visible:false)
     private var polling:Task<Void,Never>?
 
-    init(_ defaults:UserDefaults,reader:OpenCodeUsage=OpenCodeUsage()) {
+    init(_ defaults:UserDefaults,reader:OpenCodeUsage?=nil) {
         self.defaults=defaults
-        self.reader=reader
+        // Freeze the legacy OpenCode import before the first metered request.
+        let before=(defaults.object(forKey:"legacyBefore") as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970*1000)
+        defaults.set(before,forKey:"legacyBefore")
+        self.reader=reader ?? OpenCodeUsage(before:before)
         if let data=defaults.data(forKey:"usage.v1") {
             do {rows=try JSONDecoder().decode([UsageRow].self,from:data)}
             catch {failed=true}
@@ -233,7 +250,8 @@ actor OpenCodeUsage {
     }
     private let database:String
     private var cached:(name:String,files:[Stamp?],zone:TimeZone,rows:[UsageRow])?
-    init(path:String=OpenCodeUsage.path) {database=path}
+    private let before:Int64
+    init(path:String=OpenCodeUsage.path,before:Int64=Int64.max) {database=path;self.before=before}
 
     func load(_ name:String?,force:Bool=false)->Snapshot {
         var result=Snapshot()
@@ -247,7 +265,7 @@ actor OpenCodeUsage {
             return result
         }
         do {
-            result.rows=try Self.read(name,path:database)
+            result.rows=try Self.read(name,path:database,before:before)
             cached=(name,files,zone,result.rows)
         } catch {
             if cached?.name==name {
@@ -265,7 +283,7 @@ actor OpenCodeUsage {
         let root=env["XDG_DATA_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path+"/.local/share"
         return env["OPENCODE_DB"] ?? root+"/opencode/opencode.db"
     }
-    static func read(_ model:String,path:String=path) throws->[UsageRow] {
+    static func read(_ model:String,path:String=path,before:Int64=Int64.max) throws->[UsageRow] {
         guard !model.isEmpty,path.hasPrefix("/"),FileManager.default.fileExists(atPath:path) else{return []}
         var db:OpaquePointer?, stmt:OpaquePointer?
         defer {sqlite3_finalize(stmt);sqlite3_close(db)}
@@ -281,7 +299,7 @@ actor OpenCodeUsage {
                 json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
             FROM session_message
             WHERE type IN ('assistant','compaction') AND json_extract(data,'$.model.providerID')='ollama'
-              AND json_extract(data,'$.model.id')=?
+              AND json_extract(data,'$.model.id')=? AND time_created<?
               AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
         )
         SELECT day,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
@@ -291,7 +309,7 @@ actor OpenCodeUsage {
         """
         guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK else{throw Failure.unavailable}
         let copy=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
-        guard sqlite3_bind_text(stmt,1,model,-1,copy)==SQLITE_OK else{throw Failure.unavailable}
+        guard sqlite3_bind_text(stmt,1,model,-1,copy)==SQLITE_OK,sqlite3_bind_int64(stmt,2,before)==SQLITE_OK else{throw Failure.unavailable}
         var result=[UsageRow]()
         while true {
             let rc=sqlite3_step(stmt)

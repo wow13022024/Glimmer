@@ -73,6 +73,8 @@ extension NSFont {
     }
 }
 
+let dataTracking:CGFloat = 0.5
+
 extension Font {
     static func glimmer(_ size:CGFloat,_ weight:Int=400)->Font {Font(NSFont.glimmer(size,weight))}
     static let modelTitle = Font.glimmer(21,600)
@@ -91,10 +93,148 @@ extension View {
     }
 }
 
+// Apply spacing only between adjacent non-space characters. Keep model IDs and queries unchanged.
+func spacedText(_ value:String)->Text {
+    if !value.contains(where:\.isWhitespace) {return Text(value).tracking(dataTracking)}
+    var label=AttributedString(value)
+    label.tracking=0
+    for word in label.characters.split(whereSeparator:\.isWhitespace) where word.count>1 {
+        label[word.startIndex..<word.index(before:word.endIndex)].tracking=dataTracking
+    }
+    return Text(label)
+}
+
+// Try the complete name, then remove whole middle segments. For an unbroken ID,
+// SwiftUI's middle truncation preserves the two ends at the same font size.
+struct ModelName:View {
+    let value:String
+    init(_ value:String){self.value=value}
+
+    static func variants(_ value:String)->[String] {
+        let delimiters=value.ranges(of:#/[\s_:/\\–—.\-]+/#).filter { range in
+            guard range.lowerBound != value.startIndex,range.upperBound != value.endIndex else{return false}
+            return value[range] != "." || !value[value.index(before:range.lowerBound)].isNumber || !value[range.upperBound].isNumber
+        }
+        guard delimiters.count>=2 else{return []}
+        var first=(delimiters.count-2)/2,last=first+1
+        var choices=[String]()
+        while choices.count<12 {
+            let head=value[..<delimiters[first].lowerBound],tail=value[delimiters[last].upperBound...]
+            if head.count+tail.count+1<value.count {choices.append(head+"…"+tail)}
+            if first==0 && last==delimiters.count-1 {break}
+            if first>0 && (last==delimiters.count-1 || head.count>tail.count) {first-=1}
+            else {last+=1}
+        }
+        return choices
+    }
+
+    var body:some View {
+        ViewThatFits(in:.horizontal) {
+            spacedText(value).fixedSize()
+            ForEach(Self.variants(value),id:\.self){short in spacedText(short).fixedSize()}
+            spacedText(value).truncationMode(.middle)
+        }
+        .lineLimit(1).minimumScaleFactor(1)
+        .accessibilityElement(children:.ignore).accessibilityLabel(value)
+    }
+}
+
+struct SpacedField:NSViewRepresentable {
+    @Environment(\.isEnabled) private var enabled
+    @Binding var query:String
+    var prompt:String?=nil
+    var focus:Binding<Bool>?=nil
+    let submit:()->Void
+
+    final class Field:NSTextField {
+        var changed:((String)->Void)?
+        var submit:(()->Void)?
+        var focus:Binding<Bool>?
+        @objc func commit(){submit?()}
+        override func textDidBeginEditing(_ notification:Notification) {
+            super.textDidBeginEditing(notification)
+            if focus?.wrappedValue==false {focus?.wrappedValue=true}
+        }
+        override func textDidEndEditing(_ notification:Notification) {
+            super.textDidEndEditing(notification)
+            if focus?.wrappedValue==true, currentEditor()==nil {focus?.wrappedValue=false}
+        }
+
+        private func space(_ text:NSMutableAttributedString){
+            text.beginEditing()
+            text.removeAttribute(.kern,range:NSRange(location:0,length:text.length))
+            let value=text.string
+            for word in value.split(whereSeparator:\.isWhitespace) where word.count>1 {
+                let range=NSRange(word.startIndex..<word.index(before:word.endIndex),in:value)
+                text.addAttribute(.kern,value:dataTracking,range:range)
+            }
+            text.endEditing()
+        }
+        func display(_ value:String) {
+            let label=NSMutableAttributedString(string:value,attributes:[.font:NSFont.glimmer(13),.foregroundColor:NSColor.labelColor])
+            space(label)
+            attributedStringValue=label
+        }
+        override func textDidChange(_ notification:Notification) {
+            super.textDidChange(notification)
+            guard let editor=currentEditor() as? NSTextView,!editor.hasMarkedText(),let text=editor.textStorage else{return}
+            space(text)
+            changed?(editor.string)
+        }
+    }
+
+    func makeNSView(context:Context)->Field {
+        let field=Field()
+        field.isBordered=false;field.drawsBackground=false;field.focusRingType = .none
+        field.font = .glimmer(13);field.usesSingleLineMode=true;field.lineBreakMode = .byClipping
+        field.cell?.isScrollable=true
+        field.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        field.setAccessibilityLabel("搜索名称、格式、能力或粘贴本机 API 地址")
+        field.target=field;field.action=#selector(Field.commit)
+        field.cell?.sendsActionOnEndEditing=false
+        return field
+    }
+    func updateNSView(_ field:Field,context:Context) {
+        field.isEnabled=enabled
+        field.focus=focus
+        if field.placeholderString != prompt {
+            field.placeholderAttributedString=prompt.map{
+                NSAttributedString(string:$0,attributes:[.font:NSFont.glimmer(13),.kern:dataTracking,.foregroundColor:NSColor.placeholderTextColor])
+            }
+            field.setAccessibilityLabel(prompt ?? "搜索名称、格式、能力或粘贴本机 API 地址")
+        }
+        field.changed={query=$0}
+        field.submit=submit
+        if (field.currentEditor() as? NSTextView)?.hasMarkedText() != true,field.stringValue != query {
+            field.display(query)
+        }
+        if enabled,focus?.wrappedValue==true,field.currentEditor()==nil {
+            DispatchQueue.main.async { [weak field] in
+                guard let field,field.isEnabled,field.focus?.wrappedValue==true,field.currentEditor()==nil else{return}
+                field.window?.makeFirstResponder(field)
+                field.currentEditor()?.selectedRange=NSRange(location:field.stringValue.utf16.count,length:0)
+            }
+        }
+    }
+}
+
 func contextLabel(_ k:Double)->String {
     let tokens=Int(k*1024)
     if tokens%1048576==0 {return String(tokens/1048576)+"M"}
     return tokens%1024==0 ? String(tokens/1024)+"K":String(tokens)
+}
+
+func contextValue(_ k:Double,prefix:String="")->some View {
+    let label=contextLabel(k)
+    let hasUnit=label.hasSuffix("K") || label.hasSuffix("M")
+    return HStack(alignment:.firstTextBaseline,spacing:0) {
+        if !prefix.isEmpty {spacedText(prefix)}
+        HStack(alignment:.firstTextBaseline,spacing:2) {
+            Text(hasUnit ? String(label.dropLast()):label).tracking(dataTracking)
+            if hasUnit {Text(String(label.suffix(1))).tracking(dataTracking)}
+        }
+    }
+    .accessibilityElement(children:.ignore).accessibilityLabel(prefix+label)
 }
 
 @ViewBuilder func lucideIcon(_ name:String, size:CGFloat=16)->some View {
@@ -106,7 +246,9 @@ func contextLabel(_ k:Double)->String {
 
 struct ModelBadges: View {
     let labels: [String]
-    @Environment(\.displayScale) private var scale
+    let visible:[Int]
+    private let gap:CGFloat=7
+    var visibleLabels:[String] {visible.map{labels[$0]}}
 
     private static let markWidth:CGFloat = 32
 
@@ -120,27 +262,31 @@ struct ModelBadges: View {
         }
     }
 
+    init(labels:[String],width:CGFloat,scale:CGFloat) {
+        self.labels=labels
+        let font=NSFont.glimmer(11,600)
+        let sizes=labels.map {
+            let spacing=CGFloat($0.filter{!$0.isWhitespace}.count)*dataTracking
+            return ceil((($0 as NSString).size(withAttributes:[.font:font]).width+spacing)*scale)/scale+18
+        }
+        self.sizes=sizes
+        visible=Self.visibleIndices(sizes,width:width,gap:gap)
+    }
+
+    private let sizes:[CGFloat]
     var body: some View {
-        GeometryReader { proxy in
-            let font = NSFont.glimmer(11,600)
-            let sizes = labels.map {
-                ceil(($0 as NSString).size(withAttributes:[.font:font]).width * scale) / scale + 18
+        HStack(spacing:gap) {
+            ForEach(visible,id:\.self) { i in
+                spacedText(labels[i]).lineLimit(1).centeredText(.glimmer(11,600))
+                    .frame(width:sizes[i],height:23)
+                    .foregroundStyle(accent).background(accent.opacity(0.09),in:HaloShape.badge)
             }
-            let gap:CGFloat = 7
-            let visible = Self.visibleIndices(sizes,width:proxy.size.width,gap:gap)
-            HStack(spacing:gap) {
-                ForEach(visible,id:\.self) { i in
-                    Text(labels[i]).lineLimit(1).centeredText(Font(font))
-                        .frame(width:sizes[i],height:23)
-                        .foregroundStyle(accent).background(accent.opacity(0.09),in:HaloShape.badge)
-                }
-                if visible.count < labels.count {
-                    Text("···").kerning(1).centeredText(.glimmer(13,600),lift:2)
-                        .frame(width:Self.markWidth,height:23)
-                        .foregroundStyle(accent).background(accent.opacity(0.09),in:HaloShape.badge)
-                        .accessibilityLabel("已省略部分特性")
-                }
-            }.frame(height:24)
+            if visible.count < labels.count {
+                Text("···").tracking(1).centeredText(.glimmer(13,600),lift:2)
+                    .frame(width:Self.markWidth,height:23)
+                    .foregroundStyle(accent).background(accent.opacity(0.09),in:HaloShape.badge)
+                    .accessibilityLabel("已省略部分特性")
+            }
         }.frame(height:24)
     }
 }
@@ -158,7 +304,7 @@ struct PageCard:View {
                 Text(title).centeredText(.glimmer(17,600))
                 Image(systemName:"chevron.right").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
             }
-            Text(subtitle).centeredText(.glimmer(12)).foregroundStyle(.primary.opacity(0.68))
+            spacedText(subtitle).centeredText(.glimmer(12)).foregroundStyle(.primary.opacity(0.68))
         }
     }
     @ViewBuilder private var illustration:some View {
@@ -269,8 +415,8 @@ struct ContextButton:View {
     let open:()->Void
     var body:some View {
         Button(action:open) {
-            Text(contextLabel(value))
-                .centeredBody(500)
+            contextValue(value)
+                .centeredBody(500).lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width:80,height:26,alignment:.center)
                 .haloSurface(HaloShape.compact)
                 .contentShape(Rectangle())
@@ -294,14 +440,14 @@ private struct ContextLayers: View {
                     .fill(LinearGradient(colors: [tint.opacity(top ? 0.7 : 0.32), tint.opacity(top ? 0.26 : 0.12)],
                                          startPoint: .leading, endPoint: .trailing))
                     .overlay(sheet.strokeBorder(.white.opacity(top ? 0.75 : 0.38), lineWidth: 1.2))
-                    .frame(width: 52, height: 52)
+                    .frame(width: 44, height: 44)
                     .rotationEffect(.degrees(45))
                     .scaleEffect(x: 1, y: 0.48)
                     .shadow(color: .black.opacity(0.22), radius: 3, y: 3)
-                    .offset(y: CGFloat(count - 1 - 2*i) * min(3.5, 10.5 / CGFloat(max(1,count-1))))
+                    .offset(y: CGFloat(count - 1 - 2*i) * min(3, 8.5 / CGFloat(max(1,count-1))))
             }
         }
-        .frame(width: 72, height: 56)
+        .frame(width: 64, height: 46)
         .accessibilityHidden(true)
     }
 }
@@ -366,8 +512,9 @@ struct ContextBrowser:View {
     let choose:(Double)->Void
     let close:()->Void
     private let cardHeight:CGFloat=112
-    private let gap:CGFloat=12
-    private var viewport:CGFloat {2*cardHeight+gap}
+    private let columns=3
+    private let rowGap:CGFloat=8
+    private var viewport:CGFloat {2*cardHeight+rowGap}
 
     private func caption(_ index:Int, count:Int)->String {
         if model.maxContext != nil && index==count-1 {return "最大档位"}
@@ -378,20 +525,20 @@ struct ContextBrowser:View {
         let n=options[i], label=caption(i,count:options.count)
         let current=n==value
         return Button {choose(n)} label:{
-            VStack(spacing:8) {
+            VStack(spacing:4) {
                 ContextLayers(count:min(i+1,8),selected:current)
-                HStack(spacing:8) {
-                    Text(contextLabel(n)).centeredText(.pickerOption)
-                    Text(label).centeredText(.glimmer(12)).foregroundStyle(.primary.opacity(0.72))
+                VStack(spacing:2) {
+                    contextValue(n).centeredText(.glimmer(15,600)).frame(height:18)
+                    Text(label).centeredText(.glimmer(12),lift:0.5).foregroundStyle(.primary.opacity(0.72)).frame(height:16)
                 }
-                .lineLimit(1).minimumScaleFactor(0.8)
+                .lineLimit(1)
             }
             .frame(maxWidth:.infinity).frame(height:cardHeight)
             .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15):nil)
             .overlay(alignment:.topTrailing) {
                 if current {
-                    Image(systemName:"checkmark.circle.fill").font(.system(size:16))
-                        .foregroundStyle(accent).padding(12).accessibilityHidden(true)
+                    Image(systemName:"checkmark.circle.fill").font(.system(size:13))
+                        .foregroundStyle(accent).padding(7).accessibilityHidden(true)
                 }
             }
             .contentShape(Rectangle())
@@ -401,16 +548,18 @@ struct ContextBrowser:View {
         .accessibilityAddTraits(current ? .isSelected:[])
     }
     private func grid(_ options:[Double])->some View {
-        let firstRow=max(0,(options.firstIndex(of:value) ?? 0)/2-1)
-        return VStack(spacing:gap){
-            ForEach(0..<((options.count+1)/2),id:\.self){row in
-                HStack(spacing:gap) {
-                    option(options,row*2)
-                    if row*2+1<options.count {option(options,row*2+1)}
-                    else if options.count>1 {Color.clear.frame(height:cardHeight)}
+        let firstRow=max(0,(options.firstIndex(of:value) ?? 0)/columns-1)
+        return VStack(spacing:rowGap){
+            ForEach(0..<((options.count+columns-1)/columns),id:\.self){row in
+                HStack(spacing:12) {
+                    ForEach(0..<min(columns,options.count),id:\.self) { col in
+                        let index=row*columns+col
+                        if index<options.count {option(options,index)}
+                        else {Color.clear.frame(height:cardHeight)}
+                    }
                 }
-                .frame(maxWidth:options.count==1 ? 166:.infinity)
-                .scrollEntry(start:CGFloat(firstRow)*(cardHeight+gap))
+                .frame(maxWidth:options.count<columns ? CGFloat(options.count)*118-12:.infinity)
+                .scrollEntry(start:CGFloat(firstRow)*(cardHeight+rowGap))
             }
         }
     }
@@ -420,7 +569,7 @@ struct ContextBrowser:View {
             HStack(alignment:.center,spacing:10) {
                 Text("上下文").centeredText(.modelTitle)
                 if let limit=model.maxContext {
-                    Text("最高 "+contextLabel(Double(limit)/1024))
+                    contextValue(Double(limit)/1024,prefix:"最高 ")
                         .centeredText(.glimmer(12,500))
                         .foregroundStyle(accent).padding(.horizontal,8).padding(.vertical,3)
                         .background(accent.opacity(0.10),in:HaloShape.badge)
@@ -431,13 +580,13 @@ struct ContextBrowser:View {
                         .frame(width:26,height:26).haloSurface(HaloShape.compact)
                 }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
             }
-            if options.count>4 {
+            if options.count>columns*2 {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         grid(options).coordinateSpace(name:"entryList")
                     }
                     .onAppear {
-                        if let i=options.firstIndex(of:value),i>=4 {proxy.scrollTo(i,anchor:.bottom)}
+                        if let i=options.firstIndex(of:value),i>=columns*2 {proxy.scrollTo(i,anchor:.bottom)}
                     }
                 }.frame(height:viewport).id(options)
             }else{
@@ -454,6 +603,7 @@ struct CopyLabel: View {
     static let mask="••••••••••••"
     let text: String
     let copied: Bool
+    var modelID=false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -468,7 +618,10 @@ struct CopyLabel: View {
     }
 
     private func layer(_ label: String, visible: Bool, hiddenY: CGFloat) -> some View {
-        Text(label)
+        Group {
+            if modelID && label==text {ModelName(label)}
+            else {spacedText(label)}
+        }
             .centeredText(.glimmer(12),lift:label=="—" ? 1.5:(label==Self.mask ? 2:0.5))
             .opacity(visible ? 1 : 0)
             .offset(y: visible || reduceMotion ? 0 : hiddenY)

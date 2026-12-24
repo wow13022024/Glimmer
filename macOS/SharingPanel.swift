@@ -119,7 +119,7 @@ struct SharingPanel: View {
             VStack(spacing: 0) {
                 row("API 地址", m.access?.url)
                 Divider()
-                row("模型 ID", m.access?.model, placeholder: m.showSharedModelLoading ? "加载中" : "—")
+                row("模型 ID", m.access?.model, modelID:true, placeholder: m.showSharedModelLoading ? "加载中" : "—")
                 Divider()
                 if m.needsShareAuthorization {
                     Button(action:m.authorizeSharing) {
@@ -137,7 +137,7 @@ struct SharingPanel: View {
             .haloSurface(HaloShape.row)
 
             if !m.shareError.isEmpty {
-                Text(m.shareError).font(.glimmer(12)).foregroundStyle(accent)
+                spacedText(m.shareError).font(.glimmer(12)).foregroundStyle(accent)
                     .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
             }
         }
@@ -164,7 +164,7 @@ struct SharingPanel: View {
         if NSPasteboard.general.setString(text, forType:.string) {showFeedback(title)}
     }
 
-    private func row(_ title: String, _ value: String?, secret: Bool = false, placeholder: String = "—") -> some View {
+    private func row(_ title: String, _ value: String?, secret: Bool = false, modelID:Bool=false, placeholder: String = "—") -> some View {
         let display = value ?? placeholder
         return Button {
             guard let value, m.access != nil, !m.resettingKey, !copyingKey else { return }
@@ -177,14 +177,13 @@ struct SharingPanel: View {
             }
         } label: {
             HStack(spacing: 7) {
-                Text(title).font(.glimmer(13,500)).fixedSize()
-                CopyLabel(text: display, copied: value != nil && copied == title)
+                spacedText(title).font(.glimmer(13,500)).fixedSize()
+                CopyLabel(text: display, copied: value != nil && copied == title, modelID:modelID && value != nil)
                     .lineLimit(1)
                     .truncationMode(.middle).minimumScaleFactor(0.88)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .transaction { $0.animation = nil }
             }
-            .tracking(0.4)
             .foregroundStyle(.primary)
             .frame(height: 50).contentShape(Rectangle())
         }

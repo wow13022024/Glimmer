@@ -39,6 +39,7 @@ async function local(t, answer, autostart=true) {
             case '/api/v1/models':return reply({models:[]});
             case '/api/show':return reply({capabilities:['completion']});
             case '/api/ps':return reply({models:[{name:'local-a'},{name:'local-b'}]});
+            case '/v1/responses':
             case '/v1/chat/completions':{
                 const payload=JSON.parse(body);
                 calls.push({payload,headers:req.headers});
@@ -55,6 +56,7 @@ async function local(t, answer, autostart=true) {
     const listen=http.Server.prototype.listen;
     const attempts=[];
     t.mock.method(http.Server.prototype,'listen',function(options) {
+        if (options.host==='127.0.0.1') return listen.call(this,options);
         assert.equal(options.host,privateAddress);
         attempts.push(options.port);
         if (busy && options.port===11434) {
@@ -553,4 +555,53 @@ test('局域网按成功调用计量，流式统计帧按客户端要求透传�
     const report=(await b.usageReport(false)).periods[0];
     assert.deepEqual(report.lan,{calls:3,reported:3,input:60,output:60,cache:240,timedTokens:0,seconds:0});
     assert.equal(report.local.calls,0);
+});
+
+test('首次成功共享后独立保存端口，重启复用，已固定的端口被占用时不漂移',async t=>{
+    const {b,make,attempts,conflict,dir}=await local(t);
+    conflict();
+    const first=await b.invoke('share',true);
+    assert.match(first.shareURL,/:11435\/v1$/);
+    await b.invoke('quit');
+    const next=make();
+    await next.invoke('initialize');
+    assert.equal((await next.invoke('start')).shareURL,first.shareURL);
+    assert.deepEqual(attempts,[11434,11435,11435]);
+    await next.invoke('quit');
+    const file=path.join(dir,'local-models.json');
+    const prefs=JSON.parse(fs.readFileSync(file,'utf8'));
+    prefs.sharePort=11434;
+    fs.writeFileSync(file,JSON.stringify(prefs));
+    const blocked=make();
+    await blocked.invoke('initialize');
+    const run=await blocked.invoke('start');
+    assert.equal(run.phase,'ready');
+    assert.equal(run.sharing,false);
+    assert.match(run.shareError,/11434/);
+    assert.deepEqual(attempts,[11434,11435,11435,11434]);
+});
+
+test('Responses API 普通和流式按实际终态计量，保留截断时返回的用量',async t=>{
+    const {b}=await local(t,({stream,input},res)=>{
+        const response={status:input.status,error:null,usage:input.metrics ?
+            {input_tokens:6,output_tokens:2,input_tokens_details:{cached_tokens:1}}:null};
+        if (!stream) return res.end(JSON.stringify(response));
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.end('data: '+JSON.stringify({type:'response.'+input.status,response})+'\n\n');
+    });
+    let calls=0,reported=0;
+    for (const stream of [true,false]) for (const status of ['completed','incomplete','failed','cancelled','queued','in_progress']) {
+        for (const metrics of [true,false]) {
+            const res=await fetch(b.snapshot().endpoint+'/v1/responses',{method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({stream,input:{status,metrics}})});
+            assert.equal(res.status,200);
+            assert.match(await res.text(),new RegExp(status));
+            if (status==='completed' || (status==='incomplete' && metrics)) {
+                calls++;
+                if (metrics) reported++;
+            }
+            const total=(await b.usageReport(false)).periods[2].local;
+            assert.deepEqual([total.calls,total.reported,total.input,total.output,total.cache],[calls,reported,5*reported,2*reported,reported]);
+        }
+    }
 });

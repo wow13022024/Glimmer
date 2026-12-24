@@ -137,7 +137,7 @@
   <section id="contextPicker" role="dialog" aria-labelledby="contextTitle" hidden>
     <div class="row">
       <h2 id="contextTitle">上下文</h2>
-      <span id="contextLimit" hidden></span>
+      <span id="contextLimit" hidden>最高 <span id="contextLimitValue"></span></span>
       <button id="dismissContext" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="sizes"><div id="contextGrid"></div></div>
@@ -150,7 +150,7 @@
     </div>
     <div id="searchRow" class="glass">
       <svg><use href="#i-search"/></svg>
-      <input id="search" spellcheck="false" aria-label="搜索名称、格式或能力">
+      <input id="search" spellcheck="false" title="搜索模型，或粘贴本机 API 地址" aria-label="搜索名称、格式或能力">
       <button id="erase" hidden aria-label="清除搜索"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="foldersHelp" hidden>移除目录不会删除模型文件</div>
@@ -158,7 +158,7 @@
     <div id="footer">
       <button id="add"><svg><use href="#i-folder"/></svg>添加目录</button>
       <button id="manage" hidden>管理目录</button>
-      <span id="info"></span>
+      <span id="info"><span id="infoText"></span><span id="infoMemory"></span></span>
       <button class="refresh" aria-label="刷新本机模型"><svg><use href="#i-refresh"/></svg></button>
     </div>
   </section>

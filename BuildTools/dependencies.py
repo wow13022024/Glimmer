@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from urllib.parse import unquote
 
 LOCK = Path(__file__).with_name("lock.json")
 
@@ -26,12 +27,32 @@ def _digest(path):
     return result.digest()
 
 
+def cache_root():
+    cache = (os.environ.get("BUILD_DEPENDENCY_DIR") or os.environ.get("WG_DEPENDENCY_DIR")
+             or Path.home() / "Library/Application Support/BuildDependencies")
+    return Path(cache).expanduser().resolve()
+
+
+def mlx_files(root):
+    lock = json.loads(LOCK.with_name("mlx-lock.json").read_text(encoding="utf-8"))
+    folder = root / "mlx-lm/0.32.2-arm64"
+    for group in ("python", "wheels"):
+        for source, digest in lock[group].items():
+            yield folder / unquote(Path(source).name), source, digest
+
+
+def verify_mlx(root):
+    for path, _, digest in mlx_files(root):
+        if _digest(path).hex() != digest:
+            raise ValueError(f"MLX 依赖 SHA256 不匹配 {path}")
+
+
 def verify(platform="all"):
     if platform not in ("macos", "windows", "all"):
         raise ValueError("平台须为 macos、windows 或 all")
-    cache = (os.environ.get("BUILD_DEPENDENCY_DIR") or os.environ.get("WG_DEPENDENCY_DIR")
-             or Path.home() / "Library/Application Support/BuildDependencies")
-    root = Path(cache).expanduser().resolve()
+    root = cache_root()
+    if platform != "windows":
+        verify_mlx(root)
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
     groups = ("shared", "macos", "windows") if platform == "all" else ("shared", platform)
     for group in groups:

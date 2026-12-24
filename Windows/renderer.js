@@ -12,6 +12,31 @@ let folders = false, feedback, lastHeight, revision = 0;
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
+// The first space after a word compensates for its final letter as well.
+// Native editors have a single word-spacing value. Keep the run's total
+// advance without rewriting the user's text, selection or composition.
+function trackInput(field) {
+  let spaces=0,gaps=0;
+  const text=field.value;
+  for (let i=text.indexOf(' ');i!==-1;i=text.indexOf(' ',i+1)) {
+    spaces++;
+    if (i && /\S/.test(text[i-1])) gaps++;
+  }
+  field.style.wordSpacing=spaces===gaps ? '' : 'calc(-'+(1+gaps/spaces)+' * var(--tracking))';
+}
+function setInput(field,text) {
+  field.value=text;
+  trackInput(field);
+}
+function setChatText(el,text) {
+  if (el.textContent===text) return;
+  if (!/^ |  /m.test(text)) return setText(el,text);
+  // Leading spaces and indentation have no previous letter to compensate.
+  const parts=text.split(/(^ +|(?<= ) +)/m);
+  const content=document.createDocumentFragment();
+  parts.forEach((part,i)=>content.append(i%2 ? node('span','indent',part) : part));
+  el.replaceChildren(content);
+}
 function setAttr(el,name,value) {
   if (el.getAttribute(name) !== value) el.setAttribute(name,value);
 }
@@ -108,7 +133,7 @@ for (const button of document.querySelectorAll('#copy, [data-copy]')) {
 function renderChat(changed) {
   const log = $('messages'), viewport = $('turns');
   if (changed) {
-    $('message').value = '';
+    setInput($('message'),'');
     log.replaceChildren();
   }
   if ($('chat').hidden) return;
@@ -121,7 +146,7 @@ function renderChat(changed) {
     for (let i = Math.max(0,count - 1); i < turns.length; i++) {
       const turn = turns[i];
       if (!log.children[i]) log.append(node('div',turn.role==='user' ? 'bubble user' : 'bubble'));
-      setText(log.children[i],turn.content || '正在生成…');
+      setChatText(log.children[i],turn.content || '正在生成…');
     }
     if (stick) {
       viewport.scrollTop = viewport.scrollHeight;
@@ -174,21 +199,114 @@ function paintPhase(phase) {
   setText($('toggle').querySelector('span'),label);
   showRuntime(phase === 'ready' && !state.borrowed ? state.readySince : null);
 }
+// Only presentation changes. Paths, service names, preference keys and usage IDs stay raw.
+const spellings=new Map(['Qwen','DeepSeek','Llama','Gemma','Mistral','Mixtral','Phi','GLM','MiniMax','Yi','GPT','OSS','QwQ',
+    'Instruct','Chat','Coder','Thinking','Base','Distill','VL','MoE','IT','MLX','GGUF','DFlash2','NVFP4']
+    .map(word=>[word.toLowerCase(),word]));
+function displayTitle({name,badges=[]},labels=badges) {
+    const start=name.lastIndexOf('/')+1;
+    const raw=name.slice(start).replace(/:latest$/i,'');
+    const tags=labels.map(label=>label.replace(/^([2-8])bit$/i,'$1-bit')
+        .split(/[-_ ]+/).filter(Boolean).map(RegExp.escape).join('[-_ ]?')).filter(Boolean).join('|');
+    let text=raw;
+    if (tags) text=text.replace(new RegExp('(?:^|[-_.: ])(?:'+tags+')(?=$|[-_.: ])','gi'),'').replace(/^[-_.: ]+|[-_.: ]+$/g,'');
+    if (!text) return name;
+    text=text.replace(/^qwen[-_ ]+(?=\d)/i,'Qwen');
+    text=text.replace(/^(llama|gemma|phi|glm)[_ -]*(?=\d)/i,'$1-');
+    return name.slice(0,start)+text.replace(/(^|[-_: ]+)([a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)(?=$|[-_: ])/g,(_,before,word)=>{
+        const sep=!before ? '' : before.startsWith(' ') ? ' ':'-';
+        if (/^\d+(?:\.\d+)?b$/i.test(word)) return (sep?' ':'')+word.toUpperCase();
+        if (/^[rv]\d+(?:\.\d+)?$/i.test(word)) return sep+word.toUpperCase();
+        if (/^a\d+(?:\.\d+)?b$/i.test(word)) return (sep?'-':'')+word.toUpperCase();
+        const key=word.toLowerCase();
+        if (spellings.has(key)) return sep+spellings.get(key);
+        const family=key.match(/^([a-z]+)(\d+(?:\.\d+)*)$/);
+        if (family && spellings.has(family[1])) return sep+spellings.get(family[1])+family[2];
+        return before+word;
+    });
+}
+// Measure in the rendered font without changing the layout while trying candidates.
+const titleMeasure=document.createElement('canvas').getContext('2d');
+const graphemes=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+function fitName(el,name) {
+  if (!el.clientWidth || !name) return name;
+  const style=getComputedStyle(el);
+  titleMeasure.font=style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
+  titleMeasure.letterSpacing=style.letterSpacing;
+  titleMeasure.wordSpacing=style.wordSpacing;
+  const width=text=>titleMeasure.measureText(text).width;
+  const icon=el.querySelector('img');
+  const room=el.clientWidth-(icon ? icon.offsetWidth+parseFloat(getComputedStyle(icon).marginRight):0);
+  if (width(name)<=room) return name;
+
+  // Prefer whole components on both sides, keeping decimal versions intact.
+  const breaks=[...name.matchAll(/(?:[\s_/:·–—-]|(?<!\d)\.|\.(?!\d))+/gu)];
+  let best='',score=0;
+  for (let i=0,j=1;i<breaks.length-1;i++) {
+    const head=name.slice(0,breaks[i].index);
+    if (!head) continue;
+    if (width(head+'…')>=room) break;
+    for (j=Math.max(i+1,j);j<breaks.length;j++) {
+      const tail=name.slice(breaks[j].index+breaks[j][0].length);
+      if (!tail) break;
+      const candidate=head+'…'+tail, used=width(candidate);
+      if (used>room) continue;
+      const merit=used-.25*Math.abs(width(head)-width(tail));
+      if (merit>score) {best=candidate;score=merit;}
+      break;
+    }
+  }
+  if (best && width(best)>=room/2) return best;
+  // For long undivided names, cut at grapheme boundaries and keep both ends.
+  const chars=Array.from(graphemes.segment(name),part=>part.segment);
+  let left='',right='';
+  while (chars.length) {
+    const takeLeft=width(left)<=width(right);
+    const nextLeft=takeLeft ? left+chars.shift():left;
+    const nextRight=takeLeft ? right:chars.pop()+right;
+    if (width(nextLeft+'…'+nextRight)>room) break;
+    left=nextLeft;
+    right=nextRight;
+  }
+  return left.replace(/[\s_/:·–—.-]+$/u,'')+'…'+right.replace(/^[\s_/:·–—.-]+/u,'');
+}
+function fitPanelNames() {
+  const labels=document.querySelectorAll('#items .details .title, #usageRows .usageRow[title] .usageName');
+  const shown=Array.from(labels,el=>fitName(el,el.getAttribute('aria-label')));
+  labels.forEach((el,i)=>{if (el.lastChild.data!==shown[i]) el.lastChild.data=shown[i];});
+}
+const capabilityOrder=['文本','视觉','音频','视频','工具','思考'];
+const capabilityAliases=new Map([['TEXT','文本'],['VISION','视觉'],['IMAGE','视觉'],['图像','视觉'],['AUDIO','音频'],['VIDEO','视频'],['TOOLS','工具'],['THINKING','思考'],['REASONING','思考']]);
+function featureLabels(labels) {
+  return [...new Set(labels.map(label=>label.trim().toUpperCase()).filter(label=>label && !/^\d+(?:[.,]\d+)?\s*[KMGT]I?B$/.test(label)))];
+}
+function modelDetails(m) {
+  const tech=[m.backend];
+  if (m.servicePort && (m.backend==='本机 API' || m.scoped)) tech.push('127.0.0.1:'+m.servicePort);
+  const supported=new Set((m.capabilities || []).map(value=>capabilityAliases.get(value.toUpperCase()) || value.toUpperCase()));
+  const labels=capabilityOrder.filter(value=>supported.delete(value));
+  return [featureLabels([...tech,...m.badges]).join(' · '),[...labels,...supported].join(' · ') || '能力未标明'];
+}
 function fitBadges() {
   const row = $('badges');
-  if (!row.clientWidth || !row.dataset.content) return;
-  const labels = JSON.parse(row.dataset.content);
+  if (!row.dataset.content) return;
+  const labels = featureLabels(JSON.parse(row.dataset.content));
   const chips = labels.slice(0,3).map(value=>node('span','',value));
   row.replaceChildren(...chips);
   const right = row.getBoundingClientRect().right;
-  if (!chips.length || (labels.length <= 3 && chips.at(-1).getBoundingClientRect().right <= right)) return;
-  const mark = node('span','badgeMark','···');
-  mark.setAttribute('aria-label','已省略部分特性');
-  row.append(mark);
-  const limit = right - mark.getBoundingClientRect().width - parseFloat(getComputedStyle(row).columnGap);
-  for (const chip of chips) {
-    if (chip.getBoundingClientRect().right > limit) chip.remove();
+  if (chips.length && (labels.length > 3 || chips.at(-1).getBoundingClientRect().right > right)) {
+    const mark = node('span','badgeMark','···');
+    mark.setAttribute('aria-label','已省略部分特性');
+    row.append(mark);
+    const limit = right - mark.getBoundingClientRect().width - parseFloat(getComputedStyle(row).columnGap);
+    for (const chip of chips) {
+      if (chip.getBoundingClientRect().right > limit) chip.remove();
+    }
   }
+  const visible=chips.filter(chip=>chip.isConnected).map(chip=>chip.textContent);
+  const name=state.selected ? displayTitle(state.selected,visible):'选择本机模型';
+  setAttr($('model'),'aria-label',name);
+  setText($('model'),fitName($('model'),name));
 }
 function update(next) {
   const old = state;
@@ -199,24 +317,23 @@ function update(next) {
   const changed = old.selected?.id !== selected?.id;
   renderPhase();
   $('model').toggleAttribute('disabled',!selectable());
-  setText($('model'),selected?.title || '选择本机模型');
   setAttr($('model'),'title',selected ? selected.name+' · 选择模型' : '选择模型');
   const badges = selected?.badges || ['点击名称添加模型目录'];
-  if (JSON.stringify(badges) !== $('badges').dataset.content) {
+  if (old.selected?.name !== selected?.name || JSON.stringify(badges) !== $('badges').dataset.content) {
     $('badges').dataset.content = JSON.stringify(badges);
     fitBadges();
   }
   for (const button of document.querySelectorAll('.refresh')) button.toggleAttribute('disabled',!off || generating);
-  $('contextControl').toggleAttribute('hidden',Boolean(borrowed || (actualContext && actualContext !== context*1024)));
+  $('contextControl').toggleAttribute('hidden',Boolean(selected?.backend==='本机 API' || borrowed || (actualContext && actualContext !== context*1024)));
   $('contextControl').toggleAttribute('disabled',!off || !selected);
   setAttr($('contextControl'),'aria-label','选择上下文，当前 '+contextLabel(context));
   if (!$('contextPicker').hidden) {
     if (!off || changed) closeContext();
     else if (old.selected?.maxContext !== selected?.maxContext || old.context !== context) openContext();
   }
-  setText($('contextText'),contextLabel(context));
+  setContextValue($('contextText'),contextLabel(context));
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
-  setText($('actual'),actualContext ? contextLabel(actualContext/1024) : '已有服务');
+  setContextValue($('actual'),selected?.backend==='本机 API' ? '引擎管理' : actualContext ? contextLabel(actualContext/1024) : '已有服务');
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
   $('hint').toggleAttribute('hidden',!(state.memoryHint && off && !state.error));
   setText($('hint'),state.memoryHint || '');
@@ -236,7 +353,11 @@ function update(next) {
   if (!$('sharePanel').hidden || (old.sharing && !state.sharing)) renderShare();
   if (!$('picker').hidden) {
     if (!selectable() || state.error && state.error !== old.error) closePicker();
-    else if (changed || JSON.stringify([state.models,state.folders,phase]) !== JSON.stringify([old.models,old.folders,old.phase])) renderPicker();
+    else if (changed || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB || old.borrowed!==state.borrowed || JSON.stringify([state.models,state.folders,phase]) !== JSON.stringify([old.models,old.folders,old.phase])) renderPicker();
+    else if (old.scanning!==state.scanning) {
+      const connect=$('items').querySelector('.connectLocal');
+      if (connect) connect.disabled=state.scanning;
+    }
   }
 }
 function renderPicker() {
@@ -253,7 +374,9 @@ function renderPicker() {
   setText($('manage'),folders ? '返回列表' : '管理目录');
   $('footer').querySelector('.refresh').hidden = !off;
   const hint = state.borrowed ? '切换时会断开连接，原模型继续运行' : '选择其他模型将停止当前模型并切换';
-  setText($('info'), off ? (state.folders.length ? '' : state.hardware || '') : hint);
+  const showHardware = off && !state.folders.length;
+  setText($('infoText'), off ? (showHardware ? state.hardware || '' : '') : hint);
+  setText($('infoMemory'), showHardware && state.memoryGB ? (state.hardware ? ' · ' : '') + state.memoryGB + ' GB' : '');
   $('info').title = $('info').textContent;
   if (folders) {
     $('items').replaceChildren(...state.folders.map(path => {
@@ -266,14 +389,39 @@ function renderPicker() {
     }));
   } else {
     const q = $('search').value.trim().toLowerCase();
-    const items = state.models.filter(m =>
-      [m.title,m.name,m.backend,...m.badges,...(m.capabilities || [])].join(' ').toLowerCase().includes(q)
+    const port=Number(q.match(/^(?:http:\/\/)?(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/v1)?\/?$/)?.[1]);
+    if (off && port>=1024 && port<=65535) {
+      const row=node('button','entry connectLocal');
+      const title=node('span','title','接入本机');
+      row.append(icon('network'),title);
+      row.disabled=state.scanning;
+      row.onclick=async()=>{
+        row.disabled=true;
+        setText(title,'正在连接');
+        const result=await invoke('addService',port);
+        if ($('picker').hidden || folders || $('search').value.trim().toLowerCase()!==q) return;
+        if (result?.addedService) {
+          setInput($('search'),'');
+          renderPicker();
+        } else {
+          const retry=$('items').querySelector('.connectLocal');
+          if (!retry) return;
+          retry.disabled=state.scanning;
+          setText(retry.querySelector('.title'),'未找到模型，点击重试');
+        }
+      };
+      $('items').replaceChildren(row);
+      return;
+    }
+    const items = state.models.filter(m => !q ||
+      [displayTitle(m),m.name,...modelDetails(m),...(m.capabilities || []),m.servicePort].join(' ').toLowerCase().includes(q)
     );
     const index = items.findIndex(m => m.id === state.selected?.id);
     if (index > 0) items.unshift(items.splice(index,1)[0]);
     const empty = state.models.length ? '没有匹配的模型' : '未找到本机模型，可添加模型目录';
     $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
   }
+  fitPanelNames();
   $('list').scrollTop = 0;
   trackScrollEntries($('list'));
 }
@@ -281,16 +429,15 @@ function modelRow(m) {
   const current = m.id === state.selected?.id;
   const row = node('button',current ? 'entry current' : 'entry');
   row.setAttribute('aria-pressed',String(current));
-  row.title = m.path || m.name;
+  row.title = m.path ? m.name+' · '+m.path:m.name;
   const box = node('span','cube');
   box.append(icon('cube'));
   const detail = node('span','details');
-  const parts = new Set([m.backend,...m.badges]);
-  if (m.size > 0 && ![...parts].some(text => /[0-9]\s*[KMGT]?i?B\b/i.test(text))) {
-    parts.add((m.size/1e9).toLocaleString('zh-CN',{maximumFractionDigits:2})+' GB');
-  }
-  detail.append(node('span','title',m.title),node('span','description',[...parts].join(' · ')));
-  if (m.capabilities?.length) detail.append(node('span','description capabilities',m.capabilities.join(' · ')));
+  const [features,inputs]=modelDetails(m);
+  const title=node('span','title',displayTitle(m));
+  title.setAttribute('aria-label',title.textContent);
+  detail.append(title,node('span','description features',features),node('span','description capabilities',inputs));
+  row.setAttribute('aria-label',Array.from(detail.children,el=>el.textContent).join('，'));
   row.append(box,detail);
   if (current) row.append(icon('ok','check'));
   row.onclick = () => {
@@ -307,7 +454,7 @@ function openPicker() {
   if (!$('contextPicker').hidden) closeContext();
   if (!$('sharePanel').hidden) closeShare();
   folders = false;
-  $('search').value = '';
+  setInput($('search'),'');
   $('main').inert = true;
   $('picker').hidden = false;
   renderPicker();
@@ -361,7 +508,8 @@ function renderShare() {
   $('shareModel').toggleAttribute('disabled',!model);
   $('shareKeyMask').toggleAttribute('disabled',!active);
   copyLabel($('shareURL'),url || '—');
-  copyLabel($('shareModel'),loading ? '加载中' : model || '—');
+  copyLabel($('shareModel'),loading ? '加载中' : fitName($('shareModel'),model) || '—');
+  setAttr($('shareModel'),'aria-description',model);
   copyLabel($('shareKeyMask'),active ? '••••••••••••' : '—');
   setAttr($('shareURL'),'title',url);
   setAttr($('shareModel'),'title',model);
@@ -370,7 +518,7 @@ function renderShare() {
 }
 let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted;
 const usageVisible=()=>!document.hidden && !$('usagePanel').hidden;
-const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.title,usagePeriod,
+const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.badges,usagePeriod,
   usageData?.periods[usagePeriod],usageData?.failed,usageData?.unavailable]);
 const number=new Intl.NumberFormat('zh-CN');
 const precision={minimumFractionDigits:2,maximumFractionDigits:2};
@@ -380,24 +528,29 @@ const quantity=new Intl.NumberFormat('zh-CN',precision);
 const display=n=>number.format(n);
 const sum=v=>v.input+v.output+v.cache;
 
-function usageValue(el,text) {
-  setText(el,text);
-  el.style.setProperty('--digits',String(text.length));
-  return el;
+function setContextValue(el,text) {
+  if (/[KM]$/.test(text)) {
+    if (el.textContent!==text || !el.firstElementChild)
+      el.replaceChildren(text.slice(0,-1),node('i','contextUnit',text.slice(-1)));
+  } else setText(el,text);
+  const digits=String(text.length);
+  if (el.style.getPropertyValue('--digits')!==digits) el.style.setProperty('--digits',digits);
 }
 function tokenValue(el,count,key) {
   const n=key ? count[key] : sum(count);
   const unknown=count.calls && !count.reported;
-  const billions=n>=999_995_000;
-  const unit=billions ? 'B':'M';
-  const value=n/(billions ? 1e9:1e6);
-  const text=quantity.format(value);
+  // Promote before rounding would show 1,000.00 M/B or six integer digits in T.
+  const [unit,divisor]=n>=999_995_000_000 ? ['T',1e12] : n>=999_995_000 ? ['B',1e9] : ['M',1e6];
+  const value=n/divisor;
+  const text=(value>=99_999.995 ? scientific:quantity).format(value);
   const headline=el.id==='tokenSum';
   if (headline) setText($('tokenUnit'),unit+' Token');
   const exact=unknown ? '未返回 Token 数':display(n)+' Token';
   setAttr(el,'title',exact);
   setAttr(el,'aria-description',exact);
-  return usageValue(el,unknown ? '—':text+(headline ? '':' '+unit));
+  if (headline || unknown) setText(el,unknown ? '—':text);
+  else if (el.textContent!==text+' '+unit) el.replaceChildren(text,node('i','usageUnit',' '+unit));
+  return el;
 }
 function renderUsageRing(total) {
   const tokens=sum(total);
@@ -436,7 +589,8 @@ function renderUsage() {
   renderUsageRing(total);
   const estimate=openCode.timedTokens>0;
   setText($('speedMark'),total.seconds ? (estimate?'≈':''):'—');
-  usageValue($('usageSpeed'),total.seconds ? (total.timedTokens/total.seconds).toFixed(1):'');
+  const speed=total.seconds ? total.timedTokens/total.seconds:null;
+  setText($('usageSpeed'),speed===null ? '' : speed>=1e10 ? scientific.format(speed):speed.toFixed(1));
   $('usageSpeed').parentElement.title=estimate ? '平均生成速度，含从首个 Token 到输出结束的估算':'平均生成速度，仅统计有生成时长的请求';
   for (const key of ['input','output','cache']) tokenValue($(key+'Sum'),total,key);
   const list=document.createDocumentFragment();
@@ -449,7 +603,7 @@ function renderUsage() {
     image.src = 'Lucide/'+symbol+'.svg';
     label.append(image,document.createTextNode(title));
     const n=count.calls;
-    const calls=usageValue(node('span',''),n<1e8 ? display(n).padStart(2,'0'):(n>=1e15 ? scientific:compactCalls).format(n));
+    const calls=node('span','',n<1e8 ? display(n).padStart(2,'0'):(n>=1e15 ? scientific:compactCalls).format(n));
     calls.title=display(n)+' 次调用';
     calls.setAttribute('aria-label',calls.title);
     el.append(label,calls,tokenValue(node('span',''),count));
@@ -463,9 +617,15 @@ function renderUsage() {
   row('monitor','本机',local);
   row('globe','网络',lan);
   list.append(node('div','line'));
-  if (state.selected) row('box',state.selected.title,total).title=state.selected.name;
+  if (state.selected) {
+    const name=displayTitle(state.selected);
+    const entry=row('box',name,total);
+    entry.title=state.selected.name;
+    entry.firstChild.setAttribute('aria-label',name);
+  }
   else list.append(node('div','usageEmpty','未选择模型'));
   $('usageRows').replaceChildren(list);
+  fitPanelNames();
 }
 async function loadUsage(force=false) {
   const ticket=++usageTicket;
@@ -689,25 +849,26 @@ async function submit() {
   const field = $('message'), draft = field.value, text = draft.trim();
   if (!text) return;
   const model = state.selected?.id, count = state.turns.length;
-  field.value = '';
+  setInput(field,'');
   sending = true;
   try {
     const result = await invoke('send',text);
     if ((!result || result.error) && state.selected?.id === model && state.turns.length === count && !field.value) {
-      field.value = draft;
+      setInput(field,draft);
     }
   }
   finally { sending = false; }
 }
 $('model').onclick = openPicker;
 $('dismiss').onclick = closePicker;
+for (const field of [$('message'),$('search')]) field.addEventListener('input',()=>trackInput(field));
 $('search').oninput = renderPicker;
-$('erase').onclick = () => { $('search').value = ''; renderPicker(); $('search').focus(); };
+$('erase').onclick = () => { setInput($('search'),''); renderPicker(); $('search').focus(); };
 $('manage').onclick = () => { folders = !folders; renderPicker(); };
 $('add').onclick = async () => {
   const path = await command('folder');
   if (!path) return;
-  $('search').value = '';
+  setInput($('search'),'');
   await invoke('addFolder',path);
   if (!$('picker').hidden) renderPicker();
 };
@@ -733,11 +894,13 @@ document.addEventListener('keydown',e => {
     if (sizes) {
       let next=i;
       if (i<0) next=rows.findIndex(el=>el.getAttribute('aria-pressed')==='true');
-      else if (horizontal) next=i%2 ? i-1 : Math.min(i+1,rows.length-1);
-      else {
-        const count=Math.ceil(rows.length/2);
-        const line=(Math.floor(i/2)+(down ? 1:-1)+count)%count;
-        next=Math.min(2*line+i%2,rows.length-1);
+      else if (horizontal) {
+        const start=i-i%3, columns=Math.min(3,rows.length-start);
+        next=start+(i%3+(e.key==='ArrowRight' ? 1:-1)+columns)%columns;
+      } else {
+        const count=Math.ceil(rows.length/3);
+        const line=(Math.floor(i/3)+(down ? 1:-1)+count)%count;
+        next=Math.min(3*line+i%3,rows.length-1);
       }
       const target=rows[next] || rows[0];
       target.focus({preventScroll:true});
@@ -765,23 +928,26 @@ function openContext() {
   const captions = ['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位'];
   const limit=state.selected.maxContext;
   $('contextLimit').hidden=!limit;
-  setText($('contextLimit'),limit ? '最高 '+contextLabel(limit/1024) : '');
+  setContextValue($('contextLimitValue'),limit ? contextLabel(limit/1024) : '');
   $('contextGrid').replaceChildren(...options.map((size,index) => {
     const depth=Math.min(index+1,8);
     const label=limit && index===options.length-1 ? '最大档位' : captions[Math.min(index,captions.length-1)];
     const current = state.context === size;
     const row = node('button','glass');
     row.setAttribute('aria-pressed',String(current));
+    row.setAttribute('aria-label',contextLabel(size)+' '+label);
     const stack = node('span','contextStack');
     stack.setAttribute('aria-hidden','true');
-    stack.style.gridAutoRows=Math.min(7,21/Math.max(1,depth-1))+'px';
+    stack.style.gridAutoRows=Math.min(6,17/Math.max(1,depth-1))+'px';
     for (let i=0; i<depth; i++) {
       const sheet=document.createElement('i');
       sheet.style.zIndex=depth-i;
       stack.append(sheet);
     }
     const caption = node('span','contextCaption');
-    caption.append(node('span','sizeValue',contextLabel(size)),node('span','',label));
+    const digits=node('span','sizeValue');
+    setContextValue(digits,contextLabel(size));
+    caption.append(digits,node('span','',label));
     row.append(stack,caption);
     if (current) row.append(icon('ok','check'));
     row.onclick = () => {
@@ -875,8 +1041,13 @@ $('message').onkeydown = e => {
   e.preventDefault();
   if (!e.repeat) submit();
 };
-new ResizeObserver(fitBadges).observe($('badges'));
-document.fonts.ready.then(fitBadges);
+function refitNames() {
+  fitBadges();
+  fitPanelNames();
+  if (!$('sharePanel').hidden) renderShare();
+}
+new ResizeObserver(refitNames).observe($('badges'));
+document.fonts.ready.then(refitNames);
 new ResizeObserver(() => {
   const height = Math.ceil($('main').getBoundingClientRect().height + $('titlebar').offsetHeight);
   if (height !== lastHeight) { lastHeight = height; command('height',height); }

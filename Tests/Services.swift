@@ -46,13 +46,13 @@ import SQLite3
         print("Usage refresh, idle, resume, WAL, read failure, retry and model switch OK")
     }
 
-    static func checkCatalog(in root:URL)throws {
+    static func checkCatalog(in root:URL)throws->LocalModel {
         let dir=root.appendingPathComponent("manifests/registry.ollama.ai/library/local")
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)
         let digest=String(repeating:"a",count:64)
         let blobs=root.appendingPathComponent("blobs")
         try fm.createDirectory(at:blobs,withIntermediateDirectories:true)
-        try Data(#"{"max_position_embeddings":4096,"text_config":{"max_position_embeddings":1048576}}"#.utf8).write(to:blobs.appendingPathComponent("sha256-"+digest))
+        try Data(#"{"max_position_embeddings":4096,"text_config":{"max_position_embeddings":1048576}}"#.padding(toLength:990,withPad:" ",startingAt:0).utf8).write(to:blobs.appendingPathComponent("sha256-"+digest))
         for tag in ["a","b"] {
             let manifest:Object=["config":["size":409],"layers":[["name":"draft/config.json","size":10],
                 ["name":"config.json","digest":"sha256:"+digest,"size":990]]]
@@ -76,18 +76,80 @@ import SQLite3
         precondition(merged.first{$0.backend == .studio}?.badges == ["LM Studio","Q4_K_M"])
         precondition(merged.first{$0.backend == .studio}?.capabilities == ["文本","视觉","工具","思考"])
         precondition(merged.count==4 && Set(merged.map{$0.id}).count==4)
-        print("Ollama catalog sizes, distinct copies and service deduplication OK")
+        let file=disk.first{$0.name=="local:a"}!
+        let fingerprint=file.manifestDigest!
+        func service(_ port:Int,_ hash:String)->Object {
+            ["name":file.name,"size":file.size,"servicePort":port,"digest":hash]
+        }
+        let first=service(15101,"sha256:"+fingerprint.uppercased())
+        let second=service(15102,String(repeating:"b",count:64))
+        let conflict=Catalog.merge([file],["models":[second]],nil)
+        precondition(conflict.count==2 && Set(conflict.map(\.usageID)).count==2)
+        let scoped=Catalog.merge([file],["models":[first,second,first]],nil)
+        let linked=scoped.first{$0.servicePort==15101}!
+        let distinct=scoped.first{$0.servicePort==15102}!
+        precondition(scoped.count==2 && linked.id != distinct.id && linked.usageID != distinct.usageID)
+        precondition(scoped.allSatisfy{$0.separateService==true && !$0.readsOpenCode(in:scoped)})
+        precondition(linked.usageID==file.usageID && linked.verifiedRepository()==file.path)
+        precondition(distinct.verifiedRepository()==nil)
+        let remaining=Catalog.merge([],["models":[second]],nil,previous:scoped)
+        precondition(remaining.count==1 && remaining.first?.id==distinct.id)
+        let ambiguous=Catalog.merge([file],["models":[first,service(15102,fingerprint)]],nil)
+        precondition(ambiguous.count==3 && Set(ambiguous.map(\.usageID)).count==3)
+        let studios=Catalog.merge([],nil,["models":[15101,15102].map{["key":"same","type":"llm","servicePort":$0] as Object}])
+        precondition(studios.count==2 && Set(studios.map(\.id)).count==2)
+        print("Ollama digest matching, ambiguous copies and same-name service isolation OK")
+        return file
+    }
+    static func checkPorts(_ root:URL)throws {
+        let ports=LocalPorts.parseListeners("p1\ncollama\nn127.0.0.1:15101\np2\ncLM Studio\nn*:15102\np3\ncother\nn127.0.0.1:15103\n")
+        precondition(ports == [.external:[15101],.studio:[15102]])
+        precondition(OpenCodeEndpoint.localPort("https://elsewhere:15000")==nil)
+        precondition(OpenCodeEndpoint.localPort("127.0.0.1:99999")==nil)
+        let config=root.appendingPathComponent("client-test.jsonc")
+        let env=["OPENCODE_CONFIG":config.path]
+        let local=LocalModel(backend:.ollama,name:"qwen:4b")
+        func read()->OpenCodeEndpoint? {
+            OpenCodeEndpoint.match(OpenCodeEndpoint.read(home:root,env:env),local)
+        }
+        let implicit=#"{"providers":{"ollama":{"models":{"qwen:4b":{}}}}}"#
+        try Data(implicit.utf8).write(to:config)
+        let original=read()!
+        precondition(original.port==11434 && original.sync(to:11435))
+        precondition(read()?.port==11435 && !original.sync(to:11436))
+        let shared=#"{"provider":{"x":{"options":{"baseURL":"http://localhost:12000/v1"},"models":{"qwen:4b":{},"other":{}}}}}"#
+        try Data(shared.utf8).write(to:config)
+        precondition(read()?.sync(to:11435)==false)
+        let unmodified=try String(contentsOf:config,encoding:.utf8)
+        precondition(unmodified==shared)
+        try Data(shared.replacingOccurrences(of:"localhost",with:"example.com").utf8).write(to:config)
+        precondition(read()==nil)
+        print("OpenCode default, conflict, edit protection, shared/remote exclusions and listener filters OK")
     }
     @MainActor static func main()async throws {
         let m=Model()
         m.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
         m.folders=[CommandLine.arguments[1]]
         let signals=URL(fileURLWithPath:CommandLine.arguments[2])
-        try checkCatalog(in:signals)
+        let ollamaPort=Int(CommandLine.arguments[3])!,studioPort=Int(CommandLine.arguments[4])!
+        m.portEnvironment=["GLIMMER_API_PORTS":CommandLine.arguments[5],"OLLAMA_HOST":"http://localhost:\(ollamaPort)","LM_STUDIO_PORT":String(studioPort)]
+        m.portHome=signals
+        let config=signals.appendingPathComponent(".config/opencode/opencode.jsonc")
+        try fm.createDirectory(at:config.deletingLastPathComponent(),withIntermediateDirectories:true)
+        let before="""
+        { // keep comments, names and other settings
+          "providers":{"local":{"settings":{"baseURL":"http://127.0.0.1:\(ollamaPort)/v1"},"models":{"Tiny":{}}}},
+        }
+        """
+        try Data(before.utf8).write(to:config)
+        try checkPorts(signals)
+        let file=try checkCatalog(in:signals)
         let external=try OpenCodeUsage.read("local",path:signals.appendingPathComponent("test.db").path)
         let local=LocalModel(backend:.ollama,name:"local",path:"/a")
         let other=LocalModel(backend:.ollama,name:"local",path:"/b")
         let live=LocalModel(backend:.external,name:"local")
+        let excluded=try OpenCodeUsage.read("local",path:signals.appendingPathComponent("test.db").path,before:1767441600000)
+        precondition(excluded.isEmpty)
         let direct=UsageReport(external,period:2,selected:local,models:[local])
         precondition(direct.openCode.calls==2 && direct.local.total==90 && direct.total.speed==20)
         let copies=[local,other,live]
@@ -118,7 +180,28 @@ import SQLite3
             }
             throw Issue("timeout")
         }
+        // A cached disk entry must reuse the exact live model, without launching an engine.
+        let engine=m.base
+        m.base=signals
+        try fm.createSymbolicLink(atPath:signals.appendingPathComponent("ollama").path,withDestinationPath:"/usr/bin/false")
+        m.models=[file];m.apply(file);m.start();try await wait{m.phase == .ready}
+        precondition(m.borrowed && m.actualContext==2048 && m.selected?.usageID==file.usageID)
+        m.stop();try await wait{m.phase == .off}
+        m.folders.append(signals.path)
         m.scan();try await wait{!m.scanning}
+        precondition(m.selected?.backend == .external && m.selected?.usageID==file.usageID)
+        precondition(m.selected?.verifiedRepository()==file.path)
+        m.scan(folder:signals.path);try await wait{!m.scanning}
+        precondition(m.models.filter{$0.usageID==file.usageID}.count==1)
+        func rejectedSwitch(_ target:LocalModel) async throws {
+            let id=m.selected?.id,endpoint=m.endpoint
+            m.select(target)
+            try await wait{!m.error.isEmpty}
+            precondition(m.error.contains("已保留当前模型") && m.phase == .ready && m.selected?.id==id && m.endpoint==endpoint)
+            let listing=try await m.json("/v1/models",at:endpoint)
+            precondition((listing["data"] as? [Object])?.first?["id"] as? String==m.selected?.name)
+            m.error=""
+        }
         let cached=Model(preferences:m.preferences)
         cached.restoreSelection()
         precondition(cached.hasCatalog && cached.models==m.models && cached.selected==m.selected && !cached.scanning)
@@ -126,9 +209,31 @@ import SQLite3
         empty.preferences.set(Data("[]".utf8),forKey:"modelCatalog")
         empty.restoreSelection()
         precondition(empty.hasCatalog && empty.models.isEmpty && !empty.scanning)
+        func client(_ path:String,_ body:Object) async throws -> String {
+            let req=try m.request(path,body,at:m.endpoint)
+            let (data,res)=try await m.session.data(for:req)
+            guard (res as? HTTPURLResponse)?.statusCode==200 else{throw Issue("client request failed")}
+            return String(decoding:data,as:UTF8.self)
+        }
+        let api=m.models.first{$0.backend == .compatible && $0.name=="other-model"}!
+        precondition(api.maxContext==8192)
+        let attached=await m.addService(api.servicePort!)
+        precondition(attached && m.models.filter{$0.id==api.id}.count==1)
+        m.select(api);m.start();try await wait{m.phase == .ready}
+        precondition(m.borrowed && m.port != api.servicePort && m.usage.rows.isEmpty)
+        let stale=m.models.first{$0.backend == .ollama && $0.name=="local:b" && $0.path==file.path}!
+        try Data("{}".utf8).write(to:URL(fileURLWithPath:stale.manifestPath!))
+        precondition(stale.verifiedRepository()==nil)
+        try await rejectedSwitch(stale)
+        m.base=engine
+        _=try await client("/v1/chat/completions",["model":api.name,"messages":[["role":"user","content":"hello"]]])
+        try await wait{!m.usage.rows.isEmpty}
+        precondition(m.usage.rows.first?.values==UsageCount(calls:1,reported:1,input:12,output:2))
+        m.stop();try await wait{m.phase == .off}
         let old=m.models.first{$0.backend == .external && $0.name=="qwen4:fixture"}!
         let lm=m.models.first{$0.backend == .studio && $0.name=="lm/fixture"}!
         let tiny=m.models.first{$0.backend == .gguf && $0.name=="Tiny"}!
+        precondition(old.servicePort==ollamaPort && lm.servicePort==studioPort)
         func cancelDuring(_ model:LocalModel,_ stage:String)async throws {
             m.select(model);m.start()
             try await wait{fm.fileExists(atPath:signals.appendingPathComponent(stage).path)}
@@ -137,7 +242,7 @@ import SQLite3
             try await wait{m.phase == .off}
             precondition(m.error.isEmpty)
         }
-        try await cancelDuring(LocalModel(backend:.external,name:"checking:fixture"),"checking")
+        try await cancelDuring(m.models.first{$0.name=="checking:fixture"}!,"checking")
         try await cancelDuring(lm,"loading")
         m.select(old)
         try await wait{m.selected?.maxContext==131072}
@@ -145,6 +250,11 @@ import SQLite3
         precondition(m.selected?.capabilities==["文本","视觉","工具","思考"])
         m.start();try await wait{m.phase == .ready}
         precondition(m.borrowed && m.actualContext==4096)
+        _=try await m.json("/test/stop",at:"http://127.0.0.1:\(api.servicePort!)")
+        try await rejectedSwitch(api)
+        print("Live disk borrowing and switch protection for changed manifest and stopped service OK")
+        _=try await client("/api/chat",["model":old.name,"think":"high","messages":[["role":"user","content":"hello"]]])
+        try await wait{m.usage.rows.contains{$0.modelID==old.usageID}}
         m.draft="empty";m.send();try await wait{!m.generating}
         precondition(m.error=="未收到文本回复，请重试。" && m.draft=="empty" && m.turns.isEmpty)
         m.draft="bad";m.send();m.draft="new";try await wait{!m.generating}
@@ -165,10 +275,13 @@ import SQLite3
         precondition(m.error.isEmpty && m.turns.last?["content"]=="test-ok")
         m.draft="finish";m.send();try await wait{!m.generating}
         precondition(m.error.isEmpty && m.turns.last?["content"]=="finished")
+        let externalStream=try await client("/v1/chat/completions",["model":lm.name,"messages":[["role":"user","content":"hello"]],"stream":true])
+        precondition(externalStream.contains("test-ok") && !externalStream.contains("prompt_tokens"))
+        try await wait{m.usage.rows.contains{$0.modelID==lm.usageID && $0.values.calls==3}}
         let persisted=UsageBook(m.preferences)
         let reports=[old,lm,old].map{UsageReport(persisted.rows,period:2,selected:$0,models:m.models)}
-        precondition(reports[0].total==UsageCount(calls:1,reported:1,input:30,output:20,cache:70,timedTokens:20,seconds:0.5))
-        precondition(reports[1].total==UsageCount(calls:2,reported:1,input:10,output:5))
+        precondition(reports[0].total==UsageCount(calls:2,reported:2,input:60,output:40,cache:140,timedTokens:40,seconds:1))
+        precondition(reports[1].total==UsageCount(calls:3,reported:2,input:20,output:10))
         precondition(reports[0].local.speed==40 && reports[1].local.speed==nil && reports[2].total==reports[0].total)
         let fixed=Date(timeIntervalSince1970:1767441600)
         let rows=[UsageRow(day:UsageRow.day(fixed),model:"a",source:"chat",values:UsageCount(calls:1)),
@@ -179,8 +292,19 @@ import SQLite3
         precondition([0,1,2].map{UsageReport(rows,period:$0,selected:a,models:[a],now:fixed).total.calls}==[1,3,7])
         print("Token split, cache, speed, incomplete responses, persistence and periods OK")
         m.select(tiny);try await wait{m.selected==tiny && m.phase == .ready}
-        precondition(m.port != 11434)
+        precondition(m.port != ollamaPort)
+        _=try await client("/v1/completions",["model":tiny.name,"prompt":"hello","max_tokens":1,"stream":false])
+        try await wait{m.usage.rows.contains{$0.modelID==tiny.usageID}}
+        precondition(m.usage.rows.first{$0.modelID==tiny.usageID}?.values.reported==1)
+        let assigned=m.port
+        let after=try String(contentsOf:config,encoding:.utf8)
+        precondition(after==before.replacingOccurrences(of:":\(ollamaPort)/",with:":\(assigned)/"))
         m.stop();try await wait{m.phase == .off}
+        precondition(m.port==assigned && m.preferences.integer(forKey:"enginePort")==assigned)
+        let restored=Model(preferences:m.preferences)
+        restored.portHome=signals
+        restored.restoreSelection()
+        precondition(restored.port==assigned)
         print("borrowed Ollama, Studio load/chat/unload and conflict port OK")
     }
 }

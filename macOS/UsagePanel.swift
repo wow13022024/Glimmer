@@ -3,14 +3,20 @@ import SwiftUI
 extension UsageCount {
     private static let locale=Locale(identifier:"zh_CN")
     fileprivate var unknown:Bool {calls>0 && reported==0}
-    // Promote at the rounding boundary so 1,000.00 M is shown as 1.00 B.
-    static func unit(_ value:Int)->String {value>=999_995_000 ? "B":"M"}
+    // Promote when rounding to two decimals would produce 1,000.00.
+    static func scale(_ value:Int)->(unit:String,divisor:Decimal) {
+        if value>=999_995_000_000 {return ("T",1_000_000_000_000)}
+        if value>=999_995_000 {return ("B",1_000_000_000)}
+        return ("M",1_000_000)
+    }
     func quantity(_ value:Int,showUnit:Bool=true)->String {
         if unknown {return "—"}
-        let unit=Self.unit(value)
-        let scaled=Decimal(value)/(unit=="B" ? 1_000_000_000:1_000_000)
+        let (unit,divisor)=Self.scale(value)
+        let scaled=Decimal(value)/divisor
         let format=Decimal.FormatStyle.number.locale(Self.locale).precision(.fractionLength(2)).rounded(rule:.toNearestOrAwayFromZero)
-        return scaled.formatted(format)+(showUnit ? " "+unit:"")
+        // The expanded summary fits five integer digits next to the dial.
+        let text=scaled.formatted(scaled>=99_999.995 ? format.notation(.scientific):format)
+        return text+(showUnit ? " "+unit:"")
     }
     var callCount:String {
         let number=IntegerFormatStyle<Int>.number.locale(Self.locale)
@@ -107,7 +113,10 @@ struct UsagePanel:View {
     private func amount(_ value:Int)->String {value.formatted(.number.locale(Locale(identifier:"zh_CN")))}
     private func tokens(_ count:UsageCount,_ value:Int,showUnit:Bool=true)->some View {
         let exact=count.unknown ? "未返回 Token 数":amount(value)+" Token"
-        return Text(count.quantity(value,showUnit:showUnit)).accessibilityLabel(exact).help(exact)
+        return HStack(alignment:.firstTextBaseline,spacing:4) {
+            Text(count.quantity(value,showUnit:false)).tracking(dataTracking)
+            if showUnit && !count.unknown {Text(UsageCount.scale(value).unit).tracking(dataTracking)}
+        }.accessibilityElement(children:.ignore).accessibilityLabel(exact).help(exact)
     }
 
     var body:some View {
@@ -138,7 +147,10 @@ struct UsagePanel:View {
     }
 
     private func summary(_ c:UsageCount,estimated:Bool)->some View {
-        let speed=c.speed.map{String(format:"%.1f",$0)}
+        let speed=c.speed.map { value in
+            if value<1e10 {return String(format:"%.1f",value)}
+            return value.formatted(.number.locale(Locale(identifier:"zh_CN")).notation(.scientific).precision(.fractionLength(2)))
+        }
         let sign=speed == nil ? "—" : (estimated ? "≈":"")
         let counts=[c.input,c.output,c.cache]
         return VStack(spacing:expanded ? 20:11){
@@ -146,8 +158,8 @@ struct UsagePanel:View {
                 VStack(alignment:.leading,spacing:expanded ? 10:6) {
                     HStack(alignment:.firstTextBaseline,spacing:6){
                         tokens(c,c.total,showUnit:false).font(.glimmer(29,600)).monospacedDigit()
-                            .lineLimit(1).minimumScaleFactor(0.5)
-                        Text(UsageCount.unit(c.total)+" Token").font(.glimmer(12,500))
+                            .lineLimit(1)
+                        spacedText(UsageCount.scale(c.total).unit+" Token").font(.glimmer(12,500))
                             .foregroundStyle(.primary.opacity(0.65)).fixedSize().accessibilityHidden(true)
                     }
                     HStack(alignment:.center,spacing:4){
@@ -156,9 +168,9 @@ struct UsagePanel:View {
                             Text(sign).centeredText(.glimmer(13,500),lift:1.5).fixedSize()
                         }
                         if let speed {
-                            Text(speed).centeredText(.glimmer(13,500),lift:0.5).lineLimit(1).minimumScaleFactor(0.6)
+                            Text(speed).tracking(dataTracking).centeredText(.glimmer(13,500),lift:0.5).lineLimit(1)
                         }
-                        Text("Token / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
+                        spacedText("Token / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
                     }
                     .accessibilityElement(children:.ignore).accessibilityLabel("平均生成速度")
                     .accessibilityValue(speed.map{(estimated ? "约每秒 ":"每秒 ")+$0+" Token"} ?? "暂无数据")
@@ -173,7 +185,7 @@ struct UsagePanel:View {
                     VStack(spacing:expanded ? 6:3){
                         Text(["输入","输出","命中"][i]).font(.glimmer(11))
                         tokens(c,counts[i]).font(.glimmer(14,500))
-                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65).padding(.horizontal,6)
+                            .monospacedDigit().lineLimit(1).padding(.horizontal,6)
                     }.frame(minWidth:0,maxWidth:.infinity).foregroundStyle(colors[i])
                     .accessibilityElement(children:.combine)
                 }
@@ -264,11 +276,12 @@ struct UsagePanel:View {
                     lucideIcon(icon,size:16).frame(width:17).offset(y:0.5)
                         .foregroundStyle(.primary.opacity(0.64))
                 }
-                Text(label).truncationMode(.middle).minimumScaleFactor(0.94).help(modelName ?? label)
+                if let modelName {ModelName(label).help(modelName)}
+                else {Text(label)}
             }.frame(maxWidth:.infinity,alignment:.leading)
             Group {
                 if let c {
-                    Text(c.callCount).help(amount(c.calls)+" 次调用").accessibilityLabel(amount(c.calls)+" 次调用")
+                    Text(c.callCount).tracking(dataTracking).help(amount(c.calls)+" 次调用").accessibilityLabel(amount(c.calls)+" 次调用")
                 } else {Text("次数")}
             }.frame(width:82,alignment:.trailing)
             Group {
@@ -277,7 +290,7 @@ struct UsagePanel:View {
         }
         .font(.glimmer(c==nil ? 11:13,c==nil ? 500:400))
         .foregroundStyle(.primary.opacity(c==nil ? 0.58:c?.calls==0 ? 0.68:0.95))
-        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        .monospacedDigit().lineLimit(1)
         .frame(height:c==nil ? (expanded ? 24:20) : (expanded ? 40:28))
         .accessibilityElement(children:.combine)
     }

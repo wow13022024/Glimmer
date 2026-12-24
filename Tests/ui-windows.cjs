@@ -8,11 +8,11 @@ const {pathToFileURL} = require('node:url');
 const {chromium} = require(process.env.PLAYWRIGHT_PACKAGE || path.join(os.homedir(),'.agents/runtime/playwright/node_modules/playwright'));
 function preload(){
   const models = [
-    {id:'q',name:'qwen4:35b-a3b-dflash2-nvfp4',title:'Qwen4  35B-A3B',backend:'Ollama',badges:['Ollama','NVFP4','DFlash2'],capabilities:['文本','视觉','工具','思考'],size:36682000000},
+    {id:'q',name:'qwen4:35b-a3b-dflash2-nvfp4',title:'Qwen4 35B-A3B',backend:'Ollama',badges:['Ollama','NVFP4','DFlash2'],capabilities:['文本','视觉','工具','思考'],size:36682000000},
     {id:'g',name:'Gemma-4-Q4_K_M',title:'Gemma-4-Q4_K_M',backend:'GGUF',badges:['GGUF','Q4_K_M'],size:12e9},
     {id:'l',name:'Lab/DeepSeek-Long-Name-Model-Example',title:'Lab/DeepSeek-Long-Name-Model-Example',backend:'LM Studio',badges:['LM Studio'],size:7e9}
   ];
-  const state={models,selected:models[0],context:32,contextOptions:[8,16,32,64],phase:'off',endpoint:'http://127.0.0.1:11434',turns:[],folders:[],hardware:'Windows · 64 GB',generating:false,error:''};
+  const state={models,selected:models[0],context:32,contextOptions:[8,16,32,64],phase:'off',endpoint:'http://127.0.0.1:11434',turns:[],folders:[],hardware:'AMD Ryzen 7 9700X',memoryGB:32,generating:false,error:''};
   const shareOff={sharing:false,shareBusy:false,shareURL:'',shareModel:'',shareError:''};
   const sharedModels=new Set();
   const refreshSharing=()=>{
@@ -31,6 +31,11 @@ function preload(){
       window.calls.push([action,arg]);
       switch(action){
         case 'scan':window.setState({scanning:true});await new Promise(r=>setTimeout(r,300));state.scanning=false;break;
+        case 'addService':
+          window.setState({scanning:true});
+          await new Promise(resolve=>{window.finishService=resolve;});
+          window.setState({scanning:false});
+          return {...structuredClone(state),addedService:window.connected};
         case 'context':state.context=arg;break;
         case 'start':state.phase='ready';state.readySince=Date.now();refreshSharing();break;
         case 'stop':state.phase='off';state.readySince=null;refreshSharing();break;
@@ -302,7 +307,7 @@ async function checkUsageUpdates(browser,url){
     window.releaseUsage(old);
   },data(99));
   assert.equal(await sum(),'5.00');
-  assert.equal(await page.locator('#usageRows .usageName').last().textContent(),'Gemma-4-Q4_K_M');
+  assert.equal(await page.locator('#usageRows .usageName').last().textContent(),'Gemma-4');
   await page.evaluate(()=>document.getElementById('refreshUsage').click());
   assert.equal((await polls()).at(-1),true);
   await page.evaluate(()=>document.getElementById('dismissUsage').click());
@@ -338,7 +343,7 @@ async function run(){
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=390 && document.documentElement.scrollHeight<=innerHeight));
       if(process.env.UI_OUTPUT){
         fs.mkdirSync(process.env.UI_OUTPUT,{recursive:true});
-        await page.screenshot({path:path.join(process.env.UI_OUTPUT,name+'.png')});
+        await page.screenshot({path:path.join(process.env.UI_OUTPUT,name+'.png'),omitBackground:true});
       }
     };
     // Press, hold through any CSS transition, then release outside without triggering the action.
@@ -363,17 +368,61 @@ async function run(){
     await page.waitForFunction(()=>window.resizeTarget && window.calls.length>1);
     await page.waitForTimeout(340);
     await view('main');
-    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['Ollama','NVFP4','DFlash2']);
+    assert(await page.evaluate(()=>{
+      const edge=getComputedStyle(document.body,'::before');
+      return edge.borderRadius==='18px' && edge.cornerShape==='superellipse(1.35)';
+    }),'Windows 外框应保持连续圆角');
+    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['OLLAMA','NVFP4','DFLASH2']);
+    const checkCorners=async groups=>{
+      for (const [radius,selector] of Object.entries(groups)) {
+        assert(await page.locator(selector).evaluateAll((els,radius)=>els.length>0 && els.every(el=>{
+          const style=getComputedStyle(el);
+          return style.borderRadius===radius+'px' && style.cornerShape==='superellipse(1.35)';
+        }),radius),selector+' 连续曲率圆角与 macOS 不一致');
+      }
+    };
+    await checkCorners({
+      16:'.card,#shortcuts button',
+      12:'#shareControls,#shareFields,#usageSummary',
+      10:'#appIcon,header img,.actions button,#composer,#searchRow,#usagePeriod',
+      7:'#status,#contextControl,#actual,#dismiss,#dismissContext,#dismissShare,#dismissUsage,#dismissShortcuts',
+      6:'#badges span,#count,#contextLimit'
+    });
     const normalModel=await page.evaluate(async()=>(await window.glimmer.invoke('state')).selected);
+    for (const [name,badges,expected] of require('./model-titles.json')) {
+      await page.evaluate(selected=>window.setState({selected}),{...normalModel,name,badges});
+      assert.equal(await page.getAttribute('#model','aria-label'),expected,name);
+      assert(await page.locator('#model').evaluate(el=>el.scrollWidth<=el.clientWidth && getComputedStyle(el).fontSize==='21px'),name);
+      assert.equal(await page.getAttribute('#model','title'),name+' · 选择模型');
+    }
+    await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','MLX','NVFP4','DFlash2']});
+    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B-DFlash2');
+    const full='Qwen3.5-Coder-Distill-Mixed-Long-Instruct-2507';
+    const checkShort=async (selector,name,size)=>{
+      const {label,text,fit,font}=await page.locator(selector).evaluate(el=>({label:el.getAttribute('aria-label'),
+        text:el.textContent,fit:el.scrollWidth<=el.clientWidth,font:getComputedStyle(el).fontSize}));
+      assert.equal(label,name);
+      assert.equal(size,font);
+      assert(fit,text+' 不应溢出');
+      assert.match(text,/^.+….+$/u);
+      const [left,right]=text.split('…');
+      assert(name.startsWith(left) && name.endsWith(right));
+      assert(!/[\s_/:·–—.-]…|…[\s_/:·–—.-]/u.test(text));
+      return text;
+    };
+    await page.evaluate(selected=>window.setState({selected}),{...normalModel,name:full});
+    const short=await checkShort('#model',full,'21px');
+    assert.match(short,/^Qwen3\.5(?:-Coder)?…(?:Instruct-)?2507$/);
+    await view('long-model');
     const showBadges=badges=>page.evaluate(selected=>window.setState({selected}),{...normalModel,title:'示例模型',badges});
     const demo=['GGUF','Q4_K_M','MoE','Flash Attention','KV Cache','GPU Offload','RoPE'];
     await showBadges(demo);
     await page.hover('#badges .badgeMark');
-    assert.deepEqual(await page.locator('#badges > *').allTextContents(),[...demo.slice(0,3),'···']);
+    assert.deepEqual(await page.locator('#badges > *').allTextContents(),['GGUF','Q4_K_M','MOE','···']);
     assert.equal(await page.locator('#badges [role="tooltip"],#badges [title],#badges [tabindex]').count(),0);
     await view('overflow');
     await showBadges(['GGUF','W'.repeat(45),'DFlash2']);
-    assert.deepEqual(await page.locator('#badges > *').allTextContents(),['GGUF','DFlash2','···']);
+    assert.deepEqual(await page.locator('#badges > *').allTextContents(),['GGUF','DFLASH2','···']);
     assert(await page.locator('#badges').evaluate(el=>el.scrollWidth<=el.clientWidth));
     await page.evaluate(selected=>window.setState({selected}),normalModel);
     assert.equal(await page.evaluate(()=>window.calls.filter(([name])=>name==='scan').length),0);
@@ -448,7 +497,7 @@ async function run(){
     await page.click('main .refresh');
     const spin=await refreshMotion('main .refresh');
     assert.deepEqual(spin,[[480,'ease-in-out',['rotate(0turn)','rotate(1turn)']]]);
-    assert.equal(await page.textContent('#model'),'Qwen4  35B-A3B');
+    assert.equal(await page.textContent('#model'),'Qwen4 35B-A3B');
     assert.deepEqual(before,await page.locator('#toggle').screenshot());
     await page.mouse.move(4,210);
     const idle = await page.locator('#toggle').screenshot();
@@ -472,22 +521,23 @@ async function run(){
     const grid=page.locator('#sizes');
     assert(await grid.evaluate(el=>el.clientHeight===el.scrollHeight));
     for(const [i,c] of cells.entries()){
-      assert.equal(c.width,cells[0].width);
+      assert(Math.abs(c.width-cells[0].width)<.05);
       assert.equal(c.height,cells[0].height);
-      assert.equal(c.x,cells[0].x+(i%2)*(c.width+12));
-      assert.equal(c.y,cells[0].y+Math.floor(i/2)*(c.height+12));
+      assert(Math.abs(c.x-cells[0].x-(i%3)*(c.width+12))<.05);
+      assert.equal(c.y,cells[0].y+Math.floor(i/3)*(c.height+8));
     }
     assert.equal(await page.locator('#sizes .check').count(),1);
     await stablePress('#sizes button:first-child');
     await page.click('#dismissContext');
     await page.click('#contextControl');
-    for(const [key,index] of [['ArrowRight',3],['ArrowUp',1],['ArrowLeft',0],['ArrowDown',2]]){
+    for(const [key,index] of [['ArrowRight',0],['ArrowUp',3],['ArrowLeft',3],['ArrowDown',0],['ArrowLeft',2]]){
       await page.keyboard.press(key);
       assert(await sizes.nth(index).evaluate(el=>el===document.activeElement));
     }
     await page.keyboard.press('Escape');
     assert.equal(await page.textContent('#contextText'),'32K');
     assert.equal(await page.evaluate(()=>window.calls.filter(([k])=>k==='context').length),0);
+    assert(Math.abs(parseFloat(await page.locator('#contextText .contextUnit').evaluate(el=>getComputedStyle(el).marginLeft))-8/3)<.01);
     for(const size of [8,32,64,16]){
       const previous=await page.textContent('#contextText');
       await page.click('#contextControl');
@@ -511,21 +561,63 @@ async function run(){
     await sizesFor([8,16,32,64,128,256,512,1024],32);
     await page.click('#contextControl');
     assert.equal(await page.textContent('#contextLimit'),'最高 1M');
+    const checkTracking=async selector=>{
+      const values=await page.locator(selector).evaluateAll(els=>els.map(el=>{
+        const s=getComputedStyle(el);
+        return [parseFloat(s.letterSpacing),parseFloat(s.wordSpacing)];
+      }));
+      assert(values.length && values.every(([l,w])=>Math.abs(l-0.5*96/72)<0.001 && Math.abs(2*l+w)<0.001),
+        selector+' 应使用 0.5 pt 字距，空格两侧不增加额外距离');
+    };
+    await checkTracking('#phase,#badges span,.label,.actions button,#shortcuts strong,#message,#send,#contextTitle,.contextCaption,#shareTitle,#shareToggle,#shareReset,#usageTitle,#usagePeriod button,.usageHeader,#add,#manage');
+    assert.deepEqual(await page.locator('h1,.brand,#runtime').evaluateAll(els=>els.map(el=>getComputedStyle(el).letterSpacing)),
+      ['0.6px','3.8px','0.5px']);
+    const checkEditor=async selector=>{
+      for (const text of ['中 A','中  A','  中  A B']) {
+        await page.fill(selector,text);
+        assert.equal(await page.inputValue(selector),text);
+        const extra=await page.locator(selector).evaluate(el=>{
+          const style=getComputedStyle(el),probe=document.createElement('span');
+          probe.textContent=el.value;
+          Object.assign(probe.style,{position:'absolute',whiteSpace:'pre',font:style.font,
+            letterSpacing:style.letterSpacing,wordSpacing:style.wordSpacing});
+          document.body.append(probe);
+          const width=probe.getBoundingClientRect().width;
+          Object.assign(probe.style,{letterSpacing:'normal',wordSpacing:'normal'});
+          const base=probe.getBoundingClientRect().width;
+          probe.remove();
+          return width-base;
+        });
+        // Chromium also includes one final advance after the last glyph.
+        assert(Math.abs(extra-2/3)<.05,selector+' 空格不应多占宽度 '+text+' '+extra);
+      }
+      await page.fill(selector,'');
+    };
+    await checkTracking('#contextText,#actual,#copy span,#contextLimitValue,.sizeValue');
     assert.equal(await sizes.count(),8);
+    const checkCards=async()=>assert(await sizes.evaluateAll(buttons=>buttons.every(button=>{
+      const {left,width,bottom}=button.getBoundingClientRect();
+      const [digits,caption]=[...button.querySelector('.contextCaption').children].map(el=>el.getBoundingClientRect());
+      const centered=box=>Math.abs(box.left+box.width/2-left-width/2)<0.1;
+      return centered(digits) && centered(caption) && digits.bottom<=caption.top && caption.bottom<bottom &&
+        digits.width<=width && button.querySelector('.contextStack').getBoundingClientRect().bottom<=digits.top;
+    })),'上下文数字和说明应上下排列并在卡片内居中');
+    await checkCards();
     const labels=await page.locator('.contextCaption span:last-child').allTextContents();
     assert.deepEqual(labels,['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位','最大档位']);
     assert(labels.every(label=>[...label].length===4));
-    assert.equal(await grid.evaluate(el=>el.scrollHeight-2*el.clientHeight),12);
+    assert.deepEqual(await grid.evaluate(el=>[el.scrollHeight,el.clientHeight]),[352,232]);
     const header=await page.locator('#contextTitle').boundingBox();
     const badge=await page.locator('#contextLimit').boundingBox();
     assert.equal(header.height,26);
     assert.equal(badge.x,header.x+header.width+10);
     assert(Math.abs((badge.y+badge.height/2)-(header.y+header.height/2))<.1);
-    const left=await sizes.nth(0).boundingBox(), right=await sizes.nth(1).boundingBox();
+    const left=await sizes.nth(0).boundingBox(), right=await sizes.nth(2).boundingBox();
     assert.equal(left.x,header.x);
     assert.equal(left.y,header.y+header.height+20);
-    assert.equal(390-right.x-right.width,left.x);
+    assert(Math.abs(390-right.x-right.width-left.x)<.05);
     assert(await grid.evaluate(el=>el.clientWidth===el.offsetWidth && el.clientWidth===el.firstElementChild.offsetWidth));
+    await checkCorners({12:'#sizes button',9:'.contextStack i'});
     await view('context-first');
     const entries=(top,area=grid)=>area.evaluate((el,top)=>{
       if(top!==null){
@@ -539,9 +631,10 @@ async function run(){
     },top);
     assert.deepEqual(await entries(null),[]);
     assert.deepEqual(await entries(40),Array(2).fill([300,'0','translateY(16px)']));
-    assert.deepEqual((await entries(248)).filter(([ms])=>ms===100),Array(2).fill([100,'0.8',undefined]));
+    await entries(120);
+    await grid.evaluate(el=>el.getAnimations({subtree:true}).forEach(a=>a.finish()));
     await page.waitForTimeout(160);
-    assert.deepEqual(await entries(208),Array(2).fill([300,'0','translateY(-16px)']));
+    assert.deepEqual(await entries(80),Array(3).fill([300,'0','translateY(-16px)']));
     await grid.evaluate(el=>el.getAnimations({subtree:true}).forEach(a=>a.finish()));
     await page.emulateMedia({reducedMotion:'reduce'});
     assert.deepEqual(await entries(0),[]);
@@ -558,19 +651,33 @@ async function run(){
     assert.deepEqual(await entries(null),[]);
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('ArrowUp');
-    assert(await sizes.nth(3).evaluate(el=>el===document.activeElement));
+    assert(await sizes.nth(1).evaluate(el=>el===document.activeElement));
     await page.keyboard.press('Escape');
     await sizesFor([8,16,32,64,98000/1024],64);
     await page.click('#contextControl');
     assert.equal(await sizes.nth(4).textContent(),'98000最大档位');
-    const scrollHeight=await grid.evaluate(el=>el.scrollHeight);
-    assert.deepEqual(await entries(40),[[300,'0','translateY(16px)']]);
-    assert.equal(await grid.evaluate(el=>el.scrollHeight),scrollHeight);
-    await page.keyboard.press('ArrowDown');
+    assert(await grid.evaluate(el=>el.scrollHeight===el.clientHeight));
     await page.keyboard.press('ArrowRight');
     assert(await sizes.nth(4).evaluate(el=>el===document.activeElement));
     await page.keyboard.press('Enter');
     assert.equal(await page.textContent('#contextText'),'98000');
+    await sizesFor([8,16,32,64,128,256],256);
+    await page.click('#contextControl');
+    assert(await grid.evaluate(el=>el.scrollHeight===el.clientHeight));
+    await view('context-six');
+    await page.keyboard.press('Escape');
+    await sizesFor([8,16,32,64,128,256,512,1024,2048,4096],8);
+    await page.click('#contextControl');
+    assert.deepEqual((await entries(240)).filter(([ms])=>ms===100),Array(4).fill([100,'0.8',undefined]));
+    await page.keyboard.press('Escape');
+    const maximum=0x7fffffff/1024;
+    await sizesFor([8,maximum],maximum);
+    assert.equal(await page.textContent('#contextText'),'2147483647');
+    assert(await page.locator('#contextText').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth));
+    await page.click('#contextControl');
+    await checkCards();
+    await view('context-two');
+    await page.keyboard.press('Escape');
     await sizesFor([4],4);
     await page.click('#contextControl');
     assert.equal(await sizes.count(),1);
@@ -621,6 +728,7 @@ async function run(){
         items=>items.map(el=>el.getBoundingClientRect()));
       assert(Math.abs((symbol.left-icon.right)-(value.left-symbol.right))<.5);
     };
+    await checkTracking('#tokenSum,#tokenUnit,#usageSpeed,#usageHeadline > span > span,#tokenParts b,#usageRows .usageRow span:not(:first-child)');
     await checkSpeedMark('—');
     await view('usage-empty');
     const bar=page.locator('#usagePeriod');
@@ -663,7 +771,9 @@ async function run(){
       await img.decode();
       return img.getAttribute('src');
     }))),['Lucide/monitor.svg','Lucide/globe.svg','Lucide/box.svg']);
-    assert.deepEqual(await usageRows.locator('.usageName').allTextContents(),['本机','网络','Qwen4  35B-A3B']);
+    assert.deepEqual(await usageRows.locator('.usageName').allTextContents(),['本机','网络','Qwen4 35B-A3B']);
+    assert(await usageRows.locator('.usageName').last().evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await checkTracking('#model,#usageRows .usageName,#shareModel');
     assert.deepEqual(await rowTotals.allTextContents(),['1.08 M','0.00 M','1.08 M']);
     assert.equal(await page.textContent('.usageHeader span:last-child'),'用量');
     assert(!/OpenCode|局域网/.test(await page.innerHTML('#usagePanel')));
@@ -698,8 +808,10 @@ async function run(){
     assert.equal(await rowCalls.first().textContent(),'1,234,567');
     assert.equal(await page.textContent('#tokenSum'),'123.46');
     assert.equal(await page.textContent('#tokenUnit'),'B Token');
+    assert(Math.abs(parseFloat(await page.locator('.usageUnit').first().evaluate(el=>getComputedStyle(el).marginLeft))-16/3)<.01);
     assert.equal(await page.getAttribute('#tokenSum','title'),'123,456,789,012 Token');
     assert.equal(await usageRows.locator('.usageRow').last().getAttribute('title'),longName);
+    await checkShort('.usageRow[title] .usageName',longName,'13px');
     await checkColumns();
     const mix=report([record,{...record,source:'lan',values:{...record.values,calls:1,reported:1,input:0,output:600000000,cache:100000000}}],0,now);
     await updateUsage({periods:[mix]});
@@ -712,10 +824,18 @@ async function run(){
     await settlePeriod();
     await view('usage-large');
     for (const [input,result] of [[999994999,'999.99 M'],[999995000,'1.00 B'],[1000000000,'1.00 B'],
-      [123456789123456,'123,456.79 B'],[1500000000000000,'1,500,000.00 B'],[1e18,'1,000,000,000.00 B']]) {
+      [999994999999,'999.99 B'],[999995000000,'1.00 T'],[123456789123456,'123.46 T'],[1500000000000000,'1,500.00 T'],
+      [99_999_994_000_000_000,'99,999.99 T'],[99_999_995_000_000_000,'1.00E5 T'],[1e18,'1.00E6 T']]) {
       const extreme=report([{...record,values:{...record.values,calls:123456789,reported:123456789,input}}],0,now);
       await updateUsage({periods:[extreme]});
       assert.equal(await rowTotals.first().textContent(),result);
+      assert.equal(await page.textContent('#inputSum'),result);
+      assert.equal(await page.textContent('#tokenSum'),result.split(' ')[0]);
+      assert.equal(await page.textContent('#tokenUnit'),result.split(' ')[1]+' Token');
+      assert.equal(await page.getAttribute('#tokenSum','title'),input.toLocaleString('zh-CN')+' Token');
+      assert.deepEqual(await page.evaluate(()=>['#tokenSum','#inputSum','#usageSpeed','#usageRows .usageRow span:nth-child(2)',
+        '#usageRows .usageRow span:last-child'].map(s=>getComputedStyle(document.querySelector(s)).fontSize)),
+        ['29px','14px','13px','13px','13px']);
       assert.equal(await rowCalls.first().textContent(),'1.23亿');
       assert.equal(await rowCalls.first().getAttribute('title'),'123,456,789 次调用');
       await checkColumns();
@@ -746,7 +866,14 @@ async function run(){
     assert(await page.evaluate(()=>window.calls.some(([op,val])=>op==='copy'&&val==='http://127.0.0.1:11434')));
     await page.click('#model');
     assert.equal(await page.getAttribute('#search','placeholder'),null);
-    assert.equal(await page.textContent('.entry.current .capabilities'),'文本 · 视觉 · 工具 · 思考');
+    await checkTracking('#pickerTitle,#search,.entry .details .title,.entry .description');
+    await checkEditor('#search');
+    await checkCorners({12:'.entry',7:'.cube'});
+    assert.deepEqual(await page.locator('.entry.current .details > span').allTextContents(),
+      ['Qwen4 35B-A3B','OLLAMA · NVFP4 · DFLASH2','文本 · 视觉 · 工具 · 思考']);
+    assert.deepEqual(await page.locator('.entry .capabilities').allTextContents(),['文本 · 视觉 · 工具 · 思考','能力未标明','能力未标明']);
+    assert(!/\d\s*G[I]?B/i.test(await page.textContent('#items')));
+    assert(await page.locator('.entry').evaluateAll(rows=>rows.every(el=>el.getBoundingClientRect().height===74)));
     await view('picker');
     const savedModels=await page.evaluate(async()=>(await window.glimmer.invoke('state')).models);
     for (const n of [1,12,128]) {
@@ -754,6 +881,63 @@ async function run(){
       assert.equal(await page.textContent('#count'),String(n));
       await view('picker'+n);
     }
+    await page.evaluate(models=>window.setState({models:[...models,...[8000,8001].map(servicePort=>({
+      ...models[2],id:'lm'+servicePort,servicePort,scoped:true,name:'duplicate'
+    }))]}),savedModels);
+    await page.fill('#search','duplicate');
+    assert.deepEqual(await page.locator('.entry .features').allTextContents(),
+      ['LM STUDIO · 127.0.0.1:8000','LM STUDIO · 127.0.0.1:8001']);
+    await view('duplicates');
+    await page.fill('#search','8001');
+    assert.equal(await page.locator('.entry').count(),1);
+    await page.fill('#search','http://example.com:8000/v1');
+    assert.equal(await page.locator('.entry').count(),0);
+    await page.evaluate(()=>window.setState({scanning:true}));
+    await page.fill('#search','http://127.0.0.1:8000/v1');
+    assert(await page.isDisabled('.connectLocal'));
+    await page.evaluate(()=>window.setState({scanning:false}));
+    assert(await page.isEnabled('.connectLocal'));
+    assert.equal(await page.textContent('.entry .title'),'接入本机');
+    await page.keyboard.press('Enter');
+    assert(await page.isDisabled('.connectLocal'));
+    await page.evaluate(()=>{window.connected=false; window.finishService();});
+    assert.equal(await page.textContent('.connectLocal .title'),'未找到模型，点击重试');
+    await page.click('.connectLocal');
+    await page.evaluate(()=>{window.connected=true; window.finishService();});
+    assert.equal(await page.inputValue('#search'),'');
+    await page.evaluate(models=>window.setState({models}),savedModels);
+    await page.fill('#search','http://127.0.0.1:8000/v1');
+    await view('connect');
+    await page.fill('#search','Qwen4 35B-A3B');
+    await view('model-search');
+    assert.equal(await page.inputValue('#search'),'Qwen4 35B-A3B');
+    await page.evaluate(({full,models})=>window.setState({models:[models[0],{
+      ...models[1],id:'long',name:full,backend:'本机 API',servicePort:8000,
+      badges:['本机 API','mlx','MLX','4bit','DFlash2','12GB','flash attention'],
+      capabilities:['视频','text','视觉','音频','image','工具','思考','补全','custom']
+    },models[1]]}),{full,models:savedModels});
+    await page.fill('#search','');
+    await view('picker-features');
+    assert.equal(await page.textContent('#info'),'AMD Ryzen 7 9700X · 32 GB');
+    assert.equal(await page.getAttribute('#info','title'),'AMD Ryzen 7 9700X · 32 GB');
+    const hardware='AMD Ryzen Threadripper PRO 7995WX';
+    await page.evaluate(hardware=>window.setState({hardware}),hardware);
+    assert.equal(await page.getAttribute('#info','title'),hardware+' · 32 GB');
+    assert(await page.locator('#infoText').evaluate(el=>el.scrollWidth>el.clientWidth && getComputedStyle(el).textOverflow==='ellipsis'));
+    assert.equal(await page.textContent('#infoMemory'),' · 32 GB');
+    assert(await page.locator('#info').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await page.evaluate(()=>window.setState({hardware:''}));
+    assert.equal(await page.textContent('#info'),'32 GB');
+    await page.evaluate(()=>window.setState({hardware:'AMD Ryzen 7 9700X'}));
+    await page.fill('#search','Distill-Mixed');
+    await checkShort('.entry .title',full,'14px');
+    assert.equal(await page.getAttribute('.entry','title'),full);
+    assert.equal(await page.textContent('.entry .features'),'本机 API · 127.0.0.1:8000 · MLX · 4BIT · DFLASH2 · FLASH ATTENTION');
+    assert.equal(await page.textContent('.entry .capabilities'),'文本 · 视觉 · 音频 · 视频 · 工具 · 思考 · 补全 · CUSTOM');
+    assert(await page.locator('.entry .features').evaluate(el=>el.scrollWidth>el.clientWidth &&
+      getComputedStyle(el).textOverflow==='ellipsis' && el.scrollHeight<=el.clientHeight));
+    assert.equal((await page.locator('.entry').boundingBox()).height,74);
+    await view('long-picker');
     await page.evaluate(models=>window.setState({models}),savedModels);
     await page.fill('#search','视觉');
     assert.equal(await page.locator('.entry').count(),1);
@@ -766,12 +950,14 @@ async function run(){
     await page.evaluate(models=>window.setState({models}),models);
     assert.deepEqual(await entries(null,list),[]);
     await stablePress('.entry.current');
+    await page.fill('#search','Gemma-4-Q4_K_M');
+    assert.equal(await page.textContent('.entry .title'),'Gemma-4');
     await page.fill('#search','gguf');
     assert.equal(await page.locator('.entry').count(),1);
     await page.locator('#search').dispatchEvent('keydown',{key:'Enter',keyCode:229});
     assert(await page.isVisible('#picker'),'输入法确认候选词时不能切换模型');
     await page.keyboard.press('Enter');
-    assert.equal(await page.textContent('#model'),'Gemma-4-Q4_K_M');
+    assert.equal(await page.textContent('#model'),'Gemma-4');
     await page.evaluate(()=>window.notify('browse'));
     await page.click('#add');await page.click('#manage');await page.click('.folder button');
     const openShare=()=>page.evaluate(()=>window.notify('sharePanel'));
@@ -790,6 +976,7 @@ async function run(){
     assert(resetBox.x>switchBox.x+switchBox.width);
     assert.equal(resetBox.y+resetBox.height/2,switchBox.y+switchBox.height/2);
     assert.equal(await page.locator('#shareFields button:disabled').count(),3);
+    await checkTracking('#shareFields .row,#shareFields button');
     await view('share-off');
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'false');
     await stablePress('#shareToggle');
@@ -851,6 +1038,11 @@ async function run(){
     assert.match(await page.textContent('#shareKeyMask'),/^•+$/);
     assert.equal(await page.evaluate(()=>window.resizeTarget),initialHeight);
     await view('share');
+    await page.evaluate(shareModel=>window.setState({shareModel}),full);
+    assert.match(await page.textContent('#shareModel'),/^Qwen3\.5.*….*2507$/);
+    assert.equal(await page.getAttribute('#shareModel','title'),full);
+    await view('long-share');
+    await page.evaluate(()=>window.setState({shareModel:'Gemma-4-Q4_K_M'}));
     assert(await page.locator('#sharePanel').evaluate(el=>el.scrollHeight<=el.clientHeight));
     assert(await page.locator('#shareURL span:first-child').evaluate(el=>el.scrollWidth<=el.clientWidth));
     await stablePress('[data-copy="key"]');
@@ -905,6 +1097,7 @@ async function run(){
     assert(await page.isVisible('#chatToggle .collapse') && await page.isHidden('#chatToggle .openChat'));
     await stablePress('#chatToggle');
     await stablePress('#send');
+    await checkEditor('#message');
     await page.fill('#message','输入中');
     await page.click('#settings');
     await view('shortcuts-expanded');
@@ -931,7 +1124,8 @@ async function run(){
     await page.click('#copy');
     await page.locator('#composer').click({position:{x:8,y:8}});
     assert.equal(await focused(),'message');
-    await page.fill('#message','<b>测试消息</b>');
+    const draft='<b>测试  消息</b>\n    A B';
+    await page.fill('#message',draft);
     await page.keyboard.press('Shift+Enter');
     assert((await page.inputValue('#message')).endsWith('\n'));
     await page.evaluate(()=>{
@@ -945,6 +1139,13 @@ async function run(){
     await page.keyboard.press('Enter');
     assert.equal(await page.locator('.bubble b').count(),0);
     assert.equal(await page.locator('.bubble').count(),2);
+    assert.equal(await page.locator('.bubble.user').textContent(),draft);
+    await checkTracking('.bubble');
+    assert.deepEqual(await page.locator('.bubble.user .indent').allTextContents(),[' ','    ']);
+    assert(await page.locator('.bubble.user .indent').evaluateAll(els=>els.every(el=>{
+      const style=getComputedStyle(el);
+      return style.letterSpacing==='normal' && style.wordSpacing==='0px';
+    })));
     await page.fill('#message','下一条草稿');
     await page.keyboard.press('Enter');
     await closeChat();

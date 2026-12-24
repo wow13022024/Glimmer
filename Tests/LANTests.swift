@@ -108,6 +108,13 @@ private func check(_ condition: Bool, _ description: String) throws {
         guard let verifier=try await keys.verifier(allowCreation:true) else {throw Failure("missing verifier")}
         let access = try server.start(host:host,backendPort:backend,model:"fixture-a",verifier:verifier,
                                       onUsage:{measured.add($0)},onLoss:{})
+        let taken=URL(string:access.url)!.port!
+        let second=LANServer()
+        do {
+            _=try second.start(host:host,backendPort:backend,model:"second",verifier:verifier,preferredPort:taken,onLoss:{})
+            throw Failure("busy shared address silently changed")
+        } catch let e as Failure {throw e}
+        catch {try check(error.localizedDescription.contains(String(taken)),"busy shared port not identified")}
         let a = Client(access:access,key:try await keys.keyForCopy(verifier))
         let digest = verifier.digest.map { String(format:"%02x",$0) }.joined()
         try check(try await fetch(request(a.url + "/models", key:digest)).0 == 401, "verifier accepted as bearer")
@@ -157,6 +164,24 @@ private func check(_ condition: Bool, _ description: String) throws {
                 _=meter.receive(Data(body.utf8))
                 let expected:Int? = error=="null" ? 120:nil
                 try check(meter.finish().usage?.total==expected,"incorrect usage for error field, stream=\(stream)")
+            }
+        }
+        let scoped=LocalModel(backend:.external,name:"fixture",separateService:true)
+        try check(!scoped.readsOpenCode(in:[scoped]),"ambiguous historical provider")
+        for stream in [false,true] {
+            for status in ["completed","incomplete","failed","cancelled","queued","in_progress"] {
+                for metrics in [true,false] {
+                    var meter=ReplyMeter()
+                    meter.streaming=stream
+                    let usage=metrics ? #"{"input_tokens":6,"output_tokens":2,"input_tokens_details":{"cached_tokens":1}}"#:"null"
+                    let response=#"{"status":"\#(status)","error":null,"usage":\#(usage)}"#
+                    let event=#"{"type":"response.\#(status)","response":\#(response)}"#
+                    let bytes=Data((stream ? "data: "+event+"\n\n":response).utf8)
+                    try check(meter.receive(bytes)==bytes,"Responses API payload changed")
+                    let terminal=status=="completed" || (status=="incomplete" && metrics)
+                    let value=metrics ? UsageCount(calls:1,reported:1,input:5,output:2,cache:1):UsageCount(calls:1)
+                    try check(meter.finish().usage==(terminal ? value:nil),"Responses usage \(status), stream=\(stream), metrics=\(metrics)")
+                }
             }
         }
         guard let restored=try await keys.verifier(allowCreation:false) else {throw Failure("restore failed")}

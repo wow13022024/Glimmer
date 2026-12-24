@@ -4,12 +4,26 @@ import CoreServices
 typealias Object = [String:Any]
 let home = FileManager.default.homeDirectoryForCurrentUser
 let fm = FileManager.default
-func dict(_ file:URL)->Object? {
-    guard let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=32*1024*1024,
-          let data=try? Data(contentsOf:file),let obj=try? JSONSerialization.jsonObject(with:data) else{return nil}
-    return obj as? Object
+// stat follows Hugging Face snapshot links and excludes directories, devices and FIFOs.
+private func regularSize(_ file:URL)->Int64? {
+    var info=stat()
+    guard stat(file.path,&info)==0,info.st_mode & S_IFMT == S_IFREG else{return nil}
+    return info.st_size
 }
-enum Backend:String,Codable {case ollama="Ollama", external="Ollama 服务", gguf="GGUF", mlx="MLX", studio="LM Studio"}
+private func jsonData(_ file:URL)->Data? {
+    guard let size=regularSize(file),size>0,size<=32*1024*1024 else{return nil}
+    return try? Data(contentsOf:file)
+}
+func dict(_ file:URL)->Object? {
+    guard let data=jsonData(file) else{return nil}
+    return (try? JSONSerialization.jsonObject(with:data)) as? Object
+}
+struct Issue:LocalizedError {
+    let message:String
+    init(_ text:String){message=text}
+    var errorDescription:String? {message}
+}
+enum Backend:String,Codable {case ollama="Ollama", external="Ollama 服务", gguf="GGUF", mlx="MLX", studio="LM Studio", compatible="本机 API"}
 struct LocalModel:Identifiable,Equatable,Codable {
     let backend:Backend
     let name:String
@@ -19,6 +33,11 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var maxContext:Int?
     var diskUsageID:String?
     var capabilities:[String]?
+    var servicePort:Int?
+    var manifestPath:String?
+    var manifestDigest:String?
+    var separateService:Bool?
+    var repository:String?
     // Keep the original disk identity when discovery replaces a model with its live service.
     var usageID:String {diskUsageID ?? Data(SHA256.hash(data:Data(id.utf8))).base64EncodedString()}
     // Preferences use K units. Division by 1024 also preserves a non-round token limit exactly.
@@ -28,22 +47,72 @@ struct LocalModel:Identifiable,Equatable,Codable {
         while k<limit {values.append(k);k*=2}
         return values+[limit]
     }
-    var id:String {backend.rawValue+"|"+path+"|"+name}
-    var title:String {
-        if name=="qwen4:35b-a3b-dflash2-nvfp4" {return "Qwen4  35B-A3B"}
-        return name.hasSuffix(":latest") ? String(name.dropLast(7)) : name
+    var showsPort:Bool {backend == .compatible || separateService==true}
+    var id:String {backend.rawValue+"|"+(showsPort ? String(servicePort ?? 0):path)+"|"+name}
+
+    // Recheck this one manifest before borrowing a live service or falling back to a local copy.
+    func verifiedRepository()->String? {
+        guard let root=backend == .ollama ? path:repository,root.hasPrefix("/"),
+              let manifestPath,let manifestDigest else{return nil}
+        let url=URL(fileURLWithPath:manifestPath).resolvingSymlinksInPath()
+        let prefix=URL(fileURLWithPath:root).resolvingSymlinksInPath().path+"/"
+        guard ["manifests/","manifests-v2/"].contains(where:{url.path.hasPrefix(prefix+$0)}),
+              LocalModel(backend:.ollama,name:name,path:root).usageID==usageID,
+              Catalog.verifiedManifest(url,root:URL(fileURLWithPath:root),digest:manifestDigest) else{return nil}
+        return root
+    }
+    // Only presentation changes. Paths, service names, preference keys and usage IDs stay raw.
+    private static let spellings=["Qwen","DeepSeek","Llama","Gemma","Mistral","Mixtral","Phi","GLM","MiniMax","Yi","GPT","OSS","QwQ",
+                                  "Instruct","Chat","Coder","Thinking","Base","Distill","VL","MoE","IT","MLX","GGUF","DFlash2","NVFP4"]
+        .reduce(into:[String:String]()) {$0[$1.lowercased()]=$1}
+    var title:String {displayTitle(badges)}
+    func displayTitle(_ labels:[String])->String {
+        let start=name.lastIndex(of:"/").map{name.index(after:$0)} ?? name.startIndex
+        let raw=String(name[start...]).replacingOccurrences(of:#"(?i):latest$"#,with:"",options:.regularExpression)
+        let tags=labels.filter{!$0.isEmpty}.map { label in
+            label.replacingOccurrences(of:#"(?i)^([2-8])bit$"#,with:"$1-bit",options:.regularExpression)
+                .split(whereSeparator:{"-_ ".contains($0)}).map{NSRegularExpression.escapedPattern(for:String($0))}
+                .joined(separator:#"[-_ ]?"#)
+        }.filter{!$0.isEmpty}.joined(separator:"|")
+        var text=raw
+        if !tags.isEmpty {
+            text=text.replacingOccurrences(of:"(?i)(?:^|[-_.: ])(?:"+tags+")(?=$|[-_.: ])",with:"",options:.regularExpression)
+                .trimmingCharacters(in:CharacterSet(charactersIn:"-_.: "))
+        }
+        guard !text.isEmpty else{return name}
+        text=text.replacingOccurrences(of:#"(?i)^qwen[-_ ]+(?=\d)"#,with:"Qwen",options:.regularExpression)
+        text=text.replacingOccurrences(of:#"(?i)^(llama|gemma|phi|glm)[_ -]*(?=\d)"#,with:"$1-",options:.regularExpression)
+        text=text.replacing(#/(^|[-_: ]+)([a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)(?=$|[-_: ])/#) { match in
+            let word=String(match.2), key=word.lowercased()
+            let sep=match.1.isEmpty ? "" : (match.1.first==" " ? " ":"-")
+            if key.wholeMatch(of:#/\d+(?:\.\d+)?b/#) != nil {return (sep.isEmpty ? "":" ")+word.uppercased()}
+            if key.wholeMatch(of:#/[rv]\d+(?:\.\d+)?/#) != nil {return sep+word.uppercased()}
+            if key.wholeMatch(of:#/a\d+(?:\.\d+)?b/#) != nil {return (sep.isEmpty ? "":"-")+word.uppercased()}
+            if let spelling=Self.spellings[key] {return sep+spelling}
+            let family=key.prefix(while:{$0.isLetter})
+            let version=key.dropFirst(family.count)
+            if let spelling=Self.spellings[String(family)],version.wholeMatch(of:#/\d+(?:\.\d+)*/#) != nil {
+                return sep+spelling+String(version)
+            }
+            return String(match.1)+word
+        }
+        return String(name[..<start])+text
     }
     var badges:[String] {
         let mlx = (backend == .ollama || backend == .external) && name=="qwen4:35b-a3b-dflash2-nvfp4"
         var labels=[mlx ? "MLX":backend.rawValue]
         func add(_ value:String) {
-            if !labels.contains(value) {labels.append(value)}
+            let label=value.uppercased().replacingOccurrences(of:#"^([2-8])[-_ ]?BIT$"#,with:"$1bit",options:.regularExpression)
+            let tag=label=="DFLASH2" ? "DFlash2":label
+            if !labels.contains(tag) {labels.append(tag)}
         }
-        let lower=name.lowercased()
+        let lower=(name.split(separator:"/").last ?? "").lowercased()
+        if backend != .gguf,
+           lower.range(of:#"(?:^|[-_: ])mlx(?=$|[-_: ])"#,options:.regularExpression) != nil {add("MLX")}
         if lower.contains("nvfp4") {add("NVFP4")}
-        else if !notes.isEmpty {for note in notes {add(note)}}
-        else if let match=lower.range(of:#"\b(?:i?q[2-8](?:_[a-z0-9]+)*|[2-8]bit|mxfp[48]|bf16|fp16)\b"#,options:.regularExpression) {
-            add(lower[match].uppercased().replacingOccurrences(of:"BIT",with:"bit"))
+        else if let quant=notes.first(where:{$0 != "DFlash2"}) {add(quant)}
+        else if let match=lower.range(of:#"(?<![a-z0-9])(?:i?q[1-8](?:_(?:k(?:_x{0,3}[sml])?|[01](?:_[48]_[48])?|x{0,3}[sl]|nl|m))?|[2-8][- _]?bit|mxfp[48]|bf16|fp16)(?![a-z0-9])"#,options:.regularExpression) {
+            add(String(lower[match]))
         }
         if lower.contains("dflash2") || notes.contains("DFlash2") {add("DFlash2")}
         return labels
@@ -59,9 +128,49 @@ struct LocalModel:Identifiable,Equatable,Codable {
         if let draft=info["draft"] as? Object, draft["architecture"] as? String=="DFlash2DraftModel",
            !notes.contains("DFlash2") {notes.append("DFlash2")}
     }
-    var menuTitle:String {name+"   ·   "+backend.rawValue}
+    var techniques:[String] {
+        var labels=[backend.rawValue.uppercased()]
+        if showsPort,let port=servicePort {labels.append("127.0.0.1:\(port)")}
+        for label in badges.map({$0.uppercased()}) where !labels.contains(label) {labels.append(label)}
+        return labels
+    }
+    var capabilityLabels:[String] {
+        let aliases=["TEXT":"文本","IMAGE":"视觉","图像":"视觉","AUDIO":"音频","VIDEO":"视频","VISION":"视觉",
+                     "TOOLS":"工具","THINKING":"思考","REASONING":"思考"]
+        let order=["文本","视觉","音频","视频","工具","思考"]
+        let values=(capabilities ?? []).map{aliases[$0.uppercased()] ?? $0.uppercased()}
+        var labels=order.filter{values.contains($0)}
+        for value in values where !labels.contains(value) {labels.append(value)}
+        return labels
+    }
+    var menuTitle:String {
+        let suffix=showsPort ? servicePort.map{" · 127.0.0.1:\($0)"} ?? "":""
+        return name+" · "+backend.rawValue+suffix
+    }
 }
 enum Catalog {
+    private static func manifestDigest(_ data:Data)->String {
+        SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
+    }
+    static func manifestDigest(_ url:URL)->String? {jsonData(url).map(manifestDigest)}
+    private static func blob(_ layer:Object?,in root:URL)->URL? {
+        guard let digest=layer?["digest"] as? String,
+              digest.range(of:"^sha256:[0-9a-fA-F]{64}$",options:.regularExpression) != nil else{return nil}
+        return root.appendingPathComponent("blobs/"+digest.replacingOccurrences(of:":",with:"-"))
+    }
+    // A cache entry may outlive the weights it points to. Check only the selected
+    // manifest and the sizes of its referenced files, without reading the weights.
+    static func verifiedManifest(_ url:URL,root:URL,digest:String)->Bool {
+        guard let data=jsonData(url),manifestDigest(data)==digest,
+              let manifest=(try? JSONSerialization.jsonObject(with:data)) as? Object,
+              var parts=manifest["layers"] as? [Object],!parts.isEmpty else{return false}
+        if let config=manifest["config"] as? Object {parts.append(config)}
+        for part in parts where part["digest"] != nil {
+            guard let file=blob(part,in:root),let bytes=regularSize(file) else{return false}
+            if let expected=part["size"] as? Int64,expected>0,expected != bytes {return false}
+        }
+        return true
+    }
     static func features(_ info:Object)->[String]? {
         var flags=Set<String>()
         if let list=info["capabilities"] as? [String], !list.isEmpty {
@@ -80,8 +189,8 @@ enum Catalog {
                 if template.contains("enable_thinking") {flags.insert("thinking")}
             }
         }
-        guard !flags.isEmpty else{return nil}
-        let names=[("completion","文本"),("vision","视觉"),("tools","工具"),("thinking","思考"),
+        if let modalities=info["modalities"] as? [String] {flags.formUnion(modalities.map{$0.lowercased()})}
+        let names=[("completion","文本"),("text","文本"),("image","视觉"),("vision","视觉"),("tools","工具"),("thinking","思考"),
                    ("reasoning","思考"),("audio","音频"),("video","视频"),("insert","补全"),("embedding","嵌入")]
         var labels=[String]()
         for (key,label) in names where flags.remove(key) != nil && !labels.contains(label) {labels.append(label)}
@@ -98,7 +207,7 @@ enum Catalog {
         let key=arch.map{$0+".context_length"} ?? info.keys.first{$0.hasSuffix(".context_length") && $0.split(separator:".").count==2}
         for value in [key.flatMap{info[$0]},text?["max_position_embeddings"],
                       text?["max_seq_len"],info["max_position_embeddings"],info["max_seq_len"],
-                      info["max_context_length"],info["context_length"]] {
+                      info["max_context_length"],info["context_length"],info["max_model_len"]] {
             if let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
                let count=Int(exactly:n),count>0,count<=Int32.max {return count}
         }
@@ -159,20 +268,16 @@ enum Catalog {
             }
         }
     }
-    private static func ggufHeader(_ url:URL)->Data? {
-        guard let f=try? FileHandle(forReadingFrom:url) else{return nil}
+    private static func ggufHeader(_ url:URL,limit:Int=1024*1024)->Data? {
+        guard (regularSize(url) ?? 0)>=4,let f=try? FileHandle(forReadingFrom:url) else{return nil}
         defer {try? f.close()}
-        guard let data=try? f.read(upToCount:1024*1024),data.starts(with:"GGUF".utf8) else{return nil}
+        guard let data=try? f.read(upToCount:limit),data.starts(with:"GGUF".utf8) else{return nil}
         return data
     }
     private static func isLocal(_ name:String,_ info:Object)->Bool {
         guard info["remote_host"]==nil,info["remote_model"]==nil,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return false}
         let tag=name.lowercased()
         return !tag.hasSuffix("-cloud") && !tag.hasSuffix(":cloud") && !tag.contains(":cloud-")
-    }
-    static var mlxServer:String? {
-        let bins=["/opt/homebrew/bin","/usr/local/bin",home.path+"/.local/bin",home.path+"/.lmstudio/bin"] + (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy:":")
-        return bins.filter{$0.hasPrefix("/")}.map{$0+"/mlx_lm.server"}.first(where:fm.isExecutableFile(atPath:))
     }
     // Spotlight searches already indexed local volumes only. Never recurse into arbitrary result parents.
     private static func indexedFiles(_ inspect:(URL)->Void) {
@@ -191,22 +296,39 @@ enum Catalog {
             inspect(url.pathExtension.lowercased()=="gguf" ? url:url.deletingLastPathComponent().appendingPathComponent("config.json"))
         }
     }
+    private static func ggufSize(_ u:URL)->Int64? {
+        let name=u.deletingPathExtension().lastPathComponent
+        guard !name.lowercased().contains("mmproj"),!name.lowercased().contains("dflash2-draft"),
+              var size=regularSize(u) else{return nil}
+        if let match=name.range(of:#"-\d{5}-of-\d{5}$"#,options:.regularExpression) {
+            guard name[match].hasPrefix("-00001-of-"),let total=Int(name.suffix(5)),total>0 else{return nil}
+            for part in 2..<(total+1) {
+                let file=String(name[..<match.lowerBound])+String(format:"-%05d-of-%05d.",part,total)+u.pathExtension
+                let next=u.deletingLastPathComponent().appendingPathComponent(file)
+                guard let bytes=regularSize(next),bytes<=Int64.max-size,ggufHeader(next,limit:4) != nil else{return nil}
+                size+=bytes
+            }
+        }
+        return size
+    }
+    static func validGGUF(_ model:LocalModel)->Bool {
+        let url=URL(fileURLWithPath:model.path)
+        guard let size=ggufSize(url),model.size==0 || model.size==size else{return false}
+        return ggufHeader(url,limit:4) != nil
+    }
     static func files(_ custom:[String],defaults:Bool=true)->[LocalModel] {
         var found=[LocalModel](), seen=Set<String>()
         func add(_ m:LocalModel){if seen.insert(m.id).inserted{found.append(m)}}
         func ollama(_ root:URL){
-            func blob(_ layer:Object?)->URL? {
-                guard let digest=layer?["digest"] as? String,
-                      digest.range(of:"^sha256:[0-9a-fA-F]{64}$",options:.regularExpression) != nil else{return nil}
-                return root.appendingPathComponent("blobs/"+digest.replacingOccurrences(of:":",with:"-"))
-            }
+            func blob(_ layer:Object?)->URL? {Catalog.blob(layer,in:root)}
             for folder in ["manifests-v2","manifests"] {
                 let base=root.appendingPathComponent(folder)
                 guard let e=fm.enumerator(at:base,includingPropertiesForKeys:[.isRegularFileKey],options:[.skipsHiddenFiles]) else{continue}
                 manifestLoop: for case let url as URL in e {
                     // A directory enumerator can canonicalize the root (e.g. /var to /private/var).
                     let parts=Array(url.pathComponents.suffix(e.level))
-                    guard parts.count>=4,let manifest=dict(url),let layers=manifest["layers"] as? [Object], !layers.isEmpty else{continue}
+                    guard parts.count>=4,let data=jsonData(url),let manifest=(try? JSONSerialization.jsonObject(with:data)) as? Object,
+                          let layers=manifest["layers"] as? [Object], !layers.isEmpty else{continue}
                     let config=manifest["config"] as? Object
                     let info=blob(config).flatMap(dict) ?? [:]
                     if let caps=info["capabilities"] as? [String],!caps.isEmpty,!caps.contains("completion") {continue}
@@ -223,12 +345,17 @@ enum Catalog {
                     for layer in layers {
                         let size=layer["size"] as? Int64 ?? 0
                         guard size>=0,size<=Int64.max-bytes else{continue manifestLoop}
+                        if let media=layer["mediaType"] as? String,["application/vnd.ollama.image.model","application/vnd.ollama.image.tensor"].contains(media) {
+                            guard let weight=blob(layer),size>0,regularSize(weight)==size else{continue manifestLoop}
+                        }
                         bytes+=size
                     }
                     // DFlash models have a separate draft/config.json with a different limit.
                     let main=layers.first{$0["name"] as? String=="config.json"}
                     let primary=blob(main).flatMap(dict)
                     var m=LocalModel(backend:.ollama,name:tag,path:root.path,size:bytes,maxContext:contextLimit(primary) ?? contextLimit(info))
+                    m.manifestPath=url.path
+                    m.manifestDigest=manifestDigest(data)
                     if let primary {m.readMetadata(primary)}
                     m.readMetadata(info)
                     if m.maxContext==nil,let url=blob(layers.first{$0["mediaType"] as? String=="application/vnd.ollama.image.model"}),
@@ -237,28 +364,27 @@ enum Catalog {
                 }
             }
         }
+        let explicitFolders=Set(custom.map{URL(fileURLWithPath:$0).resolvingSymlinksInPath().path})
         var visited=Set<String>()
         func inspect(_ u:URL){
             guard visited.insert(u.path).inserted else{return}
             if u.pathExtension.lowercased()=="gguf" {
                 let name=u.deletingPathExtension().lastPathComponent
-                guard !name.lowercased().contains("mmproj"),!name.lowercased().contains("dflash2-draft"),
-                      name.range(of:#"-\d{5}-of-\d{5}$"#,options:.regularExpression)==nil || name.contains("-00001-of-"),
-                      let header=ggufHeader(u) else{return}
-                let size=name.contains("-00001-of-") ? 0 : ((try? fm.attributesOfItem(atPath:u.path)[.size] as? Int64) ?? 0)
+                guard let size=ggufSize(u),let header=ggufHeader(u) else{return}
                 var model=LocalModel(backend:.gguf,name:name,path:u.path,size:size)
                 readGGUF(header,into:&model)
                 add(model)
             } else if u.lastPathComponent=="config.json" {
                 let dir=u.deletingLastPathComponent()
                 let repo=dir.deletingLastPathComponent().lastPathComponent=="snapshots" ? dir.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent : dir.lastPathComponent
-                guard let info=dict(u),info["model_type"] != nil,
-                      let files=try? fm.contentsOfDirectory(atPath:dir.path),files.contains(where:{$0.hasSuffix(".safetensors")}),
-                      files.contains("tokenizer.json") || files.contains("tokenizer.model") else{return}
+                guard let info=dict(u),let type=info["model_type"] as? String,!type.isEmpty else{return}
                 let bits=((info["quantization"] ?? info["quantization_config"]) as? Object)?["bits"] as? Int
-                guard bits != nil || repo.lowercased().contains("mlx") || dir.path.lowercased().contains("/mlx/") else{return}
+                // Full-precision exports may have no MLX marker. Accept those only in explicitly added model folders.
+                let manual=explicitFolders.contains(dir.resolvingSymlinksInPath().path)
+                guard manual || bits != nil || repo.lowercased().contains("mlx") || dir.path.lowercased().contains("/mlx/"),
+                      let size=try? MLXRuntime.validatedSize(in:dir,config:info) else{return}
                 let name=repo.components(separatedBy:"--").last ?? repo
-                var model=LocalModel(backend:.mlx,name:name,path:dir.path,notes:bits.map{["\($0)bit"]} ?? [],maxContext:contextLimit(info))
+                var model=LocalModel(backend:.mlx,name:name,path:dir.path,notes:bits.map{["\($0)bit"]} ?? [],size:size,maxContext:contextLimit(info))
                 var meta=info
                 if let template=dict(dir.appendingPathComponent("tokenizer_config.json"))?["chat_template"] as? String {meta["chat_template"]=template}
                 model.readMetadata(meta)
@@ -282,12 +408,12 @@ enum Catalog {
         for s in paths {
             let root=URL(fileURLWithPath:s).resolvingSymlinksInPath()
             guard roots.insert(root.path).inserted,root.path != "/",root.path != home.path else{continue}
-            if fm.fileExists(atPath:root.path+"/manifests") || fm.fileExists(atPath:root.path+"/manifests-v2"){ollama(root);continue}
+            if fm.fileExists(atPath:root.path+"/manifests") || fm.fileExists(atPath:root.path+"/manifests-v2"){ollama(root)}
             guard let e=fm.enumerator(at:root,includingPropertiesForKeys:[.fileSizeKey],options:[.skipsHiddenFiles,.skipsPackageDescendants]) else{continue}
             for case let u as URL in e {
                 if ["blobs","node_modules","venv"].contains(u.lastPathComponent) || e.level>9 {e.skipDescendants();continue}
                 if ["manifests","manifests-v2"].contains(u.lastPathComponent) {
-                    let repo=u.deletingLastPathComponent()
+                    let repo=u.deletingLastPathComponent().resolvingSymlinksInPath()
                     if roots.insert(repo.path).inserted {ollama(repo)}
                     e.skipDescendants()
                 }else if u.pathExtension.lowercased()=="gguf" || u.lastPathComponent=="config.json" {inspect(u)}
@@ -296,30 +422,175 @@ enum Catalog {
         if defaults {indexedFiles(inspect)}
         return found
     }
-    static func merge(_ disk:[LocalModel],_ ollama:Object?,_ studio:Object?)->[LocalModel] {
-        var models=disk
-        let local=Dictionary(grouping:disk.indices.filter{disk[$0].backend == .ollama},by:{disk[$0].name})
-        var seen=Set<String>()
-        for item in ollama?["models"] as? [Object] ?? [] {
-            guard let name=item["name"] as? String,isLocal(name,item),let size=item["size"] as? Int64,size>0,seen.insert(name).inserted else{continue}
-            if let caps=item["capabilities"] as? [String],!caps.isEmpty,!caps.contains("completion") {continue}
-            var model=LocalModel(backend:.external,name:name,size:size,maxContext:contextLimit(item))
-            if let copies=local[name],copies.count==1,let i=copies.first,disk[i].size==size {
-                model.notes=disk[i].notes
-                model.capabilities=disk[i].capabilities
-                model.maxContext=disk[i].maxContext ?? model.maxContext
-                model.diskUsageID=disk[i].usageID
-                model.readMetadata(item)
-                models[i]=model
-            }else{model.readMetadata(item);models.append(model)}
-        }
-        seen.removeAll()
-        for item in studio?["models"] as? [Object] ?? [] {
-            guard item["type"] as? String=="llm",let name=item["key"] as? String,isLocal(name,item),seen.insert(name).inserted else{continue}
-            var model=LocalModel(backend:.studio,name:name,size:item["size_bytes"] as? Int64 ?? 0,maxContext:contextLimit(item))
+    static func serviceModels(_ kind:Backend,_ listing:Object?,previous:[LocalModel]=[])->[LocalModel] {
+        let key=kind == .studio ? "key":kind == .compatible ? "id":"name"
+        var seen=Set<String>(), found=[LocalModel]()
+        for item in listing?["models"] as? [Object] ?? [] {
+            guard let name=item[key] as? String,name.count<=512,isLocal(name,item),
+                  item["owned_by"] as? String != "glimmer" else{continue}
+            let port=item["servicePort"] as? Int
+            let bytes=item[kind == .studio ? "size_bytes":"size"] as? Int64 ?? 0
+            if kind == .studio && item["type"] as? String != "llm" {continue}
+            if kind == .compatible && port==nil {continue}
+            if kind == .external {
+                guard bytes>0 else{continue}
+                if let caps=item["capabilities"] as? [String],!caps.isEmpty,!caps.contains("completion") {continue}
+            }
+            guard seen.insert("\(port ?? 0)|"+name).inserted else{continue}
+            var model=LocalModel(backend:kind,name:name,size:bytes,maxContext:contextLimit(item),servicePort:port)
+            if kind == .external,let digest=item["digest"] as? String,!digest.isEmpty {
+                model.manifestDigest=digest.lowercased().replacingOccurrences(of:#"^sha256:"# ,with:"",options:.regularExpression)
+            }
             model.readMetadata(item)
-            models.append(model)
+            found.append(model)
         }
-        return models.sorted{$0.menuTitle.localizedStandardCompare($1.menuTitle) == .orderedAscending}
+        let byName=Dictionary(grouping:found,by:\.name)
+        let scoped=Set(previous.filter{$0.backend==kind && $0.separateService==true}.map(\.name))
+        for i in found.indices where kind != .compatible && (scoped.contains(found[i].name) || byName[found[i].name]!.count>1) {
+            found[i].separateService=true
+        }
+        return found
+    }
+
+    static func merge(_ disk:[LocalModel],_ ollama:Object?,_ studio:Object?,_ compatible:Object?=nil,previous:[LocalModel]=[])->[LocalModel] {
+        var models=disk+serviceModels(.external,ollama,previous:previous)+serviceModels(.studio,studio,previous:previous)
+        let nativePorts=Set(models.compactMap(\.servicePort))
+        models+=serviceModels(.compatible,compatible).filter{!nativePorts.contains($0.servicePort ?? 0)}
+        let local=Dictionary(grouping:models.indices.filter{models[$0].backend == .ollama},by:{models[$0].name})
+        var links=[Int:[Int]]()
+        for i in models.indices where models[i].backend == .external {
+            let service=models[i]
+            let matches=local[service.name]?.filter{
+                models[$0].size==service.size && (service.manifestDigest==nil || service.manifestDigest==models[$0].manifestDigest)
+            } ?? []
+            if matches.count==1 {links[matches[0],default:[]].append(i)}
+        }
+        var merged=Set<Int>()
+        for (source,targets) in links where targets.count==1 {
+            let copy=models[source],i=targets[0]
+            if models[i].notes.isEmpty {models[i].notes=copy.notes}
+            if models[i].capabilities==nil {models[i].capabilities=copy.capabilities}
+            if let limit=copy.maxContext {models[i].maxContext=limit}
+            models[i].diskUsageID=copy.usageID
+            if models[i].manifestDigest != nil {
+                models[i].repository=copy.path
+                models[i].manifestPath=copy.manifestPath
+            }
+            merged.insert(source)
+        }
+        return models.indices.filter{!merged.contains($0)}.map{models[$0]}.sorted{
+            $0.menuTitle.localizedStandardCompare($1.menuTitle) == .orderedAscending
+        }
+    }
+}
+
+/// Resolve the engine before stopping a running model and again at launch.
+enum MLXRuntime {
+    case embedded(python:URL, script:URL)
+    case external(URL)
+
+    private static func server(in bin:URL)->URL? {
+        let file=bin.appendingPathComponent("mlx_lm.server")
+        guard fm.isExecutableFile(atPath:file.path),
+              (try? file.resolvingSymlinksInPath().resourceValues(forKeys:[.isRegularFileKey]).isRegularFile)==true else{return nil}
+        return file
+    }
+
+    private static func virtualServer(in root:URL)->URL? {
+        guard fm.isReadableFile(atPath:root.appendingPathComponent("pyvenv.cfg").path) else{return nil}
+        return server(in:root.appendingPathComponent("bin"))
+    }
+
+    // Only a user-selected project may supply a .venv. Never look beside downloaded weights.
+    static func projectEnvironment(in folder:URL)->URL? {
+        [folder,folder.appendingPathComponent(".venv"),folder.appendingPathComponent("venv")].first{virtualServer(in:$0) != nil}
+    }
+
+    static func externalServer(environment env:[String:String]=ProcessInfo.processInfo.environment,
+                               userHome:URL=home)->URL? {
+        func directory(_ key:String)->URL? {
+            guard let value=env[key],value.hasPrefix("/") else{return nil}
+            return URL(fileURLWithPath:value,isDirectory:true)
+        }
+        let data=directory("XDG_DATA_HOME") ?? userHome.appendingPathComponent(".local/share")
+        let tools=directory("UV_TOOL_DIR") ?? data.appendingPathComponent("uv/tools")
+        let bin=directory("UV_TOOL_BIN_DIR") ?? directory("XDG_BIN_HOME") ?? data.deletingLastPathComponent().appendingPathComponent("bin")
+        let active=["VIRTUAL_ENV","UV_PROJECT_ENVIRONMENT"].compactMap(directory).map{$0.appendingPathComponent("bin")}
+        let path=(env["PATH"] ?? "").split(separator:":").filter{$0.hasPrefix("/")}.map{URL(fileURLWithPath:String($0))}
+        let candidates=active + [bin,tools.appendingPathComponent("mlx-lm/bin"),tools.appendingPathComponent("mlx_lm/bin"),
+            data.appendingPathComponent("pipx/venvs/mlx-lm/bin"),userHome.appendingPathComponent(".local/bin"),userHome.appendingPathComponent(".lmstudio/bin"),
+            URL(fileURLWithPath:"/opt/homebrew/bin"),URL(fileURLWithPath:"/usr/local/bin")] + path
+        return candidates.lazy.compactMap{server(in:$0)}.first
+    }
+
+    // Use the same checks for discovery and launch, including partially downloaded snapshots.
+    static func validatedSize(in folder:URL,config:Object)throws->Int64 {
+        func size(_ name:String)->Int64 {
+            let url=folder.appendingPathComponent(name)
+            return fm.isReadableFile(atPath:url.path) ? regularSize(url) ?? 0:0
+        }
+        guard size("tokenizer.json")>0 || size("tokenizer.model")>0 else {
+            throw Issue("缺少分词器，请补齐 tokenizer.json 或 tokenizer.model。")
+        }
+        guard config["model_file"] as? String == nil else {
+            throw Issue("此模型架构要求执行自定义代码，请选择不依赖自定义代码的 MLX 模型。")
+        }
+        let files=try? fm.contentsOfDirectory(atPath:folder.path)
+        let shards=Set((files ?? []).filter{$0.hasPrefix("model") && $0.hasSuffix(".safetensors")})
+        let invalid=Issue("MLX 权重索引无效或分卷不全，请重新检查模型目录。")
+        let index="model.safetensors.index.json"
+        if files?.contains(index)==true {
+            guard let weights=dict(folder.appendingPathComponent(index))?["weight_map"] as? [String:String],
+                  !weights.isEmpty,Set(weights.values)==shards else{throw invalid}
+        }else if let first=shards.first(where:{$0.range(of:#"-\d{5}-of-\d{5}\.safetensors$"#,options:.regularExpression) != nil}) {
+            let suffix="-00001-of-00001.safetensors"
+            let prefix=String(first.dropLast(suffix.count))
+            for part in 1...shards.count {
+                let name=prefix+String(format:"-%05d-of-%05d.safetensors",part,shards.count)
+                guard shards.contains(name) else{throw invalid}
+            }
+        }
+        guard !shards.isEmpty else{throw Issue("未找到可用的 MLX 权重，请检查 model*.safetensors 文件。")}
+        var total:Int64=0
+        for shard in shards {
+            let bytes=size(shard)
+            guard bytes>0,bytes<=Int64.max-total else{throw invalid}
+            total+=bytes
+        }
+        return total
+    }
+
+    static func resolve(_ model:LocalModel,base:URL,preferredEnvironment:String?=nil) throws -> Self {
+        let folder=URL(fileURLWithPath:model.path,isDirectory:true)
+        guard model.path.hasPrefix("/"),let config=dict(folder.appendingPathComponent("config.json")),
+              let type=config["model_type"] as? String,!type.isEmpty else {
+            throw Issue("无法读取 MLX 模型配置，请检查目录并刷新模型列表。")
+        }
+        _=try validatedSize(in:folder,config:config)
+        if let preferredEnvironment {
+            let root=URL(fileURLWithPath:preferredEnvironment,isDirectory:true)
+            guard preferredEnvironment.hasPrefix("/"),let executable=virtualServer(in:root) else {
+                throw Issue("指定的 MLX 环境已失效，请右键点「添加目录」重新选择或恢复自动选择。")
+            }
+            return .external(executable)
+        }
+        if #available(macOS 15,*) {
+            let runtime=base.appendingPathComponent("MLX")
+            let python=runtime.appendingPathComponent("bin/python3.12")
+            let script=runtime.appendingPathComponent("server.py")
+            if fm.fileExists(atPath:runtime.path) {
+                guard fm.isExecutableFile(atPath:python.path),fm.isReadableFile(atPath:script.path),
+                      let types=dict(runtime.appendingPathComponent("models.json"))?["types"] as? [String] else {
+                    throw Issue("内置 MLX 引擎不完整，请重新安装 Glimmer。")
+                }
+                guard types.contains(type) else {
+                    throw Issue("内置 MLX 暂不支持此模型架构。可右键点「添加目录」指定兼容的 MLX 环境，或使用 LM Studio 服务。")
+                }
+                return .embedded(python:python,script:script)
+            }
+        }
+        if let executable=externalServer() {return .external(executable)}
+        if #available(macOS 15,*) {throw Issue("未找到 MLX 引擎，请右键点「添加目录」指定 MLX 环境，或安装含内置引擎的 Glimmer。")}
+        throw Issue("内置 MLX 需要 macOS 15。请右键点「添加目录」指定 MLX 环境，或使用 LM Studio 服务。")
     }
 }

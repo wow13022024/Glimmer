@@ -68,10 +68,11 @@ struct LANAccess {
 }
 
 private enum ShareError: LocalizedError {
-    case network, listener, secret, keychain, missing
+    case network, listener, secret, keychain, missing, portBusy(Int)
     var errorDescription: String? {
         switch self {
         case .network: return "未找到可用的局域网，请连接 Wi-Fi 或以太网。"
+        case .portBusy(let port): return "共享端口 \(port) 被占用，请释放后重新开启共享。"
         case .listener: return "无法开启共享，请检查本地网络权限和可用端口。"
         case .secret: return "生成访问密钥失败，请重试。"
         case .keychain: return "无法访问共享密钥，请检查钥匙串权限。"
@@ -221,15 +222,25 @@ actor LANKeyStore {
 final class LANServer {
     private var relay: LANRelay?
     func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier,
-               onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
+               preferredPort:Int=0, onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
         stop()
         guard host.available, host.accepts(host.ip), (1...65535).contains(backendPort), !model.isEmpty else {
             throw ShareError.network
         }
         let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, onUsage:onUsage)
-        let access = try next.listen(onLoss)
+        let access = try next.listen(preferredPort,onLoss)
         relay = next
         return access
+    }
+    // This listener is always bound to loopback. LAN access still requires a verifier.
+    func startLocal(port:Int,backendPort:Int,name:String,model:String,ollama:Bool,onUsage:@escaping (UsageCount)->Void) throws {
+        stop()
+        guard (1024...65535).contains(port),port != backendPort else {throw ShareError.listener}
+        let loopback=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
+        let next=LANRelay(host:loopback,port:backendPort,model:model,verifier:LANVerifier(UUID().uuidString),
+                          local:LocalAPI(name:name,ollama:ollama),onUsage:onUsage)
+        _=try next.listen(port,{})
+        relay=next
     }
     func replaceKey(_ verifier: LANVerifier) {
         relay?.replaceKey(verifier)
@@ -271,6 +282,7 @@ private final class Client {
     var header: ChatHeader?
     var body: Data?
     var meter=ReplyMeter()
+    var countable=false
     var received = false
     var responding = false
     var finished = false
@@ -281,12 +293,37 @@ private final class Client {
     }
 }
 
+private struct LocalAPI {
+    let name:String
+    let ollama:Bool
+
+    func payload(_ input:Data,route:String,model:String,meter:inout ReplyMeter)throws->Data {
+        guard var body=try JSONSerialization.jsonObject(with:input) as? [String:Any] else{throw Rejection.bad}
+        let requested=body["model"] ?? body["name"] ?? name
+        guard let id=requested as? String,id==name || id==model ||
+                (ollama && (id+":latest"==name || name+":latest"==id)) else{throw Rejection.route}
+        body["model"]=model
+        if route=="/api/show" {body["name"]=model}
+        if route.hasPrefix("/api/") {
+            body["keep_alive"]=nil // ownership stays with the launcher
+        }else if route.hasSuffix("/completions"),body["stream"] as? Bool == true {
+            var options=body["stream_options"] as? [String:Any] ?? [:]
+            meter.includeUsage=options["include_usage"] as? Bool == true
+            options["include_usage"]=true
+            body["stream_options"]=options
+        }
+        return try JSONSerialization.data(withJSONObject:body)
+    }
+}
+
 private struct ChatHeader {
+    let route:String
+    var generation:Bool {length>0 && route != "/api/show"}
     let length: Int
     let list: Bool
 
     // Exactly one HTTP request per connection. No client header is forwarded.
-    static func parse(_ data: Data, verifier: LANVerifier) throws -> ChatHeader {
+    static func parse(_ data: Data, verifier: LANVerifier, local:LocalAPI?) throws -> ChatHeader {
         guard let raw = String(data: data, encoding: .ascii) else { throw Rejection.bad }
         var lines = raw.components(separatedBy: "\r\n")
         let request = lines.removeFirst().split(separator: " ")
@@ -299,22 +336,33 @@ private struct ChatHeader {
                   headers[name] == nil else { throw Rejection.bad }
             headers[name] = line[line.index(after: sep)...].trimmingCharacters(in: .whitespaces)
         }
-        let auth = headers["authorization"]?.split(separator: " ") ?? []
-        guard auth.count == 2, auth[0].lowercased() == "bearer", verifier.accepts(auth[1]) else {
-            throw Rejection.unauthorized
+        let route=String(request[1]),get=request[0]=="GET"
+        let list=get && route=="/v1/models"
+        let chat=request[0]=="POST" && route=="/v1/chat/completions"
+        if let local {
+            guard headers["origin"]==nil,let host=headers["host"]?.split(separator:":").first,
+                  ["127.0.0.1","localhost"].contains(host) else{throw Rejection.unauthorized}
+            let info=["/health","/v1/models"]+(local.ollama ? ["/api/tags","/api/version","/api/ps"]:[])
+            let calls=["/v1/chat/completions","/v1/completions","/v1/responses","/chat/completions","/completions"] +
+                (local.ollama ? ["/api/chat","/api/generate","/api/show"]:[])
+            guard (get && info.contains(route)) || (request[0]=="POST" && calls.contains(route)) else{throw Rejection.route}
+        }else{
+            let auth = headers["authorization"]?.split(separator: " ") ?? []
+            guard auth.count == 2, auth[0].lowercased() == "bearer", verifier.accepts(auth[1]) else {
+                throw Rejection.unauthorized
+            }
+            guard list || chat else {throw Rejection.route}
         }
         guard headers["transfer-encoding"] == nil, headers["content-encoding"] == nil else { throw Rejection.bad }
-        let list = request[0] == "GET" && request[1] == "/v1/models"
-        guard list || (request[0] == "POST" && request[1] == "/v1/chat/completions") else { throw Rejection.route }
         let size = headers["content-length"] ?? "0"
         guard size.utf8.allSatisfy({ (48...57).contains($0) }), let length = Int(size),
-              list ? length == 0 : length > 0 else { throw Rejection.bad }
-        if !list {
+              get ? length == 0 : length > 0 else { throw Rejection.bad }
+        if !get {
             let type = headers["content-type"]?.components(separatedBy: ";").first
             guard type?.trimmingCharacters(in:.whitespaces).lowercased() == "application/json" else { throw Rejection.bad }
         }
-        guard length <= 1_048_576 else { throw Rejection.large }
-        return ChatHeader(length: length, list: list)
+        guard length <= (local==nil ? 1_048_576:32*1_048_576) else { throw Rejection.large }
+        return ChatHeader(route:route,length: length, list: list)
     }
 
     private typealias JSON = [String: Any]
@@ -437,6 +485,7 @@ private enum Rejection: Int, Error {
 
 private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let host: LANHost
+    let local:LocalAPI?
     let endpoint: URL
     let model: String
     private var verifier: LANVerifier
@@ -450,15 +499,16 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var session: URLSession?
 
     private let onUsage:(UsageCount)->Void
-    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, onUsage:@escaping (UsageCount)->Void) {
+    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, onUsage:@escaping (UsageCount)->Void) {
         self.onUsage=onUsage
+        self.local=local
         self.host = host
         endpoint = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
         self.model = model
         self.verifier = verifier
     }
 
-    func listen(_ onLoss: @escaping () -> Void) throws -> LANAccess {
+    func listen(_ preferredPort:Int,_ onLoss: @escaping () -> Void) throws -> LANAccess {
         try queue.sync {
             guard let socket = LANSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0)) else { throw ShareError.listener }
             var reuse: Int32 = 1
@@ -471,13 +521,18 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             #if DEBUG
             if host.interface == "lo0" { first = 11500 }
             #endif
-            let bound = (first...11524).first { port in
+            let fixed=local != nil || (first...11524).contains(preferredPort)
+            let ports=fixed ? preferredPort...preferredPort : first...11524
+            let bound = ports.first { port in
                 address.sin_port = UInt16(port).bigEndian
                 return withUnsafePointer(to: &address) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                         Darwin.bind(socket.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
                     }
                 }
+            }
+            if bound==nil && fixed && errno==EADDRINUSE {
+                throw ShareError.portBusy(preferredPort)
             }
             guard let bound, Darwin.listen(socket.fd, 16) == 0 else { throw ShareError.listener }
             let cfg = URLSessionConfiguration.ephemeral
@@ -499,7 +554,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
                 guard let self, listener != nil else { return }
-                guard host.available else { shutdownRelay(); onLoss(); return }
+                guard local != nil || host.available else { shutdownRelay(); onLoss(); return }
                 for c in clients.values where c.deadline <= .now() { drop(c) }
             }
             timer.resume()
@@ -543,7 +598,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         guard let socket = LANSocket(descriptor) else { return }
         var address = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         guard clients.count < 16, inet_ntop(AF_INET, &peer.sin_addr, &address, socklen_t(address.count)) != nil,
-              host.accepts(String(cString: address)), host.available else { return }
+              local != nil ? String(cString:address)=="127.0.0.1" : (host.accepts(String(cString: address)) && host.available) else { return }
         let client = Client(socket, queue: queue)
         clients[descriptor] = client
         socket.watch(client.reader) { [weak self, weak client] in
@@ -579,20 +634,29 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                     return
                 }
                 guard end.lowerBound <= 16384 else { throw Rejection.large }
-                c.header = try ChatHeader.parse(c.input[..<end.lowerBound], verifier: verifier)
+                c.header = try ChatHeader.parse(c.input[..<end.lowerBound], verifier: verifier, local:local)
                 c.input.removeSubrange(..<end.upperBound)
             }
             guard let header = c.header, c.input.count >= header.length else { return }
             guard c.input.count == header.length else { throw Rejection.bad }
             c.received = true
+            if let local,header.route=="/api/tags" {
+                sendJSON(c,200,try JSONSerialization.data(withJSONObject:["models":[["model":local.name,"name":local.name]]]))
+                return
+            }
+            if header.route=="/health" {sendJSON(c,200,Data(#"{"status":"ok"}"#.utf8));return}
             if header.list {
-                let item: [String: Any] = ["id":model, "object":"model", "created":0, "owned_by":"glimmer"]
+                let item: [String: Any] = ["id":local?.name ?? model, "object":"model", "created":0, "owned_by":"glimmer"]
                 let data = try JSONSerialization.data(withJSONObject: ["object":"list", "data":[item]])
                 sendJSON(c, 200, data)
                 return
             }
             guard waiting.count < 3 else { throw Rejection.busy }
-            c.body = try ChatHeader.payload(c.input, model: model, meter:&c.meter)
+            if let local {
+                if header.length>0 {c.body=try local.payload(c.input,route:header.route,model:model,meter:&c.meter)}
+            }else{
+                c.body = try ChatHeader.payload(c.input, model: model, meter:&c.meter)
+            }
             c.input = Data()
             c.deadline = .now() + 300
             waiting.append(c)
@@ -605,8 +669,10 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         let c = waiting.removeFirst()
         active = c
         c.deadline = .now() + 310
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
+        let route=c.header!.route
+        let path=["/chat/completions","/completions"].contains(route) ? "/v1"+route:route
+        var request = URLRequest(url: URL(string:path,relativeTo:endpoint)!.absoluteURL)
+        request.httpMethod = c.body==nil ? "GET":"POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = c.body
         c.body = nil
@@ -664,13 +730,15 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard task === dataTask, let c = active else { completionHandler(.cancel); return }
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        guard let status=(response as? HTTPURLResponse)?.statusCode,local != nil || status==200 else {
             completionHandler(.cancel)
             reject(c, .backend)
             return
         }
-        c.meter.streaming=response.mimeType == "text/event-stream"
-        begin(c, 200, c.meter.streaming ? "text/event-stream" : "application/json")
+        c.meter.native=local != nil && response.mimeType=="application/x-ndjson"
+        c.meter.streaming=c.meter.native || response.mimeType == "text/event-stream"
+        c.countable=status==200 && c.header?.generation==true
+        begin(c,status,c.meter.native ? "application/x-ndjson" : c.meter.streaming ? "text/event-stream" : "application/json")
         completionHandler(.allow)
         flush(c)
     }
@@ -687,7 +755,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         if !c.responding { reject(c, .backend); return }
         let result=c.meter.finish()
         c.output.append(result.tail)
-        if error==nil,let count=result.usage { onUsage(count) }
+        if error==nil,c.countable,let count=result.usage { onUsage(count) }
         c.finished = true
         flush(c)
     }

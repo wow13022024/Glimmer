@@ -9,10 +9,10 @@ const modelKey=item=>createHash('sha256').update(item.usageID || item.id).digest
 const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seconds:0});
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
 function responseCounts(obj) {
-    const u=obj?.usage;
-    const prompt=u?.prompt_tokens ?? obj?.prompt_eval_count,output=u?.completion_tokens ?? obj?.eval_count;
+    const u=obj?.usage ?? obj?.response?.usage;
+    const prompt=u?.prompt_tokens ?? u?.input_tokens ?? obj?.prompt_eval_count,output=u?.completion_tokens ?? u?.output_tokens ?? obj?.eval_count;
     if (!valid(prompt) || !valid(output)) return null;
-    const cached=u?.prompt_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
+    const cached=u?.prompt_tokens_details?.cached_tokens ?? u?.input_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
     const cache=valid(cached) ? Math.min(cached,prompt):0;
     const seconds=obj.eval_duration/1e9 || obj.timings?.predicted_ms/1000;
     const timed=output>0 && seconds>0 && seconds<86400;
@@ -43,7 +43,7 @@ function stamp(file) {
 }
 
 // Read only local Ollama counts. Keep the external data out of usage.json.
-function openCodeRows({file,model,cancelled}) {
+function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
     const {DatabaseSync}=require('node:sqlite');
     const db=new DatabaseSync(file,{readOnly:true});
     try {
@@ -61,13 +61,13 @@ function openCodeRows({file,model,cancelled}) {
                     json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
                 FROM session_message
                 WHERE type IN ('assistant','compaction') AND check_active() AND json_extract(data,'$.model.providerID')='ollama'
-                  AND json_extract(data,'$.model.id')=?
+                  AND json_extract(data,'$.model.id')=? AND time_created<?
                   AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
             )
             SELECT day,model,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
                 sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
                 sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
-            FROM samples WHERE prompt+generated+cached>0 GROUP BY day,model`).all(model);
+            FROM samples WHERE prompt+generated+cached>0 GROUP BY day,model`).all(model,before);
         return rows.filter(r=>r.day && [r.calls,r.input,r.output,r.cache,r.timedTokens,r.elapsed]
             .every(n=>Number.isSafeInteger(n) && n>=0 && n<1e12))
             .map(({day,model,calls,input,output,cache,timedTokens,elapsed})=>({day,model,source:'opencode',
@@ -130,7 +130,7 @@ class UsageBook {
         let timer;
         request.data=new Promise((resolve,reject)=>{
             const cancelled=new Int32Array(new SharedArrayBuffer(4));
-            const worker=new Worker(__filename,{workerData:{usageQuery:true,file:this.db,model,cancelled}});
+            const worker=new Worker(__filename,{workerData:{usageQuery:true,file:this.db,model,cancelled,before:this.legacyBefore}});
             request.cancel=()=>{
                 Atomics.store(cancelled,0,1);
                 reject(Error('cancelled'));

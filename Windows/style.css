@@ -13,6 +13,10 @@
   --edge: rgb(255 255 255 / 11%);
   --base: #1a191a;
   --curve: superellipse(1.35);
+  --tracking: .5pt;
+  letter-spacing: var(--tracking);
+  /* Chromium adds tracking after both the previous glyph and the space. */
+  word-spacing: calc(-2 * var(--tracking));
   font: 13px/1.4 "Chiron GoRound TC VF", "Microsoft YaHei UI", sans-serif;
   color: var(--text);
   user-select: none;
@@ -25,6 +29,16 @@ body {
   min-height: 100vh;
   margin: 0;
   overflow-x: hidden;
+  isolation: isolate;
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  border-radius: 18px;
+  corner-shape: var(--curve);
   background:
     radial-gradient(ellipse at 8% 0%, rgb(255 181 88 / 12%), transparent 60%),
     radial-gradient(ellipse at 90% 95%, rgb(254 185 93 / 6%), transparent 52%),
@@ -40,6 +54,7 @@ svg {
 }
 button, input, textarea {
   color: inherit; background: transparent; border: 0; padding: 0; margin: 0; font: inherit;
+  letter-spacing: inherit; word-spacing: inherit;
   -webkit-app-region: no-drag;
   -webkit-tap-highlight-color: transparent;
 }
@@ -113,7 +128,7 @@ header img { box-shadow: 0 1px 2px #0006, 0 0 0 1px #fff1; }
   min-width: 0; padding: 16px 17px 14px;
   display: grid; grid-template-columns: minmax(0,1fr); gap: 12px;
 }
-#model, #info, .title, .description, .path {
+#model, #infoText, .title, .description, .path {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
 #model {
@@ -138,30 +153,34 @@ header img { box-shadow: 0 1px 2px #0006, 0 0 0 1px #fff1; }
   display: inline-flex; justify-content: center; align-items: center;
   width: 80px; height: 26px;
 }
-#contextText, #actual { line-height: 16px; font-weight: 500; }
-body:has(#contextPicker:not([hidden])) { background: #222225; }
+.contextUnit, .usageUnit { display: inline-block; font-style: normal; white-space: normal; }
+.contextUnit { margin-left: 2pt; }
+.usageUnit { margin-left: 4pt; }
+#contextText, #actual { font-size: min(13px, 112px / var(--digits,1)); line-height: 16px; font-weight: 500; }
+body:has(#contextPicker:not([hidden]))::before { background: #303033; }
 #sizes {
   position: relative;
-  max-height: 236px; overflow-y: auto; overscroll-behavior: contain;
+  max-height: 232px; overflow-y: auto; overscroll-behavior: contain;
 }
 /* A translating last row must not change the scroll range. */
 #contextGrid, #items, #messages { overflow: clip; }
 #contextGrid {
-  display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); grid-auto-rows: 112px; gap: 12px;
+  display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); grid-auto-rows: 112px; gap: 8px 12px;
 }
-#sizes button:only-child { grid-column: span 2; width: calc(50% - 6px); justify-self: center; }
-#sizes button { position: relative; flex-direction: column; gap: 10px; }
+#sizes button:only-child { grid-column: 2; }
+#contextGrid:has(> button:nth-child(2):last-child) { grid-template-columns: repeat(2,calc((100% - 24px)/3)); justify-content: center; }
+#sizes button { position: relative; flex-direction: column; gap: 4px; }
 #sizes button:focus-visible { outline-offset: -2px; }
-#sizes .check { position: absolute; top: 11px; right: 11px; width: 16px; height: 16px; }
+#sizes .check { position: absolute; top: 7px; right: 7px; width: 13px; height: 13px; }
 #sizes [aria-pressed="true"], .entry.current, .bubble.user { background-color: var(--tint); --sheet: 255 187 89; }
-.contextCaption { display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 17px; color: var(--soft); white-space: nowrap; }
+.contextCaption { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; line-height: 16px; color: var(--soft); white-space: nowrap; }
 .sizeValue { color: var(--text); }
 .contextStack {
   display: grid; place-content: center; align-items: center; grid-auto-rows: 7px;
-  width: 72px; height: 56px;
+  width: 64px; height: 46px;
 }
 .contextStack i {
-  width: 52px; height: 52px; border-radius: 9px; corner-shape: var(--curve);
+  width: 44px; height: 44px; border-radius: 9px; corner-shape: var(--curve);
   transform: scaleY(.48) rotate(45deg); border: 1.5px solid #ffffffb3;
   background: linear-gradient(to right, rgb(var(--sheet, 219 227 242) / 70%), rgb(var(--sheet, 219 227 242) / 26%));
   box-shadow: 4px 4px 7px #0004;
@@ -210,6 +229,7 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
   max-width: 94%;
 }
 .bubble.user { align-self: flex-end; }
+.bubble .indent { letter-spacing: normal; word-spacing: normal; }
 #composer, #searchRow { padding: 7px 10px 7px 14px; gap: 9px; }
 #composer { cursor: text; }
 #message { line-height: 21px; resize: none; max-height: 63px; field-sizing: content; }
@@ -258,10 +278,10 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
 @media (prefers-reduced-motion: reduce) {
   #shareTrack { transform: none !important; }
 }
-#shareFields .row { display: grid; grid-template-columns: max-content minmax(0,1fr); height: 50px; color: var(--soft); font-weight: 500; letter-spacing: .4px; }
+#shareFields .row { display: grid; grid-template-columns: max-content minmax(0,1fr); height: 50px; color: var(--soft); font-weight: 500; }
 #shareFields .row + .row { border-top: 1px solid var(--edge); }
 #shareFields button {
-  height: 34px; font-size: 12px; font-weight: 400; letter-spacing: inherit; color: var(--text);
+  height: 34px; font-size: 12px; font-weight: 400; color: var(--text);
 }
 #copy, #shareFields button {
   display: grid; grid-template-columns: minmax(0,1fr); text-align: right;
@@ -279,18 +299,19 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
 #foldersHelp { font-size: 12px; color: var(--soft); }
 #list { flex: 1; min-height: 0; }
 .entry {
-  padding: 10px 12px; gap: 12px; min-height: 62px; flex: none;
+  padding: 7px 12px; gap: 12px; min-height: 74px; flex: none;
   text-align: left;
 }
+.entry.connectLocal { min-height: 50px; gap: 8px; color: var(--gold); }
 .cube {
   flex: none; width: 34px; height: 34px; background: #ffffff12;
   display: grid; place-items: center; color: #c4c4c6;
 }
 .current .cube { color: var(--gold); }
 .cube svg { width: 20px; height: 20px; }
-.details { display: grid; gap: 3px; min-width: 0; flex: 1; }
-.title, .sizeValue { font-size: 14px; font-weight: 600; }
-.description.capabilities { white-space: normal; overflow-wrap: anywhere; }
+.details { display: grid; grid-template-columns: minmax(0,1fr); gap: 2px; min-width: 0; flex: 1; }
+.title { font-size: 14px; font-weight: 600; }
+.sizeValue { font-size: 15px; line-height: 18px; font-weight: 600; }
 .description { font-size: 11px; color: var(--soft); }
 .check { background: var(--gold); color: #2a1e10; border-radius: 50%; padding: 2px; width: 18px; height: 18px; }
 .folder {
@@ -301,7 +322,8 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
 #footer { gap: 12px; padding-top: 14px; border-top: 1px solid var(--edge); min-height: 40px; }
 #add { flex: none; color: var(--gold); }
 #manage { flex: none; color: var(--soft); }
-#info { flex: 1; font-size: 11px; color: var(--soft); text-align: center; }
+#info { display: flex; justify-content: center; min-width: 0; flex: 1; font-size: 11px; color: var(--soft); }
+#infoMemory { flex: none; white-space: pre; }
 #footer .refresh { flex: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::after { animation: none !important; transition: none !important; }
@@ -349,14 +371,14 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
   color: var(--soft);
 }
 #usageHeadline { font-size: 12px; white-space: nowrap; }
-#usageHeadline > div { display: flex; align-items: baseline; gap: 6px; }
-#usageHeadline strong { font-size: min(29px, 265px / var(--digits,1)); font-weight: 600; color: var(--text); letter-spacing: -.02em; }
-#usageHeadline > span { display: flex; align-items: center; gap: 4px; margin-top: 4px; font-size: 11px; }
+#usageHeadline > div { display: flex; align-items: baseline; gap: 6pt; }
+#usageHeadline strong { font-size: 29px; font-weight: 600; color: var(--text); }
+#usageHeadline > span { display: flex; align-items: center; gap: 4pt; margin-top: 4px; font-size: 11px; }
 #usageHeadline > span > span { white-space: nowrap; position: relative; top: -.5px; }
 #usageHeadline img { width: 16px; height: 16px; filter: invert(75%); transform: translateY(.5px); -webkit-user-drag: none; }
 #usageHeadline b:empty { display: none; }
 #speedMark:has(+ #usageSpeed:not(:empty)) { transform: translateY(-1px); }
-#usageHeadline b { color: #dedcda; font-size: min(13px, 198px / var(--digits,1)); font-weight: 500; }
+#usageHeadline b { color: #dedcda; font-size: 13px; font-weight: 500; }
 #usageDial { width: var(--dial); height: var(--dial); }
 #usageDial svg { display: block; width: 100%; height: 100%; stroke-width: 7px; }
 #usageDial svg:has([visibility="visible"]) > circle { visibility: hidden; }
@@ -371,17 +393,15 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
 #tokenParts div + div { position: relative; }
 #tokenParts div + div::after { content: ""; position: absolute; left: 0; top: calc(50% - 13px); height: 26px; border-left: 1px solid var(--edge); }
 #tokenParts div { color: var(--section); white-space: nowrap; }
-#tokenParts b { display: block; margin-top: 3px; font-size: min(14px, 162px / var(--digits,1)); font-weight: 500; line-height: 18px; }
+#tokenParts b { display: block; margin-top: 3px; font-size: 14px; font-weight: 500; line-height: 18px; }
 #usageDetails { display: flex; flex-direction: column; min-height: 0; padding: 0 4px; }
 #usageRows { min-height: 0; overflow-y: auto; }
 #usageRows .line { margin: 5px 0; }
-.usageRow { display: grid; grid-template-columns: minmax(0,1fr) 82px 104px; align-items: center; gap: 8px; height: 28px; }
+.usageRow { display: grid; grid-template-columns: minmax(0,1fr) max-content 104px; align-items: center; gap: 8px; height: 28px; }
 .usageRow.inactive { color: var(--soft); }
 .usageRow span:not(:first-child) { text-align: right; white-space: nowrap; }
 .usageName { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .usageName img { vertical-align: -3px; margin-right: 8px; width: 16px; height: 16px; filter: invert(68%); -webkit-user-drag: none; }
-#usageRows .usageRow span:nth-child(2) { font-size: min(13px, 128px / var(--digits)); }
-#usageRows .usageRow span:last-child { font-size: min(13px, 160px / var(--digits)); }
 .usageHeader { color: var(--soft); font-size: 11px; height: 20px; flex: none; }
 .usageNotice { color: var(--gold); font-size: 11px; margin-bottom: 5px; }
 .usageEmpty { color: var(--soft); line-height: 27px; text-align: center; }

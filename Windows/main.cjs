@@ -9,7 +9,7 @@ const {Backend}=require('./backend.cjs');
 const name='Glimmer';
 const file=path.join(__dirname,'index.html');
 const hasGlass=process.platform==='win32' && Number(release().split('.')[2])>=22621;
-const actions=new Set(['state','initialize','scan','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey']);
+const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey']);
 let win, tray, backend, shuttingDown=false, finished=false, picked=null;
 let trayPhase='', trayStatus='', trayStopTimer;
 function show(){
@@ -52,6 +52,22 @@ function syncTray(state,showStopping=false){
 function trusted(sender){
     return win && !win.isDestroyed() && sender.senderFrame===win.webContents.mainFrame &&
         sender.senderFrame.url===pathToFileURL(file).href;
+}
+// Match the 18px superellipse in style.css, including on systems without DWM rounding.
+function shapeWindow(){
+    if(process.platform!=='win32' || !win || win.isDestroyed() || win.isMinimized())return;
+    const {width,height}=win.getContentBounds();
+    const radius=18, exponent=2**1.35;
+    if(width<=2*radius || height<=2*radius)return;
+    const rects=[{x:0,y:radius,width,height:height-2*radius}];
+    for(let y=0;y<radius;y++){
+        const normal=1-(y+0.5)/radius;
+        const inset=Math.round(radius*(1-(1-normal**exponent)**(1/exponent)));
+        const row={x:inset,y,width:width-inset*2,height:1};
+        rects.push(row,{...row,y:height-1-y});
+    }
+    // Native window regions may be unavailable. Keep the CSS corners and the window usable.
+    try {win.setShape?.(rects);} catch (error) {console.warn('无法设置窗口圆角',error.message);}
 }
 function resize(height){
     if(!Number.isFinite(height)) return;
@@ -110,14 +126,17 @@ async function launch(){
         notify(event,data){emit(event,data);if(event==='state')syncTray(data);}});
     win=new BrowserWindow({width:390,height:370,frame:false,show:false,title:name,icon,
         resizable:false,maximizable:false,fullscreenable:false,roundedCorners:true,
-        backgroundColor:hasGlass?'#00000000':'#1a191a',backgroundMaterial:hasGlass?'acrylic':'none',
+        transparent:!hasGlass,backgroundColor:'#00000000',backgroundMaterial:hasGlass?'acrylic':'none',
         webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,
             nodeIntegration:false,webSecurity:true,devTools:false,additionalArguments:hasGlass?['--glimmer-glass']:[]}});
     win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
     win.webContents.on('will-navigate',e=>e.preventDefault());
     win.webContents.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
     win.on('close',e=>{if(!finished){e.preventDefault();win.hide();}});
-    win.once('ready-to-show',show);
+    win.on('resize',shapeWindow);
+    win.on('restore',shapeWindow);
+    win.on('moved',shapeWindow);
+    win.once('ready-to-show',()=>{shapeWindow();show();});
     tray=new Tray(icon.resize({width:32,height:32}));
     tray.on('click',show);syncTray(backend.snapshot());
     bind();

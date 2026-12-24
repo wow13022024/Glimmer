@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.0/Glimmer-v1.0.0-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.0/Glimmer-v1.0.0-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.0">v1.0.0 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.1/Glimmer-v1.0.1-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.1/Glimmer-v1.0.1-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.1">v1.0.1 发布说明</a>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 | 平台 | 安装方式 |
 | :--- | :--- |
-| **macOS 14+** · Apple Silicon | 打开 DMG，将 Glimmer 拖入「应用程序」。内置 Ollama 和 GGUF 引擎需要 macOS 27 或更高版本，较早系统可使用已安装的兼容引擎或本机服务。 |
+| **macOS 14+** · Apple Silicon | 打开 DMG，将 Glimmer 拖入「应用程序」。内置 MLX-LM 需要 macOS 15+，内置 Ollama 和 GGUF 引擎需要 macOS 27+。较早系统可使用已安装的兼容引擎或本机服务。 |
 | **Windows** · x64 | 运行 EXE，按向导安装。可使用本机 Ollama 或随附的 CPU 运行组件。 |
 
 <details>
@@ -35,17 +35,17 @@
 
 Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[官方发布页](https://github.com/wow13022024/Glimmer/releases)下载安装包并核对 SHA-256 校验值。
 
-升级前先保存需要保留的对话，再从菜单栏或系统托盘选择「退出软件」。从「微光智能」迁移时，若要沿用共享密钥，请保留原钥匙串条目和用户数据。详见[安装与升级](使用说明.md#安装与升级)。
+升级前请保存需要保留的对话，再从菜单栏或系统托盘选择「退出软件」。从「微光智能」迁移时，若要沿用共享密钥，请保留原钥匙串条目和用户数据。详见[安装与升级](使用说明.md#安装与升级)。
 
 </details>
 
 ### 开始第一次对话
 
 1. **选择模型**　点击模型名，从列表中选择已安装的模型。找不到时，点击「添加目录」指定模型所在的文件夹。
-2. **设定上下文**　首次使用可保留默认值。内存紧张时，先停止模型，再点击上下文数字调低一档。
+2. **设定上下文**　可先保留默认档位。内存紧张时，停止模型后点击上下文数字调低一档。显示「引擎管理」时无需在这里设置。
 3. **启动并对话**　点击「启动模型」，等状态变为「运行中」，打开「对话」即可发送消息。
 
-要在编辑器里使用模型，点击主窗口的本地服务地址即可复制。关闭窗口后，仍可从 macOS 菜单栏或 Windows 系统托盘控制模型。
+要在编辑器里使用模型，点击主窗口的「本地服务」地址即可复制。使用 OpenAI 兼容接口时，在地址末尾加上 `/v1`。若 OpenCode 中有唯一匹配的单模型本机配置，Glimmer 会在端口变化后尝试[同步地址](使用说明.md#端口与-opencode-同步)。关闭窗口后，仍可从 macOS 菜单栏或 Windows 系统托盘控制模型。
 
 ## 功能截图
 
@@ -54,7 +54,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 按名称、格式或能力搜索模型，安装新模型后点击刷新。选择上下文时可查看识别到的上限和当前档位。
 
 <p align="center">
-  <img src="docs/screenshots/picker.png" width="45%" alt="macOS 模型列表，显示引擎、量化格式和能力标签">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="macOS 上下文选择，双列显示可选档位">
+  <img src="docs/screenshots/picker.png" width="45%" alt="macOS 模型列表，显示引擎、量化格式和能力标签">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="macOS 上下文选择，显示可选档位及模型上限">
 </p>
 
 ### 连接局域网设备
@@ -81,9 +81,11 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 <details>
 <summary>用量如何统计？哪些数据会保留？</summary>
 
-内置对话和共享请求完成后立即记账。统计页可见时，Glimmer 约每 3 秒只读查询一次匹配的本机 OpenCode 记录。在其他页面或关窗驻留时，间隔延长至约 60 秒。完全退出后停止查询。
+Glimmer 会在内置对话、本机 API 和网络共享请求完成后更新用量。让 OpenCode 或其他客户端连接主窗口显示的「本地服务」地址，就能按当前模型统计。如需[接入其他本机引擎](使用说明.md#接入其他本机引擎)，可在模型搜索框粘贴本机服务地址，再点「接入本机」。
 
-用量记录保存在本机，不包含对话正文或访问密钥。其他应用直接调用模型引擎的用量可能未计入。详见[统计口径](使用说明.md#查看用量统计)。
+对于能匹配到旧记录的 Ollama 模型，Glimmer 会在用量页可见时约每 3 秒只读检查一次升级前的 OpenCode 历史记录。在其他页面或关窗驻留时，间隔延长至约 60 秒。完全退出后停止查询。
+
+用量记录保存在本机，不包含对话正文或访问密钥。绕过 Glimmer 直接访问引擎端口的请求无法计入。引擎未返回 Token 数时只记录调用次数。详见[统计口径](使用说明.md#查看用量统计)。
 
 </details>
 

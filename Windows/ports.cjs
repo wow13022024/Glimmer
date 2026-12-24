@@ -1,0 +1,181 @@
+'use strict';
+const fs=require('node:fs');
+const path=require('node:path');
+const {execFile}=require('node:child_process');
+const {isDeepStrictEqual}=require('node:util');
+
+function valid(port) {return Number.isInteger(port) && port>=1024 && port<=65535;}
+function localPort(value) {
+    const match=typeof value==='string' && value.match(/^(?:http:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{1,5})\/?$/i);
+    if (match && valid(+match[1])) return +match[1];
+}
+
+// The same name allowlist runs in PowerShell and in the native tasklist fallback.
+// Only a process attached to a loopback/wildcard listener can become a candidate.
+const native=[
+    ['ollama',/^ollama(?: app)?$/i],
+    ['studio',/^(?:llmster|LM Studio(?: Helper)?)$/i],
+    ['llama.cpp',/^(?:llama-server(?:[-_](?:avx[0-9]*|cuda[0-9]*|vulkan|cpu))?|llama_cpp\.server)$/i],
+    ['koboldcpp',/^koboldcpp(?:[-_](?:nocuda|cuda|rocm|vulkan|cpu|windows|avx[0-9]*|[0-9.]+))*$/i],
+    ['vllm',/^vllm$/i],
+    ['sglang',/^sglang$/i]
+];
+// Match the interpreter's entry point, never a module name embedded in a prompt,
+// arbitrary script argument, environment or a Python -c string.
+const python=[
+    ['vllm',/(?:-m\s+"?vllm\.entrypoints\.openai\.api_server"?|(?:-m\s+"?vllm"?|"[^"]*[\\/]vllm\.exe"|\S*[\\/]vllm\.exe)\s+serve)/],
+    ['sglang',/-m\s+"?sglang\.(?:launch_server|srt\.entrypoints\.http_server)"?/],
+    ['llama.cpp',/-m\s+"?llama_cpp\.server"?/],
+    ['koboldcpp',/(?:-m\s+"?koboldcpp"?|"[^"]*[\\/]koboldcpp\.py"|\S*[\\/]koboldcpp\.py|koboldcpp\.py)/]
+].map(([engine,pattern])=>[engine,new RegExp(/^("[^"]+"|\S+)\s+(?:-[uEsBIOSq]+\s+)*/.source+pattern.source+/(?:\s|$)/.source,'i')]);
+
+function classify(rules,variable) {
+    return rules.map(([engine,regex],i)=>(i?'elseif':'if')+
+        " ("+variable+" -match '"+regex.source+"') { $engine='"+engine+"' }").join(' ');
+}
+const script=[
+    "$ErrorActionPreference='Stop'",
+    "$sockets=Get-NetTCPConnection -State Listen | Where-Object { ($_.LocalAddress -in '127.0.0.1','0.0.0.0','::') -and $_.LocalPort -ge 1024 }",
+    'foreach ($group in ($sockets | Group-Object OwningProcess)) {',
+    '  $owner=[int]$group.Name',
+    '  $name=(Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName',
+    '  $engine=$null',
+    '  '+classify(native,'$name'),
+    "  if ($name -match '^pythonw?(?:[0-9.]+)?$') {",
+    // Query only the listening Python PID. No command line leaves this child.
+    '    $cmd=(Get-CimInstance Win32_Process -Filter "ProcessId=$owner" -Property CommandLine -ErrorAction SilentlyContinue).CommandLine',
+    '    '+classify(python,'$cmd'),
+    '  }',
+    '  if ($engine) { foreach ($socket in $group.Group) { "$engine $($socket.LocalPort)" } }',
+    '}'
+].join('\n');
+
+function listener(engine,port) {
+    if (!valid(port) || !native.some(([name])=>engine===name)) return;
+    return engine==='studio' || engine==='ollama' ? engine+':'+port : 'compatible:'+port+':'+engine;
+}
+function runSystem(file,args) {
+    return new Promise(resolve=>execFile(file,args,{windowsHide:true,timeout:3500,maxBuffer:4096*1024},
+        (err,out)=>resolve(err?null:out)));
+}
+async function listeners(root=process.platform==='win32' && process.env.SystemRoot,run=runSystem) {
+    if (!root || !path.win32.isAbsolute(root) || /^[\\/]{2}/.test(root)) return [];
+    const system=path.win32.join(root,'System32');
+    const shell=path.win32.join(system,'WindowsPowerShell','v1.0','powershell.exe');
+    const output=await run(shell,['-NoProfile','-NonInteractive','-Command',script]);
+    const found=new Set();
+    if (output!==null) {
+        for (const line of output.trim().split(/\r?\n/)) {
+            const [engine,port]=line.trim().split(/\s+/);
+            const value=listener(engine,Number(port));
+            if (value) found.add(value);
+        }
+    } else {
+        // When PowerShell or its networking module is unavailable, use only
+        // exact native image names. A bare python.exe never identifies an engine.
+        const [tasks,sockets]=await Promise.all([
+            run(path.win32.join(system,'tasklist.exe'),['/FO','CSV','/NH']),
+            run(path.win32.join(system,'netstat.exe'),['-ano','-p','tcp'])
+        ]);
+        const names=new Map();
+        for (const line of (tasks || '').split(/\r?\n/)) {
+            const match=line.match(/^"([^"]+)\.exe","(\d+)"/i);
+            if (!match) continue;
+            const rule=native.find(([,regex])=>regex.test(match[1]));
+            if (rule) names.set(match[2],rule[0]);
+        }
+        for (const line of (sockets || '').split(/\r?\n/)) {
+            const match=line.match(/^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$/i);
+            const value=match && listener(names.get(match[2]),Number(match[1]));
+            if (value) found.add(value);
+        }
+    }
+    return [...found];
+}
+function apiEngine(found,port) {
+    const engines=found.filter(row=>row.startsWith('compatible:'+port+':')).map(row=>row.split(':')[2]);
+    return engines.length===1 && listener(engines[0],port)?.startsWith('compatible:') ? engines[0]:undefined;
+}
+function candidates(kind,env,defaults,found,configured) {
+    if (kind==='compatible') {
+        const explicit=(env.GLIMMER_API_PORTS || '').split(',').map(Number);
+        const ports=found.filter(s=>s.startsWith('compatible:')).map(s=>Number(s.split(':')[1]));
+        return [...new Set([...explicit,...ports].filter(valid))].slice(0,12);
+    }
+    const hint=kind==='ollama' ? localPort(env.OLLAMA_HOST) :
+        localPort(env.LM_STUDIO_HOST || env.LMSTUDIO_HOST) || Number(env.LM_STUDIO_PORT || env.LMSTUDIO_PORT);
+    const ports=found.filter(s=>s.startsWith(kind+':')).map(s=>Number(s.split(':')[1]));
+    return [...new Set([hint,...configured,defaults[kind],...ports].filter(valid))].slice(0,12);
+}
+function parse(text) {
+    // Keep strings intact, including URLs and comment delimiters inside them.
+    const without=text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n\r]*|\/\*[\s\S]*?\*\//g,s=>s.startsWith('"')?s:' ');
+    return JSON.parse(without.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g,s=>s===','?'':s));
+}
+function configs(home,env) {
+    const dir=env.OPENCODE_CONFIG_DIR || path.join(env.XDG_CONFIG_HOME || path.join(home,'.config'),'opencode');
+    const paths=env.OPENCODE_CONFIG ? [env.OPENCODE_CONFIG] : ['opencode.json','opencode.jsonc'].map(n=>path.join(dir,n));
+    const result=[];
+    for (const file of paths) {
+        if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file)) continue;
+        try {
+            const stat=fs.lstatSync(file);
+            if (!stat.isFile() || stat.size>2*1024*1024) continue;
+            const text=fs.readFileSync(file,'utf8');
+            const root=parse(text);
+            for (const group of ['providers','provider']) {
+                for (const [key,p] of Object.entries(root[group] || {})) {
+                    if (!p || typeof p!=='object' || (p.settings && p.options)) continue;
+                    const section=p.settings?'settings':p.options?'options':group==='providers'?'settings':'options';
+                    const base=p[section]?.baseURL;
+                    const kind=key==='ollama'?'ollama':key==='lmstudio'?'studio':null;
+                    const match=typeof base==='string' && base.match(/^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})(?:\/(?:v1|api))?\/?$/i);
+                    const port=match ? +match[2] : base===undefined && group==='providers' && kind ? (kind==='studio'?1234:11434):0;
+                    if (!valid(port) || (p[section]!==undefined && (!p[section] || typeof p[section]!=='object' || Array.isArray(p[section])))) continue;
+                    const models=Object.entries(p.models || {}).map(([id,v])=>v?.modelID || v?.id || id);
+                    result.push({file,text,group,key,section,port,kind,models,base});
+                }
+            }
+        } catch {} // Unreadable or unsupported settings never block local inference.
+    }
+    return result;
+}
+function binding(entries,item,catalog=[]) {
+    if (!item || item.scoped) return;
+    const matches=(e,m)=>e.models.includes(m.name) &&
+        (!e.kind || (e.kind==='studio' ? m.backend==='LM Studio':m.backend.startsWith('Ollama')));
+    const options=entries.filter(e=>matches(e,item));
+    if (options.length!==1) return;
+    const [entry]=options;
+    if (!catalog.some(m=>m.id!==item.id && m.name===item.name && matches(entry,m))) return entry;
+}
+// Splice only the address. Reparse and verify the whole document before an atomic swap.
+function sync(entry,port) {
+    if (!entry || entry.port===port) return true;
+    if (!valid(port) || entry.models.length!==1) return false;
+    const {file,text,group,key,section,base}=entry;
+    const tmp=file+'.glimmer-'+process.pid+'.tmp';
+    let created=false;
+    try {
+        const expected=parse(text), p=expected[group][key];
+        const next=base ? base.replace(/:\d+(?=\/|$)/,':'+port) : 'http://127.0.0.1:'+port+'/v1';
+        const container=p[section] || p;
+        const anchor=base ? /"baseURL"\s*:\s*"[^"]*"/g : new RegExp(RegExp.escape(JSON.stringify(p[section]?section:key))+'\\s*:\\s*\\{','g');
+        const pair='"baseURL": '+JSON.stringify(next);
+        const addition=(p[section]?pair:'"'+section+'": {'+pair+'}')+(Object.keys(container).length?', ':'');
+        (p[section]??={}).baseURL=next;
+        for (const m of text.matchAll(anchor)) {
+            const replace=base?m[0].replace(/:\d+(?=\/|")/,':'+port):m[0]+addition;
+            const output=text.slice(0,m.index)+replace+text.slice(m.index+m[0].length);
+            if (!isDeepStrictEqual(parse(output),expected)) continue;
+            if (!fs.lstatSync(file).isFile() || fs.readFileSync(file,'utf8')!==text) return false;
+            fs.writeFileSync(tmp,output,{flag:'wx',mode:0o600});
+            created=true;
+            if (fs.readFileSync(file,'utf8')!==text) return false;
+            fs.renameSync(tmp,file);
+            return true;
+        }
+    } catch {} finally {if (created) try {fs.unlinkSync(tmp);} catch {}}
+    return false;
+}
+module.exports={valid,localPort,configs,binding,sync,listeners,apiEngine,candidates};

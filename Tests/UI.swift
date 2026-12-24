@@ -278,6 +278,9 @@ extension Delegate {
             precondition(m.page == .sharing && m.shareEnabled==initialSharing)
             let quantities=[0,1,4999,5000,15_000,1_076_000,999_994_999,999_995_000,1_500_000_000]
             precondition(quantities.map{UsageCount().quantity($0)} == ["0.00 M","0.00 M","0.00 M","0.01 M","0.02 M","1.08 M","999.99 M","1.00 B","1.50 B"])
+            let large=[999_994_999_999,999_995_000_000,123_456_789_123_456,1_500_000_000_000_000,
+                       99_999_994_999_999_999,99_999_995_000_000_000,Int.max]
+            precondition(large.map{UsageCount().quantity($0)} == ["999.99 B","1.00 T","123.46 T","1,500.00 T","99,999.99 T","1.00E5 T","9.22E6 T"])
             precondition(UsageCount(calls:1).quantity(0)=="—")
             precondition(UsageCount(calls:2,reported:1).quantity(250_000)=="0.25 M")
             precondition([0,1,12,99_999_999,100_000_000].map{UsageCount(calls:$0).callCount} == ["00","01","12","99,999,999","1.00亿"])
@@ -302,6 +305,7 @@ extension Delegate {
             click(132,162);await pause()
             precondition(!m.browsing);print("selected",!m.browsing,m.selected?.title ?? "")
             // Use a fixed range here so this UI test does not depend on the first installed model.
+            precondition(ModelName.variants("DeepSeek-R1-Distill-Qwen 14B").first=="DeepSeek-R1…Qwen 14B")
             let original=m.selected
             let previous=m.context
             var fixture=LocalModel(backend:.ollama,name:"context:fixture",maxContext:1048576)
@@ -319,20 +323,20 @@ extension Delegate {
             for (i,n) in [8,16,32,64].enumerated(){
                 click(309,222);await pause()
                 precondition(m.choosingContext)
-                click(106+CGFloat(i%2)*178,154+CGFloat(i/2)*124);await pause()
+                click(76+CGFloat(i%3)*118,154+CGFloat(i/3)*120);await pause()
                 precondition(!m.choosingContext && m.context==Double(n))
                 snapshot("HaloContext"+String(n))
             }
             m.context=1024
             click(309,222);await pause()
             precondition(m.choosingContext && w.frame.height==initialHeight)
-            click(106,154);await pause()
+            click(195,154);await pause()
             precondition(!m.choosingContext && m.context==128)
             fixture.maxContext=98000
             m.selected=fixture
             m.context=98000.0/1024
             click(309,222);await pause()
-            click(106,278);await pause()
+            click(195,274);await pause()
             precondition(!m.choosingContext && m.contextTokens==98000)
             m.preferences.removeObject(forKey:"ctx."+fixture.id)
             m.selected=original

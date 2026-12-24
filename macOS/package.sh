@@ -9,7 +9,9 @@ cd "$work"
 mkdir -p DMG
 cp "$root/macOS/DMG/Dawn.png" DMG/
 swift "$root/macOS/DMG/Layout.swift"
-hdiutil create -size 440m -fs HFS+ -volname Glimmer DMG/work.dmg
+# Include file-system overhead and the background without fixing the runtime size.
+app_kib=$(du -sk Glimmer.app | cut -f1)
+hdiutil create -size "$((app_kib / 1024 + 160))m" -fs HFS+ -volname Glimmer DMG/work.dmg
 hdiutil attach -nobrowse -noautoopen DMG/work.dmg
 trap 'if [[ -d "$volume" ]]; then hdiutil detach "$volume"; fi' EXIT
 ditto Glimmer.app "$volume/Glimmer.app"
