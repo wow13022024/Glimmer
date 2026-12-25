@@ -10,13 +10,22 @@ const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seco
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
 function responseCounts(obj) {
     const u=obj?.usage ?? obj?.response?.usage;
-    const prompt=u?.prompt_tokens ?? u?.input_tokens ?? obj?.prompt_eval_count,output=u?.completion_tokens ?? u?.output_tokens ?? obj?.eval_count;
-    if (!valid(prompt) || !valid(output)) return null;
-    const cached=u?.prompt_tokens_details?.cached_tokens ?? u?.input_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
-    const cache=valid(cached) ? Math.min(cached,prompt):0;
+    const prompt=u?.prompt_tokens ?? u?.input_tokens ?? obj?.prompt_eval_count;
+    let output=u?.completion_tokens ?? u?.output_tokens ?? obj?.eval_count,input,cache;
+    if (valid(prompt) && valid(output)) {
+        const cached=u?.prompt_tokens_details?.cached_tokens ?? u?.input_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
+        cache=valid(cached) ? Math.min(cached,prompt):0;
+        input=prompt-cache;
+    } else {
+        // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
+        input=obj?.timings?.prompt_n;
+        output=obj?.timings?.predicted_n;
+        cache=obj?.timings?.cache_n ?? 0;
+        if (!valid(input) || !valid(output) || !valid(cache)) return null;
+    }
     const seconds=obj.eval_duration/1e9 || obj.timings?.predicted_ms/1000;
     const timed=output>0 && seconds>0 && seconds<86400;
-    return {calls:1,reported:1,input:prompt-cache,output,cache,timedTokens:timed?output:0,seconds:timed?seconds:0};
+    return {calls:1,reported:1,input,output,cache,timedTokens:timed?output:0,seconds:timed?seconds:0};
 }
 function add(target,values) {
     for (const key of Object.keys(target)) target[key]+=values[key];
@@ -60,15 +69,19 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
                     coalesce(json_extract(data,'$.tokens.cache.read'),0) cached,
                     json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
                 FROM session_message
-                WHERE type IN ('assistant','compaction') AND check_active() AND json_extract(data,'$.model.providerID')='ollama'
-                  AND json_extract(data,'$.model.id')=? AND time_created<?
+                WHERE type IN ('assistant','compaction') AND time_created<? AND check_active() AND json_valid(data)
+                  AND json_extract(data,'$.model.providerID')='ollama' AND json_extract(data,'$.model.id')=?
                   AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
+                  AND coalesce(json_type(data,'$.tokens.cache.read'),'null') IN ('integer','null')
             )
             SELECT day,model,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
                 sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
                 sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
-            FROM samples WHERE prompt+generated+cached>0 GROUP BY day,model`).all(model,before);
-        return rows.filter(r=>r.day && [r.calls,r.input,r.output,r.cache,r.timedTokens,r.elapsed]
+            FROM samples
+            WHERE prompt BETWEEN 0 AND 2147483647 AND generated BETWEEN 0 AND 2147483647
+              AND cached BETWEEN 0 AND 2147483647 AND prompt+generated+cached>0
+            GROUP BY day,model`).all(before,model);
+        return rows.filter(r=>r.day && r.elapsed>=0 && r.elapsed<1e12 && [r.calls,r.input,r.output,r.cache,r.timedTokens]
             .every(n=>Number.isSafeInteger(n) && n>=0 && n<1e12))
             .map(({day,model,calls,input,output,cache,timedTokens,elapsed})=>({day,model,source:'opencode',
                 values:{calls,reported:calls,input,output,cache,timedTokens,seconds:elapsed/1000}}));

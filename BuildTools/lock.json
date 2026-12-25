@@ -1,19 +1,59 @@
 {
+  "versions": {
+    "ollama_macos": "0.40.25-mlx0.33.0-arm64",
+    "ollama_windows": "0.40.25-win-x64",
+    "electron": "44.4.3",
+    "makensis": "3.13",
+    "sevenzip": "26.06_1"
+  },
   "shared": {
-    "ollama/0.40.25-mlx0.33.0-arm64/ollama-LICENSE": "5934ed2ce0d15154bcdb9c85203210abac0da4314af34081e36df4599f90b226"
+    "ollama_license": {
+      "path": "ollama/{ollama_macos}/ollama-LICENSE",
+      "sha256": "5934ed2ce0d15154bcdb9c85203210abac0da4314af34081e36df4599f90b226"
+    }
   },
   "macos": {
-    "ollama/0.40.25-mlx0.33.0-arm64/Engine": "e815b3cf146c2a8c37dfe71194c2e7ad4ce42a26c6b0d5211a4b3f3edc9bba73",
-    "ollama/0.40.25-mlx0.33.0-arm64/mlx-LICENSE": "ccfab7ccb2ea306f71531c8ca77bb55507606cd90768b1e32b8b52ab5b48cf01",
-    "ollama/0.40.25-mlx0.33.0-arm64/mlx-c-LICENSE": "44326a4ea062241ae6fc26ee2ec90bdc81af7eb7b9d3966181b733fa69d42057"
+    "engine": {
+      "path": "ollama/{ollama_macos}/Engine",
+      "sha256": "e815b3cf146c2a8c37dfe71194c2e7ad4ce42a26c6b0d5211a4b3f3edc9bba73"
+    },
+    "mlx_license": {
+      "path": "ollama/{ollama_macos}/mlx-LICENSE",
+      "sha256": "ccfab7ccb2ea306f71531c8ca77bb55507606cd90768b1e32b8b52ab5b48cf01"
+    },
+    "mlx_c_license": {
+      "path": "ollama/{ollama_macos}/mlx-c-LICENSE",
+      "sha256": "44326a4ea062241ae6fc26ee2ec90bdc81af7eb7b9d3966181b733fa69d42057"
+    }
   },
   "windows": {
-    "ollama/0.40.25-win-x64/Ollama": "f3c4b5e0faa177465b4aad70306f190ba69886d5cbdb7bb1f45fc8ba95d5e22a",
-    "electron/44.4.3/electron-v44.4.3-win32-x64.zip": "790a355b684d5c7cc8dc3cdd8c4cca7c4b2d054685427c7554a956879a82e70b",
-    "electron/44.4.3/node_modules/resedit": "64ad4a49e43fd0793a4f840093f71495c5a4655d37fe45be6f889fe41c872937",
-    "electron/44.4.3/node_modules/pe-library": "63b590364b6274a3e36d0c3c28b75fdef8b97c2d638f3b40939dfa36381fe53c",
-    "makensis/3.13/bin/makensis": "d573ab819c249037e5a2851b621e768b81c132f591a8f2e0b96533ba1d1b0d0d",
-    "makensis/3.13/share/nsis": "72b38a4d45a5b6fae6eca6d0d88fba5530addfdd0793ccd8ff314a830ebe5f98",
-    "sevenzip/26.06_1/libexec/7zz": "f45be05e8a8dbc25643865d183443a587a49e8b95e3bb796252141c5bb9ace7c"
+    "ollama": {
+      "path": "ollama/{ollama_windows}/Ollama",
+      "sha256": "f3c4b5e0faa177465b4aad70306f190ba69886d5cbdb7bb1f45fc8ba95d5e22a"
+    },
+    "electron": {
+      "path": "electron/{electron}/electron-v{electron}-win32-x64.zip",
+      "sha256": "790a355b684d5c7cc8dc3cdd8c4cca7c4b2d054685427c7554a956879a82e70b"
+    },
+    "resedit": {
+      "path": "electron/{electron}/node_modules/resedit",
+      "sha256": "64ad4a49e43fd0793a4f840093f71495c5a4655d37fe45be6f889fe41c872937"
+    },
+    "pe_library": {
+      "path": "electron/{electron}/node_modules/pe-library",
+      "sha256": "63b590364b6274a3e36d0c3c28b75fdef8b97c2d638f3b40939dfa36381fe53c"
+    },
+    "makensis": {
+      "path": "makensis/{makensis}/bin/makensis",
+      "sha256": "d573ab819c249037e5a2851b621e768b81c132f591a8f2e0b96533ba1d1b0d0d"
+    },
+    "nsis": {
+      "path": "makensis/{makensis}/share/nsis",
+      "sha256": "72b38a4d45a5b6fae6eca6d0d88fba5530addfdd0793ccd8ff314a830ebe5f98"
+    },
+    "sevenzip": {
+      "path": "sevenzip/{sevenzip}/libexec/7zz",
+      "sha256": "f45be05e8a8dbc25643865d183443a587a49e8b95e3bb796252141c5bb9ace7c"
+    }
   }
 }

@@ -1,7 +1,7 @@
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from threading import Thread
 from pathlib import Path
-import hashlib,json,sqlite3,subprocess,sys,tempfile,time
+import hashlib,json,os,sqlite3,subprocess,sys,tempfile,time
 posts=[]
 def pause(stage):
  (signals/stage).touch()
@@ -11,6 +11,7 @@ def pause(stage):
  raise TimeoutError(stage)
 class Echo(BaseHTTPRequestHandler):
  def do_GET(self):
+  if (signals/'folder-only').exists():(signals/'reprobed').touch()
   if self.path=='/test/stop' and str(self.server.server_port)==ports[2]:
    self.server.shutdown()
    self.server.server_close()
@@ -31,7 +32,10 @@ class Echo(BaseHTTPRequestHandler):
    try:self.answer('{}')
    except (BrokenPipeError,ConnectionResetError):pass
   elif self.path=='/api/show':
-   self.answer('{"capabilities":["completion","tools","thinking","vision"],"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
+   if body['model']=='qwen4:fixture' and (signals/'refresh-requested').exists():
+    pause('refresh')
+   try:self.answer('{"capabilities":["completion","tools","thinking","vision"],"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
+   except (BrokenPipeError,ConnectionResetError):pass
   elif self.path=='/api/v1/models/load' and not (signals/'loading').exists():
    pause('loading')
    self.answer('{"instance_id":"cancelled-instance"}')
@@ -43,6 +47,7 @@ class Echo(BaseHTTPRequestHandler):
    elif prompt=='incomplete':self.answer('{"message":{"content":"partial"}}\n')
    else:
     assert prompt=='hello' and len(body['messages'])==1
+    if body.get('stream'):pause('chat')
     self.answer('{"message":{"thinking":"test","content":""}}\n'+'{"message":{"content":"答"}}\n'*255+'{"message":{"content":"答"},"done":true,"prompt_eval_count":100,"prompt_eval_cached_count":70,"eval_count":20,"eval_duration":500000000}\n')
   elif self.path=='/v1/chat/completions' and body['model']=='other-model':
    self.answer('{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":12,"completion_tokens":2}}')
@@ -74,7 +79,12 @@ with tempfile.TemporaryDirectory() as tmp:
   db.execute('INSERT INTO session_message VALUES (?,?,?)',(kind,1767441600000,json.dumps(data)))
  db.commit()
  db.close()
- subprocess.run([d+'/Services',d,tmp,*ports],check=True,timeout=30)
+ # Exercise first-run discovery with a clean user directory and the actual local engines.
+ test_home=signals/'.test-home'
+ library=test_home/'Models/本机 测试'
+ library.mkdir(parents=True)
+ subprocess.run([sys.executable,Path(__file__).with_name('tiny.py'),library/'Tiny.gguf',test_home/'.ollama/models'],check=True)
+ subprocess.run([d+'/Services',d,tmp,*ports],check=True,timeout=90,env={**os.environ,'HOME':str(test_home)})
 assert not any(path=='/api/generate' for path,_ in posts)
 assert [b['context_length'] for path,b in posts if path=='/api/v1/models/load']==[4096,4096]
 assert [b['instance_id'] for path,b in posts if path=='/api/v1/models/unload']==['cancelled-instance','test-instance']

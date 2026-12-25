@@ -1,14 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cache="${BUILD_DEPENDENCY_DIR:-${WG_DEPENDENCY_DIR:-$HOME/Library/Application Support/BuildDependencies}}/ollama/0.40.25-mlx0.33.0-arm64"
+engine=$(python3 -B BuildTools/dependencies.py macos --path engine)
 work="${1:?请传入临时构建目录}"
 app="$work/Glimmer.app"
 d="$app/Contents"
 mkdir -p "$d/MacOS" "$d/Resources"
 swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift -o "$d/MacOS/Glimmer"
-ditto "$cache/Engine" "$d/Resources/Engine"
-cp "$work/Halo.icns" "$work/Halo.iconset/icon_128x128.png" "$cache/"*-LICENSE "$d/Resources/"
+ditto "$engine" "$d/Resources/Engine"
+cp "$work/Halo.icns" "$work/Halo.iconset/icon_128x128.png" "${engine%/*}/"*-LICENSE "$d/Resources/"
 cp Resources/Lucide/* Resources/{Share,Usage}.svg Resources/ChironGoRoundTCVF.ttf Resources/ChironGoRoundTC-LICENSE.md "$d/Resources/"
 cp -R macOS/zh-Hans.lproj "$d/Resources/"
 python3 - "$d/Info.plist" <<'PY'

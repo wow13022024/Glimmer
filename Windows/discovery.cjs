@@ -41,12 +41,16 @@ function indexed(root) {
 async function locations(home,env,active,search=indexed) {
     const roots=['.ollama/models','.lmstudio/models','.cache/lm-studio/models','.cache/huggingface/hub',
         '.cache/modelscope/hub','.cache/llama.cpp','Models','模型'].map(dir=>path.join(home,dir));
-    roots.push(env.LLAMA_CACHE,env.MODELSCOPE_CACHE,env.OLLAMA_MODELS,env.HF_HUB_CACHE,env.HUGGINGFACE_HUB_CACHE);
+    roots.push(env.LLAMA_CACHE,env.LLAMA_ARG_MODELS_DIR,env.MODELSCOPE_CACHE,env.OLLAMA_MODELS,
+        env.HF_HUB_CACHE,env.HUGGINGFACE_HUB_CACHE,env.TRANSFORMERS_CACHE);
     if (env.HF_HOME) roots.push(path.join(env.HF_HOME,'hub'));
-    if (env.XDG_CACHE_HOME) roots.push(path.join(env.XDG_CACHE_HOME,'huggingface/hub'),path.join(env.XDG_CACHE_HOME,'llama.cpp'));
+    if (env.XDG_CACHE_HOME) for (const library of ['huggingface/hub','llama.cpp','modelscope/hub'])
+        roots.push(path.join(env.XDG_CACHE_HOME,library));
     if (env.APPDATA) roots.push(path.join(env.APPDATA,'LM Studio/models'),path.join(env.APPDATA,'Jan/data/models'));
     if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA,'llama.cpp'),path.join(env.LOCALAPPDATA,'nomic.ai/GPT4All'));
     const files=[];
+    if (localPath(env.LLAMA_ARG_MODEL) && /\.gguf$/i.test(env.LLAMA_ARG_MODEL) && !cloud.test(env.LLAMA_ARG_MODEL))
+        files.push(env.LLAMA_ARG_MODEL);
     const probe=[[home,0],...['Desktop','Downloads','Documents'].map(dir=>[path.join(home,dir),1])];
     const results=search(env.SystemRoot);
     const ollama=env.LOCALAPPDATA && path.join(env.LOCALAPPDATA,'Ollama');

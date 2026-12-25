@@ -90,29 +90,145 @@ struct OpenCodeEndpoint {
     }
 }
 
-enum LocalPorts {
-    static func listeners()->[Backend:[Int]] {
-        let process=Process(),pipe=Pipe()
-        process.executableURL=URL(fileURLWithPath:"/usr/sbin/lsof")
-        process.arguments=["-nP","-a","-iTCP","-sTCP:LISTEN","-c","ollama","-c","LM Studio","-c","llmster","-c","llama-server","-c","koboldcpp","-c","vllm","-c","mlx_lm.server","-Fpcn"]
+struct LocalPorts {
+    var byKind=[Backend:[Int]]()
+    var engines=[Int:APIEngine]()
+    private static let native:[String:APIEngine]=["llama-server":.llama,"koboldcpp":.kobold,"vllm":.vllm,
+                                                 "sglang":.sglang,"mlx_lm.server":.mlx,"mlx_vlm.server":.vlm]
+
+    static func output(_ file:String,_ arguments:[String],deadline:DispatchTime)->String {
+        guard !Task.isCancelled,DispatchTime.now()<deadline else{return ""}
+        let process=Process(),pipe=Pipe(),exited=DispatchSemaphore(value:0)
+        process.executableURL=URL(fileURLWithPath:file)
+        process.arguments=arguments
         process.standardOutput=pipe
         process.standardError=FileHandle.nullDevice
-        do {try process.run()} catch{return [:]}
-        let data=pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return parseListeners(String(decoding:data,as:UTF8.self))
-    }
-    static func parseListeners(_ text:String)->[Backend:[Int]] {
-        var result=[Backend:[Int]](),backend:Backend?
-        for line in text.split(separator:"\n") {
-            if line.first=="p" {backend=nil}
-            if line=="collama" {backend = .external}
-            if ["cLM Studio","cLM Studio Helper","cllmster"].contains(line) {backend = .studio}
-            if ["cllama-server","ckoboldcpp","cvllm","cmlx_lm.server"].contains(line) {backend = .compatible}
-            if let backend,line.hasPrefix("n127.0.0.1:") || line.hasPrefix("n*:"),
-               let last=line.split(separator:":").last,let port=Int(last),OpenCodeEndpoint.valid(port) {
-                result[backend,default:[]].append(port)
+        process.terminationHandler={_ in exited.signal()}
+        do {try process.run()} catch{return ""}
+        // Drain large results while the child runs. EOF and exit can arrive in either order.
+        let reader=pipe.fileHandleForReading
+        defer {try? reader.close()}
+        var fd=pollfd(fd:reader.fileDescriptor,events:Int16(POLLIN),revents:0)
+        var bytes=[UInt8](repeating:0,count:8192),data=Data()
+        while !Task.isCancelled {
+            let now=DispatchTime.now()
+            guard now<deadline else{break}
+            let ms=Int32(min(100,(deadline.uptimeNanoseconds-now.uptimeNanoseconds)/1_000_000+1))
+            let ready=poll(&fd,1,ms)
+            if ready==0 || (ready<0 && errno==EINTR) {continue}
+            guard ready>0 else{break}
+            let count=Darwin.read(fd.fd,&bytes,bytes.count)
+            if count==0 {
+                guard exited.wait(timeout:deadline) == .success else{break}
+                return String(decoding:data,as:UTF8.self)
             }
+            if count<0 && errno==EINTR {continue}
+            guard count>0 else{break}
+            data.append(contentsOf:bytes.prefix(count))
+        }
+        if process.isRunning {kill(process.processIdentifier,SIGKILL)}
+        return ""
+    }
+    static func listeners()->LocalPorts {
+        let names=["ollama","LM Studio","llmster","/^python/i"]+native.keys
+        let options=["-nP","+c","0","-a","-iTCP","-sTCP:LISTEN"]+names.flatMap{["-c",$0]}+["-Fpcn"]
+        let deadline=DispatchTime.now()+5
+        return parseListeners(output("/usr/sbin/lsof",options,deadline:deadline)) { pid in
+            // Inspect only a listening Python process. Do not store command lines or read its environment.
+            let command=output("/bin/ps",["-ww","-p",String(pid),"-o","command="],deadline:deadline)
+            return pythonEngine(command) {
+                // Only needed for an ambiguous relative path containing spaces.
+                let cwd=output("/usr/sbin/lsof",["-nP","-a","-p",String(pid),"-d","cwd","-Fn"],deadline:deadline)
+                guard let line=cwd.split(separator:"\n").first(where:{$0.hasPrefix("n/")}) else{return nil}
+                return URL(fileURLWithPath:String(line.dropFirst()),isDirectory:true)
+            }
+        }
+    }
+    private static func isPython(_ name:String)->Bool {
+        name.lowercased().wholeMatch(of:#/python(?:[0-9]+(?:\.[0-9]+)*)?/#) != nil
+    }
+    static func pythonEngine(_ command:String,workingDirectory:()->URL? = {nil})->APIEngine? {
+        var args=command.split(whereSeparator:\.isWhitespace)[...]
+        lazy var cwd=workingDirectory()
+        func isFile(_ path:String)->Bool {
+            let file:URL
+            if path.hasPrefix("/") {file=URL(fileURLWithPath:path,isDirectory:false)}
+            else if let cwd {file=cwd.appendingPathComponent(path,isDirectory:false)}
+            else {return false}
+            return regularSize(file) != nil
+        }
+        // ps flattens argv, including spaces inside paths. Never skip an option, another
+        // absolute path or a script to find an engine name among its arguments.
+        func entry<T>(interpreter:Bool=false,module:Bool=false,_ match:(String)->T?)->T? {
+            guard var part=args.popFirst(),part.first != "-" else{return nil}
+            let start=part.startIndex
+            if let quote=part.first,quote=="\"" || quote=="'" {
+                part=part.dropFirst()
+                while part.last != quote {
+                    guard let next=args.popFirst() else{return nil}
+                    part=next
+                }
+                let value=String(command[start..<part.endIndex].dropFirst().dropLast())
+                return match(module ? value:(value as NSString).lastPathComponent)
+            }
+            if module {return match(String(part))}
+            var result=match((String(part) as NSString).lastPathComponent)
+            if !interpreter,let result {return result}
+            let verifyPath = !interpreter || !part.contains("/")
+            // In "/My/Python Projects/bin/python3" the first Python is only a directory prefix.
+            var remainder=args
+            while !part.hasSuffix(".py"),let next=args.popFirst(),next=="-" || !next.hasPrefix("-"),!next.hasPrefix("/") {
+                part=next
+                if part.contains("/"),let candidate=match((String(part) as NSString).lastPathComponent) {
+                    // A trailing argument like x/mlx_lm.server isn't part of the script path.
+                    if verifyPath && !isFile(String(command[start..<part.endIndex])) {break}
+                    if !interpreter {return candidate}
+                    result=candidate
+                    remainder=args
+                }
+            }
+            args=remainder
+            return result
+        }
+        guard entry(interpreter:true,{isPython($0) ? $0:nil}) != nil else{return nil}
+        while let flag=args.first,flag.wholeMatch(of:#/-[uEsBIOSq]+/#) != nil {args=args.dropFirst()}
+        func engine(_ name:String)->APIEngine? {
+            switch name {
+            case "mlx_lm.server":return .mlx
+            case "mlx_vlm.server":return .vlm
+            case "llama_cpp.server":return .llama
+            case "koboldcpp","koboldcpp.py":return .kobold
+            case "vllm.entrypoints.openai.api_server":return .vllm
+            case "vllm" where args.first=="serve":return .vllm
+            case "sglang.launch_server","sglang.srt.entrypoints.http_server":return .sglang
+            default:return nil
+            }
+        }
+        let module=args.first=="-m"
+        if module {args.removeFirst()}
+        return entry(module:module,engine)
+    }
+    static func parseListeners(_ text:String,python:(Int32)->APIEngine? = {_ in nil})->LocalPorts {
+        var result=LocalPorts(),pid:Int32?,command="",engine:APIEngine?
+        for line in text.split(separator:"\n") {
+            if line.first=="p" {pid=Int32(line.dropFirst());command="";engine=nil}
+            if line.first=="c" {command=String(line.dropFirst());engine=native[command]}
+            guard line.hasPrefix("n127.0.0.1:") || line.hasPrefix("n*:"),
+                  let last=line.split(separator:":").last,let port=Int(last),OpenCodeEndpoint.valid(port) else{continue}
+            let backend:Backend
+            switch command {
+            case "ollama":backend = .external
+            case "LM Studio","LM Studio Helper","llmster":backend = .studio
+            default:
+                if let processID=pid,processID>0,isPython(command) {
+                    engine=python(processID)
+                    pid=nil
+                }
+                guard let engine else{continue}
+                result.engines[port]=engine
+                backend = .compatible
+            }
+            result.byKind[backend,default:[]].append(port)
         }
         return result
     }

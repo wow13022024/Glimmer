@@ -6,20 +6,21 @@
 
 从自己的 Fork 创建分支，每次提交聚焦一个问题。以下检查无需下载模型，也不需要完整的打包缓存。
 
-**Node.js 24** 可运行 Windows 后端与共享测试。部分子进程用例仅在类 Unix 系统执行。
+**Node.js 24** 可运行 Windows 后端、共享与用量测试。部分子进程用例仅在类 Unix 系统执行。
 
 ```sh
-node --test Tests/windows-backend.test.cjs Tests/windows-lan.test.cjs
+node --test Tests/windows-backend.test.cjs Tests/windows-lan.test.cjs Tests/windows-usage.test.cjs
 ```
 
-**Apple Silicon Mac** 可使用 Xcode 27.3 或兼容工具链检查 Swift 源码并运行本机回环测试。
+**Apple Silicon Mac** 可使用 Xcode 27.3 或兼容工具链检查 Swift 源码、用量统计和本机回环共享。
 
 ```sh
 swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift
+cat macOS/Catalog.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 -B Tests/lan.py
 ```
 
-**界面与打包**　详情见[构建说明](构建说明.md)。Windows 界面测试可通过 `PLAYWRIGHT_PACKAGE` 指向本地已安装的 Playwright。完整打包另需准备[依赖清单](BuildTools/lock.json)中的外部组件。测试模型启停时，请先确认本机端口空闲，避免打断已有请求。
+**引擎与界面**　已有 Ollama 引擎时，可按[回归测试说明](构建说明.md#3-运行回归测试)运行 `Tests/windows-engines.cjs`，用临时小模型检查识别、启动和用量保存。测试模型启停前请确认本机端口空闲，避免打断已有请求。Windows 界面测试可通过 `PLAYWRIGHT_PACKAGE` 指向本地已安装的 Playwright。完整打包另需准备[依赖清单](BuildTools/lock.json)中的外部组件。
 
 ## 提交前
 

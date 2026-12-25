@@ -550,6 +550,26 @@ test('偏好保存失败时默认不监听，关闭仍立即生效，退出前�
     assert.equal((await again.invoke('start')).sharing,false);
 });
 
+test('本机与局域网生成允许空闲 20 分钟，查询与模型详情仍用短超时',async t=>{
+    const {b,chat}=await local(t);
+    await b.invoke('share',true);
+    const timeouts=[];
+    const original=http.ClientRequest.prototype.setTimeout;
+    t.mock.method(http.ClientRequest.prototype,'setTimeout',function(ms,callback){
+        timeouts.push([this.path,ms]);
+        return original.call(this,ms,callback);
+    });
+    const post={method:'POST',headers:{'Content-Type':'application/json'},body:'{}'};
+    const base=b.snapshot().endpoint;
+    for (const route of ['/api/ps','/api/show','/v1/responses']) {
+        const res=await fetch(base+route,route==='/api/ps'?{}:post);
+        assert.equal(res.status,200);
+        await res.text();
+    }
+    await (await chat()).text();
+    assert.deepEqual(timeouts,[['/api/ps',240000],['/api/show',240000],['/v1/responses',1200000],['/v1/chat/completions',1200000]]);
+});
+
 test('局域网按成功调用计量，流式统计帧按客户端要求透传，鉴权失败不计入',async t=>{
     const {b,chat,send}=await local(t,(body,res)=>{
         const usage={prompt_tokens:100,completion_tokens:20,prompt_tokens_details:{cached_tokens:80}};
@@ -571,6 +591,28 @@ test('局域网按成功调用计量，流式统计帧按客户端要求透传�
     const report=(await b.usageReport(false)).periods[0];
     assert.deepEqual(report.lan,{calls:3,reported:3,input:60,output:60,cache:240,timedTokens:0,seconds:0});
     assert.equal(report.local.calls,0);
+});
+
+test('本机客户端读到流式结束标记即关闭连接时仍计量一次，提前取消不计入',async t=>{
+    let closed=0;
+    const {b}=await local(t,({finish},res)=>{
+        res.once('close',()=>closed++);
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('data: {"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n'+
+            (finish?'data: [DONE]\n\n':''));
+        // Deliberately keep the upstream HTTP connection open after the SSE marker.
+    });
+    for (const finish of [false,true]) {
+        const res=await fetch(b.snapshot().endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({stream:true,finish})});
+        const reader=res.body.getReader();
+        let text='';
+        while (!text.includes(finish?'[DONE]':'ok')) text+=Buffer.from((await reader.read()).value).toString();
+        await reader.cancel();
+        await wait(()=>closed===(finish?2:1));
+        const values=(await b.usageReport(false)).periods[2].local;
+        assert.deepEqual([values.calls,values.input,values.output],finish?[1,7,2]:[0,0,0]);
+    }
 });
 
 test('首次成功共享后独立保存端口，重启复用，已固定的端口被占用时不漂移',async t=>{

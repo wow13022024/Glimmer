@@ -60,9 +60,10 @@ func checkModelLocations() throws {
     sqlite3_close(conn)
     let original=try Data(contentsOf:db)
     let hash=String(repeating:"a",count:64)
-    try write(ollama.appendingPathComponent("blobs/sha256-"+hash),"GGUFtest")
+    let weight=ollama.appendingPathComponent("blobs/sha256-"+hash)
+    try write(weight)
     try write(ollama.appendingPathComponent("manifests/registry.ollama.ai/library/test/latest"),
-              #"{"layers":[{"mediaType":"application/vnd.ollama.image.model","size":8,"digest":"sha256:\#(hash)"}]}"#)
+              #"{"layers":[{"mediaType":"application/vnd.ollama.image.model","size":\#(ggufFixture().utf8.count),"digest":"sha256:\#(hash)"}]}"#)
     let env=["HF_HOME":base.appendingPathComponent("hub-cache").path,"LLAMA_ARG_MODEL":llama.path,"MODELSCOPE_CACHE":cloud.path]
     func scan()->[LocalModel] {Catalog.files([],environment:env,userHome:user,useIndex:false)}
     let models=scan()
@@ -71,6 +72,13 @@ func checkModelLocations() throws {
     precondition(models.first{$0.backend == .mlx}?.mlxType=="llama")
     let after=try Data(contentsOf:db)
     precondition(original==after)
+    let cached=models.first{$0.backend == .ollama}!
+    try write(weight,String(repeating:"X",count:ggufFixture().utf8.count))
+    precondition(cached.verifiedRepository()==nil && !scan().contains{$0.backend == .ollama})
+    try write(weight)
+    try fm.removeItem(at:db)
+    try write(db.deletingLastPathComponent().appendingPathComponent("config.json"),#"{"settings":{"Models":"\#(ollama.path)"}}"#)
+    precondition(scan().contains{$0.id==cached.id})
     try fm.createSymbolicLink(at:user.appendingPathComponent(".lmstudio/models"),withDestinationURL:studio)
     precondition(scan().count==models.count)
     precondition(Catalog.files([studio.path],defaults:false,environment:env,userHome:user).map(\.name)==["studio"])

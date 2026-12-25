@@ -13,7 +13,7 @@ const {spawn} = require('node:child_process');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
 const {locations,localPath}=require('./discovery.cjs');
-const {LANShare,openLocal,NoticeError}=require('./lan.cjs');
+const {LANShare,openLocal,NoticeError,generationIdleMs}=require('./lan.cjs');
 const {UsageBook,responseCounts}=require('./usage.cjs');
 const HOST = '127.0.0.1';
 const OL = 'Ollama', LIVE = 'Ollama 服务', LM = 'LM Studio', GG = 'GGUF', API = '本机 API';
@@ -21,6 +21,7 @@ const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['v
 const saveError = '未能保存模型偏好，请检查应用数据目录权限。';
 const interruptedReply = '模型回复中断，请重试。';
 const memory = os.totalmem();
+const modelOrder = new Intl.Collator('zh-CN',{numeric:true});
 const cleanName = name => typeof name === 'string' && !!name.trim() &&
     !/([:-]cloud|:cloud-.+)$/i.test(name) && !/[\r\n\0]/.test(name);
 const key = value => process.platform === 'win32' ? value.toLowerCase() : value;
@@ -206,6 +207,11 @@ async function inspectGGUF(file,active=()=>true) {
     return model;
 }
 
+function ollamaWeights(layers) {
+    return layers.find(l=>l?.mediaType==='application/vnd.ollama.image.model') ||
+        layers.find(l=>/\.gguf$/i.test(l?.name) && !/mmproj|dflash2-draft/i.test(l.name));
+}
+
 async function diskModels(roots, active, indexed=[]) {
     const entries = new Map(), visited = new Set(), seenFiles = new Set();
     let remaining=100000,headers=2048;
@@ -274,13 +280,7 @@ async function diskModels(roots, active, indexed=[]) {
             if (primary) readMetadata(m,primary);
             if (info) readMetadata(m,info);
             m.maxContext=contextLimit(primary) ?? contextLimit(info);
-            const model=blob(manifest.layers.find(l=>l?.mediaType==='application/vnd.ollama.image.model'));
-            const gguf=/^gguf$/i.test(info?.model_format || manifest.format);
-            if (gguf && !model) continue;
-            if (model && (gguf || !m.maxContext)) {
-                const header=await ggufHeader(model).catch(()=>null);
-                if (header ? !readGGUF(header,m) : gguf) continue;
-            }
+            if (/^gguf$/i.test(info?.model_format || manifest.format) && !ollamaWeights(manifest.layers)) continue;
             if (!entries.has(m.id) && await localRepository(m,parsed,()=>active() && --remaining>=0)) entries.set(m.id,m);
         }
     }
@@ -313,12 +313,19 @@ async function localRepository(item,manifest,active=()=>true) {
     const parsed=manifest || await readObject(file,true);
     if (parsed?.digest!==digest || /^mlx$/i.test(parsed.data?.runner) ||
         !Array.isArray(parsed.data?.layers) || !parsed.data.layers.length || parsed.data.layers.length>20000) return;
+    // A template, projector or tokenizer alone cannot be loaded. Recheck cached entries at launch.
+    const weights=ollamaWeights(parsed.data.layers);
+    if (!weights && !parsed.data.layers.some(l=>l?.mediaType==='application/vnd.ollama.image.tensor' || /\.safetensors$/i.test(l?.name))) return;
     const parts=parsed.data.config ? [parsed.data.config,...parsed.data.layers]:parsed.data.layers;
     for (const part of parts) {
         if (!active() || typeof part?.digest!=='string' || !/^sha256:[0-9a-f]{64}$/i.test(part.digest)) return;
         const blob=path.join(repo,'blobs',part.digest.replace(':','-'));
         const stat=await fsp.stat(blob).catch(()=>null);
         if (!stat?.isFile() || !stat.size || (part.size!=null && stat.size!==part.size)) return;
+        if (part===weights) {
+            const header=await ggufHeader(blob).catch(()=>null);
+            if (!header || !readGGUF(header,manifest ? item:{...item})) return;
+        }
     }
     return repo;
 }
@@ -326,7 +333,7 @@ async function localRepository(item,manifest,active=()=>true) {
 function localChat(item) {
     return item && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model &&
         item.owned_by!=='glimmer' && (!item.object || item.object==='model') &&
-        !['embedding','embeddings','rerank','reranker'].includes(item.type);
+        (typeof item.type!=='string' || !/^(?:embeddings?|rerank(?:er)?)$/i.test(item.type));
 }
 function apiOwner(item) {
     const owner=item.owned_by;
@@ -341,10 +348,14 @@ function apiID(item) {
 }
 function combine(files, api, studio, compatible, previous=[]) {
     const models = new Map(files.map(m=>[m.id, m]));
-    const ollama=api?.models || [], lm=studio?.models || [];
+    // Compatibility listings can omit the native endpoint's remote and embedding flags.
+    const nativePorts=new Set([...(api?.models || []),...(studio?.models || [])].map(m=>m.servicePort));
+    const ollama=(api?.models || []).filter(m=>cleanName(m.name) && !m.remote_host && !m.remote_model && m.size>0 &&
+        (!Array.isArray(m.capabilities) || !m.capabilities.length || m.capabilities.includes('completion')));
+    const lm=(studio?.models || []).filter(m=>m.type==='llm' && cleanName(m.key) && !m.remote_host && !m.remote_model);
     const scoped=new Set(previous.filter(m=>m.scoped).map(m=>m.id));
     const olByName=Map.groupBy(ollama,m=>m.name);
-    const lmByName=Map.groupBy(lm.filter(m=>m.type==='llm'),m=>m.key);
+    const lmByName=Map.groupBy(lm,m=>m.key);
     function setService(m,item,multiple) {
         m.servicePort=item.servicePort;
         // Preserve a port-scoped identity if another server with the same name disappears.
@@ -355,8 +366,6 @@ function combine(files, api, studio, compatible, previous=[]) {
         }
     }
     for (const item of ollama) {
-        if (!cleanName(item.name) || item.remote_host || item.remote_model || !(item.size > 0)) continue;
-        if (Array.isArray(item.capabilities) && item.capabilities.length && !item.capabilities.includes('completion')) continue;
         const m = entry(LIVE, item.name, '', item.size);
         setService(m,item,olByName.get(m.name).length>1);
         m.digest=digestOf(item);
@@ -374,7 +383,8 @@ function combine(files, api, studio, compatible, previous=[]) {
             if (matches.length!==1 || services.filter(s=>s.size===m.size &&
                     (!s.digest || matches[0].manifest?.digest===s.digest)).length!==1) continue;
             const [copy]=matches;
-            if (m.usageID && m.usageID!==copy.id) continue;
+            // A detached repository can be relinked only by an exact digest, never by size alone.
+            if (m.usageID && m.usageID!==copy.id && (m.manifest || !m.digest)) continue;
             models.delete(copy.id);
             m.usageID=copy.id;
             if (m.digest) m.manifest=copy.manifest;
@@ -385,14 +395,24 @@ function combine(files, api, studio, compatible, previous=[]) {
             readMetadata(m);
         }
     }
+    // /api/tags may omit details already fetched by /api/show. Never reuse disk links or identities.
+    for (const cached of previous) {
+        if (cached.backend!==LIVE || !cached.digest) continue;
+        const m=live.get(cached.name)?.find(item=>item.servicePort===cached.servicePort &&
+            item.size===cached.size && item.digest===cached.digest);
+        if (!m) continue;
+        if (!m.maxContext && validLimit(cached.maxContext)) m.maxContext=cached.maxContext;
+        if (!m.capabilities.length) m.capabilities=cached.capabilities;
+        if (!m.quant && cached.quant) m.quant=cached.quant;
+        if (m.dflash==null && cached.dflash===true) m.dflash=true;
+        readMetadata(m);
+    }
     for (const item of lm) {
-        if (item.type !== 'llm' || !cleanName(item.key) || item.remote_host || item.remote_model) continue;
         const m = entry(LM, item.key, '', item.size_bytes);
         setService(m,item,lmByName.get(m.name).length>1);
         m.maxContext=contextLimit(item);
         models.set(m.id,readMetadata(m,item));
     }
-    const nativePorts=new Set([...models.values()].map(m=>m.servicePort));
     const apis=(compatible?.models || []).filter(item=>localChat(item) && !nativePorts.has(item.servicePort));
     const bySource=Map.groupBy(apis,item=>[item.apiEngine,apiOwner(item),item.id].join('|'));
     for (const records of bySource.values()) for (const item of records) {
@@ -407,7 +427,7 @@ function combine(files, api, studio, compatible, previous=[]) {
         m.maxContext=contextLimit(item);
         models.set(m.id,readMetadata(m,item));
     }
-    return [...models.values()].sort((a,b)=>a.name.localeCompare(b.name, 'zh-CN', {numeric:true}) || a.backend.localeCompare(b.backend));
+    return [...models.values()].sort((a,b)=>modelOrder.compare(a.name,b.name) || a.backend.localeCompare(b.backend));
 }
 
 // Each request owns a fresh socket. Never follow redirects, proxy, or trust model-provided hosts.
@@ -538,7 +558,7 @@ class Backend {
         this.s={
             catalogReady:catalog!==null && saved?.catalogVersion===2,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
             borrowed:false, folders:Array.isArray(saved?.folders) ? saved.folders.filter(localPath):[],
-            endpoint:'http://'+HOST+':'+ports.ollama, error:'', turns:[],
+            endpoint:'http://'+HOST+':'+ports.ollama, error:'', turns:[], replyId:0,
             shareEnabled:false, sharing:false, shareBusy:false, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
             hardware:processorModel(), memoryGB:Math.round(memory/2**30), memoryHint:''
         };
@@ -687,7 +707,7 @@ class Backend {
         const groups=await Promise.all(ports.map(async port=>{
             const listing=await request(port,compatible?'/v1/models':studio?'/api/v1/models':'/api/tags',null,{timeout:1500,signal}).catch(()=>null);
             const items=compatible?listing?.data:listing?.models;
-            const apiEngine=compatible ? portsAPI.apiEngine(found,port):undefined;
+            const apiEngine=compatible && !this.apiPorts.has(port) ? portsAPI.apiEngine(found,port):undefined;
             return Array.isArray(items)?items.filter(m=>m && typeof m==='object').map(m=>({...m,servicePort:port,apiEngine})):[];
         }));
         const byName=new Map();
@@ -734,12 +754,22 @@ class Backend {
         }
     }
     async scan(folder,remove=false,apiPort) {
+        const full=!folder && !apiPort;
+        while (this.pendingScan) {
+            if (full && this.pendingScan.full) return this.pendingScan.result;
+            await this.pendingScan.result;
+        }
         if (this.s.phase!=='off' || this.closed) return;
+        const pending=this.pendingScan={full,result:this.scanCatalog(folder,remove,apiPort)};
+        try {return await pending.result;}
+        finally {if (this.pendingScan===pending) this.pendingScan=null;}
+    }
+    async scanCatalog(folder,remove,apiPort) {
         const ticket=++this.revision;
         const active=()=>ticket===this.revision;
         this.push({scanning:true,error:''});
         try {
-            let models,notice='';
+            let models,notice='',folders=this.s.folders;
             if (apiPort) {
                 const listing=await this.services('compatible',[],[],undefined,apiPort);
                 const added=combine([],null,null,listing);
@@ -749,8 +779,10 @@ class Backend {
                 this.apiPorts.add(apiPort);
                 if (this.apiPorts.size>12) this.apiPorts.delete(this.apiPorts.values().next().value);
             } else if (folder) {
+                if (remove) folders=folders.filter(p=>key(p)!==key(folder));
+                else if (!folders.some(p=>key(p)===key(folder))) folders=[...folders,folder];
                 const within=(file,dir)=>key(file)===key(dir) || key(file).startsWith(key(dir)+path.sep);
-                const removed=file=>remove && file && within(file,folder) && !this.s.folders.some(dir=>within(file,dir));
+                const removed=file=>remove && file && within(file,folder) && !folders.some(dir=>within(file,dir));
                 const retained=this.s.models.filter(m=>!m.path || (remove ? !removed(m.path):!within(m.path,folder)));
                 for (const m of retained) {
                     if (m.backend===LIVE && removed(m.manifest?.file)) delete m.manifest;
@@ -762,11 +794,16 @@ class Backend {
                 const entries=portsAPI.configs(this.home,this.env);
                 const found=portsAPI.listeners();
                 const cached=[...this.apiPorts].map(port=>'compatible:'+port);
+                const native=new Set();
+                for (const m of this.s.models) {
+                    if ((m.backend===LIVE || m.backend===LM) && portsAPI.valid(m.servicePort))
+                        native.add((m.backend===LIVE?'ollama:':'studio:')+m.servicePort);
+                }
                 models=combine(...await Promise.all([
                     locations(this.home,this.env,active).then(({roots,files})=>
                         diskModels([...this.s.folders,...roots],active,files)),
-                    found.then(list=>this.services('ollama',list,entries)),
-                    found.then(list=>this.services('studio',list,entries)),
+                    found.then(list=>this.services('ollama',[...list,...native],entries)),
+                    found.then(list=>this.services('studio',[...list,...native],entries)),
                     found.then(list=>this.services('compatible',[...cached,...list],entries))
                 ]),this.s.models);
             }
@@ -781,15 +818,17 @@ class Backend {
                 }
                 return engines.get(m.backend);
             });
-            const prior=this.s.selected;
-            const linked=prior && models.find(m=>prior.id===m.usageID || prior.usageID===m.id ||
-                (prior.servicePort && prior.servicePort===m.servicePort && prior.name===m.name && prior.backend===m.backend));
-            let next=models.find(m=>m.id===this.lastId) || linked || models.find(m=>m.name===this.lastName) ||
-                models.find(m=>m.name==='qwen4:35b-a3b-dflash2-nvfp4') || models[0];
-            const last=this.lastId;
-            if (!folder) await this.serviceDetails(next);
-            if (!active()) return;
-            if (last!==this.lastId) next=models.find(m=>m.id===this.lastId) || next;
+            let next,prior;
+            do {
+                prior=this.s.selected;
+                const linked=prior && models.find(m=>prior.id===m.usageID || prior.usageID===m.id ||
+                    (prior.servicePort && prior.servicePort===m.servicePort && prior.name===m.name && prior.backend===m.backend));
+                next=models.find(m=>m.id===this.lastId) || linked || models.find(m=>m.name===this.lastName) ||
+                    models.find(m=>m.name==='qwen4:35b-a3b-dflash2-nvfp4') || models[0];
+                if (!folder) await this.serviceDetails(next);
+                if (!active()) return;
+            } while (prior!==this.s.selected);
+            this.s.folders=folders;
             this.s.models=models;
             this.s.catalogReady=true;
             if (this.s.selected?.id!==next?.id) this.apply(next,false);
@@ -995,6 +1034,7 @@ class Backend {
         const item=this.s.selected;
         if (this.closed || this.s.phase!=='off' || !item) return;
         ++this.revision;
+        this.pendingScan=null;
         const abort=new AbortController();
         const client=this.clientFor(item);
         const track={item,abort,client,signal:abort.signal,ctx:this.s.context*1024,borrowed:false,loaded:false,
@@ -1098,8 +1138,16 @@ class Backend {
         } else payload.stream_options={include_usage:true};
         const answer={role:'assistant',content:''};
         turns.push(answer);
-        this.push({error:'',generating:true});
-        let lastUpdate=0,measured=null;
+        const replyId=this.s.replyId+1;
+        this.push({error:'',generating:true,replyId});
+        // Full snapshots bookend the stream. In between, only send new text.
+        let offset=0,timer,measured=null;
+        const publish=()=>{
+            timer=undefined;
+            if (chat.signal.aborted) return;
+            this.notify('reply',{replyId,offset,text:answer.content.slice(offset)});
+            offset=answer.content.length;
+        };
         const stream=line=>{
             const raw=line.replace(/^data:\s*/, '').trim();
             if (raw==='[DONE]') return true;
@@ -1110,18 +1158,20 @@ class Backend {
             const text=ollama ? obj.message?.content : obj.choices?.[0]?.delta?.content;
             if (typeof text==='string' && text && !chat.signal.aborted) {
                 answer.content+=text;
-                if (Date.now()-lastUpdate>=30) {lastUpdate=Date.now();this.push();}
+                if (!offset) publish();
+                else timer??=setTimeout(publish,50);
             }
             if (!ollama && obj.choices?.[0]?.finish_reason) stream.finished=true;
             return obj.done===true;
         };
         const route=ollama?'/api/chat':'/v1/chat/completions';
-        track.reply=request(track.port,route,payload,{signal:chat.signal,stream}).then(()=>{
+        track.reply=request(track.port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs}).then(()=>{
             if (!chat.signal.aborted && answer.content) this.usage.record(track.item,'chat',measured);
         }).catch(e=>{
             if (chat.signal.aborted) return;
             this.s.error=e instanceof SyntaxError || e.code==='ECONNRESET' ? interruptedReply : errorText(e);
         }).finally(()=>{
+            clearTimeout(timer);
             if (!answer.content) {
                 turns.splice(-2);
                 if (!chat.signal.aborted && !this.s.error) this.s.error='未收到文本回复，请重试。';
@@ -1157,9 +1207,6 @@ class Backend {
                     if (action==='addFolder') {
                         if (folder===path.parse(folder).root || key(folder)===key(this.home) || !fs.statSync(folder).isDirectory())
                             throw new NoticeError('请选择具体的本机模型目录。');
-                        if (!this.s.folders.some(p=>key(p)===key(folder))) this.s.folders.push(folder);
-                    } else {
-                        this.s.folders=this.s.folders.filter(p=>key(p)!==key(folder));
                     }
                     await this.scan(folder,action==='removeFolder');
                     break;

@@ -9,6 +9,7 @@ const {timingSafeEqual} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
 
 const {responseCounts}=require('./usage.cjs');
+const generationIdleMs = 20*60*1000;
 const maxBody = 1024*1024;
 const maxJobs = 4; // one generation and at most three waiting
 const privateIP = ip => net.isIPv4(ip) && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
@@ -161,10 +162,15 @@ function payload(raw,model) {
 // private when the client did not request it. Bound buffered JSON and SSE lines.
 async function* meter(source,stream,include,onUsage,native=false) {
     let measured=null,complete=false,failed=false,overflow=false;
+    // Clients may disconnect at [DONE] before the upstream HTTP stream closes.
+    function record() {
+        if (!failed) onUsage?.(measured);
+        onUsage=null;
+    }
     function keep(line) {
         if (!native && !line.startsWith('data:')) return true;
         const data=(native ? line:line.slice(5)).trim();
-        if (data==='[DONE]') {complete=true;return true;}
+        if (!native && data==='[DONE]') {record();return true;}
         let obj;
         try {obj=JSON.parse(data);} catch {return true;}
         return consume(obj);
@@ -179,10 +185,10 @@ async function* meter(source,stream,include,onUsage,native=false) {
         // Responses can stop at the token limit without a separate [DONE] event.
         if (status==='incomplete' || obj.type==='response.incomplete') {
             if (!measured) failed=true;
-            complete=true;
+            record();
         } else if (!stream) complete=status!=='queued' && status!=='in_progress';
-        else if (obj.done===true || obj.choices?.[0]?.finish_reason || status==='completed' || obj.type==='response.completed')
-            complete=true;
+        else if (obj.done===true || status==='completed' || obj.type==='response.completed') record();
+        else if (obj.choices?.[0]?.finish_reason) complete=true;
         return !counts || include || obj.choices?.length!==0;
     }
     if (stream) {
@@ -214,18 +220,19 @@ async function* meter(source,stream,include,onUsage,native=false) {
             consume(obj);
         }
     }
-    if (complete && !failed) onUsage?.(measured);
+    if (complete) record();
 }
 
 async function forward(port,body,res,signal,onUsage,localRoute) {
     const route=localRoute || '/v1/chat/completions';
+    const generating=body && route!=='/api/show';
     const include=body?.stream_options?.include_usage===true;
     if (body?.stream && route.endsWith('/completions')) body.stream_options={...body.stream_options,include_usage:true};
     const upstream=await new Promise((resolve,reject)=>{
         const req=http.request({host:'127.0.0.1',family:4,port,agent:false,signal,
             method:body?'POST':'GET',path:route,headers:{'Content-Type':'application/json'}},resolve);
         req.once('error',reject);
-        req.setTimeout(240000,()=>req.destroy(new Error('upstream timeout')));
+        req.setTimeout(generating ? generationIdleMs : 240000,()=>req.destroy(new Error('upstream timeout')));
         req.end(JSON.stringify(body));
     });
     if (!localRoute && upstream.statusCode!==200) {
@@ -241,7 +248,7 @@ async function forward(port,body,res,signal,onUsage,localRoute) {
         'Connection':'close','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'
     });
     if (stream) res.flushHeaders();
-    if (!body || route==='/api/show' || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
+    if (!generating || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
     await pipeline(upstream,source=>meter(source,stream,include,onUsage,native),res,{signal});
 }
 
@@ -434,4 +441,4 @@ class LANShare {
         } finally {this.busy=false;}
     }
 }
-module.exports={LANShare,openLocal,network,onSubnet,NoticeError};
+module.exports={LANShare,openLocal,network,onSubnet,NoticeError,generationIdleMs};

@@ -1095,6 +1095,16 @@ new ResizeObserver(() => {
 document.documentElement.classList.toggle('mica',api.glass===true);
 api.on((event,data) => {
   if (event === 'state') { revision++; update(data); }
+  if (event === 'reply' && state.generating && data.replyId === state.replyId) {
+    const turn = state.turns.at(-1);
+    if (turn?.role !== 'assistant') return;
+    // An intervening state snapshot can already contain part of the pending text.
+    const seen = turn.content.length - data.offset;
+    if (seen < 0 || seen >= data.text.length) return;
+    turn.content += data.text.slice(seen);
+    revision++;
+    renderChat(false);
+  }
   if (event === 'browse') openPicker();
   if (event === 'sharePanel') openShare();
   if (event === 'usagePanel') openUsage();

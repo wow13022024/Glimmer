@@ -273,6 +273,11 @@ private final class LANSocket {
     }
 }
 
+enum EngineTimeout {
+    static let generation: TimeInterval = 20 * 60
+    static let control: TimeInterval = 300
+}
+
 private final class Client {
     let socket: LANSocket
     let reader: DispatchSourceRead
@@ -287,6 +292,13 @@ private final class Client {
     var responding = false
     var finished = false
     var deadline = DispatchTime.now() + 15
+    var upstreamTimeout: TimeInterval {
+        header?.generation == true ? EngineTimeout.generation : EngineTimeout.control
+    }
+    func renewDeadline() {
+        // Let URLSession report an idle upstream before the connection watchdog fires.
+        deadline = .now() + (upstreamTimeout + 10)
+    }
     init(_ socket: LANSocket, queue: DispatchQueue) {
         self.socket = socket
         reader = DispatchSource.makeReadSource(fileDescriptor: socket.fd, queue: queue)
@@ -537,8 +549,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             guard let bound, Darwin.listen(socket.fd, 16) == 0 else { throw ShareError.listener }
             let cfg = URLSessionConfiguration.ephemeral
             cfg.connectionProxyDictionary = [:]
-            cfg.timeoutIntervalForRequest = 300
-            cfg.timeoutIntervalForResource = 900
+            cfg.timeoutIntervalForRequest = EngineTimeout.control
             cfg.httpCookieStorage = nil
             cfg.urlCredentialStorage = nil
             cfg.urlCache = nil
@@ -668,10 +679,11 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         guard active == nil, !waiting.isEmpty, let session, listener != nil else { return }
         let c = waiting.removeFirst()
         active = c
-        c.deadline = .now() + 310
+        c.renewDeadline()
         let route=c.header!.route
         let path=["/chat/completions","/completions"].contains(route) ? "/v1"+route:route
         var request = URLRequest(url: URL(string:path,relativeTo:endpoint)!.absoluteURL)
+        request.timeoutInterval = c.upstreamTimeout
         request.httpMethod = c.body==nil ? "GET":"POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = c.body
@@ -735,6 +747,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             reject(c, .backend)
             return
         }
+        c.renewDeadline()
         c.meter.native=local != nil && response.mimeType=="application/x-ndjson"
         c.meter.streaming=c.meter.native || response.mimeType == "text/event-stream"
         c.countable=status==200 && c.header?.generation==true
@@ -745,8 +758,13 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard task === dataTask, let c = active, !c.finished else { return }
-        c.deadline = .now() + 310
+        c.renewDeadline()
         c.output.append(c.meter.receive(data))
+        // Clients may disconnect at [DONE] before URLSession sees HTTP EOF.
+        if c.countable,let count=c.meter.terminalUsage {
+            c.countable=false
+            onUsage(count)
+        }
         flush(c)
     }
 

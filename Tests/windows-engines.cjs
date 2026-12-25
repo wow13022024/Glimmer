@@ -1,0 +1,72 @@
+'use strict';
+// node Tests/windows-engines.cjs <directory containing ollama.exe or the macOS ollama binary>
+const assert=require('node:assert/strict');
+const {execFileSync}=require('node:child_process');
+const {once}=require('node:events');
+const fs=require('node:fs');
+const http=require('node:http');
+const os=require('node:os');
+const path=require('node:path');
+const test=require('node:test');
+const {Backend}=require('../Windows/backend.cjs');
+const ports=require('../Windows/ports.cjs');
+
+test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独立记录本机用量',{timeout:120000},async t=>{
+    const input=process.argv[2] || process.env.HALO_TEST_ENGINE;
+    assert.ok(input,'请指定包含 Ollama 的引擎目录');
+    const engine=path.resolve(input);
+    const windows=process.platform==='win32';
+    const home=fs.mkdtempSync(path.join(os.tmpdir(),'Glimmer 本机 '));
+    let app;
+    t.after(async()=>{
+        await app?.invoke('quit');
+        fs.rmSync(home,{recursive:true,force:true});
+    });
+    const env={HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,TMPDIR:home,TEMP:home,TMP:home};
+    if (windows) env.PATH=[engine,path.join(engine,'lib/ollama')].join(path.delimiter);
+    else {
+        const runtime=path.join(home,'Engine/Ollama');
+        fs.mkdirSync(path.join(runtime,'lib/ollama'),{recursive:true});
+        for (const exe of ['ollama','lib/ollama/llama-server'])
+            fs.symlinkSync(path.join(engine,exe),path.join(runtime,exe+'.exe'));
+    }
+    const models=path.join(home,'Models');
+    fs.mkdirSync(models);
+    execFileSync(windows?'python':'python3',[path.join(__dirname,'tiny.py'),path.join(models,'Tiny.gguf'),path.join(home,'.ollama/models')]);
+    // Do not probe the host's API services, index or private model libraries.
+    t.mock.method(ports,'listeners',async()=>[]);
+    const blank=http.createServer((req,res)=>res.writeHead(404).end());
+    blank.listen(0,'127.0.0.1');
+    await once(blank,'listening');
+    t.after(()=>blank.close());
+    const port=blank.address().port;
+    const opts={dataDir:path.join(home,'prefs'),resourcesDir:home,home,env,ports:{ollama:port,studio:port}};
+    app=new Backend(opts);
+    const {models:found,folders}=await app.invoke('initialize');
+    assert.deepEqual(folders,[]);
+    assert.deepEqual(found.map(m=>m.backend).sort(),['GGUF','Ollama']);
+    const totals=async b=>(await b.usageReport(true)).periods[2].local;
+    for (const m of found) {
+        await app.invoke('select',m.id);
+        const state=await app.invoke('start');
+        assert.equal(state.phase,'ready',state.error);
+        assert.equal(state.borrowed,false);
+        assert.equal((await totals(app)).calls,0);
+        const reply=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model:m.name,messages:[{role:'user',content:'Hello'}],max_tokens:2,stream:false})});
+        assert.equal(reply.status,200);
+        const {usage}=await reply.json(),local=await totals(app);
+        assert.equal(local.calls,1);
+        assert.equal(local.reported,1);
+        assert.ok(local.input>0 && local.output>0);
+        assert.equal(local.input+local.cache+local.output,usage.total_tokens);
+        assert.equal((await app.invoke('stop')).phase,'off');
+    }
+    await app.invoke('quit');
+    app=new Backend(opts);
+    await app.invoke('initialize');
+    for (const m of found) {
+        await app.invoke('select',m.id);
+        assert.equal((await totals(app)).calls,1);
+    }
+});

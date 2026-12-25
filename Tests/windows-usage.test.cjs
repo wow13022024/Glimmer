@@ -1,0 +1,44 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const {DatabaseSync}=require('node:sqlite');
+const test=require('node:test');
+const {UsageBook,responseCounts}=require('../Windows/usage.cjs');
+
+test('llama.cpp 只有 timings 时分开统计新输入与缓存，优先采用完整 usage',()=>{
+    const timings={prompt_n:1,cache_n:6,predicted_n:2,predicted_ms:250};
+    assert.deepEqual(responseCounts({timings}),{calls:1,reported:1,input:1,output:2,cache:6,timedTokens:2,seconds:0.25});
+    const explicit=responseCounts({timings,usage:{prompt_tokens:10,completion_tokens:3,prompt_tokens_details:{cached_tokens:2}}});
+    assert.deepEqual([explicit.input,explicit.output,explicit.cache],[8,3,2]);
+    for (const bad of [{prompt_n:true},{predicted_n:-2},{prompt_n:undefined},{cache_n:9.5}]) {
+        assert.equal(responseCounts({timings:{...timings,...bad}}),null);
+    }
+});
+
+test('历史统计逐条跳过损坏的消息并保留同日有效用量',async t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-usage-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const book=new UsageBook(dir,dir,{OPENCODE_DB:path.join(dir,'test.db')},()=>{});
+    book.legacyBefore=1767441600000;
+    const db=new DatabaseSync(book.db);
+    try {
+        db.exec('CREATE TABLE session_message(type TEXT,time_created INTEGER,data TEXT)');
+        const insert=db.prepare("INSERT INTO session_message VALUES ('assistant',?,?)");
+        const add=(tokens,time=book.legacyBefore-1)=>insert.run(time,JSON.stringify({
+            model:{id:'local',providerID:'ollama'},tokens,time:{firstToken:100,streamed:300.25}
+        }));
+        add({input:10,output:3,cache:{read:4}});
+        add({input:2,output:1});
+        add({input:20,output:30},book.legacyBefore);
+        add({input:-1,output:3});
+        add({input:3,output:-1});
+        for (const read of [-1,2147483648,'4',true]) add({input:1,output:1,cache:{read}});
+        insert.run(book.legacyBefore-1,'{broken');
+    } finally {db.close();}
+    const result=await book.readExternal('local','auto');
+    assert.ok(!result.unavailable);
+    assert.deepEqual(result.rows.map(r=>r.values),
+        [{calls:2,reported:2,input:12,output:4,cache:4,timedTokens:2,seconds:0.20025}]);
+});

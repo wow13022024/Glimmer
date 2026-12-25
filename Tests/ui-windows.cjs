@@ -1284,7 +1284,7 @@ async function run(){
     const idleWrites=await page.evaluate(turns=>{
       const log=document.getElementById('turns');
       log.scrollTop=0;
-      window.setState({turns});
+      window.setState({turns,replyId:42});
       const observer=new MutationObserver(()=>{});
       observer.observe(document.body,{attributes:true,childList:true,subtree:true});
       window.setState({});
@@ -1293,14 +1293,29 @@ async function run(){
       return count;
     },stream);
     assert.equal(idleWrites,0,'相同状态无需改写界面');
+    const reply=(replyId,offset,text)=>page.evaluate(data=>window.notify('reply',data),{replyId,offset,text});
+    const bubble=page.locator('.bubble').last();
+    await reply(41,3,'旧消息');
+    assert.equal(await bubble.textContent(),'回复中','上一轮迟到的消息不能串入新回复');
+    await reply(42,2,'中 👋');
+    await reply(42,2,'中 👋');
+    assert.equal(await bubble.textContent(),'回复中 👋','与中途状态重叠的增量只能生效一次');
     assert.equal(await page.locator('#turns').evaluate(el=>el.scrollTop),0,'回复更新时应保留阅读位置');
+    await closeChat();
+    await reply(42,6,'继续');
+    assert.equal(await bubble.textContent(),'回复中 👋','收起时暂停更新气泡');
+    await openChat();
+    assert.equal(await bubble.textContent(),'回复中 👋继续','重新展开时应显示最新增量');
     await closeChat();
     stream.at(-1).content='完成';
     await page.evaluate(turns=>window.setState({turns,generating:false}),stream);
     assert.notEqual(await page.locator('.bubble').last().textContent(),'完成','收起时暂停更新气泡');
     await openChat();
+    await reply(42,2,'迟到');
     assert.equal(await page.locator('.bubble').last().textContent(),'完成');
     await page.click('#clear');
+    await reply(42,0,'旧消息');
+    assert.equal(await page.locator('.bubble').count(),0,'清空后不可恢复历史回复');
     await page.evaluate(()=>{window.failSend=true;});
     await page.fill('#message','草稿内容\n第二行');
     await page.keyboard.press('Enter');

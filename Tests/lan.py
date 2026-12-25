@@ -53,8 +53,9 @@ class Backend(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
-            if prompt == 'cancel':
-                self.wfile.write(b': waiting\n\n')
+            if prompt in ('cancel','early-close'):
+                self.wfile.write(b': waiting\n\n' if prompt == 'cancel' else
+                    b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
                 self.wfile.flush()
                 self.connection.settimeout(5)
                 try:
@@ -97,9 +98,9 @@ def main():
                 server.shutdown()
             if server.failures:
                 raise RuntimeError(', '.join(server.failures))
-            if (server.calls[:3] != ['你好', 'cancel', 'stream'] or len(server.calls) != 6 or
-                    len(set(server.calls[3:])) != 3 or
-                    not all(s.startswith('queued-') for s in server.calls[3:])):
+            if (server.calls[:3] != ['你好', 'cancel', 'stream'] or len(server.calls) != 7 or
+                    server.calls[-1] != 'early-close' or len(set(server.calls[3:6])) != 3 or
+                    not all(s.startswith('queued-') for s in server.calls[3:6])):
                 raise RuntimeError('wrong number or order of forwarded requests')
     print('LAN loopback tests passed')
 

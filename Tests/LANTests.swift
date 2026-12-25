@@ -146,8 +146,12 @@ private func check(_ condition: Bool, _ description: String) throws {
         let answer = (choice?["message"] as? [String: Any])?["content"] as? String
         try check(code == 200 && answer == "已收到", "chat reply missing")
         try await queue(a, backend: backend)
+        let (early,_) = try await session.bytes(for: chat(a,"early-close",stream:true))
+        var final=early.lines.makeAsyncIterator()
+        try check(try await final.next()=="data: [DONE]", "missing terminal frame")
+        early.task.cancel()
         server.stop()
-        try check(measured==UsageCount(calls:5,reported:5,input:68,output:18,cache:12),"wrong LAN counts or cancellation counted")
+        try check(measured==UsageCount(calls:6,reported:6,input:75,output:20,cache:12),"missing terminal usage or cancellation counted")
         var probe=ReplyMeter()
         probe.streaming=true
         probe.includeUsage=true

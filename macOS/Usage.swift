@@ -22,15 +22,22 @@ struct UsageCount: Codable, Equatable {
             return value
         }
         let usage=obj["usage"] as? [String:Any] ?? (obj["response"] as? [String:Any])?["usage"] as? [String:Any]
-        let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? [String:Any]
-        guard let prompt=number(usage?["prompt_tokens"] ?? usage?["input_tokens"] ?? obj["prompt_eval_count"]),
-              let output=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) else{return nil}
-        let cached=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
-        var result=Self(calls:1,reported:1,input:prompt-cached,output:output,cache:cached)
         let timing=obj["timings"] as? [String:Any]
+        var result=Self(calls:1,reported:1)
+        if let prompt=number(usage?["prompt_tokens"] ?? usage?["input_tokens"] ?? obj["prompt_eval_count"]),
+           let output=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) {
+            let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? [String:Any]
+            result.cache=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
+            result.input=prompt-result.cache
+            result.output=output
+        }else if let timing,let fresh=number(timing["prompt_n"]),let output=number(timing["predicted_n"]),
+                 let cached=number(timing["cache_n"] ?? 0) {
+            // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
+            result.input=fresh; result.output=output; result.cache=cached
+        }else{return nil}
         let duration=(obj["eval_duration"] as? Double).map{$0/1e9} ?? (timing?["predicted_ms"] as? Double ?? 0)/1000
-        if output>0,duration.isFinite,duration>0,duration<86400 {
-            result.timedTokens=output; result.seconds=duration
+        if result.output>0,duration.isFinite,duration>0,duration<86400 {
+            result.timedTokens=result.output; result.seconds=duration
         }
         return result
     }
@@ -42,7 +49,9 @@ struct ReplyMeter {
     var streaming=false, includeUsage=false, native=false
     private var buffer=Data(), overflow=false
     private var measured:UsageCount?
-    private var finished=false, failed=false
+    private var finished=false, failed=false, terminal=false
+    private var usage:UsageCount? {finished && !failed ? measured ?? UsageCount(calls:1):nil}
+    var terminalUsage:UsageCount? {terminal ? usage:nil}
 
     mutating func receive(_ data:Data)->Data {
         let limit=streaming ? 262144:4194304
@@ -79,7 +88,10 @@ struct ReplyMeter {
     private mutating func consumeLine()->Bool {
         guard native || buffer.starts(with:"data:".utf8) else{return false}
         let payload=buffer.dropFirst(native ? 0:5)
-        if payload.starts(with:" [DONE]".utf8) || payload.starts(with:"[DONE]".utf8) {finished=true;return false}
+        if !native,payload.drop(while:{$0==32 || $0==9}).first==91,
+           String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
+            terminal=true;finished=true;return false
+        }
         guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? [String:Any] else{return false}
         return consume(obj)
     }
@@ -96,11 +108,12 @@ struct ReplyMeter {
         // Responses can stop at the token limit without a separate [DONE] event.
         if status=="incomplete" || event=="response.incomplete" {
             if measured==nil {failed=true}
-            finished=true
+            terminal=true;finished=true
         }else if !streaming {
             finished=status != "queued" && status != "in_progress"
-        }else if obj["done"] as? Bool == true || choices?.first?["finish_reason"] is String ||
-                    status=="completed" || event=="response.completed" {finished=true}
+        }else if obj["done"] as? Bool == true || status=="completed" || event=="response.completed" {
+            terminal=true;finished=true
+        }else if choices?.first?["finish_reason"] is String {finished=true}
         return count != nil && !includeUsage && choices?.isEmpty==true
     }
 
@@ -114,7 +127,7 @@ struct ReplyMeter {
             _=consume(obj)
         }
         buffer.removeAll()
-        return (tail,finished && !failed ? measured ?? UsageCount(calls:1):nil)
+        return (tail,usage)
     }
 }
 
@@ -298,27 +311,32 @@ actor OpenCodeUsage {
                 coalesce(json_extract(data,'$.tokens.cache.read'),0) cached,
                 json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
             FROM session_message
-            WHERE type IN ('assistant','compaction') AND json_extract(data,'$.model.providerID')='ollama'
-              AND json_extract(data,'$.model.id')=? AND time_created<?
+            WHERE type IN ('assistant','compaction') AND time_created<? AND json_valid(data)
+              AND json_extract(data,'$.model.providerID')='ollama' AND json_extract(data,'$.model.id')=?
               AND json_type(data,'$.tokens.input')='integer' AND json_type(data,'$.tokens.output')='integer'
+              AND coalesce(json_type(data,'$.tokens.cache.read'),'null') IN ('integer','null')
         )
         SELECT day,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
             sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
             sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
-        FROM samples WHERE prompt+generated+cached>0 GROUP BY day
+        FROM samples
+        WHERE prompt BETWEEN 0 AND 2147483647 AND generated BETWEEN 0 AND 2147483647
+          AND cached BETWEEN 0 AND 2147483647 AND prompt+generated+cached>0
+        GROUP BY day
         """
         guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK else{throw Failure.unavailable}
         let copy=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
-        guard sqlite3_bind_text(stmt,1,model,-1,copy)==SQLITE_OK,sqlite3_bind_int64(stmt,2,before)==SQLITE_OK else{throw Failure.unavailable}
+        guard sqlite3_bind_int64(stmt,1,before)==SQLITE_OK,sqlite3_bind_text(stmt,2,model,-1,copy)==SQLITE_OK else{throw Failure.unavailable}
         var result=[UsageRow]()
         while true {
             let rc=sqlite3_step(stmt)
             if rc==SQLITE_DONE {return result}
             guard rc==SQLITE_ROW else{throw Failure.unavailable}
             guard let date=sqlite3_column_text(stmt,0) else{continue}
-            let values=(1...6).map{Int(sqlite3_column_int64(stmt,Int32($0)))}
-            guard values.allSatisfy({$0>=0 && $0<1_000_000_000_000}) else{continue}
-            let count=UsageCount(calls:values[0],reported:values[0],input:values[1],output:values[2],cache:values[3],timedTokens:values[4],seconds:Double(values[5])/1000)
+            let values=(1...5).map{Int(sqlite3_column_int64(stmt,Int32($0)))}
+            let elapsed=sqlite3_column_double(stmt,6)
+            guard elapsed>=0,elapsed<1e12,values.allSatisfy({$0>=0 && $0<1_000_000_000_000}) else{continue}
+            let count=UsageCount(calls:values[0],reported:values[0],input:values[1],output:values[2],cache:values[3],timedTokens:values[4],seconds:elapsed/1000)
             result.append(UsageRow(day:String(cString:date),model:model,source:"opencode",values:count))
         }
     }

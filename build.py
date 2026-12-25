@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from BuildTools.dependencies import verify
+from BuildTools.dependencies import cache_root, dependency_paths
 from BuildTools.icons import icons
 
 ROOT = Path(__file__).resolve().parent
@@ -23,11 +23,11 @@ def run(*args):
     subprocess.run(args, cwd=ROOT, check=True)
 
 
-def verify_windows(work, cache):
+def verify_windows(work, sevenzip):
     archive = work / "installer.exe"
     payload = work / "payload"
     with tempfile.TemporaryDirectory(dir=work) as out:
-        run(cache / "sevenzip/26.06_1/libexec/7zz", "x", "-y", "-o" + out, archive)
+        run(sevenzip, "x", "-y", "-o" + out, archive)
         for file in payload.rglob("*"):
             if file.is_file():
                 other = Path(out) / file.relative_to(payload)
@@ -72,8 +72,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", nargs="?", choices=("macos", "windows", "all"), default="all")
     choice = parser.parse_args().platform
-    cache = verify(choice)
-    os.environ["BUILD_DEPENDENCY_DIR"] = str(cache)
+    dependencies = dependency_paths(choice)
+    os.environ["BUILD_DEPENDENCY_DIR"] = str(cache_root())
     with tempfile.TemporaryDirectory(prefix="glimmer-") as folder:
         work = Path(folder)
         icons(work)
@@ -84,7 +84,7 @@ def main():
             installers["dmg"] = work / "installer.dmg"
         if choice != "macos":
             run(sys.executable, "Windows/package.py", work)
-            verify_windows(work, cache)
+            verify_windows(work, dependencies["sevenzip"])
             installers["exe"] = work / "installer.exe"
         publish(installers)
 

@@ -131,11 +131,11 @@ func checkMLXCatalog() throws {
     let manifest=folder.appendingPathComponent("manifests/registry.ollama.ai/library/q/latest")
     try fm.createDirectory(at:manifest.deletingLastPathComponent(),withIntermediateDirectories:true)
     let digest=String(repeating:"a",count:64)
-    let layer:Object=["mediaType":"application/vnd.ollama.image.model","size":8,"digest":"sha256:"+digest]
+    let layer:Object=["mediaType":"application/vnd.ollama.image.tensor","size":8,"digest":"sha256:"+digest]
     try JSONSerialization.data(withJSONObject:["layers":[layer]]).write(to:manifest)
     precondition(scan().isEmpty)
     try fm.createDirectory(at:folder.appendingPathComponent("blobs"),withIntermediateDirectories:true)
-    try put("blobs/sha256-"+digest,"GGUFtest")
+    try put("blobs/sha256-"+digest,"tensor01")
     try put("local-00001-of-00002.gguf","GGUFfirst")
     precondition(scan().count==1 && scan().first?.manifestDigest==Catalog.manifestDigest(manifest))
     let cached=scan().first!
@@ -147,7 +147,7 @@ func checkMLXCatalog() throws {
     try JSONSerialization.data(withJSONObject:["layers":[layer]]).write(to:manifest)
     try put("blobs/sha256-"+digest,"GGUF")
     precondition(cached.verifiedRepository()==nil)
-    try put("blobs/sha256-"+digest,"GGUFtest")
+    try put("blobs/sha256-"+digest,"tensor01")
     let alias=root.appendingPathComponent("gguf")
     try fm.createSymbolicLink(at:alias,withDestinationURL:folder)
     let mixed=Catalog.files([folder.path,alias.path],defaults:false)

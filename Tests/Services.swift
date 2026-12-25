@@ -101,6 +101,33 @@ import SQLite3
         precondition(scoped.allSatisfy{$0.separateService==true && !$0.readsOpenCode(in:scoped)})
         precondition(linked.usageID==file.usageID && linked.verifiedRepository()==file.path)
         precondition(distinct.verifiedRepository()==nil)
+        let manifests=root.appendingPathComponent("manifests").path
+        precondition(Catalog.excluding(manifests,from:disk).isEmpty)
+        precondition(Catalog.excluding(manifests,from:disk,keeping:[root.path])==disk)
+        let detached=Catalog.excluding(manifests,from:[linked])[0]
+        precondition(detached.repository==nil && detached.manifestPath==nil && detached.usageID==file.usageID)
+        precondition(Catalog.merge([file,detached],nil,nil)==[linked])
+        var cached=linked
+        cached.capabilities=["文本","视觉"]
+        cached.notes=["Q4"]
+        func refresh(_ item:Object)->LocalModel {
+            Catalog.merge([],["models":[item]],nil,previous:[cached])[0]
+        }
+        let unchanged=refresh(first)
+        precondition(unchanged.capabilities==cached.capabilities && unchanged.maxContext==cached.maxContext)
+        precondition(unchanged.notes==cached.notes && unchanged.repository==nil && unchanged.manifestPath==nil)
+        var fresh=first
+        fresh["max_context_length"]=4096
+        fresh["capabilities"]=["completion"]
+        precondition(refresh(fresh).maxContext==4096 && refresh(fresh).capabilities==["文本"])
+        var resized=first
+        resized["size"]=file.size+1
+        for changed in [service(15102,fingerprint),service(15101,String(repeating:"c",count:64)),resized] {
+            let next=refresh(changed)
+            precondition(next.capabilities==nil && next.maxContext==nil && next.notes.isEmpty)
+        }
+        let copies=["/b","/a"].map{LocalModel(backend:.gguf,name:"copy",path:$0)}
+        precondition(Catalog.merge(copies,nil,nil).map(\.path)==["/a","/b"])
         let remaining=Catalog.merge([],["models":[second]],nil,previous:scoped)
         precondition(remaining.count==1 && remaining.first?.id==distinct.id)
         let ambiguous=Catalog.merge([file],["models":[first,service(15102,fingerprint)]],nil)
@@ -110,12 +137,70 @@ import SQLite3
         let cloud:Object=["name":"cloud:cloud","servicePort":13000]
         let otherAPI:Object=["models":[["id":"cloud","servicePort":13000],["id":"embed","type":"embedding","servicePort":13001]]]
         precondition(Catalog.merge([],["models":[cloud]],nil,otherAPI).isEmpty)
+        let apiModels:[Object]=[15101,15102].map{["id":"local","servicePort":$0,"owned_by":"engine"]}
+        let apiEngines:[Int:APIEngine]=[15101:.mlx,15102:.mlx]
+        func endpoints(_ rows:[Object],previous:[LocalModel]=[])->[LocalModel] {
+            Catalog.merge([],nil,nil,["models":rows],previous:previous,engines:apiEngines)
+        }
+        let moved=endpoints([apiModels[1]])[0]
+        precondition(moved.usageID==endpoints([apiModels[0]])[0].usageID)
+        let legacy=LocalModel(backend:.compatible,name:"local",servicePort:15101)
+        let upgraded=endpoints([apiModels[0]],previous:[legacy])
+        precondition(endpoints([apiModels[1]],previous:upgraded)[0].usageID==legacy.usageID)
+        precondition(moved.usageID != endpoints([["id":"local","servicePort":15102,"owned_by":"other"]])[0].usageID)
+        let duplicates=endpoints(apiModels)
+        precondition(duplicates.allSatisfy{$0.separateService==true} && Set(duplicates.map(\.usageID)).count==2)
+        precondition(endpoints([apiModels[0]],previous:duplicates)[0].id==duplicates.first{$0.servicePort==15101}?.id)
+        let manual=Catalog.merge([],nil,nil,["models":apiModels])
+        precondition(manual[0].id != manual[1].id && manual.allSatisfy{$0.apiEngine==nil})
         print("Ollama digest matching, ambiguous copies and same-name service isolation OK")
         return file
     }
     static func checkPorts(_ root:URL)throws {
         let ports=LocalPorts.parseListeners("p1\ncollama\nn127.0.0.1:15101\np2\ncLM Studio\nn*:15102\np3\ncother\nn127.0.0.1:15103\n")
-        precondition(ports == [.external:[15101],.studio:[15102]])
+        precondition(ports.byKind == [.external:[15101],.studio:[15102]])
+        let detected=LocalPorts.parseListeners("p4\ncPython\nn127.0.0.1:15104\np5\ncPython3.12\nn*:15105\np6\ncllama-server\nn*:15106\np7\ncPython\nn192.168.0.2:15107\n") {pid in
+            precondition(pid==4 || pid==5)
+            return LocalPorts.pythonEngine(pid==4 ? "/opt/bin/python3 -u -m mlx_lm.server --model x":"python -m http.server")
+        }
+        precondition(detected.engines==[15104:.mlx,15106:.llama])
+        precondition(LocalPorts.pythonEngine("python /opt/bin/vllm serve model")==APIEngine.vllm)
+        precondition(LocalPorts.pythonEngine("python -m llama_cpp.server")==APIEngine.llama)
+        precondition(LocalPorts.pythonEngine("python -m mlx_vlm.server")==APIEngine.vlm)
+        precondition(LocalPorts.pythonEngine("~/My Projects/mlx/.venv/bin/python3.12 -u -m mlx_lm.server")==APIEngine.mlx)
+        precondition(LocalPorts.pythonEngine("/Users/demo/Python Projects/.venv/bin/python3.12 -m mlx_lm.server")==APIEngine.mlx)
+        precondition(LocalPorts.pythonEngine("/Users/demo/AI - Lab/bin/python3 -m mlx_lm.server")==APIEngine.mlx)
+        precondition(LocalPorts.pythonEngine("python /opt/bin/llama_cpp.server models/vllm serve")==APIEngine.llama)
+        for folder in ["Python Lab","My AI Projects","AI - Lab","模型  -  测试"] {
+            let bin=root.appendingPathComponent(folder+"/bin")
+            try fm.createDirectory(at:bin,withIntermediateDirectories:true)
+            try Data().write(to:bin.appendingPathComponent("python"))
+            try Data().write(to:bin.appendingPathComponent("vllm"))
+            precondition(LocalPorts.pythonEngine("\(bin.path)/python \(bin.path)/vllm serve model")==APIEngine.vllm)
+            precondition(LocalPorts.pythonEngine("\(folder)/bin/python -m mlx_lm.server",workingDirectory:{root})==APIEngine.mlx)
+            precondition(LocalPorts.pythonEngine("python \(folder)/bin/vllm serve model",workingDirectory:{root})==APIEngine.vllm)
+        }
+        for name in ["other","ordinary script"] {
+            let script=root.appendingPathComponent(name)
+            try Data().write(to:script)
+            precondition(LocalPorts.pythonEngine("python \(script.path) x/mlx_lm.server")==nil)
+            precondition(LocalPorts.pythonEngine("python \(script.path) models/vllm serve")==nil)
+            precondition(LocalPorts.pythonEngine("python ./\(name) x/mlx_lm.server",workingDirectory:{root})==nil)
+        }
+        precondition(LocalPorts.pythonEngine(#""/AI Lab/bin/Python" '/AI Lab/bin/mlx_vlm.server' --port 8123"#)==APIEngine.vlm)
+        precondition(LocalPorts.pythonEngine(#"'/AI Lab/python3' -m "sglang.launch_server""#)==APIEngine.sglang)
+        for invalid in ["python -c test -m mlx_lm.server","python unrelated.py vllm serve","python -m llama_cpp.server.unknown",
+                        "/AI Lab/bin/python -c test /AI Lab/bin/mlx_lm.server","python -m http.server /bin/mlx_lm.server",
+                        "python /My Scripts/other.py bin/vllm serve","python /bin/other /bin/mlx_lm.server",
+                        "other -m mlx_lm.server","python /bin/vllm --help","python -m '/bin/mlx_lm.server'",
+                        "python - x/mlx_lm.server","/AI - Lab/bin/python -c test -m mlx_lm.server",
+                        "python '/bin/other mlx_lm.server'","python '/bin/mlx_lm.server"] {
+            precondition(LocalPorts.pythonEngine(invalid)==nil)
+        }
+        let start=DispatchTime.now()
+        let partial=LocalPorts.output("/bin/sh",["-c","printf partial; exec /bin/sleep 3"],deadline:start+0.2)
+        precondition(partial.isEmpty && DispatchTime.now()<start+2)
+        precondition(LocalPorts.output("/bin/echo",["ok"],deadline:.now()+2)=="ok\n")
         precondition(OpenCodeEndpoint.localPort("https://elsewhere:15000")==nil)
         precondition(OpenCodeEndpoint.localPort("127.0.0.1:99999")==nil)
         let config=root.appendingPathComponent("client-test.jsonc")
@@ -226,10 +311,21 @@ import SQLite3
             try Data(#"{"model_type":"glimmer_test_only"}"#.utf8).write(to:fixturePath.appendingPathComponent(name))
         }
         m.folders.append(signals.path)
-        m.scan();try await wait{!m.scanning}
+        // Select a cached disk model while refresh is waiting on the old service.
+        // The new list represents the selected file by its matching live endpoint.
+        let initial=LocalModel(backend:.external,name:"qwen4:fixture",servicePort:ollamaPort)
+        m.models=[initial,file];m.apply(initial)
+        try Data().write(to:signals.appendingPathComponent("refresh-requested"))
+        m.scan()
+        try await wait{fm.fileExists(atPath:signals.appendingPathComponent("refresh").path)}
+        m.select(file)
+        try Data().write(to:signals.appendingPathComponent("refresh-continue"))
+        try await wait{!m.scanning}
         precondition(!m.models.contains{$0.name=="auto-test"})
         precondition(m.selected?.backend == .external && m.selected?.usageID==file.usageID)
         precondition(m.selected?.verifiedRepository()==file.path)
+        precondition(m.selected?.capabilities?.contains("视觉")==true)
+        print("Refresh follows the latest selection across a disk-to-service merge OK")
         let env=m.portHome.appendingPathComponent(".venvs/compatible")
         let server=env.appendingPathComponent("bin/mlx_lm.server")
         let module=env.appendingPathComponent("lib/python3.12/site-packages/mlx_lm/models/glimmer_test_only.py")
@@ -240,18 +336,29 @@ import SQLite3
         try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:server.path)
         m.scan();try await wait{!m.scanning}
         precondition(m.models.filter{$0.name=="auto-test"}.count==1 && !m.folders.contains(fixturePath.path))
+        let folderOnly=signals.appendingPathComponent("folder-only")
+        try Data().write(to:folderOnly)
+        let unrelated=URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("added-later.gguf")
+        try fm.copyItem(at:unrelated.deletingLastPathComponent().appendingPathComponent("Tiny.gguf"),to:unrelated)
+        defer {try? fm.removeItem(at:unrelated)}
+        m.scan(folder:signals.appendingPathComponent("manifests").path);try await wait{!m.scanning}
+        precondition(m.models.filter{$0.name=="auto-test"}.count==1 && !m.models.contains{$0.name=="added-later"})
+        precondition(m.selected?.verifiedRepository()==file.path && m.notice?.text.contains("此目录") != true)
         m.scan(folder:signals.path);try await wait{!m.scanning}
         precondition(m.models.filter{$0.name=="auto-test"}.count==1)
+        precondition(!fm.fileExists(atPath:signals.appendingPathComponent("reprobed").path))
+        try fm.removeItem(at:folderOnly)
         try fm.removeItem(at:server)
         m.scan(folder:fixturePath.path);try await wait{!m.scanning}
         precondition(!m.models.contains{$0.name=="auto-test"} && m.notice?.text.contains("此目录")==true)
         print("First scan, newly installed environment, manual folder and engine removal OK")
         precondition(m.models.filter{$0.usageID==file.usageID}.count==1)
-        func rejectedSwitch(_ target:LocalModel) async throws {
+        func rejectedSwitch(_ target:LocalModel,_ reason:String) async throws {
             let id=m.selected?.id,endpoint=m.endpoint
             m.select(target)
             try await wait{!m.error.isEmpty}
-            precondition(m.error.contains("已保留当前模型") && m.phase == .ready && m.selected?.id==id && m.endpoint==endpoint)
+            precondition(m.notice?.text==reason && m.notice?.message==m.error)
+            precondition(m.phase == .ready && m.selected?.id==id && m.endpoint==endpoint)
             let listing=try await m.json("/v1/models",at:endpoint)
             precondition((listing["data"] as? [Object])?.first?["id"] as? String==m.selected?.name)
             m.error=""
@@ -279,13 +386,27 @@ import SQLite3
         precondition(m.preferences.array(forKey:"apiPorts") as? [Int] == [api.servicePort!])
         m.portEnvironment["GLIMMER_API_PORTS"]=nil
         m.scan();try await wait{!m.scanning}
-        precondition(m.models.contains{$0.id==api.id})
-        m.select(api);m.start();try await wait{m.phase == .ready}
+        precondition(m.models.contains{$0.id==api.id} && m.models.contains{$0.name=="added-later"})
+        try fm.removeItem(at:unrelated)
+        m.scan();try await wait{!m.scanning}
+        precondition(!m.models.contains{$0.name=="added-later" || $0.name=="auto-test"})
+        // Interrupt an in-flight /api/show, then make sure its completion cannot undo launch.
+        for name in ["refresh","refresh-continue"] {try fm.removeItem(at:signals.appendingPathComponent(name))}
+        m.apply(initial)
+        m.scan()
+        try await wait{fm.fileExists(atPath:signals.appendingPathComponent("refresh").path)}
+        m.select(api);m.start()
+        precondition(!m.scanning)
+        try Data().write(to:signals.appendingPathComponent("refresh-continue"))
+        try await wait{m.phase == .ready}
+        precondition(m.selected?.id==api.id)
         precondition(m.borrowed && m.port != api.servicePort && m.usage.rows.isEmpty)
         let stale=m.models.first{$0.backend == .ollama && $0.name=="local:b" && $0.path==file.path}!
         try Data("{}".utf8).write(to:URL(fileURLWithPath:stale.manifestPath!))
         precondition(stale.verifiedRepository()==nil)
-        try await rejectedSwitch(stale)
+        try await rejectedSwitch(stale,"模型清单或文件已变更 请刷新列表")
+        try await rejectedSwitch(LocalModel(backend:.gguf,name:"missing",path:signals.appendingPathComponent("missing.gguf").path),
+                                 "GGUF 文件异常 请刷新模型列表")
         _=try await client("/v1/chat/completions",["model":api.name,"messages":[["role":"user","content":"hello"]]])
         try await wait{!m.usage.rows.isEmpty}
         precondition(m.usage.rows.first?.values==UsageCount(calls:1,reported:1,input:12,output:2))
@@ -311,8 +432,8 @@ import SQLite3
         m.start();try await wait{m.phase == .ready}
         precondition(m.borrowed && m.actualContext==4096)
         _=try await m.json("/test/stop",at:"http://127.0.0.1:\(api.servicePort!)")
-        try await rejectedSwitch(api)
-        print("Live disk borrowing and switch protection for changed manifest and stopped service OK")
+        try await rejectedSwitch(api,"未找到此模型 请检查本机 API 服务并刷新")
+        print("Live disk borrowing, switch protection and notices for changed manifest, missing GGUF and stopped service OK")
         _=try await client("/api/chat",["model":old.name,"think":"high","messages":[["role":"user","content":"hello"]]])
         try await wait{m.usage.rows.contains{$0.modelID==old.usageID}}
         m.draft="empty";m.send();try await wait{!m.generating}
@@ -323,7 +444,12 @@ import SQLite3
         precondition(m.error.isEmpty && m.turns.isEmpty)
         var updates=0
         let observation=m.$turns.sink{_ in updates+=1}
-        m.draft="hello";m.send();try await wait{!m.generating}
+        m.draft="hello";m.send()
+        try await wait{fm.fileExists(atPath:signals.appendingPathComponent("chat").path)}
+        let requests=await m.session.allTasks.compactMap(\.currentRequest)
+        precondition(requests.first{$0.url?.path=="/api/chat"}?.timeoutInterval==1200)
+        try Data().write(to:signals.appendingPathComponent("chat-continue"))
+        try await wait{!m.generating}
         observation.cancel()
         precondition(m.error.isEmpty && m.turns.count==2 && m.turns.last == ["role":"assistant","content":String(repeating:"答",count:256)])
         print("256 streamed chunks, including final flush:",updates,"history notifications")
@@ -366,5 +492,75 @@ import SQLite3
         restored.restoreSelection()
         precondition(restored.port==assigned)
         print("borrowed Ollama, Studio load/chat/unload and conflict port OK")
+        try await checkFirstRun(engine:engine,home:signals.appendingPathComponent(".test-home"))
+    }
+    @MainActor static func checkFirstRun(engine:URL,home:URL)async throws {
+        let model=Model()
+        model.base=engine
+        model.portHome=home
+        model.restoreSelection()
+        precondition(!model.hasCatalog && model.folders.isEmpty)
+        func wait(_ condition:()->Bool)async throws {
+            for _ in 0..<400 {
+                if !model.error.isEmpty {throw Issue(model.error)}
+                if condition(){return}
+                try await Task.sleep(for:.milliseconds(50))
+            }
+            throw Issue("Local engine test timed out")
+        }
+        model.scan()
+        try await wait{!model.scanning}
+        for (name,kind) in [("Tiny",Backend.gguf),("test-tiny:latest",.ollama)] {
+            guard let item=model.models.first(where:{$0.backend==kind && $0.name==name}) else{throw Issue("Missing \(name)")}
+            model.select(item)
+            model.start()
+            try await wait{model.phase == .ready}
+            precondition(!model.borrowed && model.process?.isRunning==true)
+            let listing=try await model.json("/v1/models",at:model.endpoint)
+            precondition((listing["data"] as? [Object])?.first?["id"] as? String==name)
+            let body:Object=["model":name,"messages":[["role":"user","content":"hello"]],"max_tokens":1,"stream":false]
+            let reply=try await model.json("/v1/chat/completions",body,at:model.endpoint)
+            precondition((reply["choices"] as? [Object])?.isEmpty==false)
+            try await wait{model.usage.rows.contains{$0.modelID==item.usageID}}
+            let report=UsageReport(UsageBook(model.preferences).rows,period:2,selected:model.selected,models:model.models)
+            let usage=reply["usage"] as? Object
+            precondition(report.local.calls==1 && report.local.reported==1 && report.local.total>0 && report.lan.calls==0)
+            precondition(report.local.total==usage?["total_tokens"] as? Int)
+            print("First-run discovery, launch, client chat and persisted usage OK",name,report.local.total)
+            model.stop()
+            try await wait{model.phase == .off}
+        }
+        // An independently running server may restart on a new port without moving its usage.
+        let name="Glimmer-Fixture-"+UUID().uuidString
+        func serve(_ port:Int)async throws->Process {
+            let p=Process()
+            p.executableURL=engine.appendingPathComponent("lib/ollama/llama-server")
+            p.arguments=["--offline","--host","127.0.0.1","--port",String(port),"-m",home.appendingPathComponent("Models/本机 测试/Tiny.gguf").path,"--alias",name,"-c","1024"]
+            p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
+            try p.run()
+            for _ in 0..<100 where p.isRunning {
+                if (try? await model.json("/v1/models",at:"http://127.0.0.1:\(port)",timeout:1)) != nil {return p}
+                try await Task.sleep(for:.milliseconds(50))
+            }
+            if p.isRunning {p.terminate()}
+            throw Issue("Test server did not start")
+        }
+        let first=try freePort(11601)
+        let original=try await serve(first)
+        defer {if original.isRunning {original.terminate()}}
+        model.scan();try await wait{!model.scanning}
+        guard let automatic=model.models.first(where:{$0.apiEngine == .llama && $0.name==name}) else{throw Issue("No automatic llama.cpp endpoint")}
+        model.select(automatic)
+        original.terminate();original.waitUntilExit()
+        let second=try freePort(11602,excluding:first)
+        let replacement=try await serve(second)
+        defer {if replacement.isRunning {replacement.terminate()}}
+        model.start();try await wait{model.phase == .ready}
+        precondition(model.selected?.servicePort==second && model.selected?.id==automatic.id && model.port != second)
+        _=try await model.json("/v1/chat/completions",["model":name,"messages":[["role":"user","content":"hello"]],"max_tokens":1],at:model.endpoint)
+        try await wait{model.usage.rows.contains{$0.modelID==automatic.usageID && $0.values.total>0}}
+        model.stop();try await wait{model.phase == .off}
+        precondition(replacement.isRunning)
+        print("Automatic llama.cpp listener, safe port change and metered local client OK")
     }
 }

@@ -33,4 +33,24 @@ for key in ['attn_q','attn_k','attn_v','attn_output']:tensor('blk.0.'+key+'.weig
 for key in ['ffn_gate','ffn_up']:tensor('blk.0.'+key+'.weight',32,64)
 tensor('blk.0.ffn_down.weight',64,32)
 header=b'GGUF'+P('IQQ',3,len(tensors),len(fields))+b''.join(fields+tensors)
-pathlib.Path(sys.argv[1]).write_bytes(header+bytes(-len(header)%32)+buf)
+model=header+bytes(-len(header)%32)+buf
+pathlib.Path(sys.argv[1]).write_bytes(model)
+
+# Optional isolated Ollama repository using exactly the same weights, with no pull or import.
+if len(sys.argv)>2:
+ import hashlib,json
+ repo=pathlib.Path(sys.argv[2])
+ def blob(data,mime):
+  digest=hashlib.sha256(data).hexdigest()
+  target=repo/'blobs'/('sha256-'+digest)
+  target.parent.mkdir(parents=True,exist_ok=True)
+  target.write_bytes(data)
+  return dict(mediaType=mime,size=len(data),digest='sha256:'+digest)
+ layers=[blob(model,'application/vnd.ollama.image.model'),blob(b'{{ .Prompt }}','application/vnd.ollama.image.template')]
+ info=dict(architecture='amd64',os='linux',model_format='gguf',model_family='llama',model_families=['llama'],
+           model_type='tiny',file_type='F32',rootfs=dict(type='layers',diff_ids=[x['digest'] for x in layers]))
+ cfg=blob(json.dumps(info).encode(),'application/vnd.docker.container.image.v1+json')
+ manifest=repo/'manifests/registry.ollama.ai/library/test-tiny/latest'
+ manifest.parent.mkdir(parents=True,exist_ok=True)
+ manifest.write_text(json.dumps(dict(schemaVersion=2,mediaType='application/vnd.docker.distribution.manifest.v2+json',
+                                     config=cfg,layers=layers)))

@@ -1,7 +1,8 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")/.."
-export HALO_TEST_ENGINE="${BUILD_DEPENDENCY_DIR:-${WG_DEPENDENCY_DIR:-$HOME/Library/Application Support/BuildDependencies}}/ollama/0.40.25-mlx0.33.0-arm64/Engine"
+HALO_TEST_ENGINE=$(python3 -B BuildTools/dependencies.py macos --path engine)
+export HALO_TEST_ENGINE
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 mkdir -p "$d/HaloTest.app/Contents/"{MacOS,Resources}

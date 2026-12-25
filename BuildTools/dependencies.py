@@ -32,24 +32,40 @@ def cache_root():
     return Path(cache).expanduser().resolve()
 
 
-def verify(platform="all"):
+def dependency_paths(platform="all", *, check=True):
     if platform not in ("macos", "windows", "all"):
         raise ValueError("平台须为 macos、windows 或 all")
     root = cache_root()
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
     groups = ("shared", "macos", "windows") if platform == "all" else ("shared", platform)
+    paths = {}
     for group in groups:
-        for name, sha in lock[group].items():
-            if _digest(root / name).hex() != sha:
-                raise ValueError(f"依赖 SHA256 不匹配 {root / name}")
-    return root
+        for name, entry in lock[group].items():
+            relative = Path(entry["path"].format(**lock["versions"]))
+            if name in paths or relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"无效依赖路径 {name} {relative}")
+            path = root / relative
+            if check and _digest(path).hex() != entry["sha256"]:
+                raise ValueError(f"依赖 SHA256 不匹配 {path}")
+            paths[name] = path
+    return paths
+
+
+def verify(platform="all"):
+    dependency_paths(platform)
+    return cache_root()
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", nargs="?", default="all", choices=["macos", "windows", "all"])
+    parser.add_argument("--path", help="只输出指定依赖的路径 不读取缓存内容")
+    args = parser.parse_args()
     try:
-        print(verify(parser.parse_args().platform))
-    except (OSError, ValueError) as error:
+        if args.path is None:
+            print(verify(args.platform))
+        else:
+            print(dependency_paths(args.platform, check=False)[args.path])
+    except (KeyError, OSError, ValueError) as error:
         parser.error(str(error))
