@@ -93,6 +93,19 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(done, "missing end of stream")
     }
 
+    static func checkEngineRelay(_ client:Client, engineKey:String) async throws {
+        for prompt in ["strata","auth-error"] {
+            let (data,response)=try await session.data(for:chat(client,prompt,stream:true))
+            guard let http=response as? HTTPURLResponse else {throw Failure("expected HTTP")}
+            let text=String(decoding:data,as:UTF8.self)
+            try check(!text.contains(engineKey) && http.value(forHTTPHeaderField:"X-Backend-Auth")==nil,
+                      "private backend authorization leaked")
+            if prompt=="strata" {
+                try check(http.statusCode==200 && text.contains("[DONE]") && !text.contains("usage"),"bad Strata stream")
+            } else {try check(http.statusCode==502,"backend auth failure exposed")}
+        }
+    }
+
     static func run() async throws {
         let local = LANHost(ip: "192.168.5.8", mask: "255.255.255.0", interface: "en0")
         try check(local.accepts("192.168.5.12") && !local.accepts("192.168.6.12") &&
@@ -211,6 +224,21 @@ private func check(_ condition: Bool, _ description: String) throws {
                 throw error
             }
         }
+        let engineKey="fixture-upstream-only"
+        let localServer=LANServer()
+        defer {localServer.stop()}
+        var localUsage=UsageCount(), sharedUsage=UsageCount()
+        try localServer.startLocal(port:taken,backendPort:backend,name:a.model,model:a.model,ollama:false,
+                                   upstreamKey:engineKey) {localUsage.add($0)}
+        let shared=try server.start(host:host,backendPort:backend,model:a.model,verifier:replacement,
+                                    upstreamKey:engineKey,onUsage:{sharedUsage.add($0)},onLoss:{})
+        try check(try await fetch(request(shared.url+"/models",key:engineKey)).0==401,"upstream token accepted by public gateway")
+        try await checkEngineRelay(Client(access:access,key:"client-only"),engineKey:engineKey)
+        try await checkEngineRelay(Client(access:shared,key:saved),engineKey:engineKey)
+        localServer.stop()
+        server.stop()
+        let exact=UsageCount(calls:1,reported:1,input:12,output:15,cache:18,timedTokens:15,seconds:0.25)
+        try check(localUsage==exact && sharedUsage==exact,"split timing lost or response counted more than once")
     }
 
     static func main() async {

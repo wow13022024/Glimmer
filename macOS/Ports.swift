@@ -160,6 +160,11 @@ struct LocalPorts {
         // ps flattens argv, including spaces inside paths. Never skip an option, another
         // absolute path or a script to find an engine name among its arguments.
         func entry<T>(interpreter:Bool=false,module:Bool=false,_ match:(String)->T?)->T? {
+            func name(_ value:String)->String {
+                if module {return value}
+                if value=="serve/server.py" || value.hasSuffix("/serve/server.py") {return "serve/server.py"}
+                return (value as NSString).lastPathComponent
+            }
             guard var part=args.popFirst(),part.first != "-" else{return nil}
             let start=part.startIndex
             if let quote=part.first,quote=="\"" || quote=="'" {
@@ -169,17 +174,17 @@ struct LocalPorts {
                     part=next
                 }
                 let value=String(command[start..<part.endIndex].dropFirst().dropLast())
-                return match(module ? value:(value as NSString).lastPathComponent)
+                return match(name(value))
             }
             if module {return match(String(part))}
-            var result=match((String(part) as NSString).lastPathComponent)
+            var result=match(name(String(part)))
             if !interpreter,let result {return result}
             let verifyPath = !interpreter || !part.contains("/")
             // In "/My/Python Projects/bin/python3" the first Python is only a directory prefix.
             var remainder=args
             while !part.hasSuffix(".py"),let next=args.popFirst(),next=="-" || !next.hasPrefix("-"),!next.hasPrefix("/") {
                 part=next
-                if part.contains("/"),let candidate=match((String(part) as NSString).lastPathComponent) {
+                if part.contains("/"),let candidate=match(name(String(command[start..<part.endIndex]))) {
                     // A trailing argument like x/mlx_lm.server isn't part of the script path.
                     if verifyPath && !isFile(String(command[start..<part.endIndex])) {break}
                     if !interpreter {return candidate}
@@ -192,6 +197,8 @@ struct LocalPorts {
         }
         guard entry(interpreter:true,{isPython($0) ? $0:nil}) != nil else{return nil}
         while let flag=args.first,flag.wholeMatch(of:#/-[uEsBIOSq]+/#) != nil {args=args.dropFirst()}
+        let module=args.first=="-m"
+        if module {args.removeFirst()}
         func engine(_ name:String)->APIEngine? {
             switch name {
             case "mlx_lm.server":return .mlx
@@ -201,11 +208,17 @@ struct LocalPorts {
             case "vllm.entrypoints.openai.api_server":return .vllm
             case "vllm" where args.first=="serve":return .vllm
             case "sglang.launch_server","sglang.srt.entrypoints.http_server":return .sglang
+            case "strata.py" where !module && args.first=="serve":return .strata
+            case "serve.server" where module, "serve/server.py" where !module:
+                // Neither a generic server nor an engine name in a later argument is enough.
+                let flags=args.prefix(2).map{value in
+                    if let q=value.first,q=="\"" || q=="'",value.last==q {return String(value.dropFirst().dropLast())}
+                    return String(value)
+                }
+                return flags.first=="--engine=strata" || flags==["--engine","strata"] ? .strata:nil
             default:return nil
             }
         }
-        let module=args.first=="-m"
-        if module {args.removeFirst()}
         return entry(module:module,engine)
     }
     static func parseListeners(_ text:String,python:(Int32)->APIEngine? = {_ in nil})->LocalPorts {
@@ -240,7 +253,9 @@ struct LocalPorts {
         }
         if kind == .compatible {
             let configured=(env["GLIMMER_API_PORTS"] ?? "").split(separator:",").compactMap{Int($0.trimmingCharacters(in:.whitespaces))}
-            return candidates(configured+entries.filter{$0.backend==nil}.map(\.port))
+            return candidates(configured+entries.filter{
+                $0.backend==nil && !$0.models.isEmpty && !["/api","/api/"].contains(URLComponents(string:$0.base ?? "")?.path)
+            }.map(\.port))
         }
         let studio=kind == .studio
         let address=studio ? env["LM_STUDIO_HOST"] ?? env["LMSTUDIO_HOST"]:env["OLLAMA_HOST"]

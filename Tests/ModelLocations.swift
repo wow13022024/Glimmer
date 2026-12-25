@@ -1,10 +1,17 @@
-// cat macOS/Catalog.swift Tests/ModelLocations.swift | swift -
-// GGUF v3 with one string-valued architecture field.
-private func ggufFixture(_ arch:String="llama")->String {
+// cat macOS/Catalog.swift macOS/Strata.swift Tests/ModelLocations.swift | swift -
+// GGUF v3 fixture with short text fields and optional uint16 split metadata.
+private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)?=nil,tensors:Int=1,format:Int?=nil)->String {
     func number(_ n:Int,_ width:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:width-1)}
-    let key="general.architecture"
-    let header="GGUF"+number(3,4)+number(1)+number(1)
-    return header+number(key.utf8.count)+key+number(8,4)+number(arch.utf8.count)+arch
+    func string(_ value:String)->String {number(value.utf8.count)+value}
+    var fields=[String]()
+    if !arch.isEmpty {fields.append(string("general.architecture")+number(8,4)+string(arch))}
+    if let title {fields.append(string("general.name")+number(8,4)+string(title))}
+    if let format {fields.append(string("general.file_type")+number(4,4)+number(format,4))}
+    if let (part,total)=split {
+        fields.append(string("split.no")+number(2,4)+number(part,2))
+        fields.append(string("split.count")+number(2,4)+number(total,2))
+    }
+    return "GGUF"+number(3,4)+number(tensors)+number(fields.count)+fields.joined()+String(repeating:"\0",count:32)
 }
 func checkModelLocations() throws {
     let base=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -20,7 +27,18 @@ func checkModelLocations() throws {
     let second=studio.appendingPathComponent("draft-00002-of-00002.gguf")
     try write(first)
     try write(studio.appendingPathComponent("truncated.gguf"),"GGUF")
+    try write(studio.appendingPathComponent("empty.gguf"),ggufFixture(tensors:0))
     try write(studio.appendingPathComponent("not-llm.gguf"),ggufFixture("clip"))
+    try write(studio.appendingPathComponent("Qwen-speed-projection.gguf"))
+    try write(studio.appendingPathComponent("projector.gguf"))
+    let trunk=studio.appendingPathComponent("prepared/UD-Q4_K_XL/trunk40.gguf")
+    try write(trunk)
+    for name in ["metal/compact/Compact.gguf","mtp/mtp-q2_0.gguf","Qwen4-35B-A3B-PLE-Q4.gguf","Qwen4-35B-A3B-PLE-Q8_0.gguf"] {
+        try write(studio.appendingPathComponent(name))
+    }
+    let partial=Catalog.inventory([trunk.deletingLastPathComponent().path],defaults:false,environment:[:],userHome:user,useIndex:false)
+    precondition(partial.models.isEmpty && partial.missingStrata)
+    try fm.createSymbolicLink(at:studio.appendingPathComponent("alias.gguf"),withDestinationURL:trunk)
     try write(user.appendingPathComponent(".lmstudio/settings.json"),#"{"downloadsFolder":"\#(studio.path)"}"#)
     try write(user.appendingPathComponent("离线模型/qwen/file.gguf"))
     try write(user.appendingPathComponent("unindexed.gguf"))
@@ -86,15 +104,55 @@ func checkModelLocations() throws {
     try write(second)
     let split=scan().first{$0.name=="draft-00001-of-00002"}!
     precondition(split.size==Int64(ggufFixture().utf8.count)*2 && Catalog.validGGUF(split))
+    precondition(split.title=="draft")
+    try write(first,ggufFixture(split:(0,2)))
+    try write(second,ggufFixture("",split:(1,2)))
+    let verified=scan().first{$0.id==split.id}!
+    precondition(Catalog.validGGUF(verified))
+    try write(first,ggufFixture(split:(0,2),tensors:0))
+    precondition(Catalog.validGGUF(verified))
+    try write(second,ggufFixture("",split:(1,2),tensors:0))
+    precondition(!Catalog.validGGUF(verified))
+    for wrong in [(0,2),(1,3)] {
+        try write(second,ggufFixture("",split:wrong))
+        precondition(!Catalog.validGGUF(verified) && !scan().contains{$0.id==split.id})
+    }
+    try write(first,ggufFixture(split:(0,3)))
+    try write(second,ggufFixture("",split:(1,2)))
+    precondition(!Catalog.validGGUF(verified))
     try fm.removeItem(at:second)
     precondition(!Catalog.validGGUF(split))
     try fm.removeItem(at:llama)
     precondition(scan().count==models.count-1)
+    let renamed=user.appendingPathComponent("Library/Application Support/Jan/data/llamacpp/models/vendor/file-UD-Q4_K_XL.gguf")
+    try write(renamed,ggufFixture(title:"qwen4-35b-a3b",split:(0,0),format:15))
+    let item=scan().first{$0.name=="file-UD-Q4_K_XL"}!
+    precondition(item.title=="Qwen4 35B-A3B" && item.badges==["GGUF","UD-Q4_K_XL"])
+    let old=LocalModel(backend:.gguf,name:item.name,path:item.path)
+    precondition(old.id==item.id && old.usageID==item.usageID)
+    let anonymous=renamed.deletingLastPathComponent().appendingPathComponent("weights.gguf")
+    try write(anonymous,ggufFixture(title:"HY4-Flash",format:15))
+    let tagged=scan().first{$0.name=="weights"}!
+    precondition(tagged.title=="HY4-Flash" && tagged.badges==["GGUF","Q4_K_M"])
+    try write(renamed,ggufFixture(title:"qwen4-32b-a2b",split:(0,0),format:15))
+    precondition(Catalog.inspectedGGUF(item)?.title=="Qwen4 32B-A2B")
+    try write(renamed,ggufFixture(title:"name\nsecond"))
+    precondition(scan().first{$0.id==item.id}?.title=="file")
+    try write(renamed,ggufFixture(split:(0,2)))
+    precondition(!scan().contains{$0.id==item.id})
+    try write(user.appendingPathComponent(".config/strata/settings.json"),#"{"data_dir":"~/custom/Strata library"}"#)
+    try write(user.appendingPathComponent("custom/Strata library/models/local.gguf"))
+    try write(user.appendingPathComponent("custom/Strata library/components/ignored.gguf"))
+    let catalog=scan()
+    precondition(catalog.contains{$0.name=="local"} && !catalog.contains{$0.name=="ignored"})
+    try write(user.appendingPathComponent("custom/other file.gguf"))
+    let configured=Catalog.files([],environment:["LLAMA_ARG_MODEL":"  \"~/custom/other file.gguf\"  "],userHome:user,useIndex:false)
+    precondition(configured.filter{$0.name=="other file"}.count==1)
     print("Custom LM Studio, Ollama, llama.cpp, HF snapshot, home discovery, aliases, exclusions and refresh OK")
 }
 try checkModelLocations()
 
-// Optional live check on an indexed Mac: cat macOS/Catalog.swift Tests/ModelLocations.swift | GLIMMER_TEST_SPOTLIGHT=1 swift -
+// Optional live check on an indexed Mac: cat macOS/Catalog.swift macOS/Strata.swift Tests/ModelLocations.swift | GLIMMER_TEST_SPOTLIGHT=1 swift -
 func checkSpotlightLocations() throws {
     let dir=URL(fileURLWithPath:"/Users/Shared").appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])

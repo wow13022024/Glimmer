@@ -21,8 +21,8 @@ function engineFile(home,exe='llama-server.exe') {
     fs.chmodSync(engine,0o755);
     return engine;
 }
-function gguf(arch='llama') {
-    const b=Buffer.alloc(128);
+function gguf(arch='llama',title) {
+    const b=Buffer.alloc(title ? 256:128);
     b.write('GGUF');
     b.writeUInt32LE(3,4);
     b.writeBigUInt64LE(1n,8);
@@ -32,6 +32,15 @@ function gguf(arch='llama') {
     b.writeUInt32LE(8,52);
     b.writeBigUInt64LE(BigInt(arch.length),56);
     b.write(arch,64);
+    if (title) {
+        b.writeBigUInt64LE(2n,16);
+        const offset=64+arch.length;
+        b.writeBigUInt64LE(12n,offset);
+        b.write('general.name',offset+8);
+        b.writeUInt32LE(8,offset+20);
+        b.writeBigUInt64LE(BigInt(Buffer.byteLength(title)),offset+24);
+        b.write(title,offset+32);
+    }
     return b;
 }
 function layer(size) {return {size,digest:'sha256:'+'b'.repeat(64),mediaType:'application/vnd.ollama.image.tensor'};}
@@ -59,6 +68,106 @@ async function fixture(t, ollama, studio) {
     t.after(async()=>{await b.invoke('quit');fs.rmSync(home,{force:true,recursive:true});});
     return {b,home,opts};
 }
+
+test('GGUF 使用头部的模型名，保留文件别名和量化标签，忽略无效或丢失参数量的名称',async t=>{
+    const {b,home,opts}=await fixture(t);
+    engineFile(home);
+    file(home,'Models/weights-Q4_K_M.gguf',gguf('llama','Llama-3.2-3B-Instruct'));
+    file(home,'Models/other.gguf',gguf('llama','title\nexample'));
+    file(home,'Models/Llama-3.2-8B.gguf',gguf('llama','Llama'));
+    const check=state=>{
+        assert.equal(state.models.length,3);
+        const item=state.models.find(m=>m.name==='weights-Q4_K_M');
+        assert.equal(item.modelName,'Llama-3.2-3B-Instruct');
+        assert(item.badges.includes('Q4_K_M'));
+        assert.equal(state.models.filter(m=>m.modelName).length,1);
+    };
+    check(await b.invoke('initialize'));
+    const cached=new Backend(opts);
+    t.after(()=>cached.invoke('quit'));
+    check(await cached.invoke('initialize'));
+});
+
+test('Jan 内置目录和 GGUF 量化标记，逐卷验证编号，合并后零分卷可用',async t=>{
+    const {b,home,opts}=await fixture(t);
+    engineFile(home);
+    const dir=path.join(home,'AppData/Roaming/Jan/data/llamacpp/models/org/Chat');
+    const field=(name,n,kind=2)=>{
+        const data=Buffer.alloc(12+name.length+(kind===2 ? 2:4));
+        data.writeBigUInt64LE(BigInt(name.length));data.write(name,8);
+        data.writeUInt32LE(kind,8+name.length);
+        data.writeUIntLE(n,12+name.length,kind===2 ? 2:4);
+        return data;
+    };
+    const shard=(i,n,quant=15)=>{
+        const base=gguf().subarray(0,i ? 24:69);
+        base.writeBigUInt64LE(i ? 2n:4n,16);
+        return Buffer.concat([base,field('split.no',i),field('split.count',n),
+            ...(i ? []:[field('general.file_type',quant,4)]),Buffer.alloc(96)]);
+    };
+    // --no-tensor-first-split can put the split keys after a large tokenizer.
+    const head=shard(0,2);
+    head.writeBigUInt64LE(0n,8);
+    head.writeBigUInt64LE(5n,16);
+    const data=Buffer.alloc(1024*1024);
+    const description=Buffer.concat([field('general.description',data.length,8),Buffer.alloc(4)]);
+    file(dir,'Chat-00001-of-00002.gguf',Buffer.concat([head.subarray(0,69),description,data,head.subarray(69)]));
+    const empty=gguf();
+    empty.writeBigUInt64LE(0n,8);
+    file(dir,'empty-00001-of-00002.gguf',empty);
+    file(dir,'empty-00002-of-00002.gguf',shard(1,2));
+    const second=file(dir,'Chat-00002-of-00002.gguf',shard(1,2));
+    file(dir,'merged.gguf',shard(0,0,32));
+    file(dir,'renamed.gguf',shard(0,2));
+    file(dir,'wrong-00001-of-00002.gguf',shard(0,2));
+    file(dir,'wrong-00002-of-00002.gguf',shard(0,2));
+    file(dir,'orphan.gguf',shard(1,2));
+    file(dir,'model-mtp-BF16.gguf',gguf());
+    const check=state=>{
+        assert.deepEqual(state.models.map(m=>m.name),['Chat-00001-of-00002','merged']);
+        assert.equal(state.selected.modelName,'Chat');
+        assert.deepEqual(state.models.map(m=>m.badges),[['GGUF','Q4_K_M'],['GGUF','BF16']]);
+    };
+    check(await b.invoke('initialize'));
+    const again=new Backend(opts);
+    t.after(()=>again.invoke('quit'));
+    check(await again.invoke('initialize'));
+    fs.writeFileSync(second,shard(1,3));
+    assert.match((await again.invoke('start')).error,/完整的 GGUF/);
+});
+
+test('兼容 API 保留路径形式的调用 ID，过滤非对话端点，读取服务实际上下文及流式速度',async t=>{
+    const {b,opts}=await fixture(t);
+    const id='D:\\Models\\Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf';
+    let seen=0;
+    const port=await service(t,(route,body,json,res)=>{
+        if (route==='/v1/models') return json({data:[
+            {id,owned_by:'llamacpp',context_length:8192,meta:{n_ctx_train:131072},architecture:{input_modalities:['text','image']}},
+            {id:'tts',type:'tts'}, {id:'embed',capabilities:['embedding']},
+            {id:'broken',status:{value:'failed'}},{id:'reranker',task:'rerank'},
+            {id:'vision',architecture:{output_modalities:['image']}}]});
+        assert.equal(body.model,id);
+        seen++;
+        if (!body.stream) return json({choices:[{message:{content:'ready'}}]});
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"timings":{"predicted_n":4,"predicted_ms":80}}\n\n'+
+            'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4}}\n\ndata: [DONE]\n\n');
+    });
+    opts.env.GLIMMER_API_PORTS=String(port);
+    const initial=await b.invoke('initialize');
+    assert.deepEqual(initial.models.map(m=>m.modelName),['Qwen4-35B-A3B-Q4_K_M']);
+    assert.equal(initial.selected.name,id);
+    assert.deepEqual(initial.selected.capabilities,['文本','视觉']);
+    const run=await b.invoke('start');
+    assert.equal(run.phase,'ready',run.error);
+    assert.equal(run.actualContext,8192);
+    const result=await fetch(run.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:id,stream:true,messages:[{role:'user',content:'Hi'}]})});
+    assert.match(await result.text(),/\[DONE\]/);
+    const {total}=(await b.usageReport(true)).periods[0];
+    assert.equal(seen,2);
+    assert.deepEqual([total.calls,total.input,total.output,total.timedTokens/total.seconds],[1,11,4,50]);
+});
 
 test('Windows 底栏保留精简后的处理器型号和系统总内存',async t=>{
     const {opts}=await fixture(t);
@@ -483,8 +592,11 @@ http.createServer((req,res)=>res.end(JSON.stringify({default_generation_settings
     await b.invoke('stop');
     assert.equal((await starting).phase,'off');
     assert.equal(clientURL(),'http://127.0.0.1:'+opts.ports.ollama+'/v1');
+    file(home,'Models/test.gguf',gguf('llama','Llama-3.2-3B-Instruct'));
     const run=await b.invoke('start');
     assert.equal(run.phase,'ready',run.error);
+    assert.equal(run.selected.modelName,'Llama-3.2-3B-Instruct');
+    assert.equal(run.selected.name,'test');
     assert(run.readySince>0 && run.readySince<=Date.now());
     assert.equal(run.actualContext,8192);
     assert.notEqual(run.endpoint,'http://127.0.0.1:'+opts.ports.ollama);
@@ -1357,14 +1469,26 @@ test('Windows 仅从本机监听进程识别引擎，Python 限定显式服务�
         assert.equal(engine('python -I -m llama_cpp.server --model test.gguf'),'llama.cpp');
         assert.equal(engine('python "C:\\my env\\Scripts\\vllm.exe" serve tiny'),'vllm');
         assert.equal(engine('python koboldcpp.py --model a.gguf'),'koboldcpp');
+        assert.equal(engine('python.exe -m serve.server --engine strata --config local.json'),'strata');
+        assert.equal(engine('"D:\\Strata\\python.exe" "D:\\Strata\\serve\\server.py" "--engine" "strata" "--config" "local.json"'),'strata');
+        assert.equal(engine('"C:\\Python Tools\\python.exe" -u "D:\\AI Tools\\serve\\server.py" --engine=strata'),'strata');
+        assert.equal(engine('python.exe .\\serve\\server.py --engine "strata" --port 8100'),'strata');
+        assert.equal(engine('python.exe D:\\AI\\strata.py serve --config local.json'),'strata');
+        assert.equal(engine('python "C:/AI Tools/strata.py" serve'),'strata');
         for (const invalid of ['python -m http.server','python -m llama_cpp.server.unknown','python -m proxy --desc vllm',
+            'python -m serve.server --engine mock','python -m serve.server --engine strata-other',
+            'python -m serve.server --prompt "--engine strata"','python server.py --engine strata',
+            'python C:\\unrelated\\server.py --engine strata','python -m unrelated.serve.server --engine strata',
+            'python -c "import serve.server" --engine strata','python script.py -m serve.server --engine strata',
+            'python not-strata.py serve','python strata.py inspect','python strata.py serve-other',
             'python -c "print(42)" -m sglang.launch_server','python script.py --args "-m llama_cpp.server"'])
             assert.equal(engine(invalid),undefined);
-        return 'vllm 8000\r\nollama 11434\r\nstudio 1234\r\nproxy 8800\r\nvllm 8000\r\nsglang 70000';
+        return 'vllm 8000\r\nollama 11434\r\nstudio 1234\r\nproxy 8800\r\nvllm 8000\r\nsglang 70000\r\nstrata 8100';
     });
-    assert.deepEqual(found,['compatible:8000:vllm','ollama:11434','studio:1234']);
+    assert.deepEqual(found,['compatible:8000:vllm','ollama:11434','studio:1234','compatible:8100:strata']);
     assert.equal(ports.apiEngine(found,8000),'vllm');
     assert.equal(ports.apiEngine(found,1234),undefined);
+    assert.equal(ports.apiEngine(found,8100),'strata');
 });
 
 test('Windows PowerShell 不可用时按原生程序 PID 匹配回环监听，不探测普通 Python 或远端连接',async()=>{
@@ -1429,5 +1553,57 @@ test('自动发现的 API 要求引擎和原始 ID 一致，跨端口保留身�
     list=[id(third)];
     await again.invoke('select',duplicate.models.find(m=>m.servicePort===second).id);
     assert.equal((await again.invoke('start')).phase,'off');
+    assert.equal(calls,1);
+});
+
+test('仅提供兼容接口的 Studio 端口可自动发现、刷新和启动，重复候选只查询一次',async t=>{
+    const requests=[];
+    const {b,opts}=await fixture(t,null,(route,body,json,res)=>{
+        requests.push(route);
+        if (route==='/api/v1/models') return res.writeHead(404).end();
+        if (route==='/v1/models') return json({data:[{id:'chat'},{id:'embed',type:'embedding'},{id:'remote',remote_host:'cloud'}]});
+        assert.equal(route,'/v1/chat/completions');
+        assert.equal(body.model,'chat');
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    const result=await b.invoke('initialize');
+    assert.deepEqual(result.models.map(m=>[m.backend,m.name,m.servicePort]),[['本机 API','chat',opts.ports.studio]]);
+    assert.deepEqual(requests,['/api/v1/models','/v1/models']);
+    opts.env.GLIMMER_API_PORTS=String(opts.ports.studio);
+    requests.length=0;
+    assert.equal((await b.invoke('scan')).selected.id,result.selected.id);
+    assert.deepEqual(requests,['/api/v1/models','/v1/models']);
+    const ready=await b.invoke('start');
+    assert.equal(ready.phase,'ready',ready.error);
+    assert.equal(ready.borrowed,true);
+    await b.invoke('stop');
+});
+
+test('Studio 原生空列表、嵌入模型、鉴权失败和内部错误不触发兼容接口回退',async t=>{
+    let response;
+    const {b,opts}=await fixture(t,null,(route,_,json,res)=>{
+        assert.equal(route,'/api/v1/models');
+        if (typeof response==='number') return res.writeHead(response).end();
+        json(response);
+    });
+    for (response of [401,403,500,{error:'forbidden'}]) assert.deepEqual((await b.invoke('scan')).models,[]);
+    opts.env.GLIMMER_API_PORTS=String(opts.ports.studio);
+    for (response of [{models:[]},{models:[{type:'embedding',key:'embed'}]}])
+        assert.deepEqual((await b.invoke('scan')).models,[]);
+});
+
+test('取消扫描后 Studio 迟到的不支持响应不再触发兼容请求',async t=>{
+    const waiting=Promise.withResolvers();
+    let calls=0;
+    const {b}=await fixture(t,null,(route,_,json,res)=>{
+        calls++;
+        if (route==='/api/v1/models') waiting.resolve(res);
+        else json({data:[{id:'late'}]});
+    });
+    const scan=b.invoke('initialize');
+    const res=await waiting.promise;
+    await b.invoke('quit');
+    res.writeHead(405).end();
+    await scan;
     assert.equal(calls,1);
 });

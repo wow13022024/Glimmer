@@ -222,23 +222,23 @@ actor LANKeyStore {
 final class LANServer {
     private var relay: LANRelay?
     func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier,
-               preferredPort:Int=0, onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
+               preferredPort:Int=0, upstreamKey:String?=nil, onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
         stop()
         guard host.available, host.accepts(host.ip), (1...65535).contains(backendPort), !model.isEmpty else {
             throw ShareError.network
         }
-        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, onUsage:onUsage)
+        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, upstreamKey:upstreamKey, onUsage:onUsage)
         let access = try next.listen(preferredPort,onLoss)
         relay = next
         return access
     }
     // This listener is always bound to loopback. LAN access still requires a verifier.
-    func startLocal(port:Int,backendPort:Int,name:String,model:String,ollama:Bool,onUsage:@escaping (UsageCount)->Void) throws {
+    func startLocal(port:Int,backendPort:Int,name:String,model:String,ollama:Bool,upstreamKey:String?=nil,onUsage:@escaping (UsageCount)->Void) throws {
         stop()
         guard (1024...65535).contains(port),port != backendPort else {throw ShareError.listener}
         let loopback=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
         let next=LANRelay(host:loopback,port:backendPort,model:model,verifier:LANVerifier(UUID().uuidString),
-                          local:LocalAPI(name:name,ollama:ollama),onUsage:onUsage)
+                          local:LocalAPI(name:name,ollama:ollama),upstreamKey:upstreamKey,onUsage:onUsage)
         _=try next.listen(port,{})
         relay=next
     }
@@ -501,6 +501,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     let endpoint: URL
     let model: String
     private var verifier: LANVerifier
+    private let upstreamKey: String?
     private let queue = DispatchQueue(label: "local.mooebing.glimmer.share")
     private var listener: DispatchSourceRead?
     private var timer: DispatchSourceTimer?
@@ -511,8 +512,9 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var session: URLSession?
 
     private let onUsage:(UsageCount)->Void
-    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, onUsage:@escaping (UsageCount)->Void) {
+    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, upstreamKey:String?, onUsage:@escaping (UsageCount)->Void) {
         self.onUsage=onUsage
+        self.upstreamKey=upstreamKey
         self.local=local
         self.host = host
         endpoint = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
@@ -686,6 +688,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         request.timeoutInterval = c.upstreamTimeout
         request.httpMethod = c.body==nil ? "GET":"POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let upstreamKey {request.setValue("Bearer "+upstreamKey, forHTTPHeaderField:"Authorization")}
         request.httpBody = c.body
         c.body = nil
         task = session.dataTask(with: request)
@@ -742,7 +745,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard task === dataTask, let c = active else { completionHandler(.cancel); return }
-        guard let status=(response as? HTTPURLResponse)?.statusCode,local != nil || status==200 else {
+        // Keep upstream authentication errors private even for loopback clients.
+        guard let status=(response as? HTTPURLResponse)?.statusCode,status==200 || (local != nil && upstreamKey==nil) else {
             completionHandler(.cancel)
             reject(c, .backend)
             return

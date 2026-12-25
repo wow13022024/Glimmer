@@ -8,6 +8,18 @@ const {Worker,workerData,parentPort,isMainThread}=require('node:worker_threads')
 const modelKey=item=>createHash('sha256').update(item.usageID || item.id).digest('base64');
 const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seconds:0});
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
+function generationSeconds(obj,output) {
+    if (!valid(output) || !output) return 0;
+    const t=obj.timings;
+    if (t?.predicted_n!=null && t.predicted_n!==output) return 0;
+    const positive=n=>Number.isFinite(n) && n>0;
+    const rate=t?.predicted_per_second ?? obj.stats?.tokens_per_second;
+    // llama.cpp can return a 1 µs placeholder and a zero rate for a single end token.
+    if (output===1 && rate===0 && !positive(obj.eval_duration)) return 0;
+    const seconds=positive(obj.eval_duration) ? obj.eval_duration/1e9 :
+        positive(t?.predicted_ms) ? t.predicted_ms/1000 : positive(rate) ? output/rate:0;
+    return seconds<86400 ? seconds:0;
+}
 function responseCounts(obj) {
     const u=obj?.usage ?? obj?.response?.usage;
     const prompt=u?.prompt_tokens ?? u?.input_tokens ?? obj?.prompt_eval_count;
@@ -23,9 +35,53 @@ function responseCounts(obj) {
         cache=obj?.timings?.cache_n ?? 0;
         if (!valid(input) || !valid(output) || !valid(cache)) return null;
     }
-    const seconds=obj.eval_duration/1e9 || obj.timings?.predicted_ms/1000;
-    const timed=output>0 && seconds>0 && seconds<86400;
-    return {calls:1,reported:1,input,output,cache,timedTokens:timed?output:0,seconds:timed?seconds:0};
+    const seconds=generationSeconds(obj,output);
+    return {calls:1,reported:1,input,output,cache,timedTokens:seconds?output:0,seconds};
+}
+
+// Strata and llama.cpp can send timings and usage in separate events.
+// Retain only numbers for one request. Never add snapshots of the same answer.
+class ReplyUsage {
+    counts=null;
+    update(obj,now=performance.now()) {
+        const choice=obj?.choices?.[0], delta=choice?.delta ?? obj?.message;
+        const text=delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.thinking ||
+            delta?.tool_calls?.[0]?.function?.arguments || choice?.text || obj?.response ||
+            (/^response\.(?:output_text|reasoning_text|function_call_arguments)\.delta$/.test(obj?.type) && obj.delta);
+        if (typeof text==='string' && text.length) {
+            this.first??=now;
+            this.last=now;
+        }
+        const counts=responseCounts(obj);
+        const explicit=obj?.usage || obj?.response?.usage || valid(obj?.eval_count);
+        if (counts && (explicit || !this.explicit)) {
+            this.counts=counts;
+            this.explicit=!!explicit;
+        }
+        const tokens=obj?.timings?.predicted_n ?? counts?.output;
+        if (tokens==null && (obj?.timings || obj?.stats)) {
+            this.extra={timings:{predicted_ms:obj.timings?.predicted_ms,
+                predicted_per_second:obj.timings?.predicted_per_second ?? obj.stats?.tokens_per_second}};
+        } else if (valid(tokens)) {
+            const seconds=counts?.seconds || generationSeconds(obj,tokens);
+            if (seconds) this.timing={timedTokens:tokens,seconds};
+        }
+        return !!counts;
+    }
+    result() {
+        const c=this.counts;
+        if (!c || c.seconds) return c;
+        if (this.timing?.timedTokens===c.output) return {...c,...this.timing};
+        if (!this.timing && this.extra) {
+            const duration=generationSeconds(this.extra,c.output);
+            if (duration) return {...c,timedTokens:c.output,seconds:duration};
+        }
+        // Exclude time to first token. Reject buffered bursts and trailing usage-only events.
+        const seconds=(this.last-this.first)/1000;
+        if (c.output>1 && seconds>=0.02 && seconds<86400)
+            return {...c,timedTokens:c.output-1,seconds,estimated:true};
+        return c;
+    }
 }
 function add(target,values) {
     for (const key of Object.keys(target)) target[key]+=values[key];
@@ -37,13 +93,15 @@ function dateKey(date) {
 function report(rows,period,now=new Date()) {
     const prefix=dateKey(now).slice(0,[10,7,0][period]);
     const total=empty(),local=empty(),lan=empty(),openCode=empty();
-    for (const {day,source,values} of rows) {
+    let estimated=false;
+    for (const {day,source,values,estimated:sample} of rows) {
         if (!day.startsWith(prefix)) continue;
+        if (sample===true && values.timedTokens>0) estimated=true;
         add(total,values);
         add(source==='lan'?lan:local,values);
         if (source==='opencode') add(openCode,values);
     }
-    return {total,local,lan,openCode};
+    return {total,local,lan,openCode,estimated};
 }
 
 function stamp(file) {
@@ -110,6 +168,7 @@ class UsageBook {
         let row=this.rows.findLast(r=>r.modelID===modelID && r.day===day && r.source===source);
         if (!row) this.rows.push(row={day,model:item.name,modelID,source,values:empty()});
         add(row.values,count ?? {...empty(),calls:1});
+        if (count?.estimated) row.estimated=true;
         if (!this.corrupt) {
             try {
                 fs.mkdirSync(path.dirname(this.file),{recursive:true});
@@ -180,4 +239,4 @@ class UsageBook {
         return data;
     }
 }
-module.exports={UsageBook,responseCounts,report};
+module.exports={UsageBook,responseCounts,ReplyUsage,report};

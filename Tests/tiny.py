@@ -23,7 +23,9 @@ def tensor(name,*dims):
  for v in dims:size*=v
  buf.extend(P('f',1.0 if name!='output.weight' else 0)*size)
  if name=='output.weight':
-  off=len(buf)-size*4;buf[off+256:off+384]=P('f',2)*32
+  # Streaming tests cap the output explicitly. Other tests need an immediate EOS.
+  off=len(buf)-(32*4) if '--repeat' in sys.argv[3:] else len(buf)-size*4+256
+  buf[off:off+128]=P('f',2)*32
   buf[-256:-128]=P('f',0)*32
 tensor('token_embd.weight',32,n)
 tensor('output_norm.weight',32)

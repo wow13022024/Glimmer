@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.4/Glimmer-v1.0.4-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.4/Glimmer-v1.0.4-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.4">v1.0.4 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.5/Glimmer-v1.0.5-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.5/Glimmer-v1.0.5-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.5">v1.0.5 发布说明</a>
 </p>
 
 <p align="center">
@@ -44,6 +44,8 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 1. **选择模型**　点击模型名，从列表中选择已安装的模型。新安装模型或引擎后，点击模型名右侧的刷新按钮。未被索引的模型库可通过「添加目录」补充。
 2. **设定上下文**　可先保留默认档位。内存紧张时，停止模型后点击上下文数字调低一档。显示「引擎管理」时无需在这里设置。
 3. **启动并对话**　点击「启动模型」，等状态变为「运行中」，打开「对话」即可发送消息。
+
+使用 Strata 时，先在本机用 Strata 安装模型，再回到 Glimmer 刷新列表，选择带有 `STRATA` 标签的模型。详见[查找和管理模型](使用说明.md#查找和管理模型)。
 
 要在编辑器里使用模型，点击主窗口的「本地服务」地址即可复制。使用 OpenAI 兼容接口时，在地址末尾加上 `/v1`。若 OpenCode 中有唯一匹配的单模型本机配置，Glimmer 会在端口变化后尝试[同步地址](使用说明.md#端口与-opencode-同步)。关闭窗口后，仍可从 macOS 菜单栏或 Windows 系统托盘控制模型。
 

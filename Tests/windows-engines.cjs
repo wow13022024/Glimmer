@@ -32,7 +32,7 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
     }
     const models=path.join(home,'Models');
     fs.mkdirSync(models);
-    execFileSync(windows?'python':'python3',[path.join(__dirname,'tiny.py'),path.join(models,'Tiny.gguf'),path.join(home,'.ollama/models')]);
+    execFileSync(windows?'python':'python3',[path.join(__dirname,'tiny.py'),path.join(models,'Tiny.gguf'),path.join(home,'.ollama/models'),'--repeat']);
     // Do not probe the host's API services, index or private model libraries.
     t.mock.method(ports,'listeners',async()=>[]);
     const blank=http.createServer((req,res)=>res.writeHead(404).end());
@@ -60,6 +60,18 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         assert.equal(local.reported,1);
         assert.ok(local.input>0 && local.output>0);
         assert.equal(local.input+local.cache+local.output,usage.total_tokens);
+        const stream=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model:m.name,messages:[{role:'user',content:'Time'}],max_tokens:64,
+                stream:true,stream_options:{include_usage:true}})});
+        assert.equal(stream.status,200);
+        const events=(await stream.text()).split('\n').filter(s=>s.startsWith('data: {')).map(s=>JSON.parse(s.slice(5)));
+        const {timings}=events.find(e=>e.timings);
+        const count=events.findLast(e=>e.usage).usage.completion_tokens;
+        assert.ok(timings.predicted_ms>0 && count>1);
+        const combined=await totals(app);
+        assert.equal(combined.calls,2);
+        assert.equal(combined.timedTokens-local.timedTokens,count);
+        assert.ok(Math.abs(combined.seconds-local.seconds-timings.predicted_ms/1000)<1e-8);
         assert.equal((await app.invoke('stop')).phase,'off');
     }
     await app.invoke('quit');
@@ -67,6 +79,6 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
     await app.invoke('initialize');
     for (const m of found) {
         await app.invoke('select',m.id);
-        assert.equal((await totals(app)).calls,1);
+        assert.equal((await totals(app)).calls,2);
     }
 });

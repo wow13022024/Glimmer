@@ -1,7 +1,6 @@
 'use strict';
 const api = window.glimmer;
 const $ = id => document.getElementById(id);
-const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const labels = {off:'已停止', loading:'加载中', ready:'运行中', stopping:'正在停止'};
 const displayPhase = phase => phase === 'starting' ? 'loading' : phase;
 const selectable = () => !state.generating && ['off','ready'].includes(state.phase);
@@ -232,9 +231,11 @@ function paintPhase(phase) {
 }
 // Only presentation changes. Paths, service names, preference keys and usage IDs stay raw.
 const spellings=new Map(['Qwen','DeepSeek','Llama','Gemma','Mistral','Mixtral','Phi','GLM','MiniMax','Yi','GPT','OSS','QwQ',
-    'Instruct','Chat','Coder','Thinking','Base','Distill','VL','MoE','IT','MLX','GGUF','DFlash2','NVFP4']
+    'Instruct','Chat','Coder','Thinking','Base','Distill','VL','MoE','IT','MLX','GGUF','DFlash2','NVFP4',
+    'HY','Flash','Inkling','Ling','NemoChonk']
     .map(word=>[word.toLowerCase(),word]));
-function displayTitle({name,badges=[]},labels=badges) {
+function displayTitle({name,modelName,badges=[]},labels=badges) {
+    name=modelName || name;
     const start=name.lastIndexOf('/')+1;
     const raw=name.slice(start).replace(/:latest$/i,'');
     const tags=labels.map(label=>label.replace(/^([2-8])bit$/i,'$1-bit')
@@ -348,13 +349,18 @@ function update(next) {
   const changed = old.selected?.id !== selected?.id;
   renderPhase(!changed && old.phase === 'off' && !!old.error);
   $('model').toggleAttribute('disabled',!selectable());
-  setAttr($('model'),'title',selected ? selected.name+' · 选择模型' : '选择模型');
+  setAttr($('model'),'title',selected ? (selected.modelName || selected.name)+' · 选择模型' : '选择模型');
   const badges = selected?.badges || ['点击刷新查找本机模型'];
-  if (old.selected?.name !== selected?.name || JSON.stringify(badges) !== $('badges').dataset.content) {
+  if (old.selected?.name !== selected?.name || old.selected?.modelName !== selected?.modelName ||
+      JSON.stringify(badges) !== $('badges').dataset.content) {
     $('badges').dataset.content = JSON.stringify(badges);
     fitBadges();
   }
-  for (const button of document.querySelectorAll('.refresh')) button.toggleAttribute('disabled',!off || generating);
+  for (const button of document.querySelectorAll('.refresh')) {
+    button.toggleAttribute('disabled',!off || generating || !!state.scanning);
+    button.toggleAttribute('data-searching',!!state.scanning && !selected);
+    setAttr(button,'aria-busy',String(!!state.scanning));
+  }
   $('contextControl').toggleAttribute('hidden',Boolean(selected?.backend==='本机 API' || borrowed || (actualContext && actualContext !== context*1024)));
   $('contextControl').toggleAttribute('disabled',!off || !selected);
   setAttr($('contextControl'),'aria-label','选择上下文，当前 '+contextLabel(context));
@@ -364,7 +370,7 @@ function update(next) {
   }
   setContextValue($('contextText'),contextLabel(context));
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
-  setContextValue($('actual'),selected?.backend==='本机 API' ? '引擎管理' : actualContext ? contextLabel(actualContext/1024) : '已有服务');
+  setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) : selected?.backend==='本机 API' ? '引擎管理' : '已有服务');
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
   if (state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
   else if (state.error && state.error !== old.error) showNotice(state.error);
@@ -373,7 +379,7 @@ function update(next) {
            (old.shareError && !state.shareError && noticeSource===old.shareError)) dismissNotice();
   $('chatToggle').toggleAttribute('disabled',!ready && $('chat').hidden);
   renderChat(changed);
-  const usageChanged=changed || old.selected?.usageID!==selected?.usageID;
+  const usageChanged=changed || old.selected?.usageID!==selected?.usageID || old.selected?.modelName!==selected?.modelName;
   if (usageChanged) {
     usageTicket++;
     usageData=null;
@@ -465,7 +471,7 @@ function modelRow(m) {
   const current = m.id === state.selected?.id;
   const row = node('button',current ? 'entry current' : 'entry');
   row.setAttribute('aria-pressed',String(current));
-  row.title = m.path ? m.name+' · '+m.path:m.name;
+  row.title = m.path && m.backend!=='Strata' ? (m.modelName || m.name)+' · '+m.path:m.name;
   const box = node('span','cube');
   box.append(icon('cube'));
   const detail = node('span','details');
@@ -552,7 +558,7 @@ function renderShare() {
 }
 let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted, usageWarning='';
 const usageVisible=()=>!document.hidden && !$('usagePanel').hidden;
-const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.badges,usagePeriod,
+const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.modelName,state.selected?.badges,usagePeriod,
   usageData?.periods[usagePeriod],usageData?.failed,usageData?.unavailable]);
 const number=new Intl.NumberFormat('zh-CN');
 const precision={minimumFractionDigits:2,maximumFractionDigits:2};
@@ -621,11 +627,11 @@ function renderUsage() {
   tokenValue($('tokenSum'),total);
   setAttr($('usageDial'),'aria-label','用量分布，'+display(total.calls)+' 次调用');
   renderUsageRing(total);
-  const estimate=openCode.timedTokens>0;
+  const estimate=openCode.timedTokens>0 || usageData?.periods[usagePeriod]?.estimated===true;
   setText($('speedMark'),total.seconds ? (estimate?'≈':''):'—');
   const speed=total.seconds ? total.timedTokens/total.seconds:null;
   setText($('usageSpeed'),speed===null ? '' : speed>=1e10 ? scientific.format(speed):speed.toFixed(1));
-  $('usageSpeed').parentElement.title=estimate ? '平均生成速度，含从首个 Token 到输出结束的估算':'平均生成速度，仅统计有生成时长的请求';
+  $('usageSpeed').parentElement.title=estimate ? '平均生成速度，含按流式输出时间估算的结果':'平均生成速度，仅统计有生成时长的请求';
   for (const key of ['input','output','cache']) tokenValue($(key+'Sum'),total,key);
   const list=document.createDocumentFragment();
   function row(symbol,title,count) {
@@ -654,7 +660,7 @@ function renderUsage() {
   if (state.selected) {
     const name=displayTitle(state.selected);
     const entry=row('box',name,total);
-    entry.title=state.selected.name;
+    entry.title=state.selected.modelName || state.selected.name;
     entry.firstChild.setAttribute('aria-label',name);
   }
   else list.append(node('div','usageEmpty','未选择模型'));
@@ -733,7 +739,7 @@ function finishPeriod(immediate=false) {
   if (press) {
     if (periodBar.hasPointerCapture(press.id)) periodBar.releasePointerCapture(press.id);
     choosePeriod(press.target);
-    if (!immediate && !press.drag && !reduceMotion.matches && performance.now()-press.time<280) {
+    if (!immediate && !press.drag && performance.now()-press.time<280) {
       periodBar.style.setProperty('--motion','100ms');
       periodBar.style.setProperty('--surface','100ms');
       periodTimer=setTimeout(()=>{
@@ -1010,7 +1016,7 @@ function trackScrollEntries(grid) {
   grid.onscroll=()=>{
     const previous=y;
     y=grid.scrollTop;
-    if (previous===y || reduceMotion.matches) return;
+    if (previous===y) return;
     const height=grid.clientHeight;
     if (!height) return;
     const distance=Math.abs(y-previous)/height;
@@ -1036,14 +1042,12 @@ function trackScrollEntries(grid) {
   };
 }
 function spinRefresh(button) {
-  if (!reduceMotion.matches) {
-    button.querySelector('svg').animate([{transform:'rotate(0turn)'},{transform:'rotate(1turn)'}],{duration:480,easing:'ease-in-out'});
-  }
+  button.querySelector('svg').animate([{transform:'rotate(0turn)'},{transform:'rotate(1turn)'}],{duration:480,easing:'ease-in-out'});
 }
 for (const button of document.querySelectorAll('.refresh')) {
   button.onclick = () => {
     if (state.scanning) return;
-    spinRefresh(button);
+    if (state.selected) spinRefresh(button);
     invoke('scan');
   };
 }
@@ -1092,7 +1096,6 @@ new ResizeObserver(() => {
   const height = Math.ceil($('main').getBoundingClientRect().height + $('titlebar').offsetHeight);
   if (height !== lastHeight) { lastHeight = height; command('height',height); }
 }).observe($('main'));
-document.documentElement.classList.toggle('mica',api.glass===true);
 api.on((event,data) => {
   if (event === 'state') { revision++; update(data); }
   if (event === 'reply' && state.generating && data.replyId === state.replyId) {

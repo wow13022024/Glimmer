@@ -168,7 +168,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 guard let verifier, let model=selected else{return}
                 preferences.set(true,forKey:"hasShareKey")
                 access=try server.start(host:host,backendPort:upstream,model:chatName,verifier:verifier,
-                                        preferredPort:preferences.integer(forKey:"sharePort"),onUsage:{ [weak self] count in
+                                        preferredPort:preferences.integer(forKey:"sharePort"),upstreamKey:strataKey,onUsage:{ [weak self] count in
                     Task { @MainActor in self?.usage.record(count,model:model,lan:true) }
                 }){ [weak self] in
                     Task { @MainActor in
@@ -253,10 +253,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     private var scanID=UUID()
     private var scanTask:Task<Void,Never>?
     private(set) var hasCatalog=false
+    private static let catalogVersion=5
     private func saveCatalog(){
         if let data=try? JSONEncoder().encode(models) {
             preferences.set(data,forKey:"modelCatalog")
             preferences.set(true,forKey:"checkedModelEngines")
+            preferences.set(Self.catalogVersion,forKey:"modelCatalogVersion")
             hasCatalog=true
         }
     }
@@ -265,8 +267,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if let data=defaults.data(forKey:"modelCatalog"),
            let cached=try? JSONDecoder().decode([LocalModel].self,from:data) {
             // Recheck catalogs from releases that stored files without a compatible engine.
-            hasCatalog=defaults.bool(forKey:"checkedModelEngines")
-            if !hasCatalog && defaults.object(forKey:"apiPorts")==nil {
+            hasCatalog=defaults.integer(forKey:"modelCatalogVersion")==Self.catalogVersion
+            if !defaults.bool(forKey:"checkedModelEngines") && defaults.object(forKey:"apiPorts")==nil {
                 let ports=cached.filter{$0.backend == .compatible}.compactMap(\.servicePort)
                 defaults.set(Array(Set(ports.filter(OpenCodeEndpoint.valid)).sorted().prefix(12)),forKey:"apiPorts")
             }
@@ -307,34 +309,91 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if let saved=model.servicePort,OpenCodeEndpoint.valid(saved){return saved}
         return model.backend == .studio ? 1234:11434
     }
-    private func services(_ kind:Backend,_ ports:[Int])async->Object {
+    private struct ServiceList {
+        var rows=[Object]()
+        var excluded=Set<Int>()
+        var fallback=[Int]()
+        var listing:Object {["models":rows]}
+    }
+    private func services(_ kind:Backend,_ ports:[Int])async->ServiceList {
         let route=kind == .compatible ? "/v1/models":kind == .studio ? "/api/v1/models":"/api/tags"
-        let results=await withTaskGroup(of:(Int,[Object]).self,returning:[Int:[Object]].self) { group in
+        return await withTaskGroup(of:(Int,Int,[Object]?).self) { group in
             for port in ports {
                 group.addTask {
-                    let listing=try? await self.json(route,at:"http://127.0.0.1:\(port)",timeout:1.5)
-                    return (port,listing?[kind == .compatible ? "data":"models"] as? [Object] ?? [])
+                    guard let (status,listing)=try? await self.response(route,nil,at:"http://127.0.0.1:\(port)",timeout:1.5) else{return (port,0,nil)}
+                    let rows=listing[kind == .compatible ? "data":"models"] as? [Object]
+                    return (port,status,status==200 && (listing["error"]==nil || listing["error"] is NSNull) ? rows:nil)
                 }
             }
-            var rows=[Int:[Object]]()
-            for await (port,models) in group {rows[port]=models}
-            return rows
+            var list=ServiceList(),rows=[Int:[Object]]()
+            for await (port,status,models) in group {
+                if let models {
+                    rows[port]=models
+                }
+                if kind == .studio {
+                    if models != nil || [401,403].contains(status) {list.excluded.insert(port)}
+                    else if [404,405,501].contains(status) {list.fallback.append(port)}
+                }
+            }
+            for port in ports {
+                for var row in rows[port] ?? [] {row["servicePort"]=port;list.rows.append(row)}
+            }
+            return list
         }
-        var combined=[Object]()
-        for port in ports {
-            for var row in results[port] ?? [] {row["servicePort"]=port;combined.append(row)}
-        }
-        return ["models":combined]
+    }
+    func studioAndAPI(_ studioPorts:[Int],_ apiPorts:[Int])async->(Object,Object) {
+        let studio=await services(.studio,studioPorts)
+        // A valid native list, even an empty one, is authoritative. Never infer
+        // an alternate protocol from an authentication failure or a timeout.
+        var seen=studio.excluded
+        let ports=(apiPorts+studio.fallback.sorted()).filter{seen.insert($0).inserted}
+        let api=await services(.compatible,Array(ports.prefix(12)))
+        return (studio.listing,api.listing)
     }
     private enum Target {
-        case service(Int)
-        case local(LocalModel,URL?=nil)
+        case service(Int,context:Int?=nil)
+        case local(LocalModel,URL?=nil,StrataProfile?=nil)
     }
     private var checking:Task<Void,Never>?
+
+    private func resolveStrata(_ model:LocalModel)async throws->Target {
+        // Re-read just this installation. Never launch from paths or arguments in the cache.
+        let profile=await Task.detached { [portEnvironment,portHome] in
+            StrataProfile.catalog(environment:portEnvironment,userHome:portHome,target:model.path)[model.path] ?? nil
+        }.value
+        try Task.checkCancellation()
+        guard let profile,profile.name==model.name,profile.file==model.path else{
+            throw Issue("Strata 配置或配套文件已变更 请刷新模型列表")
+        }
+        let found=await Task.detached{LocalPorts.listeners()}.value
+        try Task.checkCancellation()
+        let ports=found.engines.compactMap { key,engine in
+            engine == .strata && (process==nil || key != upstream) ? key:nil
+        }.sorted()
+        guard ports.count<=12 else{throw Issue("Strata 服务较多 请按端口接入本机")}
+        let listing=await services(.compatible,ports).listing
+        try Task.checkCancellation()
+        let live=Catalog.serviceModels(.compatible,listing,engines:found.engines)
+        let matches=live.filter{$0.name==model.name}
+        if !matches.isEmpty {
+            guard matches.count==1,let port=matches[0].servicePort,
+                  models.filter({$0.backend == .strata && $0.name==model.name}).count<=1 else {
+                throw Issue("多个同名 Strata 模型 请选择对应端口")
+            }
+            return .service(port,context:matches[0].maxContext)
+        }
+        if let port=profile.port,ports.contains(port),!live.contains(where:{$0.servicePort==port}) {
+            throw Issue("无法确认 Strata 服务 请检查访问权限")
+        }
+        var fresh=Catalog.strataModel(profile)
+        fresh.diskUsageID=model.diskUsageID
+        return .local(fresh,nil,profile)
+    }
 
     // A switch must not stop the current model just to discover the destination is missing.
     private func resolve(_ model:LocalModel,_ entries:[OpenCodeEndpoint])async throws->Target {
         let kind=model.backend
+        if kind == .strata {return try await resolveStrata(model)}
         if kind == .mlx {
             let runtime=try await Task.detached { [mlxEnvironment,portEnvironment,portHome] in
                 try MLXRuntime.resolve(model,preferredEnvironment:mlxEnvironment,
@@ -343,19 +402,20 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             return .local(model,runtime)
         }
         if kind == .gguf {
-            let valid=await Task.detached{Catalog.validGGUF(model)}.value
-            guard valid else {throw Issue("GGUF 文件异常，请刷新模型列表。")}
+            let fresh=await Task.detached{Catalog.inspectedGGUF(model)}.value
+            guard let fresh else {throw Issue("GGUF 文件异常，请刷新模型列表。")}
             _=try engine(.gguf)
-            return .local(model)
+            return .local(fresh)
         }
         let disk=kind == .ollama
         let backend:Backend=disk ? .external:kind
         func matches(_ ports:[Int])async throws->[LocalModel] {
             // Never borrow the public entry point or a process we are about to stop.
             let candidates=ports.filter { phase != .ready || ($0 != port && (process==nil || $0 != upstream)) }
-            let listing=await services(backend,candidates)
+            let listing=await services(backend,candidates).listing
             try Task.checkCancellation()
-            return Catalog.serviceModels(backend,listing).filter{
+            let engines=model.apiEngine.map{engine in Dictionary(uniqueKeysWithValues:candidates.map{($0,engine)})} ?? [:]
+            return Catalog.serviceModels(backend,listing,engines:engines).filter{
                 $0.name==model.name && (model.size==0 || model.size==$0.size) &&
                     (model.apiOwner==nil || model.apiOwner==$0.apiOwner) &&
                     (model.manifestDigest==nil || model.manifestDigest==$0.manifestDigest)
@@ -417,6 +477,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     var base=Bundle.main.resourceURL!.appendingPathComponent("Engine")
     var changed:(()->Void)?
     var process:Process?
+    private var strataOwner:FileHandle?
+    private var strataDirectory:URL?
+    private var strataKey:String?
     var work:Task<Void,Never>?
     var reply:Task<Void,Never>?
     var pending:LocalModel?
@@ -435,6 +498,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }()
     func request(_ path:String,_ body:Object?=nil,at address:String?=nil) throws->URLRequest{
         var r=URLRequest(url:URL(string:(address ?? "http://127.0.0.1:\(upstream)")+path)!)
+        if address==nil,let strataKey {r.setValue("Bearer "+strataKey,forHTTPHeaderField:"Authorization")}
         if let body{
             r.httpMethod="POST";r.setValue("application/json",forHTTPHeaderField:"Content-Type")
             r.httpBody=try JSONSerialization.data(withJSONObject:body)
@@ -450,12 +514,16 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         return Issue("本机服务请求失败，请检查模型状态。")
     }
-    func json(_ path:String,_ body:Object?=nil,at address:String?=nil,timeout:Double=EngineTimeout.control)async throws->Object{
+    private func response(_ path:String,_ body:Object?,at address:String?,timeout:Double)async throws->(Int,Object){
         var r=try request(path,body,at:address);r.timeoutInterval=timeout
         let (data,res)=try await session.data(for:r)
         let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object ?? [:]
+        return ((res as? HTTPURLResponse)?.statusCode ?? 0,obj)
+    }
+    func json(_ path:String,_ body:Object?=nil,at address:String?=nil,timeout:Double=EngineTimeout.control)async throws->Object{
+        let (status,obj)=try await response(path,body,at:address,timeout:timeout)
         if let issue=serviceError(obj){throw issue}
-        guard (res as? HTTPURLResponse)?.statusCode == 200 else{throw Issue("服务未响应，请检查模型状态。")}
+        guard status==200 else{throw Issue("服务未响应，请检查模型状态。")}
         return obj
     }
     func addService(_ port:Int)async->Bool {
@@ -463,7 +531,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         scanning=true
         let ticket=UUID()
         scanID=ticket
-        let listing=await services(.compatible,[port])
+        let listing=await services(.compatible,[port]).listing
         guard ticket==scanID,phase == .off else{return false}
         scanning=false
         let found=Catalog.merge([],nil,nil,listing)
@@ -479,12 +547,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     // Keep filesystem work, client configuration and catalog merging off the UI thread.
     nonisolated private func discover(_ paths:[String],folder:String?,previous:[LocalModel])async
-        -> (models:[LocalModel],entries:[OpenCodeEndpoint],hasFiles:Bool)? {
+        -> (models:[LocalModel],entries:[OpenCodeEndpoint],hasFiles:Bool,missingStrata:Bool)? {
         let (base,env,user,preferred,saved)=await MainActor.run {
             (self.base,portEnvironment,portHome,mlxEnvironment,preferences.array(forKey:"apiPorts") as? [Int] ?? [])
         }
         guard !Task.isCancelled else{return nil}
-        async let disk=Catalog.files(folder.map{[$0]} ?? paths,defaults:folder==nil,environment:env,userHome:user,useIndex:user==home)
+        async let disk=Catalog.inventory(folder.map{[$0]} ?? paths,defaults:folder==nil,environment:env,userHome:user,useIndex:user==home)
         let entries=OpenCodeEndpoint.read(home:user,env:env)
         let found=folder==nil ? LocalPorts.listeners():LocalPorts()
         guard !Task.isCancelled else{return nil}
@@ -494,10 +562,10 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             return LocalPorts.candidates(kind,env:env,entries:entries,found:found.byKind,cached:cached)
         }
         let ollamaPorts=ports(.external),studioPorts=ports(.studio),apiPorts=ports(.compatible)
-        async let ol=services(.external,ollamaPorts)
-        async let lm=services(.studio,studioPorts)
-        async let api=services(.compatible,apiPorts)
-        var files=await disk
+        async let ol=services(.external,ollamaPorts).listing
+        async let studioAPI=studioAndAPI(studioPorts,apiPorts)
+        let inventory=await disk
+        var files=inventory.models
         guard !Task.isCancelled else{return nil}
         if let folder {
             let added=Set(files.map(\.id))
@@ -507,11 +575,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let engines=MLXRuntime.engines(for:types,preferredEnvironment:preferred,environment:env,userHome:user)
         let ollama=Self.executable(.ollama,base:base,env:env,home:user)
         let gguf=Self.executable(.gguf,base:base,env:env,home:user)
-        let listings=await (ol,lm,api)
+        let (ollamaList,(studioList,apiList))=await (ol,studioAPI)
         guard !Task.isCancelled else{return nil}
         // A live service can supply a model even without a local executable.
         let enginesByPort=found.engines.filter{!saved.contains($0.key)}
-        let updated=Catalog.merge(files,listings.0,listings.1,listings.2,previous:previous,engines:enginesByPort).filter { model in
+        let updated=Catalog.merge(files,ollamaList,studioList,apiList,previous:previous,engines:enginesByPort).filter { model in
             switch model.backend {
             case .ollama:return ollama != nil
             case .gguf:return gguf != nil
@@ -519,11 +587,13 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             default:return true
             }
         }
-        return (updated,entries,!files.isEmpty)
+        return (updated,entries,!files.isEmpty,inventory.missingStrata)
     }
     private func selectionIndex(in updated:[LocalModel])->Int? {
         let last=preferences.string(forKey:"lastModel")
         if let exact=updated.firstIndex(where:{$0.id==last}) {return exact}
+        if let selected,selected.backend == .gguf,
+           let i=updated.firstIndex(where:{$0.backend == .strata && $0.catalogPath==selected.catalogPath}) {return i}
         let prior=preferences.string(forKey:"lastName")
         let sameName=updated.indices.filter{updated[$0].name==prior}
         let linked=sameName.first{updated[$0].usageID==selected?.usageID}
@@ -562,7 +632,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 if port != target {port=target}
                 if changedList {changed?()}
             }
-            if let folder {
+            if result.missingStrata && !updated.contains(where:{$0.backend == .strata || $0.apiEngine == .strata}) {
+                showNotice("请检查 Strata 运行环境和模型配套文件")
+            }else if let folder {
                 let prefix=URL(fileURLWithPath:folder).resolvingSymlinksInPath().path+"/"
                 if !updated.contains(where:{($0.catalogPath+"/").hasPrefix(prefix)}) {
                     showNotice("此目录没有可直接启动的模型")
@@ -702,9 +774,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 try Task.checkCancellation()
                 guard phase == .starting else{return}
                 switch target {
-                case .service(let next):
+                case .service(let next,let actual):
                     upstream=next
-                    if model.backend != .ollama && model.servicePort != next {
+                    if model.backend != .ollama && model.backend != .strata && model.servicePort != next {
                         var updated=model
                         updated.servicePort=next
                         updateDetails(updated)
@@ -713,15 +785,17 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     let preferred=client?.port ?? enginePort ?? 11434
                     port=try freePort(preferred==upstream ? (enginePort ?? 11434):preferred,excluding:upstream)
                     if model.backend == .studio {try await loadStudio()}
-                    else if model.backend == .compatible {
+                    else if model.backend == .compatible || model.backend == .strata {
                         borrowed=true
+                        actualContext=actual
                         try await warmup()
                     }else {try await loadOllama(external:true)}
-                case .local(let local,let runtime):
+                case .local(let local,let runtime,let profile):
+                    if local.backend == .gguf || local.backend == .strata {updateDetails(local)}
                     let preferred=client?.port ?? managedPort(model) ?? 11434
                     port=try freePort(preferred,locked:client.map{$0.models.count != 1} ?? false)
                     upstream=try freePort(11525,excluding:port)
-                    try launch(local,runtime:runtime)
+                    try launch(local,runtime:runtime,profile:profile)
                     try await waitForService()
                     try Task.checkCancellation()
                     if ollama {try await loadOllama(external:false)}
@@ -733,7 +807,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 try Task.checkCancellation()
                 guard phase != .stopping else{return}
                 let book=usage
-                try localAPI.startLocal(port:port,backendPort:upstream,name:model.name,model:chatName,ollama:ollama) { count in
+                try localAPI.startLocal(port:port,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,upstreamKey:strataKey) { count in
                     Task { @MainActor in book.record(count,model:model) }
                 }
                 preferences.set(port,forKey:"enginePort")
@@ -773,7 +847,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if let url=Self.executable(kind,base:base,env:portEnvironment,home:portHome) {return url}
         throw Issue("本机引擎已不可用 请刷新模型列表")
     }
-    private func launch(_ model:LocalModel,runtime:URL?)throws{
+    private func launch(_ model:LocalModel,runtime:URL?,profile:StrataProfile?)throws{
         let p=Process()
         var env=ProcessInfo.processInfo.environment
         for key in env.keys where key.hasPrefix("OLLAMA_") || key.hasPrefix("LLAMA_ARG_") || key.lowercased().hasSuffix("_proxy"){env[key]=nil}
@@ -787,6 +861,21 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         case .gguf:
             p.executableURL=try engine(.gguf)
             p.arguments=local+["--offline","-m",model.path,"--alias",model.name,"-c",String(contextTokens),"-np","1"]
+        case .strata:
+            guard let profile else{throw Issue("请刷新 Strata 模型列表")}
+            let dir=fm.temporaryDirectory.appendingPathComponent("glimmer-strata-"+UUID().uuidString)
+            try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            strataDirectory=dir
+            let key=UUID().uuidString+UUID().uuidString
+            let plan=try profile.prepare(port:upstream,context:contextTokens,directory:dir,apiKey:key,environment:env)
+            let owner=Pipe()
+            p.standardInput=owner
+            strataOwner=owner.fileHandleForWriting
+            strataKey=key
+            p.executableURL=plan.executable
+            p.currentDirectoryURL=plan.cwd
+            p.arguments=plan.args
+            env=plan.environment
         case .mlx:
             guard let runtime else{throw Issue("未选择 MLX 引擎")}
             // Use the entry point's own interpreter even if the app inherited another environment.
@@ -802,7 +891,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         p.terminationHandler={ [weak self] child in Task{@MainActor in
             guard let self,self.process === child else{return}
             if self.phase != .stopping && self.error.isEmpty {
-                self.error="引擎已退出，请检查模型格式和可用内存。"
+                self.error=self.strataDirectory != nil ? "Strata 已退出 请检查组件和可用内存":"引擎已退出，请检查模型格式和可用内存。"
             }
             self.work?.cancel();self.reply?.cancel();self.process=nil
             self.finish()
@@ -811,7 +900,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     private func warmup()async throws{
         let result=try await json("/v1/chat/completions",["model":chatName,"messages":[["role":"user","content":"Hi"]],"max_tokens":1,"stream":false])
-        if selected?.backend == .compatible && result["choices"]==nil {throw Issue("本机 API 不支持聊天补全。")}
+        if (selected?.backend == .compatible || selected?.backend == .strata) && (result["choices"] as? [Object])?.isEmpty != false {throw Issue("本机 API 不支持聊天补全。")}
     }
     func waitForService()async throws{
         for _ in 0..<500{
@@ -819,7 +908,20 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             guard process?.isRunning==true else{throw Issue("引擎未能启动，请检查模型格式和可用内存。")}
             // Recent MLX-LM scans the entire HF cache on /v1/models, which can also fail on a fresh Mac.
             if selected?.backend == .mlx, (try? await json("/health",timeout:2))?["status"] as? String == "ok" {return}
-            if (try? await json(ollama ? "/api/version":"/v1/models",timeout:2)) != nil {return}
+            guard selected?.backend == .strata else{
+                if (try? await json(ollama ? "/api/version":"/v1/models",timeout:2)) != nil {return}
+                continue
+            }
+            guard let (code,listing)=try? await response("/v1/models",nil,at:nil,timeout:2) else{continue}
+            if code==401 || code==403 {throw Issue("Strata 身份验证失败 请检查运行组件")}
+            guard code==200,let rows=listing["data"] as? [Object],!rows.isEmpty else{continue}
+            guard let row=rows.first(where:{$0["id"] as? String==tag && $0["alias_of"] as? String==nil})
+                else{throw Issue("Strata 返回的模型不符 请刷新列表")}
+            let state=Catalog.status(row)
+            if state=="loading" {continue}
+            if state=="error" || state=="failed" {throw Issue("Strata 加载失败 请检查模型配套文件")}
+            actualContext=Catalog.contextLimit(row)
+            return
         }
         throw URLError(.timedOut)
     }
@@ -879,7 +981,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if let p=process {
             work?.cancel()
             if p.isRunning {
-                p.terminate()
+                // EOF lets Strata shut down the inference workers it owns.
+                if let owner=strataOwner {try? owner.close();strataOwner=nil}
+                else {p.terminate()}
                 Task { [weak self] in
                     try? await Task.sleep(for:.seconds(5))
                     guard self?.process === p,p.isRunning,p.processIdentifier>0 else{return}
@@ -905,6 +1009,13 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     func finish(){
         checking?.cancel();checking=nil
         localAPI.stop()
+        try? strataOwner?.close()
+        strataOwner=nil;strataKey=nil
+        if let dir=strataDirectory {
+            do {try fm.removeItem(at:dir)}
+            catch {self.error="未能清理 Strata 临时配置"}
+            strataDirectory=nil
+        }
         loadedHere=false;borrowed=false;actualContext=nil;instance=""
         port=portFor(selected)
         phase = .off
@@ -955,7 +1066,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     throw serviceError(obj) ?? Issue("HTTP \(status) 请求失败，请重试。")
                 }
                 var complete=false
-                var measured:UsageCount?
+                var measured=ReplyUsage()
                 for try await line in stream.lines {
                     try Task.checkCancellation()
                     if line.isEmpty || line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {continue}
@@ -964,7 +1075,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     if raw.isEmpty {continue}
                     guard let obj=(try? JSONSerialization.jsonObject(with:Data(raw.utf8))) as? Object else{throw Issue(interrupted)}
                     if let issue=serviceError(obj) {throw issue}
-                    if let count=UsageCount.response(obj) {measured=count}
+                    measured.update(obj)
                     let choice=(obj["choices"] as? [Object])?.first
                     let msg=(obj["message"] as? Object) ?? (choice?["delta"] as? Object)
                     if let text=msg?["content"] as? String,!text.isEmpty {
@@ -982,7 +1093,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 guard complete else{throw Issue(interrupted)}
                 if answer.isEmpty {throw Issue("未收到文本回复，请重试。")}
                 try Task.checkCancellation()
-                usage.record(measured ?? UsageCount(calls:1),model:model)
+                usage.record(measured.result ?? UsageCount(calls:1),model:model)
             } catch {
                 if !Task.isCancelled {
                     self.error=(error as? Issue)?.message ?? interrupted
@@ -1238,7 +1349,6 @@ struct Panel:View {
 
 private struct NoticeBanner:View {
     @ObservedObject var m:Model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering=false
     var body:some View {
         ZStack {
@@ -1260,7 +1370,7 @@ private struct NoticeBanner:View {
                 .transition(.opacity)
             }
         }
-        .animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:m.notice != nil)
+        .animation(.easeInOut(duration:0.18),value:m.notice != nil)
     }
 }
 

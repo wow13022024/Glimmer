@@ -1,0 +1,355 @@
+import Foundation
+
+@main struct StrataTests {
+    @MainActor static func main() async throws {
+        let home=fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Glimmer 模型 "+UUID().uuidString)
+        let domain="local.mooebing.glimmer.test."+UUID().uuidString
+        let defaults=UserDefaults(suiteName:domain)!
+        let app=Model(preferences:defaults)
+        app.portHome=home
+        defaults.set(try freePort(21601),forKey:"enginePort")
+        defer {
+            if let process=app.process,process.isRunning {process.terminate()}
+            defaults.removePersistentDomain(forName:domain)
+            try? fm.removeItem(at:home)
+        }
+        func write(_ file:URL,_ text:String,executable:Bool=false)throws {
+            try fm.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data(text.utf8).write(to:file)
+            if executable {try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:file.path)}
+        }
+        func save(_ file:URL,_ config:Object)throws {
+            try fm.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try JSONSerialization.data(withJSONObject:config,options:.sortedKeys).write(to:file)
+        }
+        func check(_ valid:Bool,_ detail:String)throws {
+            if !valid {throw Issue("Strata: "+detail)}
+        }
+        func wait(_ condition:()->Bool,allowError:Bool=false) async throws {
+            for _ in 0..<300 {
+                if !allowError && !app.error.isEmpty {throw Issue(app.error)}
+                if condition(){return}
+                try await Task.sleep(for:.milliseconds(50))
+            }
+            throw Issue("Strata test timed out at \(app.phase) \(app.error)")
+        }
+
+        let slug="qwen4-35b-a3b-ud-q4_k_xl"
+        let root=home.appendingPathComponent(".local/share/strata")
+        let components=root.appendingPathComponent("components")
+        let cwd=components.appendingPathComponent("control/0.1.85")
+        let engine=components.appendingPathComponent("shapes/q4_lite/engine/0.1.85-macos-arm64-metal")
+        let manifest=engine.appendingPathComponent("engine-component.json")
+        let info:Object=["id":"strata-q4-lite","entrypoint":"strata","platform":"macos-arm64","backend":"metal"]
+        try save(manifest,info)
+        try write(engine.appendingPathComponent("strata"),"#!/bin/sh\nexit 1\n",executable:true)
+        try save(components.appendingPathComponent("control/active.json"),["folder":"0.1.85"])
+        try write(cwd.appendingPathComponent("python/bin/python3"),"#!/bin/sh\nexec /usr/bin/python3 -B \"$@\"\n",executable:true)
+        try write(cwd.appendingPathComponent("serve/__init__.py"),"")
+        let server=URL(fileURLWithPath:#filePath).deletingLastPathComponent().appendingPathComponent("strata.py")
+        try fm.copyItem(at:server,to:cwd.appendingPathComponent("serve/server.py"))
+        let prepared=root.appendingPathComponent("Strata-data/models/qwen4-35b-a3b/prepared/UD-Q4_K_XL")
+        let trunk=prepared.appendingPathComponent("trunk40.gguf")
+        let profile=prepared.appendingPathComponent("expert-profile-40x256.bin")
+        let shard=root.appendingPathComponent("Strata-data/models/UD-Q4_K_XL_dl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf")
+        let pack=root.appendingPathComponent("Strata-data/packs/"+slug)
+        let tokenizer=pack.appendingPathComponent("tokenizer")
+        let original=root.appendingPathComponent("install/strata-"+slug+".json")
+        // Deliberately parseable as standalone GGUF files. Neither is a standalone model.
+        func field(_ n:Int,_ count:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:count-1)}
+        let header="GGUF"+field(3,4)+field(1)
+        let arch=field(20)+"general.architecture"+field(8,4)+field(5)+"qwen4"
+        let gguf=header+field(1)+arch+String(repeating:"\0",count:64)
+        try write(trunk,gguf)
+        try write(shard,gguf)
+        try write(profile,"profile")
+        try write(pack.appendingPathComponent("native_experts.txt"),"experts")
+        for token in ["vocab.json","token_type.json","merges.txt"] {try write(tokenizer.appendingPathComponent(token),"{}")}
+        let args=["--pack",pack.path,"--native",trunk.path,"--native-dense-gguf",trunk.path,
+                  "--ple-gguf",shard.path,"--expert-profile",profile.path,"--expert-cache","auto",
+                  "--prefill","4096","--kv","int8","--max-context","131072","--kv-resident","16384"]
+        var cfg:Object=["model_name":slug,"arch":"qwen4exp_q4_lite","backend":"metal","port":8080,
+                        "exe":"component:strata-q4-lite","cwd":cwd.path,"tokenizer":tokenizer.path,
+                        "args":args,"log":root.appendingPathComponent("logs/strata.log").path]
+        try save(original,cfg)
+        func files(_ folder:URL?=nil)->[LocalModel] {
+            Catalog.files(folder.map{[$0.path]} ?? [],defaults:folder==nil,environment:app.portEnvironment,userHome:home,useIndex:false)
+        }
+        let found=files()
+        guard found.count==1,let item=found.first,item.backend == .strata,item.name==slug else {
+            throw Issue("Expected one managed Strata model, found \(found.map(\.name))")
+        }
+        try check(item.title=="Qwen4 35B-A3B" && item.badges.contains("UD-Q4_K_XL") && item.contexts.last==128,"name, quantization or context")
+        try check(files(root).map(\.id)==[item.id] && files(prepared).map(\.id)==[item.id],"custom folder and trunk alias")
+        // Never borrow a user's existing Qwen service during a test.
+        let name="glimmer-"+UUID().uuidString.lowercased()+"-"+slug
+        cfg["model_name"]=name
+        try save(original,cfg)
+        app.models=files()
+        guard let selected=app.models.first(where:{$0.name==name}) else {throw Issue("Fixture disappeared after rename")}
+        app.select(selected)
+        app.context=8
+        let started=cwd.appendingPathComponent("started")
+        func reject() async throws {
+            app.start()
+            try await wait({app.phase == .off},allowError:true)
+            try check(!app.error.isEmpty && app.process==nil && regularSize(started)==nil && files().isEmpty,"stale configuration accepted")
+        }
+        try fm.removeItem(at:profile)
+        try await reject()
+        try write(profile,"profile")
+        try fm.removeItem(at:shard)
+        try await reject()
+        try write(shard,gguf)
+        let flag=home.appendingPathComponent("unexpected")
+        let unsafe=home.appendingPathComponent("other-program")
+        try write(unsafe,"#!/bin/sh\ntouch '\(flag.path)'\n",executable:true)
+        cfg["exe"]=unsafe.path
+        try save(original,cfg)
+        try await reject()
+        cfg["exe"]="component:strata-q4-lite"
+        cfg["args"]=args+["-x","unexpected"]
+        try save(original,cfg)
+        try await reject()
+        cfg["args"]=args
+        try save(original,cfg)
+        var invalid=info
+        invalid["entrypoint"]=unsafe.path
+        try save(manifest,invalid)
+        try await reject()
+        try check(regularSize(flag)==nil,"untrusted executable ran")
+        try save(manifest,info)
+        print("Strata prepared weights, matching by folder, stale file and engine rejection OK")
+
+        let ling=components.appendingPathComponent("shapes/ling32/engine/0.1.85-macos-arm64-metal")
+        let engineName="strata-ling32"
+        try write(ling.appendingPathComponent(engineName),"#!/bin/sh\nexit 1\n",executable:true)
+        try save(ling.appendingPathComponent("engine-component.json"),
+                 ["id":engineName,"entrypoint":engineName,"platform":"macos-arm64","backend":"metal"])
+        let registry=home.appendingPathComponent("历史 安装")
+        let weight=home.appendingPathComponent("另一块盘/主模型.strata")
+        try fm.createDirectory(at:weight.deletingLastPathComponent(),withIntermediateDirectories:true)
+        var native=Data(repeating:0,count:4096+64)
+        native.replaceSubrange(0..<8,with:"STRATA\0\u{1}".utf8)
+        native[17]=16 // 4096-byte page, 64-byte first section
+        native[24]=64
+        for i in 0..<6 {native[16+64*i+48]=UInt8(i)}
+        try native.write(to:weight)
+        var extra=cfg
+        extra["model_name"]="ling-3.2-air"
+        extra["arch"]="ling32"
+        extra["exe"]="component:"+engineName
+        extra["args"]=["--model",weight.path,"--ctx","65536","--chunk","4096"]
+        try save(registry.appendingPathComponent("strata-ling.json"),extra)
+        try save(registry.appendingPathComponent("strata-copy.json"),extra)
+        app.portEnvironment["STRATA_INSTALL_DIR"]=registry.path
+        let matches=files().filter{$0.name=="ling-3.2-air"}
+        try check(matches.count==1 && matches.first?.maxContext==65536,"native model aliases or context")
+        try native.prefix(4096).write(to:weight)
+        try check(!files().contains{$0.name=="ling-3.2-air"},"truncated native section")
+        app.portEnvironment["STRATA_INSTALL_DIR"]=nil
+        print("Strata native layout, duplicate custom registrations and truncated section rejection OK")
+
+        // A Mac may have the ordinary Metal engine without the optional HY4 GGUF server.
+        do {
+            let hy=home.appendingPathComponent("HY4.1")
+            let first=hy.appendingPathComponent("Hy4.1-flash-IQ2_CH-00001-of-00002.gguf")
+            let second=hy.appendingPathComponent("Hy4.1-flash-IQ2_CH-00002-of-00002.gguf")
+            let vision=hy.appendingPathComponent("mmproj-Hy4.1-flash-bf16.gguf")
+            for weight in [first,second,vision] {try write(weight,gguf)}
+            let hyPack=hy.appendingPathComponent("pack")
+            for part in ["index.txt","dense.bin","native_experts.txt","engram_token_map.bin","tokenizer/tokenizer.json",
+                         "tokenizer/chat_template.jinja","tokenizer/merges.txt","tokenizer/vocab.json","tokenizer/token_type.json"] {
+                try write(hyPack.appendingPathComponent(part),"{}")
+            }
+            let package=components.appendingPathComponent("engine/metal")
+            let engine=package.appendingPathComponent("strata")
+            try save(package.appendingPathComponent("engine-component.json"),
+                     ["id":"strata-engine","entrypoint":"strata","platform":"macos-arm64","backend":"metal","version":"0.1.85"])
+            try write(engine,"STRATA_METAL_ARENA_GB",executable:true)
+            let args=["--native",first.path,"--pack",hyPack.path,"--context","32768","--prefill-chunk","4096",
+                      "--serve","--vision-shard",vision.path,"--mtp","--draft-tokens","2"]
+            let config=hy.appendingPathComponent("install/strata-hy4.json")
+            try save(config,["model_name":"hy4-flash-iq2_ch","arch":"hy4-flash","backend":"metal","args":args,
+                             "exe":"component:strata-engine","tokenizer":hyPack.appendingPathComponent("tokenizer").path])
+            app.portEnvironment["STRATA_INSTALL_DIR"]=config.deletingLastPathComponent().path
+            defer {app.portEnvironment["STRATA_INSTALL_DIR"]=nil}
+            try check(files(hy).isEmpty,"HY4 GGUF accepted by an engine without support")
+            try write(engine,"STRATA_METAL_ARENA_GB\nhy4-flash requires a hy_v4_flash mmproj GGUF",executable:true)
+            let rows=files(hy)
+            try check(rows.count==1 && rows[0].backend == .strata && rows[0].maxContext==32768 &&
+                      rows[0].capabilities?.contains("视觉")==true,"HY4.1 Metal GGUF profile or companions")
+            let old=components.appendingPathComponent("engine/older")
+            try save(old.appendingPathComponent("engine-component.json"),
+                     ["id":"strata-engine","entrypoint":"strata","platform":"macos-arm64","backend":"metal","version":"0.1.0"])
+            try write(old.appendingPathComponent("strata"),"ordinary engine",executable:true)
+            let state=components.appendingPathComponent(".updates/state.json")
+            try check(files(hy).count==1,"unused old component blocked active Metal engine")
+            try save(state,["engine":["pinned":"older"]])
+            try check(files(hy).isEmpty,"ignored pinned engine without HY4 support")
+            try fm.removeItem(at:state)
+            try fm.removeItem(at:second)
+            try check(files(hy).isEmpty,"HY4.1 GGUF missing the Engram shard")
+            print("Strata HY4.1 Metal support, rollback pin and missing shard OK")
+        }
+        do {
+            let library=home.appendingPathComponent("Flash Next")
+            let parts=(1...4).map{library.appendingPathComponent("Qwen3.8-Flash-Next-0000\($0)-of-00004.gguf")}
+            for part in parts {try write(part,gguf)}
+            let mtp=library.appendingPathComponent("mtp/rt")
+            for file in ["dense.bin","experts.bin"] {try write(mtp.appendingPathComponent(file),"data")}
+            let config=library.appendingPathComponent("install/strata-flash.json")
+            let args=["--native",parts[0].path,"--pack",pack.path,"--expert-profile",profile.path,
+                      "--max-context","32768","--mtp",mtp.path,"--resident-experts"]
+            try save(config,["model_name":"qwen3.8-flash-next","backend":"metal","args":args,
+                             "exe":"component:strata-engine","tokenizer":tokenizer.path])
+            app.portEnvironment["STRATA_INSTALL_DIR"]=config.deletingLastPathComponent().path
+            defer {app.portEnvironment["STRATA_INSTALL_DIR"]=nil}
+            try check(files(library).map(\.name)==["qwen3.8-flash-next"],"four-shard Flash-Next discovery")
+            try fm.removeItem(at:parts[2])
+            try check(files(library).isEmpty,"partial four-shard model accepted")
+            print("Strata four-volume Flash-Next discovery and missing shard OK")
+        }
+
+        var compact=cfg
+        compact["model_name"]="qwen4-35b-a3b-compact"
+        try save(original,compact)
+        let key="qwen4exp.strata_experts"
+        var converted=Data((header+field(2)+arch+field(key.utf8.count)+key+field(8,4)).utf8)
+        withUnsafeBytes(of:UInt64(weight.path.utf8.count).littleEndian){converted.append(contentsOf:$0)}
+        converted.append(contentsOf:weight.path.utf8)
+        converted.append(Data(repeating:0,count:64))
+        try converted.write(to:trunk)
+        try native.write(to:weight)
+        try check(files().map(\.name)==["qwen4-35b-a3b-compact"],"converted Compact model not found")
+        try fm.removeItem(at:weight)
+        try check(files().isEmpty,"missing Compact experts ignored")
+        try write(trunk,gguf)
+
+        let mtp=prepared.appendingPathComponent("mtp")
+        let rt=mtp.appendingPathComponent("rt")
+        try fm.createDirectory(at:rt,withIntermediateDirectories:true)
+        try write(mtp.appendingPathComponent("mtp-q2_0.gguf"),gguf)
+        try native.write(to:weight)
+        try write(mtp.appendingPathComponent("mtp-source.txt"),weight.path+"\n")
+        cfg["qwen4_mtp"]=rt.path
+        cfg["qwen4_mtp_mode"]="on"
+        try save(original,cfg)
+        try check(files().map(\.name)==[name],"MTP companion exposed as a model")
+        try fm.removeItem(at:weight)
+        try await reject()
+        cfg["qwen4_mtp_mode"]="auto"
+        try save(original,cfg)
+        try check(files().map(\.name)==[name],"optional missing MTP disabled the main model")
+
+        // Relocate the installation registry and the component store separately.
+        let library=home.appendingPathComponent("我的 数据")
+        let relocated=library.appendingPathComponent("install/strata-"+slug+".json")
+        try fm.createDirectory(at:relocated.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try fm.moveItem(at:original,to:relocated)
+        app.portEnvironment["STRATA_DATA_DIR"]=library.path
+        try check(files().map(\.name)==[name],"moved data with default components")
+        let custom=home.appendingPathComponent("运行 组件")
+        app.portEnvironment["STRATA_COMPONENTS_DIR"]=custom.path
+        try check(files().isEmpty,"explicit missing component location ignored")
+        try fm.moveItem(at:components,to:custom)
+        let control=custom.appendingPathComponent("control/0.1.85")
+        let before=try Data(contentsOf:relocated)
+        app.apply(LocalModel(backend:.gguf,name:"trunk40",path:trunk.path))
+        app.scan()
+        try await wait{!app.scanning}
+        try check(app.selected?.backend == .strata && app.selected?.name==name,"legacy trunk selection was not upgraded")
+        app.context=8
+        let mode=control.appendingPathComponent("test-mode")
+        let closed=control.appendingPathComponent("closed")
+        for scenario in ["cancel","unauthorized"] {
+            try write(mode,scenario)
+            app.start()
+            if scenario=="cancel" {
+                let loading=control.appendingPathComponent("loading")
+                try await wait{regularSize(loading) != nil}
+                app.stop()
+                try await wait{app.phase == .off}
+                try fm.removeItem(at:loading)
+            }else{
+                try await wait({app.phase == .off},allowError:true)
+                try check(regularSize(control.appendingPathComponent("denied")) != nil && app.error.contains("身份验证失败"),"authentication failure did not terminate startup")
+            }
+            let started=control.appendingPathComponent("started")
+            let path=try String(contentsOf:started,encoding:.utf8)
+            try check(regularSize(closed) != nil && app.process==nil && !fm.fileExists(atPath:path),"leaked \(scenario) session")
+            try fm.removeItem(at:closed)
+            try fm.removeItem(at:started)
+        }
+        try fm.removeItem(at:mode)
+        print("Strata optional MTP, cancellation during load and authentication cleanup OK")
+        app.start()
+        try await wait{app.phase == .ready}
+        let session=try String(contentsOf:control.appendingPathComponent("started"),encoding:.utf8)
+        try check(dict(URL(fileURLWithPath:session))?["qwen4_mtp"]==nil,"unavailable MTP passed to Control")
+        try check(!app.borrowed && app.process?.isRunning==true && app.actualContext==8192 && app.usage.rows.isEmpty,"ownership, context or warmup accounting")
+        try check(fm.fileExists(atPath:control.appendingPathComponent("loaded").path),"lazy load not warmed")
+        try check(session != relocated.path && (try Data(contentsOf:relocated))==before,"original config modified")
+        func local()->UsageCount {
+            UsageReport(UsageBook(defaults).rows,period:2,selected:app.selected,models:app.models).local
+        }
+        let body:Object=["model":name,"messages":[["role":"user","content":"hello"]],"stream":false]
+        let reply=try await app.json("/v1/chat/completions",body,at:app.endpoint)
+        try check((reply["choices"] as? [Object])?.isEmpty==false,"client chat response")
+        try await wait{local().calls==1}
+        try check(local()==UsageCount(calls:1,reported:1,input:6,output:3,cache:2),"local API usage")
+        app.draft="hello"
+        app.send()
+        try await wait{!app.generating}
+        try check(app.turns.last?["content"]=="ok" && local()==UsageCount(calls:2,reported:2,input:12,output:6,cache:4,
+                  timedTokens:3,seconds:0.125) && local().speed==24,"streaming chat usage and split timings")
+        // This uses DEBUG's loopback host and in-memory key store, never the user's network or keychain.
+        app.setSharing(true)
+        try await wait{app.access != nil || !app.shareError.isEmpty}
+        guard let access=app.access,access.url.hasPrefix("http://127.0.0.1:"),let token=await app.shareKeyForCopy()
+            else{throw Issue("Strata loopback sharing failed")}
+        var shared=try app.request("/chat/completions",body,at:access.url)
+        try check(shared.value(forHTTPHeaderField:"Authorization")==nil,"private key sent to another port")
+        shared.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
+        let (_,response)=try await app.session.data(for:shared)
+        try check((response as? HTTPURLResponse)?.statusCode==200,"shared Strata chat")
+        try await wait{app.usage.rows.contains{$0.source=="lan"}}
+        let report=UsageReport(app.usage.rows,period:2,selected:app.selected,models:app.models)
+        try check(report.lan==UsageCount(calls:1,reported:1,input:6,output:3,cache:2) && report.total.calls==3,
+                  "shared usage was lost or duplicated")
+        app.setSharing(false)
+        app.stop()
+        try await wait{app.phase == .off}
+        try check(app.process==nil && regularSize(control.appendingPathComponent("closed")) != nil,"owner pipe was not closed")
+        try check(!fm.fileExists(atPath:session) && (try Data(contentsOf:relocated))==before,"private session cleanup")
+        print("Strata relocated data and components, private launch, API, chat speed, LAN usage and owner cleanup OK")
+
+        let other=Process(),port=try freePort(21701)
+        other.currentDirectoryURL=control
+        other.executableURL=control.appendingPathComponent("python/bin/python3")
+        other.arguments=["-m","serve.server","--engine","strata","--config",relocated.path,"--host","127.0.0.1","--port",String(port)]
+        other.environment=["PATH":"/usr/bin:/bin"]
+        try other.run()
+        defer {if other.isRunning {other.terminate();other.waitUntilExit()}}
+        let address="http://127.0.0.1:\(port)"
+        for _ in 0..<100 {
+            if (try? await app.json("/v1/models",at:address,timeout:1)) != nil {break}
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        app.scan()
+        try await wait{!app.scanning}
+        let services=app.models.filter{$0.name==name}
+        try check(services.count==1 && !app.models.contains{$0.name=="trunk40"},"duplicate service or alias")
+        app.select(services[0])
+        app.start()
+        try await wait{app.phase == .ready}
+        try check(app.borrowed && app.process==nil && app.port != port && app.actualContext==16384,"existing server was not borrowed")
+        _=try await app.json("/v1/chat/completions",body,at:app.endpoint)
+        try await wait{local().calls==3}
+        app.stop()
+        try await wait{app.phase == .off}
+        _=try await app.json("/v1/models",at:address,timeout:1)
+        try check(other.isRunning,"independent process was stopped")
+        print("Strata standalone service reuse, alias filtering and disconnect OK")
+    }
+}

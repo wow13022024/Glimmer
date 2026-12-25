@@ -12,12 +12,15 @@ const {randomBytes,createHash} = require('node:crypto');
 const {spawn} = require('node:child_process');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
+const strata=require('./strata.cjs');
 const {locations,localPath}=require('./discovery.cjs');
 const {LANShare,openLocal,NoticeError,generationIdleMs}=require('./lan.cjs');
-const {UsageBook,responseCounts}=require('./usage.cjs');
+const {UsageBook,ReplyUsage}=require('./usage.cjs');
 const HOST = '127.0.0.1';
+const catalogVersion=4;
 const OL = 'Ollama', LIVE = 'Ollama 服务', LM = 'LM Studio', GG = 'GGUF', API = '本机 API';
-const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['vllm','vLLM'],['sglang','SGLang']]);
+const ST='Strata';
+const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['vllm','vLLM'],['sglang','SGLang'],['strata',ST]]);
 const saveError = '未能保存模型偏好，请检查应用数据目录权限。';
 const interruptedReply = '模型回复中断，请重试。';
 const memory = os.totalmem();
@@ -66,8 +69,9 @@ function features(info) {
         for (const [key,value] of Object.entries(caps || {}))
             if (value===true && key!=='trained_for_tool_use') flags.add(key);
     }
-    if (Array.isArray(info.modalities)) {
-        for (const type of info.modalities) if (typeof type==='string') flags.add(type.toLowerCase());
+    const inputs=info.modalities ?? info.architecture?.input_modalities;
+    if (Array.isArray(inputs)) {
+        for (const type of inputs) if (typeof type==='string') flags.add(type.toLowerCase());
     }
     const labels=new Set();
     for (const [flag,label] of Object.entries({completion:'文本',text:'文本',image:'视觉',vision:'视觉',tools:'工具',thinking:'思考',
@@ -85,11 +89,12 @@ function readMetadata(m, info={}) {
     if (info.draft?.architecture==='DFlash2DraftModel') m.dflash=true;
     const labels=new Set([m.backend]);
     if (m.backend===API && apiLabels.has(m.apiEngine)) labels.add(apiLabels.get(m.apiEngine));
-    const leaf=m.name.slice(m.name.lastIndexOf('/')+1);
+    const leaf=path.win32.basename(m.name);
     if (m.backend!==GG && /(?:^|[-_: ])mlx(?=$|[-_: ])/i.test(leaf)) labels.add('MLX');
-    const format=leaf.match(/(?<![a-z0-9])(?:i?q[1-8](?:_(?:k(?:_x{0,3}[sml])?|[01](?:_[48]_[48])?|x{0,3}[sl]|nl|m))?|[2-8][- _]?bit|mxfp[48]|bf16|fp16)(?![a-z0-9])/i)?.[0];
+    const format=leaf.match(/(?<![a-z0-9])(?:(?:ud[-_])?i?q[1-8](?:_(?:k(?:_x{0,3}[sml])?|[01](?:_[48]_[48])?|x{0,3}[sl]|nl|m))?|[2-8][- _]?bit|mxfp[48]|bf16|fp16)(?![a-z0-9])/i)?.[0];
+    const precision=m.quant || format || m.ggufQuant;
     if (/nvfp4/i.test(leaf)) labels.add('NVFP4');
-    else if (m.quant || format) labels.add((m.quant || format).toUpperCase().replace(/^([2-8])[-_ ]?BIT$/,'$1bit'));
+    else if (precision) labels.add(precision.toUpperCase().replace(/^([2-8])[-_ ]?BIT$/,'$1bit'));
     if (m.dflash || /dflash2/i.test(leaf)) labels.add('DFlash2');
     m.badges=[...labels];
     return m;
@@ -126,7 +131,7 @@ function contextOptions(limit) {
 }
 
 // Only inspect a bounded GGUF header. Skip strings and arrays, including tokenizer data.
-async function ggufHeader(file,limit=1024*1024) {
+async function ggufHeader(file,limit=1024*1024,metadataOnly=false) {
     const fd=await fsp.open(file,'r');
     try {
         const stat=await fd.stat();
@@ -135,12 +140,25 @@ async function ggufHeader(file,limit=1024*1024) {
         const {bytesRead}=await fd.read(buf,0,buf.length,0);
         if (bytesRead<24 || buf.toString('utf8',0,4)!=='GGUF' || ![2,3].includes(buf.readUInt32LE(4))) return;
         const tensors=Number(buf.readBigUInt64LE(8)), fields=Number(buf.readBigUInt64LE(16));
-        if (!tensors || !fields || 24+tensors*24+fields*13>stat.size) return;
+        if ((!tensors && !metadataOnly) || !fields || 24+tensors*24+fields*13>stat.size) return;
+        // Only a metadata-only first volume needs its split markers beyond the normal header budget.
+        if (!tensors && stat.size>bytesRead) {
+            if (stat.size>32*1024*1024) return;
+            const all=Buffer.allocUnsafe(stat.size);
+            buf.copy(all,0,0,bytesRead);
+            const rest=await fd.read(all,bytesRead,stat.size-bytesRead,bytesRead);
+            return bytesRead+rest.bytesRead===stat.size ? all:undefined;
+        }
         return buf.subarray(0,bytesRead);
     } finally {await fd.close();}
 }
-function readGGUF(buf,m) {
-    let offset=4, arch;
+// general.file_type uses llama_ftype, not the per-tensor ggml_type.
+const ggufTypes=['F32','F16','Q4_0','Q4_1',null,null,null,'Q8_0','Q5_0','Q5_1','Q2_K','Q3_K_S','Q3_K_M','Q3_K_L',
+    'Q4_K_S','Q4_K_M','Q5_K_S','Q5_K_M','Q6_K','IQ2_XXS','IQ2_XS','Q2_K_S','IQ3_XS','IQ3_XXS','IQ1_S',
+    'IQ4_NL','IQ3_S','IQ3_M','IQ2_S','IQ2_M','IQ4_XS','IQ1_M','BF16',null,null,null,'TQ1_0','TQ2_0','MXFP4','NVFP4','Q1_0','Q2_0','F8_E4M3'];
+const extraHeaderBytes=64*1024;
+function readGGUF(buf,m,part=0,parts=1) {
+    let offset=4, arch,splitNo,splitCount;
     const u32=()=>{const n=buf.readUInt32LE(offset);offset+=4;return n;};
     const u64=()=>{const n=Number(buf.readBigUInt64LE(offset));offset+=8;return n;};
     const str=()=>{const n=u64();if(n>buf.length-offset)throw new RangeError();offset+=n;return buf.toString('utf8',offset-n,offset);};
@@ -152,13 +170,36 @@ function readGGUF(buf,m) {
         for (let i=0;i<count;i++) {
             const key=str();
             let type=u32(), length=1;
+            if (key==='split.no' || key==='split.count') {
+                if (![0,1,2,3,4,5,10,11].includes(type)) return false;
+                const value=widths[type]===8 ? Number(buf.readBigUInt64LE(offset)):buf.readUIntLE(offset,widths[type]);
+                offset+=widths[type];
+                // Merged GGUF files can retain a zero split.count.
+                if (key==='split.no' ? splitNo!==undefined || value!==part : splitCount!==undefined || (value || 1)!==parts) return false;
+                if (key==='split.no') splitNo=value;
+                else splitCount=value;
+                continue;
+            }
+            if (key==='general.file_type' && type===4) {
+                m.ggufQuant=ggufTypes[u32()];
+                continue;
+            }
             if (key==='general.type' && type===8) {
                 if (['adapter','imatrix'].includes(str())) return false;
                 continue;
             }
             if (key==='general.architecture' && type===8) {
                 arch=str();
-                if (!arch || /^(?:clip|bert|nomic-bert|jina-bert|t5encoder|wavtokenizer-dec)$/i.test(arch)) return false;
+                if (!arch || /^(?:clip|bert|nomic-bert(?:-moe)?|modernbert|jina-bert|roberta|t5encoder|wavtokenizer-dec)$/i.test(arch)) return false;
+                continue;
+            }
+            if (key==='general.name' && type===8 && m.backend===GG) {
+                // Keep the launch alias and usage ID stable when the file has a different name.
+                const title=str().trim();
+                const size=/(?:^|[\s_:-])\d+(?:\.\d+)?[bm](?=$|[\s_:-])/i;
+                if (title.length<=256 && cleanName(title) && !/[\p{Cc}\p{Bidi_Control}\uFFFD]/u.test(title) &&
+                    !/^(?:trunk\d*|model|unknown|gguf)$/i.test(title) && (!size.test(m.name) || size.test(title)))
+                    m.modelName=title;
                 continue;
             }
             if (/^[^.]+\.context_length$/.test(key) && (!arch || key===arch+'.context_length') && [4,5,10,11].includes(type)) {
@@ -178,50 +219,69 @@ function readGGUF(buf,m) {
             else return false;
             if (offset>buf.length) throw new RangeError();
         }
-        if (!arch) return false;
+        // Only the first shard contains the full model metadata.
+        if (!arch && !(part>0 && splitNo===part && splitCount===parts)) return false;
     } catch (e) {
         if (!(e instanceof RangeError)) throw e;
-        if (buf.length<1024*1024) return false;
+        if (buf.readBigUInt64LE(8)===0n || buf.length<(part ? extraHeaderBytes:1024*1024)) return false;
     }
-    return true;
+    return buf.readBigUInt64LE(8)!==0n || (parts>1 && part===0 && splitNo===0 && splitCount===parts);
 }
 
+const ggufTitle=file=>path.win32.basename(file).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,'');
+const auxiliary=/mmproj|dflash2-draft|(?:^|[-_. ])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$/i;
 async function inspectGGUF(file,active=()=>true) {
     const name=path.basename(file);
-    if (!cleanName(name.slice(0,-5)) || /mmproj|dflash2-draft/i.test(name)) return;
+    if (!cleanName(name.slice(0,-5)) || auxiliary.test(name) || strata.prepared.test(file)) return;
     const split=name.match(/-(\d{5})-of-(\d{5})\.gguf$/i);
     const count=split ? Number(split[2]):1;
     if (!count || count>512 || (split && split[1]!=='00001')) return;
     const model=entry(GG,name.slice(0,-5),file);
+    if (split) model.modelName=ggufTitle(name);
+    const shards=new Set();
     for (let n=1;n<=count;n++) {
         if (!active()) return;
         const part=n===1 ? file:file.replace(/-00001-of-(?=\d{5}\.gguf$)/i,'-'+String(n).padStart(5,'0')+'-of-');
         const real=await fsp.realpath(part);
-        if (!localPath(real)) return;
+        if (!localPath(real) || strata.prepared.test(real) || auxiliary.test(path.basename(real)) || shards.has(key(real))) return;
+        shards.add(key(real));
         const stat=await fsp.stat(real);
         if (!stat.isFile()) return;
-        const header=await ggufHeader(real,n===1 ? undefined:24);
-        if (!header || (n===1 && !readGGUF(header,model))) return;
+        const header=await ggufHeader(real,n===1 ? undefined:extraHeaderBytes,n===1 && count>1);
+        if (!header || !readGGUF(header,n===1 ? model:{capabilities:[]},n-1,count)) return;
         model.size+=stat.size;
     }
-    return model;
+    return readMetadata(model);
 }
 
 function ollamaWeights(layers) {
     return layers.find(l=>l?.mediaType==='application/vnd.ollama.image.model') ||
-        layers.find(l=>/\.gguf$/i.test(l?.name) && !/mmproj|dflash2-draft/i.test(l.name));
+        layers.find(l=>/\.gguf$/i.test(l?.name) && !auxiliary.test(l.name));
 }
 
-async function diskModels(roots, active, indexed=[]) {
+async function diskModels(roots, active, home, env, indexed, incomplete) {
     const entries = new Map(), visited = new Set(), seenFiles = new Set();
+    // A manual addition should not validate weights in every other Strata library.
+    const folder=!indexed && await fsp.realpath(roots[0]).catch(()=>null);
+    const plans=await strata.catalog(home,env,ggufHeader,active,indexed ? undefined :
+        file=>folder && file.startsWith(key(folder)+path.sep));
     let remaining=100000,headers=2048;
     async function add(file) {
         if (!active() || headers<=0) return;
         const real=await fsp.realpath(file).catch(()=>null);
         if (!localPath(real) || seenFiles.has(key(real))) return;
-        if (/-((?!00001)\d{5})-of-\d{5}\.gguf$/i.test(file)) return;
+        const plan=plans.get(key(real));
+        if (!plan && /-((?!00001)\d{5})-of-\d{5}\.gguf$/i.test(file)) return;
         headers--;
-        const m=await inspectGGUF(file,active).catch(()=>null);
+        let m;
+        if (plan) {
+            m=entry(ST,plan.name,file,plan.size);
+            m.maxContext=plan.maxContext;
+            m.quant=plan.quant;
+            readMetadata(m,{type:'llm',vision_config:plan.vision});
+        } else if (plan===null || strata.prepared.test(real) || /\.strata$/i.test(file)) {
+            return incomplete();
+        } else m=await inspectGGUF(file,active).catch(()=>null);
         if (m) {seenFiles.add(key(real));entries.set(m.id,m);}
     }
     async function walk(dir, depth, manifests) {
@@ -246,7 +306,7 @@ async function diskModels(roots, active, indexed=[]) {
                 await walk(file, depth+1, base).catch(()=>{});
                 continue;
             }
-            if (!manifests && /\.gguf$/i.test(child.name)) {
+            if (!manifests && /\.(?:gguf|strata)$/i.test(child.name)) {
                 await add(file);
                 continue;
             }
@@ -281,9 +341,12 @@ async function diskModels(roots, active, indexed=[]) {
             if (info) readMetadata(m,info);
             m.maxContext=contextLimit(primary) ?? contextLimit(info);
             if (/^gguf$/i.test(info?.model_format || manifest.format) && !ollamaWeights(manifest.layers)) continue;
-            if (!entries.has(m.id) && await localRepository(m,parsed,()=>active() && --remaining>=0)) entries.set(m.id,m);
+            if (!entries.has(m.id) && await localRepository(m,parsed,()=>active() && --remaining>=0)) entries.set(m.id,readMetadata(m));
         }
     }
+    // A full search includes weights registered outside indexed libraries. An
+    // explicit folder search must not pull in models from unrelated folders.
+    if (indexed) for (const plan of plans.values()) if (plan) await add(plan.file);
     for (const p of roots) {
         if (!localPath(p)) continue;
         const root = path.resolve(p);
@@ -291,7 +354,7 @@ async function diskModels(roots, active, indexed=[]) {
         if (root !== path.parse(root).root) await walk(root,0,base).catch(()=>{});
         if (!active()) return [];
     }
-    for (const file of indexed) {
+    for (const file of indexed || []) {
         if (!active()) return [];
         await add(file);
     }
@@ -307,8 +370,9 @@ async function localRepository(item,manifest,active=()=>true) {
     const {file,digest}=item.manifest || {};
     if (!localPath(file) || !digest) return;
     const pos=file.search(/[\\/]manifests(?:-v2)?[\\/]/i);
-    if (pos<1) return;
-    const repo=file.slice(0,pos);
+    if (pos<0) return;
+    const root=path.parse(file).root;
+    const repo=pos<root.length ? root:file.slice(0,pos);
     if (entry(OL,item.name,repo).id!==(item.usageID || item.id)) return;
     const parsed=manifest || await readObject(file,true);
     if (parsed?.digest!==digest || /^mlx$/i.test(parsed.data?.runner) ||
@@ -331,9 +395,15 @@ async function localRepository(item,manifest,active=()=>true) {
 }
 
 function localChat(item) {
+    const output=item?.architecture?.output_modalities ?? item?.output_modalities;
+    if (Array.isArray(output) && output.length && !output.includes('text')) return false;
+    const excluded=/^(?:embeddings?|feature-extraction|rerank(?:er|ing)?|tts|asr|speech-to-text|text-to-speech|text-to-image|image[-_]generation|transcription)$/i;
+    if (excluded.test(item?.type) || excluded.test(item?.task) ||
+        (Array.isArray(item?.capabilities) && item.capabilities.length && item.capabilities.every(c=>excluded.test(c))) ||
+        /^(?:failed|error)$/i.test(item?.status?.value ?? item?.status)) return false;
+    if ((item?.apiEngine==='strata' || item?.owned_by==='strata') && item.alias_of) return false;
     return item && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model &&
-        item.owned_by!=='glimmer' && (!item.object || item.object==='model') &&
-        (typeof item.type!=='string' || !/^(?:embeddings?|rerank(?:er)?)$/i.test(item.type));
+        item.owned_by!=='glimmer' && (!item.object || item.object==='model');
 }
 function apiOwner(item) {
     const owner=item.owned_by;
@@ -390,6 +460,7 @@ function combine(files, api, studio, compatible, previous=[]) {
             if (m.digest) m.manifest=copy.manifest;
             if (!m.capabilities.length) m.capabilities=copy.capabilities;
             m.quant ||= copy.quant;
+            m.ggufQuant ||= copy.ggufQuant;
             m.dflash ||= copy.dflash;
             m.maxContext=copy.maxContext ?? m.maxContext;
             readMetadata(m);
@@ -404,6 +475,7 @@ function combine(files, api, studio, compatible, previous=[]) {
         if (!m.maxContext && validLimit(cached.maxContext)) m.maxContext=cached.maxContext;
         if (!m.capabilities.length) m.capabilities=cached.capabilities;
         if (!m.quant && cached.quant) m.quant=cached.quant;
+        if (!m.ggufQuant && cached.ggufQuant) m.ggufQuant=cached.ggufQuant;
         if (m.dflash==null && cached.dflash===true) m.dflash=true;
         readMetadata(m);
     }
@@ -414,9 +486,14 @@ function combine(files, api, studio, compatible, previous=[]) {
         models.set(m.id,readMetadata(m,item));
     }
     const apis=(compatible?.models || []).filter(item=>localChat(item) && !nativePorts.has(item.servicePort));
+    const installed=files.filter(m=>m.backend===ST);
+    const strataPorts=Map.groupBy(apis.filter(item=>item.apiEngine==='strata'),m=>m.id);
     const bySource=Map.groupBy(apis,item=>[item.apiEngine,apiOwner(item),item.id].join('|'));
     for (const records of bySource.values()) for (const item of records) {
+        if (item.apiEngine==='strata' && strataPorts.get(item.id)?.length===1 &&
+            installed.filter(m=>m.name===item.id).length===1) continue;
         const m=entry(API,item.id);
+        if (/\.gguf$/i.test(item.id)) m.modelName=ggufTitle(item.id) || undefined;
         m.servicePort=item.servicePort;
         m.owner=apiOwner(item);
         if (item.apiEngine) {
@@ -427,14 +504,16 @@ function combine(files, api, studio, compatible, previous=[]) {
         m.maxContext=contextLimit(item);
         models.set(m.id,readMetadata(m,item));
     }
-    return [...models.values()].sort((a,b)=>modelOrder.compare(a.name,b.name) || a.backend.localeCompare(b.backend));
+    return [...models.values()].sort((a,b)=>modelOrder.compare(a.modelName || a.name,b.modelName || b.name) || a.backend.localeCompare(b.backend));
 }
 
 // Each request owns a fresh socket. Never follow redirects, proxy, or trust model-provided hosts.
-function request(port, route, body, {signal, timeout=240000, stream}={}) {
+function request(port, route, body, {signal, timeout=240000, stream, upstreamKey}={}) {
     return new Promise((resolve,reject)=>{
+        const headers=body ? {'Content-Type':'application/json'} : {};
+        if (upstreamKey) headers.Authorization='Bearer '+upstreamKey;
         const req = http.request({host:HOST, family:4, port, path:route, agent:false, signal,
-            method: body ? 'POST':'GET', headers:body ? {'Content-Type':'application/json'} : {}
+            method: body ? 'POST':'GET', headers
         }, async res=>{
             try {
                 const ok = res.statusCode === 200;
@@ -455,7 +534,7 @@ function request(port, route, body, {signal, timeout=240000, stream}={}) {
                 }
                 let parsed;
                 try {parsed = JSON.parse(buffer);} catch {}
-                if (!ok || !parsed) throw new NoticeError('本机服务未正常响应，请检查模型与引擎。');
+                if (!ok || !parsed) throw Object.assign(new NoticeError('本机服务未正常响应，请检查模型与引擎。'),{statusCode:res.statusCode});
                 resolve(parsed);
             } catch (e) {reject(e);}
         });
@@ -545,7 +624,9 @@ class Backend {
         this.histories=new Map();
         this.revision=0;
         const catalog=Array.isArray(saved?.catalog) && saved.catalog.every(m=>m && cleanName(m.name) &&
-            [LIVE,OL,GG,LM,API].includes(m.backend) && (m.backend!==API || portsAPI.valid(m.servicePort)) && (m.backend===GG || m.backend===OL ? localPath(m.path):m.path==='') &&
+            (m.modelName===undefined || ([GG,API].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
+            (m.ggufQuant===undefined || ggufTypes.includes(m.ggufQuant)) &&
+            [LIVE,OL,GG,ST,LM,API].includes(m.backend) && (m.backend!==API || portsAPI.valid(m.servicePort)) && ([GG,OL,ST].includes(m.backend) ? localPath(m.path):m.path==='') &&
             (!m.scoped || ([LIVE,LM,API].includes(m.backend) && portsAPI.valid(m.servicePort))) &&
             (!m.apiEngine || (m.backend===API && apiLabels.has(m.apiEngine))) &&
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
@@ -556,14 +637,17 @@ class Backend {
             (catalog || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
         this.apiPorts=new Set(portsSaved.filter(portsAPI.valid).slice(-12));
         this.s={
-            catalogReady:catalog!==null && saved?.catalogVersion===2,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
+            catalogReady:catalog!==null && saved?.catalogVersion===catalogVersion,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
             borrowed:false, folders:Array.isArray(saved?.folders) ? saved.folders.filter(localPath):[],
             endpoint:'http://'+HOST+':'+ports.ollama, error:'', turns:[], replyId:0,
             shareEnabled:false, sharing:false, shareBusy:false, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
             hardware:processorModel(), memoryGB:Math.round(memory/2**30), memoryHint:''
         };
     }
-    snapshot() {return structuredClone(this.s);}
+    snapshot() {
+        // Keep the old catalogue for relinking preferences, never present stale entries during migration.
+        return structuredClone(this.s.catalogReady ? this.s:{...this.s,models:[]});
+    }
     async usageReport(refresh) {
         const {selected,models}=this.s;
         const matches=models.filter(m=>m.name===selected?.name);
@@ -653,7 +737,7 @@ class Backend {
         try {secret=this.#storedKey();}
         catch (e) {return this.push({shareError:e.message,shareKeyError:e.message});}
         const model=track.instance || track.item.name;
-        const share=this.lan=new LANShare({model,secret,port:track.port,
+        const share=this.lan=new LANShare({model,secret,port:track.port,upstreamKey:track.upstreamKey,
             onUsage:count=>this.usage.record(track.item,'lan',count),onLost:()=>{
             if (this.lan===share) this.closeShare('网络变化导致共享暂停，请检查网络后重新开启。');
         }});
@@ -673,7 +757,7 @@ class Backend {
         this.notify('state',this.snapshot());
     }
     save() {
-        const prefs={catalogVersion:2,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,contexts:[...this.contexts],folders:this.s.folders,
+        const prefs={catalogVersion,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,contexts:[...this.contexts],folders:this.s.folders,
             apiPorts:[...this.apiPorts],legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
         try {
             fs.mkdirSync(path.dirname(this.path),{recursive:true});
@@ -695,27 +779,36 @@ class Backend {
     servicePort(item) {
         return portsAPI.valid(item.servicePort)?item.servicePort:(item.backend===LM?this.ports.studio:this.ports.ollama);
     }
-    async services(kind,found,entries,signal,singlePort,skipPort) {
+    async services(kind,found,entries,signal,singlePort,...skipPorts) {
         const studio=kind==='studio', compatible=kind==='compatible';
         const configured=entries.filter(e=>compatible ? !e.kind && e.models.length && e.base && !/\/api\/?$/i.test(e.base) :
             e.kind===kind).map(e=>e.port);
         const candidates=singlePort ? [singlePort]:portsAPI.candidates(kind,this.env,this.ports,found,configured);
         // Both local listeners disappear when switching away from the current managed process.
-        const ports=candidates.filter(port=>port!==skipPort &&
+        const ports=candidates.filter(port=>!skipPorts.includes(port) &&
             !(this.track?.child && port===this.track.port) &&
             !(this.track?.closeLocal && port===this.track.clientPort));
+        const fallback=[],native=[];
         const groups=await Promise.all(ports.map(async port=>{
-            const listing=await request(port,compatible?'/v1/models':studio?'/api/v1/models':'/api/tags',null,{timeout:1500,signal}).catch(()=>null);
+            const listing=await request(port,compatible?'/v1/models':studio?'/api/v1/models':'/api/tags',null,{timeout:1500,signal}).catch(error=>{
+                if (studio && [404,405,501].includes(error.statusCode)) fallback.push('compatible:'+port);
+            });
             const items=compatible?listing?.data:listing?.models;
+            if (!Array.isArray(items)) return [];
+            // An empty Studio catalogue is authoritative, including when the port was also added by hand.
+            if (studio) native.push(port);
             const apiEngine=compatible && !this.apiPorts.has(port) ? portsAPI.apiEngine(found,port):undefined;
-            return Array.isArray(items)?items.filter(m=>m && typeof m==='object').map(m=>({...m,servicePort:port,apiEngine})):[];
+            // A manually connected server may omit its owner. Prefer its real ID over advertised aliases.
+            const ids=compatible && new Set(items.filter(m=>!m?.alias_of && localChat(m)).map(m=>m.id));
+            return items.filter(m=>m && typeof m==='object' && !(ids && m.alias_of && ids.has(m.alias_of)))
+                .map(m=>({...m,servicePort:port,apiEngine}));
         }));
         const byName=new Map();
         for (const model of groups.flat()) {
             const key=model.servicePort+'|'+(compatible?model.id:studio?model.key:model.name);
             if (!byName.has(key)) byName.set(key,model);
         }
-        return {models:[...byName.values()]};
+        return {models:[...byName.values()],fallback,native};
     }
     async serviceDetails(item) {
         if (item?.backend!==LIVE || (item.maxContext && item.capabilities.length)) return;
@@ -770,6 +863,8 @@ class Backend {
         this.push({scanning:true,error:''});
         try {
             let models,notice='',folders=this.s.folders;
+            let missingStrata=false;
+            const disk=(roots,files)=>diskModels(roots,active,this.home,this.env,files,()=>{missingStrata=true;});
             if (apiPort) {
                 const listing=await this.services('compatible',[],[],undefined,apiPort);
                 const added=combine([],null,null,listing);
@@ -787,8 +882,8 @@ class Backend {
                 for (const m of retained) {
                     if (m.backend===LIVE && removed(m.manifest?.file)) delete m.manifest;
                 }
-                const added=remove ? []:await diskModels([folder],active);
-                if (!remove && !added.length) notice='目录中未找到可加载的模型。';
+                const added=remove ? []:await disk([folder]);
+                if (!remove && !added.length && !missingStrata) notice='目录中未找到可加载的模型。';
                 models=combine([...retained,...added]);
             } else {
                 const entries=portsAPI.configs(this.home,this.env);
@@ -799,12 +894,13 @@ class Backend {
                     if ((m.backend===LIVE || m.backend===LM) && portsAPI.valid(m.servicePort))
                         native.add((m.backend===LIVE?'ollama:':'studio:')+m.servicePort);
                 }
+                const studio=found.then(list=>this.services('studio',[...list,...native],entries));
                 models=combine(...await Promise.all([
-                    locations(this.home,this.env,active).then(({roots,files})=>
-                        diskModels([...this.s.folders,...roots],active,files)),
+                    locations(this.home,this.env,active).then(({roots,files})=>disk([...this.s.folders,...roots],files)),
                     found.then(list=>this.services('ollama',[...list,...native],entries)),
-                    found.then(list=>this.services('studio',[...list,...native],entries)),
-                    found.then(list=>this.services('compatible',[...cached,...list],entries))
+                    studio,
+                    Promise.all([found,studio]).then(([list,result])=>active() &&
+                        this.services('compatible',[...cached,...list,...result.fallback],entries,undefined,undefined,...result.native))
                 ]),this.s.models);
             }
             if (!active()) return;
@@ -818,12 +914,18 @@ class Backend {
                 }
                 return engines.get(m.backend);
             });
+            if (missingStrata && !models.some(m=>m.backend===ST || m.apiEngine==='strata'))
+                notice='请检查 Strata 运行环境和模型配套文件';
             let next,prior;
             do {
                 prior=this.s.selected;
                 const linked=prior && models.find(m=>prior.id===m.usageID || prior.usageID===m.id ||
                     (prior.servicePort && prior.servicePort===m.servicePort && prior.name===m.name && prior.backend===m.backend));
-                next=models.find(m=>m.id===this.lastId) || linked || models.find(m=>m.name===this.lastName) ||
+                const last=prior || this.s.models.find(m=>m.id===this.lastId);
+                const replaced=last?.backend===GG && models.find(m=>m.backend===ST && key(m.path)===key(last.path));
+                if (replaced && this.contexts.has(last.id) && !this.contexts.has(replaced.id))
+                    this.contexts.set(replaced.id,this.contexts.get(last.id));
+                next=models.find(m=>m.id===this.lastId) || replaced || linked || models.find(m=>m.name===this.lastName) ||
                     models.find(m=>m.name==='qwen4:35b-a3b-dflash2-nvfp4') || models[0];
                 if (!folder) await this.serviceDetails(next);
                 if (!active()) return;
@@ -841,18 +943,22 @@ class Backend {
             return true;
         } finally {if (active()) this.push({scanning:false});}
     }
-    async launch(track) {
+    async launch(track,plan) {
         const {item,signal,exe,ctx}=track;
         const pinned=track.client?.models.length>1;
         track.clientPort=await freePort(this.ports.ollama,track.clientPort,pinned);
-        track.port=await freePort(11525,11525,false,track.clientPort);
+        const internal=this.ports.internal || 11525;
+        track.port=await freePort(internal,internal,false,track.clientPort);
         signal.throwIfAborted();
         const env={};
         for (const [name,value] of Object.entries(this.env))
             if (!/^(OLLAMA_|LLAMA_ARG_)|_PROXY$/i.test(name)) env[name]=value;
         Object.assign(env,{NO_PROXY:'*',HF_HUB_OFFLINE:'1',LLAMA_ARG_CORS_ORIGINS:'localhost'});
         let args;
-        if (item.backend===OL || item.backend===LIVE) {
+        if (item.backend===ST) {
+            args=await strata.prepare(track,plan,env);
+            signal.throwIfAborted();
+        } else if (item.backend===OL || item.backend===LIVE) {
             Object.assign(env,{OLLAMA_MODELS:track.repo || item.path,OLLAMA_HOST:HOST+':'+track.port,OLLAMA_NO_CLOUD:'1',
                 OLLAMA_NOPRUNE:'1',OLLAMA_KEEP_ALIVE:'-1',OLLAMA_CONTEXT_LENGTH:String(ctx),
                 OLLAMA_NUM_PARALLEL:'1',OLLAMA_MAX_LOADED_MODELS:'1'});
@@ -861,14 +967,17 @@ class Backend {
             args=['--host',HOST,'--port',String(track.port),'--offline','-m',item.path,'--alias',item.name,
                 '-c',String(ctx),'-np','1'];
         }
-        const child=spawn(exe,args,{env,cwd:path.dirname(exe),windowsHide:true,stdio:'ignore',shell:false});
+        const child=spawn(exe,args,{env,cwd:plan.cwd || path.dirname(exe),windowsHide:true,
+            stdio:item.backend===ST ? ['pipe','ignore','ignore']:'ignore',shell:false});
+        child.stdin?.on('error',()=>{}); // An early process exit may close the ownership pipe first.
         track.child=child;
         track.closed=new Promise(resolve=>{
             const ended=(code)=>{
                 resolve();
                 if (this.track === track && !signal.aborted) {
                     this.s.error=(code>>>0)===0xc0000135 ?
-                        '缺少运行依赖，请检查 Visual C++ x64 运行库。' :
+                        '缺少运行依赖，请检查 Visual C++ x64 运行库。' : item.backend===ST ?
+                        'Strata 启动失败 请检查组件和可用内存' :
                         '推理引擎已退出，请检查模型格式和可用内存。';
                     void this.stop();
                 }
@@ -880,18 +989,47 @@ class Backend {
         const until=Date.now()+240000;
         while (Date.now()<until) {
             await delay(300,null,{signal});
-            const ok=await request(track.port,item.backend!==GG?'/api/version':'/v1/models',null,
-                {signal,timeout:1600}).catch(()=>null);
-            if (ok && child.exitCode===null && child.pid) return;
+            const ok=await request(track.port,[OL,LIVE].includes(item.backend)?'/api/version':'/v1/models',null,
+                {signal,timeout:1600,upstreamKey:track.upstreamKey}).catch(()=>null);
+            if (!ok || child.exitCode!==null || !child.pid) continue;
+            if (item.backend===ST) {
+                const model=Array.isArray(ok.data) && ok.data.find(m=>m?.id===item.name && !m.alias_of && localChat(m));
+                if (!model) continue;
+                const status=model.status?.value ?? model.status;
+                if (status==='loading') continue;
+                // A lazy server lists the model before its weights have been loaded.
+                track.lazy=status==='unloaded';
+                readMetadata(item,model);
+                track.actual=contextLimit(model) || Math.min(ctx,plan.maxContext);
+            }
+            return;
         }
         throw new NoticeError('本机推理引擎启动超时。');
     }
     // Resolve once, without launching or unloading. A switch can validate its target
     // while the previous model is still serving requests.
     async resolveEngine(item,signal) {
+        if (item.backend===ST) {
+            const plan=await strata.profile(item.path,this.home,this.env,ggufHeader,item.name).catch(()=>null);
+            if (!plan || plan.name!==item.name) throw new NoticeError('Strata 配置或配套文件已变更 请刷新模型列表');
+            // Reuse only an unambiguous Strata listener serving the same model.
+            const found=await portsAPI.listeners();
+            signal.throwIfAborted();
+            const ports=portsAPI.candidates('compatible',{},this.ports,found,[])
+                .filter(p=>portsAPI.apiEngine(found,p)==='strata' && p!==this.track?.port);
+            const lists=await Promise.all(ports.map(p=>this.services('compatible',found,[],signal,p)));
+            const matches=lists.flatMap(list=>list.models.filter(m=>m.id===item.name && localChat(m)));
+            if (matches.length>1 || (matches.length && this.s.models.filter(m=>m.backend===ST && m.name===item.name).length>1))
+                throw new NoticeError('多个同名 Strata 模型 请选择对应端口');
+            if (matches.length===1) return {port:matches[0].servicePort,meta:matches[0]};
+            if (ports.includes(plan.port) && !lists[ports.indexOf(plan.port)].models.length)
+                throw new NoticeError('无法确认 Strata 服务 请检查访问权限');
+            return plan;
+        }
         if (item.backend===GG) {
-            if (!await inspectGGUF(item.path,()=>!signal.aborted).catch(()=>null)) throw new NoticeError('找不到完整的 GGUF 文件，请刷新模型列表。');
-            return {exe:findEngine(GG,this.resources,this.env)};
+            const fresh=await inspectGGUF(item.path,()=>!signal.aborted).catch(()=>null);
+            if (!fresh) throw new NoticeError('找不到完整的 GGUF 文件，请刷新模型列表。');
+            return {exe:findEngine(GG,this.resources,this.env),fresh};
         }
         const port=this.servicePort(item);
         if (item.backend===API) {
@@ -900,14 +1038,15 @@ class Backend {
             const matches=m=>m.id===item.name && localChat(m) && (item.owner===undefined || apiOwner(m)===item.owner);
             if (!item.apiEngine || portsAPI.apiEngine(found,port)===item.apiEngine) {
                 const listing=await this.services('compatible',found,[],signal,port);
-                if (listing.models.some(matches)) return {port};
+                const meta=listing.models.find(matches);
+                if (meta) return {port,meta};
             }
             if (item.apiEngine && !item.scoped) {
                 const candidates=portsAPI.candidates('compatible',{},this.ports,found,[])
                     .filter(p=>p!==port && portsAPI.apiEngine(found,p)===item.apiEngine);
                 const lists=await Promise.all(candidates.map(p=>this.services('compatible',found,[],signal,p)));
                 const options=lists.flatMap(list=>list.models.filter(matches));
-                if (options.length===1) return {port:options[0].servicePort};
+                if (options.length===1) return {port:options[0].servicePort,meta:options[0]};
             }
             throw new NoticeError('未找到此模型，请检查本机 API 服务并刷新。');
         }
@@ -948,17 +1087,28 @@ class Backend {
         if (item.backend!==GG) this.push({phase:'loading'});
         const plan=prepared || await this.resolveEngine(item,signal);
         signal.throwIfAborted();
+        if (item.backend===GG || item.backend===ST && plan.exe) {
+            if (item.backend===GG) {
+                const {modelName,quant,ggufQuant,capabilities,badges,size,maxContext}=plan.fresh;
+                Object.assign(item,{modelName,quant,ggufQuant,capabilities,badges,size,maxContext});
+            } else {
+                Object.assign(item,{quant:plan.quant,size:plan.size,maxContext:plan.maxContext});
+                readMetadata(item,{type:'llm',vision_config:plan.vision});
+            }
+            this.restoreContext(item);
+            track.ctx=this.s.context*1024;
+        }
         if (plan.exe) {
             track.exe=plan.exe;
             track.repo=plan.repo;
-            await this.launch(track);
+            await this.launch(track,plan);
         } else {
             track.port=plan.port;
-            if (item.backend!==OL) item.servicePort=track.port;
+            if (item.backend!==OL && item.backend!==ST) item.servicePort=track.port;
         }
         signal.throwIfAborted();
         if (this.s.phase!=='loading') this.push({phase:'loading'});
-        const query=(route,body)=>request(track.port,route,body,{signal});
+        const query=(route,body)=>request(track.port,route,body,{signal,upstreamKey:track.upstreamKey});
         const updateLimit=limit=>{
             if (!limit || item.maxContext===limit) return;
             item.maxContext=limit;
@@ -971,10 +1121,15 @@ class Backend {
             return track.child?query(route,body):request(track.port,route,body);
         };
         const name=item.name;
-        if (item.backend===API) {
-            track.borrowed=true;
+        if (item.backend===API || (item.backend===ST && (!track.child || track.lazy))) {
+            track.borrowed=!track.child;
+            if (plan.meta) {
+                track.actual=[plan.meta.context_length,plan.meta.meta?.n_ctx,plan.meta.max_model_len].find(validLimit) ||
+                    (item.backend===ST ? contextLimit(plan.meta):null);
+                readMetadata(item,plan.meta);
+            }
             const result=await query('/v1/chat/completions',{model:name,messages:[{role:'user',content:'Hi'}],max_tokens:1,stream:false});
-            if (!Array.isArray(result.choices)) throw new NoticeError('本机 API 不支持聊天补全。');
+            if (!Array.isArray(result.choices) || !result.choices.length) throw new NoticeError('本机 API 不支持聊天补全。');
         } else if (item.backend===LM) {
             const {meta}=plan;
             readMetadata(item,meta);
@@ -994,7 +1149,7 @@ class Backend {
         } else if (item.backend===GG) {
             const meta=await query('/props').catch(()=>null);
             track.actual=meta?.default_generation_settings?.n_ctx || track.ctx;
-        } else {
+        } else if (item.backend===OL || item.backend===LIVE) {
             const show=await query('/api/show',{model:name});
             if (show.remote_host || show.remote_model) throw new NoticeError('仅支持本机模型。');
             if (Array.isArray(show.capabilities) && !show.capabilities.includes('completion'))
@@ -1019,7 +1174,7 @@ class Backend {
         signal.throwIfAborted();
         if (!track.exe) track.clientPort=await freePort(this.ports.ollama,track.clientPort,false,track.port);
         signal.throwIfAborted();
-        track.closeLocal=await openLocal({port:track.clientPort,backendPort:track.port,name,model:track.instance || name,
+        track.closeLocal=await openLocal({port:track.clientPort,backendPort:track.port,upstreamKey:track.upstreamKey,name,model:track.instance || name,
             ollama:item.backend===LIVE || item.backend===OL,onUsage:count=>this.usage.record(item,'chat',count)});
         signal.throwIfAborted();
         this.enginePort=track.clientPort;
@@ -1074,6 +1229,11 @@ class Backend {
                 if (!track.child) this.s.error='未确认卸载，请检查本机服务。';
             }
         }
+        if (track.child?.stdin && track.child.exitCode===null) {
+            // Strata's owner-fd protocol shuts down its own inference children on EOF.
+            track.child.stdin.end();
+            await Promise.race([track.closed,delay(8000,null,{ref:false})]);
+        }
         if (track.child && track.child.exitCode===null && track.child.signalCode===null && track.child.pid) {
             track.child.kill();
             const exited=await new Promise(resolve=>{
@@ -1085,6 +1245,9 @@ class Backend {
                 await track.closed;
             }
         }
+        if (track.sessionDir) await fsp.rm(track.sessionDir,{recursive:true,force:true,maxRetries:3}).catch(()=>{
+            this.s.error='未能清理 Strata 临时配置';
+        });
         this.track=null;
         this.push({phase:'off',readySince:null,generating:false,borrowed:false,actualContext:null,
             endpoint:'http://'+HOST+':'+this.portFor(track.item,this.clientFor(track.item))});
@@ -1141,7 +1304,8 @@ class Backend {
         const replyId=this.s.replyId+1;
         this.push({error:'',generating:true,replyId});
         // Full snapshots bookend the stream. In between, only send new text.
-        let offset=0,timer,measured=null;
+        const usage=new ReplyUsage();
+        let offset=0,timer;
         const publish=()=>{
             timer=undefined;
             if (chat.signal.aborted) return;
@@ -1154,7 +1318,7 @@ class Backend {
             if (!raw || raw.startsWith(':') || /^(event|id|retry)(:|$)/.test(raw)) return false;
             const obj=JSON.parse(raw);
             if (obj.error) throw new NoticeError('模型回复失败，请检查本机服务后重试。');
-            measured=responseCounts(obj) ?? measured;
+            usage.update(obj);
             const text=ollama ? obj.message?.content : obj.choices?.[0]?.delta?.content;
             if (typeof text==='string' && text && !chat.signal.aborted) {
                 answer.content+=text;
@@ -1165,8 +1329,8 @@ class Backend {
             return obj.done===true;
         };
         const route=ollama?'/api/chat':'/v1/chat/completions';
-        track.reply=request(track.port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs}).then(()=>{
-            if (!chat.signal.aborted && answer.content) this.usage.record(track.item,'chat',measured);
+        track.reply=request(track.port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs,upstreamKey:track.upstreamKey}).then(()=>{
+            if (!chat.signal.aborted && answer.content) this.usage.record(track.item,'chat',usage.result());
         }).catch(e=>{
             if (chat.signal.aborted) return;
             this.s.error=e instanceof SyntaxError || e.code==='ECONNRESET' ? interruptedReply : errorText(e);

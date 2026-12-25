@@ -336,12 +336,11 @@ struct RefreshButton:View {
     var busy:()->Bool={false}
     let refresh:()->Void
     @State private var rotation=0.0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body:some View {
         Button {
             guard !busy() else{return}
-            if !reduceMotion {withAnimation(.easeInOut(duration:0.48)){rotation+=360}}
+            withAnimation(.easeInOut(duration:0.48)){rotation+=360}
             refresh()
         } label:{
             Image(systemName:"arrow.clockwise").rotationEffect(.degrees(rotation))
@@ -459,7 +458,6 @@ private struct ScrollEntry:ViewModifier {
         let visible:Bool
     }
     let start:CGFloat? // nil starts at the end of a conversation
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var previous:(sample:Sample,time:TimeInterval,speed:Double)?
     @State private var trigger:TimeInterval?
     @State private var shift:CGFloat=0
@@ -485,7 +483,7 @@ private struct ScrollEntry:ViewModifier {
                 if start==0 || abs(sample.offset-initial)<1 {previous=(sample,now,0)}
                 return
             }
-            guard !reduceMotion,last.sample.height==sample.height,last.sample.viewport==sample.viewport else{
+            guard last.sample.height==sample.height,last.sample.viewport==sample.viewport else{
                 previous=(sample,now,0)
                 return
             }
@@ -604,7 +602,6 @@ struct CopyLabel: View {
     let text: String
     let copied: Bool
     var modelID=false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // Keep both widths in the layout. A new address must replace the old one immediately.
@@ -624,8 +621,8 @@ struct CopyLabel: View {
         }
             .centeredText(.glimmer(12),lift:label=="—" ? 1.5:(label==Self.mask ? 2:0.5))
             .opacity(visible ? 1 : 0)
-            .offset(y: visible || reduceMotion ? 0 : hiddenY)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16).delay(visible ? 0.06 : 0), value: visible)
+            .offset(y: visible ? 0 : hiddenY)
+            .animation(.easeInOut(duration: 0.16).delay(visible ? 0.06 : 0), value: visible)
     }
 }
 

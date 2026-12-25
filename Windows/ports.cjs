@@ -26,6 +26,9 @@ const python=[
     ['vllm',/(?:-m\s+"?vllm\.entrypoints\.openai\.api_server"?|(?:-m\s+"?vllm"?|"[^"]*[\\/]vllm\.exe"|\S*[\\/]vllm\.exe)\s+serve)/],
     ['sglang',/-m\s+"?sglang\.(?:launch_server|srt\.entrypoints\.http_server)"?/],
     ['llama.cpp',/-m\s+"?llama_cpp\.server"?/],
+    // The generic serve.server launcher needs an explicit engine before any other arguments.
+    ['strata',/(?:-m\s+(?:"serve\.server"|serve\.server)|"(?:[^"]*[\\/])?serve[\\/]server\.py"|(?:(?!-)[^\s"]*[\\/])?serve[\\/]server\.py)\s+(?:"--engine"|--engine)(?:\s+|=)(?:"strata"|strata)/],
+    ['strata',/(?:"(?:[^"]*[\\/])?strata\.py"|(?:(?!-)[^\s"]*[\\/])?strata\.py)\s+serve/],
     ['koboldcpp',/(?:-m\s+"?koboldcpp"?|"[^"]*[\\/]koboldcpp\.py"|\S*[\\/]koboldcpp\.py|koboldcpp\.py)/]
 ].map(([engine,pattern])=>[engine,new RegExp(/^("[^"]+"|\S+)\s+(?:-[uEsBIOSq]+\s+)*/.source+pattern.source+/(?:\s|$)/.source,'i')]);
 
@@ -50,8 +53,9 @@ const script=[
     '}'
 ].join('\n');
 
+const engines=new Set([...native,...python].map(([name])=>name));
 function listener(engine,port) {
-    if (!valid(port) || !native.some(([name])=>engine===name)) return;
+    if (!valid(port) || !engines.has(engine)) return;
     return engine==='studio' || engine==='ollama' ? engine+':'+port : 'compatible:'+port+':'+engine;
 }
 function runSystem(file,args) {

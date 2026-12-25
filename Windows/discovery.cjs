@@ -30,29 +30,65 @@ try {
     }
 } catch {} finally { if ($db.State) { $db.Close() } }
 `;
-function indexed(root) {
-    if (process.platform!=='win32' || !localPath(root)) return [];
-    const exe=path.join(root,'System32','WindowsPowerShell','v1.0','powershell.exe');
-    return new Promise(resolve=>execFile(exe,['-NoProfile','-NonInteractive','-Command',query],
-        {timeout:4000,maxBuffer:2*1024*1024,windowsHide:true},(_error,out)=>
-            resolve((out || '').replace(/^\uFEFF/,'').split(/\r?\n/).filter(localPath))));
+function runSystem(exe,args,timeout) {
+    return new Promise(resolve=>execFile(exe,args,{timeout,maxBuffer:2*1024*1024,windowsHide:true},
+        (_error,out)=>resolve(out || '')));
+}
+async function indexed(root,run=runSystem) {
+    if (typeof root!=='string' || root.includes('\0') || !/^[a-z]:[\\/]/i.test(root)) return [];
+    const system=path.win32.join(root,'System32');
+    const exe=path.win32.join(system,'WindowsPowerShell','v1.0','powershell.exe');
+    const output=await run(exe,['-NoProfile','-NonInteractive','-Command',query],4000);
+    const paths=output.replace(/^\uFEFF/,'').split(/\r?\n/).filter(p=>/^[a-z]:\\/i.test(p));
+    // Without PowerShell, list volume mount points read-only. Never try arbitrary drive letters.
+    const drive=/^[a-z]:\\$/i;
+    if (!paths.some(p=>drive.test(p))) {
+        const volumes=await run(path.win32.join(system,'mountvol.exe'),[],1200);
+        for (const line of volumes.split(/\r?\n/)) if (drive.test(line.trim())) paths.push(line.trim());
+    }
+    return paths;
 }
 
+function strataRoot(home,env) {
+    return localPath(env.STRATA_DATA_DIR) ? env.STRATA_DATA_DIR :
+        path.join(localPath(env.LOCALAPPDATA) ? env.LOCALAPPDATA:path.join(home,'AppData','Local'),'Strata');
+}
 async function locations(home,env,active,search=indexed) {
+    function configured(value) {
+        if (typeof value!=='string') return;
+        const file=value.trim().replace(/^"(.*)"$/,'$1')
+            .replace(/^(?:~|%USERPROFILE%)(?=[\\/]|$)/i,()=>home)
+            .replace(/^%(LOCALAPPDATA|APPDATA|PUBLIC|SYSTEMDRIVE)%(?=[\\/]|$)/i,(token,key)=>env[key.toUpperCase()] || token);
+        if (localPath(file)) return path.normalize(file);
+    }
     const roots=['.ollama/models','.lmstudio/models','.cache/lm-studio/models','.cache/huggingface/hub',
         '.cache/modelscope/hub','.cache/llama.cpp','Models','模型'].map(dir=>path.join(home,dir));
-    roots.push(env.LLAMA_CACHE,env.LLAMA_ARG_MODELS_DIR,env.MODELSCOPE_CACHE,env.OLLAMA_MODELS,
-        env.HF_HUB_CACHE,env.HUGGINGFACE_HUB_CACHE,env.TRANSFORMERS_CACHE);
-    if (env.HF_HOME) roots.push(path.join(env.HF_HOME,'hub'));
-    if (env.XDG_CACHE_HOME) for (const library of ['huggingface/hub','llama.cpp','modelscope/hub'])
-        roots.push(path.join(env.XDG_CACHE_HOME,library));
-    if (env.APPDATA) roots.push(path.join(env.APPDATA,'LM Studio/models'),path.join(env.APPDATA,'Jan/data/models'));
+    roots.push(...[env.LLAMA_CACHE,env.LLAMA_ARG_MODELS_DIR,env.MODELSCOPE_CACHE,env.OLLAMA_MODELS,
+        env.HF_HUB_CACHE,env.HUGGINGFACE_HUB_CACHE,env.TRANSFORMERS_CACHE].map(configured));
+    const hf=configured(env.HF_HOME),cache=configured(env.XDG_CACHE_HOME);
+    if (hf) roots.push(path.join(hf,'hub'));
+    if (cache) for (const library of ['huggingface/hub','llama.cpp','modelscope/hub'])
+        roots.push(path.join(cache,library));
+    const roaming=configured(env.APPDATA) || path.join(home,'AppData','Roaming');
+    roots.push(path.join(roaming,'LM Studio/models'),path.join(roaming,'Jan/data/models'),path.join(roaming,'Jan/data/llamacpp/models'));
     if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA,'llama.cpp'),path.join(env.LOCALAPPDATA,'nomic.ai/GPT4All'));
+    // AppData usually isn't indexed. Only inspect Strata's model library, never its component cache.
+    const strata=strataRoot(home,env);
+    roots.push(path.join(strata,'Strata-data','models'),path.join(home,'Documents','Strata','models'));
+    for (const file of [path.join(strata,'app-settings.json'),configured(env.STRATA_SETTINGS_FILE) || path.join(roaming,'Strata','settings.json')]) {
+        if (!localPath(file)) continue;
+        try {
+            const stat=await fs.lstat(file);
+            if (!stat.isFile() || stat.size>1024*1024) continue;
+            const data=configured(JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,'')).data_dir);
+            if (data) roots.push(path.join(data,'models'));
+        } catch {} // Optional in a terminal-only installation.
+    }
     const files=[];
-    if (localPath(env.LLAMA_ARG_MODEL) && /\.gguf$/i.test(env.LLAMA_ARG_MODEL) && !cloud.test(env.LLAMA_ARG_MODEL))
-        files.push(env.LLAMA_ARG_MODEL);
-    const probe=[[home,0],...['Desktop','Downloads','Documents'].map(dir=>[path.join(home,dir),1])];
-    const results=search(env.SystemRoot);
+    const target=configured(env.LLAMA_ARG_MODEL);
+    if (target && /\.gguf$/i.test(target) && !cloud.test(target)) files.push(target);
+    const probe=[[home,0]];
+    const results=search(env.SystemRoot || env.windir);
     const ollama=env.LOCALAPPDATA && path.join(env.LOCALAPPDATA,'Ollama');
     if (localPath(ollama)) {
         try {
@@ -62,7 +98,7 @@ async function locations(home,env,active,search=indexed) {
                 const db=new DatabaseSync(file,{readOnly:true});
                 try {
                     db.exec('PRAGMA trusted_schema=OFF');
-                    roots.push(db.prepare('SELECT models FROM settings WHERE id=1').get()?.models);
+                    roots.push(configured(db.prepare('SELECT models FROM settings WHERE id=1').get()?.models));
                 } finally {db.close();}
             }
         } catch {} // Older versions use config.json instead.
@@ -74,17 +110,18 @@ async function locations(home,env,active,search=indexed) {
             const file=path.join(folder,folder===ollama?'config.json':'settings.json');
             const stat=await fs.lstat(file);
             if (!stat.isFile() || stat.size>1024*1024) continue;
-            const prefs=JSON.parse(await fs.readFile(file,'utf8'));
-            roots.push(folder===ollama ? prefs?.settings?.Models : prefs?.downloadsFolder);
+            const prefs=JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
+            roots.push(configured(folder===ollama ? prefs?.settings?.Models : prefs?.downloadsFolder));
         } catch {} // Optional settings. The default library remains available.
     }
     for (const file of await results) {
-        if (cloud.test(file)) continue;
+        if (!localPath(file) || cloud.test(file)) continue;
         if (file===path.parse(file).root) probe.push([file,1]);
         else if (/\.gguf$/i.test(file)) files.push(file);
         else if (/^manifests(?:-v2)?$/i.test(path.basename(file))) roots.push(file);
     }
     // Without Windows Search, inspect only the top of each drive and common user folders.
+    for (const dir of ['Desktop','Downloads','Documents']) probe.push([path.join(home,dir),1]);
     let budget=16000;
     for (const [dir,depth] of probe) {
         if (!active() || budget<=0) break;
@@ -94,14 +131,20 @@ async function locations(home,env,active,search=indexed) {
                 const file=path.join(dir,child.name);
                 if (cloud.test(file) || child.isSymbolicLink()) continue;
                 if (child.isFile() && /\.gguf$/i.test(child.name)) files.push(file);
-                if (!child.isDirectory() || /^(?:Windows|Program Files(?: \(x86\))?|ProgramData|Users|System Volume Information|Recovery|AppData|node_modules)$/i.test(child.name)) continue;
-                if (/^(?:ollama|lm[- ]?studio|huggingface|modelscope|ai|llama\.cpp|jan|gpt4all)$|(?:^|[-_ .])(?:llms?|models?|gguf)(?:$|[-_ .])|模型/i.test(child.name)) {
+                if (!child.isDirectory() || /^(?:Windows|Program Files(?: \(x86\))?|ProgramData|Users|System Volume Information|Recovery|AppData|node_modules|blobs)$/i.test(child.name)) continue;
+                if (/^Strata$/i.test(child.name)) {
+                    roots.push(path.join(file,'Strata-data','models'),path.join(file,'models'));
+                } else if (/^(?:Strata-data|\.(?:ollama|lmstudio))$/i.test(child.name)) {
+                    roots.push(path.join(file,'models'));
+                } else if (/^(?:manifests(?:-v2)?|ai|jan|(?:ai|llm|ollama|lm[-_ ]?studio|gguf)models?)$/i.test(child.name) ||
+                    /(?:^|[-_ .])(?:llms?|models?|gguf|ollama|lm[-_ ]?studio|huggingface|modelscope|llama\.cpp|gpt4all)(?:$|[-_ .])|模型/i.test(child.name)) {
                     roots.push(file);
                 } else if (depth && probe.length<160 && !child.name.startsWith('.')) probe.push([file,depth-1]);
             }
         } catch {} // A locked or unavailable directory must not stop other libraries.
     }
-    return {roots:[...new Set(roots.filter(p=>localPath(p) && !cloud.test(p) && path.relative(home,p)!==''))],files};
+    const library=p=>localPath(p) && p!==path.parse(p).root && !cloud.test(p) && path.relative(home,p)!=='';
+    return {roots:[...new Set(roots.filter(library))],files};
 }
 
-module.exports={locations,localPath};
+module.exports={locations,localPath,indexed,strataRoot};

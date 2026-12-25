@@ -153,6 +153,31 @@ import SQLite3
         precondition(endpoints([apiModels[0]],previous:duplicates)[0].id==duplicates.first{$0.servicePort==15101}?.id)
         let manual=Catalog.merge([],nil,nil,["models":apiModels])
         precondition(manual[0].id != manual[1].id && manual.allSatisfy{$0.apiEngine==nil})
+        let slug="qwen4-35b-a3b-ud-q4_k_xl"
+        let strata:[Object]=[
+            ["id":slug,"servicePort":15101,"architecture":["input_modalities":["text","image"],"output_modalities":["text"]]],
+            ["id":"trunk40","servicePort":15101,"alias_of":slug],
+            ["id":"broken","servicePort":15101,"status":["value":"failed"]],
+            ["id":"broken2","servicePort":15101,"status":"error"],
+            ["id":"not-chat","servicePort":15101,"architecture":["output_modalities":["image"]]]
+        ]
+        let chat=Catalog.serviceModels(.compatible,["models":strata],engines:[15101:.strata])
+        precondition(chat.count==1 && chat[0].name==slug && chat[0].title=="Qwen4 35B-A3B")
+        precondition(chat[0].capabilityLabels==["文本","视觉"] && chat[0].badges.contains("STRATA"))
+        let installed=LocalModel(backend:.strata,name:slug,path:"/model-a/trunk40.gguf")
+        let paired=Catalog.merge([installed],nil,nil,["models":strata],previous:chat,engines:[15101:.strata])
+        precondition(paired.count==1 && paired[0].id==installed.id && paired[0].usageID==chat[0].usageID)
+        precondition(Catalog.merge([installed],nil,nil,previous:paired)==paired)
+        let copy=LocalModel(backend:.strata,name:slug,path:"/model-b/trunk40.gguf")
+        let several=Catalog.merge([installed,copy],nil,nil,["models":strata],previous:paired,engines:[15101:.strata])
+        precondition(several.count==3 && Set(several.map(\.usageID)).count==3)
+        let live=Catalog.merge([installed],nil,nil,["models":strata+[["id":slug,"servicePort":15102]]],
+                               engines:[15101:.strata,15102:.strata])
+        precondition(live.count==3 && live.filter{$0.showsPort}.count==2)
+        precondition(Catalog.merge([installed],nil,nil,["models":strata]).count==2)
+        let absolute="/models/team/Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf"
+        let served=Catalog.serviceModels(.compatible,["models":[["id":absolute,"servicePort":15102]]],engines:[15102:.llama])
+        precondition(served.first?.name==absolute && served.first?.title=="Qwen4 35B-A3B")
         print("Ollama digest matching, ambiguous copies and same-name service isolation OK")
         return file
     }
@@ -167,6 +192,10 @@ import SQLite3
         precondition(LocalPorts.pythonEngine("python /opt/bin/vllm serve model")==APIEngine.vllm)
         precondition(LocalPorts.pythonEngine("python -m llama_cpp.server")==APIEngine.llama)
         precondition(LocalPorts.pythonEngine("python -m mlx_vlm.server")==APIEngine.vlm)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --config model.json")==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine(#""/AI Lab/python3" "/AI Lab/serve/server.py" "--engine" "strata""#)==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine("python ./serve/server.py --engine=strata")==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine("python /opt/strata.py serve")==APIEngine.strata)
         precondition(LocalPorts.pythonEngine("~/My Projects/mlx/.venv/bin/python3.12 -u -m mlx_lm.server")==APIEngine.mlx)
         precondition(LocalPorts.pythonEngine("/Users/demo/Python Projects/.venv/bin/python3.12 -m mlx_lm.server")==APIEngine.mlx)
         precondition(LocalPorts.pythonEngine("/Users/demo/AI - Lab/bin/python3 -m mlx_lm.server")==APIEngine.mlx)
@@ -190,6 +219,9 @@ import SQLite3
         precondition(LocalPorts.pythonEngine(#""/AI Lab/bin/Python" '/AI Lab/bin/mlx_vlm.server' --port 8123"#)==APIEngine.vlm)
         precondition(LocalPorts.pythonEngine(#"'/AI Lab/python3' -m "sglang.launch_server""#)==APIEngine.sglang)
         for invalid in ["python -c test -m mlx_lm.server","python unrelated.py vllm serve","python -m llama_cpp.server.unknown",
+                        "python /opt/server.py --engine strata","python -m serve.server --engine strata-other",
+                        "python -m serve.server --prompt --engine strata","python arbitrary.py /opt/serve/server.py --engine strata",
+                        "python -m serve.server --engine mock","python strata.py inspect",
                         "/AI Lab/bin/python -c test /AI Lab/bin/mlx_lm.server","python -m http.server /bin/mlx_lm.server",
                         "python /My Scripts/other.py bin/vllm serve","python /bin/other /bin/mlx_lm.server",
                         "other -m mlx_lm.server","python /bin/vllm --help","python -m '/bin/mlx_lm.server'",
@@ -261,6 +293,21 @@ import SQLite3
         try Data(before.utf8).write(to:config)
         try checkPorts(signals)
         let file=try checkCatalog(in:signals)
+        let studioTests=CommandLine.arguments.dropFirst(6).compactMap{Int($0)}
+        let studioProbe=Model()
+        let (native,compat)=await studioProbe.studioAndAPI(studioTests,[studioTests[3],studioTests[4],studioTests.last!])
+        let fallback=Catalog.merge([],nil,native,compat)
+        precondition(fallback.count==3 && fallback.allSatisfy{$0.backend == .compatible && $0.name=="other-model"})
+        precondition(Set(fallback.compactMap(\.servicePort))==Set(studioTests.prefix(3)))
+        studioProbe.models=fallback
+        studioProbe.apply(fallback[0])
+        studioProbe.start()
+        for _ in 0..<100 where studioProbe.phase != .ready {try await Task.sleep(for:.milliseconds(50))}
+        precondition(studioProbe.borrowed && studioProbe.phase == .ready && studioProbe.usage.rows.isEmpty)
+        studioProbe.stop()
+        for _ in 0..<100 where studioProbe.phase != .off {try await Task.sleep(for:.milliseconds(50))}
+        precondition(studioProbe.phase == .off && studioProbe.error.isEmpty)
+        print("Studio unsupported routes, empty list, authentication and borrowed service OK")
         let external=try OpenCodeUsage.read("local",path:signals.appendingPathComponent("test.db").path)
         let local=LocalModel(backend:.ollama,name:"local",path:"/a")
         let other=LocalModel(backend:.ollama,name:"local",path:"/b")
@@ -371,6 +418,9 @@ import SQLite3
         empty.restoreSelection()
         precondition(!empty.hasCatalog)
         empty.preferences.set(true,forKey:"checkedModelEngines")
+        empty.restoreSelection()
+        precondition(!empty.hasCatalog)
+        empty.preferences.set(m.preferences.integer(forKey:"modelCatalogVersion"),forKey:"modelCatalogVersion")
         empty.restoreSelection()
         precondition(empty.hasCatalog && empty.models.isEmpty && !empty.scanning)
         func client(_ path:String,_ body:Object) async throws -> String {
@@ -512,9 +562,15 @@ import SQLite3
         try await wait{!model.scanning}
         for (name,kind) in [("Tiny",Backend.gguf),("test-tiny:latest",.ollama)] {
             guard let item=model.models.first(where:{$0.backend==kind && $0.name==name}) else{throw Issue("Missing \(name)")}
-            model.select(item)
+            var stale=item
+            if kind == .gguf {stale.modelName="obsolete";stale.maxContext=65536}
+            model.select(stale)
             model.start()
             try await wait{model.phase == .ready}
+            if kind == .gguf {
+                precondition(model.selected?.modelName=="Glimmer fixture" && model.selected?.maxContext==8192)
+                precondition(model.selected?.id==item.id && model.contextTokens<=8192)
+            }
             precondition(!model.borrowed && model.process?.isRunning==true)
             let listing=try await model.json("/v1/models",at:model.endpoint)
             precondition((listing["data"] as? [Object])?.first?["id"] as? String==name)

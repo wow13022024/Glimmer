@@ -8,7 +8,7 @@ const os = require('node:os');
 const {timingSafeEqual} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
 
-const {responseCounts}=require('./usage.cjs');
+const {ReplyUsage}=require('./usage.cjs');
 const generationIdleMs = 20*60*1000;
 const maxBody = 1024*1024;
 const maxJobs = 4; // one generation and at most three waiting
@@ -161,10 +161,11 @@ function payload(raw,model) {
 // Forward ordinary data immediately. Only the final usage-only SSE event is
 // private when the client did not request it. Bound buffered JSON and SSE lines.
 async function* meter(source,stream,include,onUsage,native=false) {
-    let measured=null,complete=false,failed=false,overflow=false;
+    const usage=new ReplyUsage();
+    let complete=false,failed=false,overflow=false;
     // Clients may disconnect at [DONE] before the upstream HTTP stream closes.
     function record() {
-        if (!failed) onUsage?.(measured);
+        if (!failed) onUsage?.(usage.result());
         onUsage=null;
     }
     function keep(line) {
@@ -180,11 +181,10 @@ async function* meter(source,stream,include,onUsage,native=false) {
         const status=obj.response?.status ?? obj.status;
         if (obj.error || obj.response?.error || ['failed','cancelled','canceled'].includes(status) ||
             ['response.failed','response.cancelled','response.canceled','error'].includes(obj.type)) failed=true;
-        const counts=responseCounts(obj);
-        if (counts) measured=counts;
+        const counts=usage.update(obj);
         // Responses can stop at the token limit without a separate [DONE] event.
         if (status==='incomplete' || obj.type==='response.incomplete') {
-            if (!measured) failed=true;
+            if (!usage.counts) failed=true;
             record();
         } else if (!stream) complete=status!=='queued' && status!=='in_progress';
         else if (obj.done===true || status==='completed' || obj.type==='response.completed') record();
@@ -223,14 +223,16 @@ async function* meter(source,stream,include,onUsage,native=false) {
     if (complete) record();
 }
 
-async function forward(port,body,res,signal,onUsage,localRoute) {
+async function forward(port,body,res,signal,onUsage,localRoute,upstreamKey) {
     const route=localRoute || '/v1/chat/completions';
     const generating=body && route!=='/api/show';
     const include=body?.stream_options?.include_usage===true;
     if (body?.stream && route.endsWith('/completions')) body.stream_options={...body.stream_options,include_usage:true};
     const upstream=await new Promise((resolve,reject)=>{
+        const headers={'Content-Type':'application/json'};
+        if (upstreamKey) headers.Authorization='Bearer '+upstreamKey;
         const req=http.request({host:'127.0.0.1',family:4,port,agent:false,signal,
-            method:body?'POST':'GET',path:route,headers:{'Content-Type':'application/json'}},resolve);
+            method:body?'POST':'GET',path:route,headers},resolve);
         req.once('error',reject);
         req.setTimeout(generating ? generationIdleMs : 240000,()=>req.destroy(new Error('upstream timeout')));
         req.end(JSON.stringify(body));
@@ -253,7 +255,7 @@ async function forward(port,body,res,signal,onUsage,localRoute) {
 }
 
 // Only the launcher-selected model is reachable. The LAN listener below remains authenticated.
-async function openLocal({port,backendPort,name,model,ollama,onUsage}) {
+async function openLocal({port,backendPort,name,model,ollama,onUsage,upstreamKey}) {
     const calls=['/v1/chat/completions','/v1/completions','/v1/responses'];
     if (ollama) calls.push('/api/chat','/api/generate','/api/show');
     const server=http.createServer(async (req,res)=>{
@@ -288,7 +290,7 @@ async function openLocal({port,backendPort,name,model,ollama,onUsage}) {
                 if (route==='/api/show') body.name=model;
                 if (route.startsWith('/api/')) delete body.keep_alive;
             }
-            await forward(backendPort,body,res,abort.signal,onUsage,route);
+            await forward(backendPort,body,res,abort.signal,onUsage,route,upstreamKey);
         } catch(e) {
             if (res.headersSent) res.destroy();
             else if (!res.destroyed) fail(res,e instanceof SyntaxError || e instanceof Invalid ? 400:502,'本机请求失败。');
@@ -307,7 +309,9 @@ async function openLocal({port,backendPort,name,model,ollama,onUsage}) {
 class NoticeError extends Error {}
 class LANShare {
     #secret='';
-    constructor({model,port,onLost,secret,onUsage}) {
+    #upstreamKey;
+    constructor({model,port,onLost,secret,onUsage,upstreamKey}) {
+        this.#upstreamKey=upstreamKey;
         this.onUsage=onUsage;
         this.model=model;
         this.port=port;
@@ -435,7 +439,7 @@ class LANShare {
             while (!this.closed && this.waiting.length && this.validNetwork()) {
                 const {body,res,job}=this.waiting.shift();
                 if (job.signal.aborted) continue;
-                try {await forward(this.port,body,res,job.signal,this.onUsage);}
+                try {await forward(this.port,body,res,job.signal,this.onUsage,undefined,this.#upstreamKey);}
                 catch {if (!job.signal.aborted) fail(res,502,'本机模型服务不可用。');}
             }
         } finally {this.busy=false;}

@@ -28,7 +28,6 @@ extension UsageCount {
 
 private struct UsagePeriodPicker:View {
     @Binding var period:Int
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var anchor:Int?
     @State private var delta:CGFloat=0
     @State private var started:TimeInterval=0
@@ -61,7 +60,7 @@ private struct UsagePeriodPicker:View {
             guard anchor != nil else{return}
             if case .release(let dx)=event,abs(dx)>=6 || delta != 0 {delta=dx}
             period=nearest(center(delta))
-            if case .tap=event,!reduceMotion,ProcessInfo.processInfo.systemUptime-started<0.28 {
+            if case .tap=event,ProcessInfo.processInfo.systemUptime-started<0.28 {
                 quick=true
                 release=Task { @MainActor in
                     try? await Task.sleep(for:.milliseconds(140))
@@ -72,7 +71,7 @@ private struct UsagePeriodPicker:View {
     }
 
     var body:some View {
-        let lifted=anchor != nil && !reduceMotion
+        let lifted=anchor != nil
         let x=center(delta)
         let width=lifted ? min(step+4,2*x,2*(133-x)):step-4
         let duration=quick ? (lifted ? 0.10:0.16):0.28
@@ -90,13 +89,13 @@ private struct UsagePeriodPicker:View {
         .background(alignment:.leading){
             shape.fill(accent.opacity(lifted ? 0:0.15))
                 .overlay(shape.strokeBorder(accent.opacity(lifted ? 0.40:0),lineWidth:0.8))
-                .animation(reduceMotion ? nil:.timingCurve(0.25,0.1,0.25,1,duration:quick ? 0.10:0.32),value:lifted)
+                .animation(.timingCurve(0.25,0.1,0.25,1,duration:quick ? 0.10:0.32),value:lifted)
                 .frame(width:width,height:lifted ? 26:22)
                 .offset(x:x-width/2)
         }
         .padding(1).haloSurface(HaloShape.control)
         .scaleEffect(lifted ? 1.018:1)
-        .animation(reduceMotion ? nil:.easeInOut(duration:duration),value:lifted)
+        .animation(.easeInOut(duration:duration),value:lifted)
         .overlay {PressTracking(handle:track)}
         .onDisappear {release?.cancel()}
     }
@@ -124,7 +123,7 @@ struct UsagePanel:View {
         let report=UsageReport(book.rows+book.external.rows,period:period,selected:selected,models:models)
         VStack(spacing:expanded ? 20:12){
             header
-            summary(report.total,estimated:report.openCode.timedTokens>0)
+            summary(report.total,estimated:report.openCode.timedTokens>0 || report.total.estimated==true)
             details(report)
         }
         .font(.glimmer(13)).monospacedDigit()

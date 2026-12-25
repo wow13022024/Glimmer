@@ -39,20 +39,32 @@ class Backend(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if data.get('model') != 'fixture-a':
             self.server.failures.append('unexpected upstream model')
-        if self.headers.get('Authorization'):
-            self.server.failures.append('unexpected Authorization forwarded')
         prompt = data['messages'][-1]['content']
+        expected = 'Bearer fixture-upstream-only' if prompt in ('strata', 'auth-error') else None
+        if self.headers.get('Authorization') != expected:
+            self.server.failures.append('wrong upstream Authorization')
         if data.get('reasoning_effort') != ('off' if prompt == '你好' else None):
             self.server.failures.append('unexpected reasoning effort')
         if prompt == '你好' and data.get('tools') != [{'type': 'function', 'function': {'name': 'get_time'}}]:
             self.server.failures.append('tool description missing')
         self.server.calls.append(prompt)
+        if prompt == 'auth-error':
+            self.reply({'error': expected}, 401)
+            return
         if data.get('stream'):
             if data.get('stream_options',{}).get('include_usage') is not True:
                 self.server.failures.append('missing usage request')
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
+            if expected:
+                self.send_header('X-Backend-Auth', expected)
             self.end_headers()
+            if prompt == 'strata':
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                                 b'data: {"choices":[{"finish_reason":"stop"}],"timings":{"predicted_n":15,"predicted_ms":250}}\n\n'
+                                 b'data: {"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":15,'
+                                 b'"prompt_tokens_details":{"cached_tokens":18}}}\n\ndata: [DONE]\n\n')
+                return
             if prompt in ('cancel','early-close'):
                 self.wfile.write(b': waiting\n\n' if prompt == 'cancel' else
                     b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
@@ -84,7 +96,8 @@ class Backend(BaseHTTPRequestHandler):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / 'lan-test'
-        subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift',
+        subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/Strata.swift',
+                        ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift',
                         ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:
             server.gate = threading.Event()
@@ -98,8 +111,8 @@ def main():
                 server.shutdown()
             if server.failures:
                 raise RuntimeError(', '.join(server.failures))
-            if (server.calls[:3] != ['你好', 'cancel', 'stream'] or len(server.calls) != 7 or
-                    server.calls[-1] != 'early-close' or len(set(server.calls[3:6])) != 3 or
+            if (server.calls[:3] != ['你好', 'cancel', 'stream'] or
+                    server.calls[6:] != ['early-close'] + ['strata','auth-error']*2 or len(set(server.calls[3:6])) != 3 or
                     not all(s.startswith('queued-') for s in server.calls[3:6])):
                 raise RuntimeError('wrong number or order of forwarded requests')
     print('LAN loopback tests passed')

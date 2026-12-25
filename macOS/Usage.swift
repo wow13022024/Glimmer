@@ -6,6 +6,7 @@ import SQLite3
 struct UsageCount: Codable, Equatable {
     var calls=0, reported=0, input=0, output=0, cache=0
     var timedTokens=0, seconds=0.0
+    var estimated:Bool?
     var total:Int { input+output+cache }
     var speed:Double? { seconds>0 ? Double(timedTokens)/seconds : nil }
 
@@ -13,31 +14,94 @@ struct UsageCount: Codable, Equatable {
         calls+=other.calls; reported+=other.reported
         input+=other.input; output+=other.output; cache+=other.cache
         timedTokens+=other.timedTokens; seconds+=other.seconds
+        if other.estimated==true {estimated=true}
     }
 
-    static func response(_ obj:[String:Any])->Self? {
+    static func response(_ obj:Object)->Self? {
+        var reply=ReplyUsage()
+        reply.update(obj)
+        return reply.result
+    }
+}
+
+// Strata and llama.cpp can send usage and timings in either order.
+// Keep only numeric snapshots for one request, never add overlapping totals.
+struct ReplyUsage {
+    private var counts:UsageCount?
+    private var explicit=false
+    private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
+    private var first:TimeInterval?, last:TimeInterval?
+
+    private func hasOutput(_ obj:Object)->Bool {
+        let choice=(obj["choices"] as? [Object])?.first
+        let delta=choice?["delta"] as? Object ?? obj["message"] as? Object
+        func text(_ value:Any?)->Bool {(value as? String)?.isEmpty==false}
+        if text(choice?["text"]) || text(obj["response"]) {return true}
+        if let delta {
+            if ["content","reasoning_content","reasoning","thinking"].contains(where:{text(delta[$0])}) {return true}
+            let tool=(delta["tool_calls"] as? [Object])?.first?["function"] as? Object
+            if text(tool?["arguments"]) {return true}
+        }
+        return text(obj["delta"]) && ["response.output_text.delta","response.reasoning_text.delta",
+                                      "response.function_call_arguments.delta"].contains(obj["type"] as? String ?? "")
+    }
+
+    @discardableResult mutating func update(_ obj:Object,now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
         func number(_ value:Any?)->Int? {
             guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
                   let value=Int(exactly:n),value>=0,value<=Int32.max else{return nil}
             return value
         }
-        let usage=obj["usage"] as? [String:Any] ?? (obj["response"] as? [String:Any])?["usage"] as? [String:Any]
-        let timing=obj["timings"] as? [String:Any]
-        var result=Self(calls:1,reported:1)
+        func metric(_ value:Any?)->Double? {
+            guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  n.doubleValue.isFinite,n.doubleValue>=0 else{return nil}
+            return n.doubleValue
+        }
+        if hasOutput(obj) {
+            if first==nil {first=now}
+            last=now
+        }
+        let usage=obj["usage"] as? Object ?? (obj["response"] as? Object)?["usage"] as? Object
+        let times=obj["timings"] as? Object
+        let predicted=number(times?["predicted_n"])
+        var output:Int?
         if let prompt=number(usage?["prompt_tokens"] ?? usage?["input_tokens"] ?? obj["prompt_eval_count"]),
-           let output=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) {
-            let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? [String:Any]
-            result.cache=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
-            result.input=prompt-result.cache
-            result.output=output
-        }else if let timing,let fresh=number(timing["prompt_n"]),let output=number(timing["predicted_n"]),
-                 let cached=number(timing["cache_n"] ?? 0) {
+           let generated=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) {
+            let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? Object
+            let cached=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
+            counts=UsageCount(calls:1,reported:1,input:prompt-cached,output:generated,cache:cached)
+            explicit=true
+            output=generated
+        }else if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
             // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
-            result.input=fresh; result.output=output; result.cache=cached
-        }else{return nil}
-        let duration=(obj["eval_duration"] as? Double).map{$0/1e9} ?? (timing?["predicted_ms"] as? Double ?? 0)/1000
-        if result.output>0,duration.isFinite,duration>0,duration<86400 {
-            result.timedTokens=result.output; result.seconds=duration
+            if !explicit {counts=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)}
+            output=predicted
+        }
+        let tokens=predicted ?? output
+        if (times?["predicted_n"] == nil || predicted != nil), tokens != nil || timing?.tokens==nil {
+            let eval=metric(obj["eval_duration"]) ?? 0
+            let seconds=eval>0 ? eval/1e9:(metric(times?["predicted_ms"]) ?? 0)/1000
+            let rate=metric(times?["predicted_per_second"] ?? (obj["stats"] as? Object)?["tokens_per_second"])
+            if seconds>0 || (rate ?? 0)>0 {timing=(tokens,seconds,eval>0 ? nil:rate)}
+        }
+        return output != nil
+    }
+
+    var result:UsageCount? {
+        guard var result=counts, result.output>0 else{return counts}
+        if let timing,timing.tokens==nil || timing.tokens==result.output {
+            // A single end token can have a placeholder duration and an explicit zero rate.
+            if result.output==1 && timing.rate==0 {return result}
+            var duration=timing.seconds
+            if duration==0,let rate=timing.rate,rate>0 {duration=Double(result.output)/rate}
+            if duration>0,duration<86400 {
+                result.timedTokens=result.output; result.seconds=duration
+                return result
+            }
+        }
+        // Exclude queueing, time to first token, buffered bursts and usage-only frames.
+        if result.output>1,let first,let last,last-first>=0.02,last-first<86400 {
+            result.timedTokens=result.output-1; result.seconds=last-first; result.estimated=true
         }
         return result
     }
@@ -48,9 +112,9 @@ struct UsageCount: Codable, Equatable {
 struct ReplyMeter {
     var streaming=false, includeUsage=false, native=false
     private var buffer=Data(), overflow=false
-    private var measured:UsageCount?
+    private var measured=ReplyUsage()
     private var finished=false, failed=false, terminal=false
-    private var usage:UsageCount? {finished && !failed ? measured ?? UsageCount(calls:1):nil}
+    private var usage:UsageCount? {finished && !failed ? measured.result ?? UsageCount(calls:1):nil}
     var terminalUsage:UsageCount? {terminal ? usage:nil}
 
     mutating func receive(_ data:Data)->Data {
@@ -103,18 +167,17 @@ struct ReplyMeter {
         if hasError(obj) || hasError(response) || ["failed","cancelled","canceled"].contains(status)
             || ["response.failed","response.cancelled","response.canceled","error"].contains(event) {failed=true}
         let choices=obj["choices"] as? [[String:Any]]
-        let count=UsageCount.response(obj)
-        if let count {measured=count}
+        let hasCounts=measured.update(obj)
         // Responses can stop at the token limit without a separate [DONE] event.
         if status=="incomplete" || event=="response.incomplete" {
-            if measured==nil {failed=true}
+            if measured.result==nil {failed=true}
             terminal=true;finished=true
         }else if !streaming {
             finished=status != "queued" && status != "in_progress"
         }else if obj["done"] as? Bool == true || status=="completed" || event=="response.completed" {
             terminal=true;finished=true
         }else if choices?.first?["finish_reason"] is String {finished=true}
-        return count != nil && !includeUsage && choices?.isEmpty==true
+        return hasCounts && !includeUsage && choices?.isEmpty==true
     }
 
     mutating func finish()->(tail:Data,usage:UsageCount?) {

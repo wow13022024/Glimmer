@@ -6,17 +6,17 @@
 
 从自己的 Fork 创建分支，每次提交聚焦一个问题。以下检查无需下载模型，也不需要完整的打包缓存。
 
-**Node.js 24** 可运行 Windows 后端、共享与用量测试。部分子进程用例仅在类 Unix 系统执行。
+**Node.js 24** 可运行 Windows 后端、模型发现、Strata 模拟服务、共享与用量测试。部分子进程用例仅在类 Unix 系统执行。
 
 ```sh
-node --test Tests/windows-backend.test.cjs Tests/windows-lan.test.cjs Tests/windows-usage.test.cjs
+node --test Tests/windows-*.test.cjs
 ```
 
 **Apple Silicon Mac** 可使用 Xcode 27.3 或兼容工具链检查 Swift 源码、用量统计和本机回环共享。
 
 ```sh
 swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift
-cat macOS/Catalog.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
+cat macOS/Catalog.swift macOS/Strata.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 -B Tests/lan.py
 ```
 

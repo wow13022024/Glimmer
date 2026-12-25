@@ -5,7 +5,6 @@ import AppKit
 private struct ShareSwitch: View {
     @Binding var isOn: Bool
     @Environment(\.isEnabled) private var enabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var translation: CGFloat?
 
     private let width: CGFloat = 38
@@ -42,7 +41,7 @@ private struct ShareSwitch: View {
         let clamped = min(travel, max(0, x))
         let progress = clamped / travel
         let over = x - clamped
-        let pull = reduceMotion ? 0 : over / (abs(over) + 20)
+        let pull = over / (abs(over) + 20)
         let spring = Animation.spring(response: 0.28, dampingFraction: 0.78)
         ZStack(alignment: .leading) {
             Capsule(style: .continuous).fill(Color(red: 105/255, green: 105/255, blue: 110/255))
@@ -56,7 +55,7 @@ private struct ShareSwitch: View {
         .frame(width: width, height: thumb + 2 * inset)
         .scaleEffect(x: 1 + abs(pull) * 0.09, y: 1 - abs(pull) * 0.06)
         .offset(x: pull * width * 0.045)
-        .animation(translation == nil && !reduceMotion ? spring : nil, value: x)
+        .animation(translation == nil ? spring : nil, value: x)
         .frame(width: 54, height: 32)
         .contentShape(Rectangle())
         .opacity(enabled ? 1 : 0.52)

@@ -140,13 +140,12 @@ async function checkShareSwitch(page){
   await page.locator('#shareToggle').press('Space');
   await settle();
   assert.deepEqual(await sample(),off);
-  await page.emulateMedia({reducedMotion:'reduce'});
   await page.locator('#shareToggle').press('Enter');
+  await settle();
   assert.deepEqual(await sample(),on);
-  assert.equal(await track.evaluate(el=>el.getAnimations().length),0);
   await track.click();
+  await settle();
   assert.deepEqual(await sample(),off);
-  await page.emulateMedia({reducedMotion:'no-preference'});
   const calls=await changes();
   assert.deepEqual(calls,[true,false,true,false,true,false]);
   return calls.length;
@@ -175,14 +174,12 @@ async function checkCopyMotion(page){
     assert(atHalf.y[0]<0 && atHalf.y[1]>0);
     assert.equal(await button.textContent(),entering?'已复制':'127.0.0.1:11434');
   }
-  await page.emulateMedia({reducedMotion:'reduce'});
   await button.click();
   assert.equal(await button.textContent(),'已复制');
-  assert.equal(await button.evaluate(el=>el.getAnimations({subtree:true}).length),0);
+  assert(await button.evaluate(el=>el.getAnimations({subtree:true}).some(a=>a.transitionProperty==='opacity')));
   await page.evaluate(()=>window.setState({endpoint:'http://127.0.0.1:11435'}));
   assert.equal(await button.textContent(),'127.0.0.1:11435');
   await page.evaluate(()=>window.setState({endpoint:'http://127.0.0.1:11434'}));
-  await page.emulateMedia({reducedMotion:'no-preference'});
 }
 async function checkStableLabels(page){
   const result=await page.evaluate(async()=>{
@@ -265,8 +262,22 @@ async function checkRetry(page){
   await update({phase:'starting'});
   assert.equal(await page.textContent('#phase'),'加载中');
   assert.deepEqual(await layout(),baseline);
+  const progress=page.locator('#toggle svg');
+  assert(await progress.isVisible());
+  const motion=()=>progress.evaluate(el=>getComputedStyle(el).transform);
+  const start=await motion();
+  await update({phase:'loading'});
+  await page.waitForTimeout(180);
+  assert.notEqual(await motion(),start,'启动与加载阶段应有持续转动的进度环');
+  // Keep this preference through reload and all subsequent interaction checks.
+  await page.emulateMedia({reducedMotion:'reduce'});
+  const before=await motion();
+  await page.waitForTimeout(250);
+  assert.notEqual(await motion(),before,'系统减少动态效果时加载环仍应旋转');
+  assert(await progress.evaluate(el=>el.getAnimations().some(a=>a.animationName==='spin' && a.effect.getTiming().duration===900)));
   await update({phase:'stopping',error});
   await update({phase:'off'});
+  assert(await progress.isHidden());
   assert.deepEqual(await layout(),baseline);
   await page.waitForTimeout(200);
   assert(await page.isVisible('header') && await page.isVisible('#titlebar'));
@@ -302,6 +313,7 @@ async function checkRetry(page){
   assert.equal(await page.getAttribute('#toggle','title'),'取消加载');
   await page.click('#toggle');
   assert.equal(await page.textContent('#phase'),'已停止');
+  assert(await progress.isHidden());
   assert.deepEqual(await layout(),baseline);
   await update({error:'MLX-LM： 请选择「添加目录」！'});
   assert.equal(await notice.textContent(),'MLX-LM 请选择「添加目录」');
@@ -311,6 +323,7 @@ async function checkRetry(page){
   await update({phase:'ready'});
   await page.waitForTimeout(350);
   assert.equal(await page.textContent('#phase'),'运行中');
+  assert(await progress.isHidden());
   assert(await notice.isHidden() && await page.isVisible('header'));
   assert.deepEqual(await layout(),baseline);
   assert.equal(await page.getAttribute('#toggle','title'),'');
@@ -383,15 +396,21 @@ async function checkUsageUpdates(browser,url){
   assert.equal((await polls()).length,before+1);
   await page.emulateMedia({reducedMotion:'reduce'});
   const notice=page.locator('#notice');
+  const noticeHidden=async()=>{
+    await notice.evaluate(el=>Promise.all(el.getAnimations().map(a=>a.finished)));
+    return notice.isHidden();
+  };
   const memoryHint='模型文件较大，建议先用较短的上下文。';
   await page.evaluate(async memoryHint=>{
     window.setState({memoryHint});
     await window.glimmer.invoke('select','q');
   },memoryHint);
   assert.equal(await notice.textContent(),'模型文件较大 建议先用较短的上下文');
+  assert(await notice.evaluate(el=>el.getAnimations().some(a=>a.transitionProperty==='opacity')));
+  await notice.evaluate(el=>Promise.all(el.getAnimations().map(a=>a.finished)));
   await page.clock.fastForward(4001);
   await page.evaluate(()=>{window.setState({phase:'starting'});window.setState({phase:'off'});});
-  assert(await notice.isHidden(),'重试不重复弹出内存提示');
+  assert(await noticeHidden(),'重试不重复弹出内存提示');
   await page.evaluate(()=>window.setState({error:'模型未启动。'}));
   await notice.hover();
   await page.clock.fastForward(4500);
@@ -402,19 +421,45 @@ async function checkUsageUpdates(browser,url){
   await page.clock.fastForward(3500);
   assert(await notice.isVisible(),'重试失败刷新同一通知的计时');
   await page.clock.fastForward(501);
-  assert(await notice.isHidden());
+  assert(await noticeHidden());
   await page.evaluate(()=>window.setState({}));
   assert(await notice.isHidden(),'状态刷新不重发通知');
   await page.evaluate(()=>{window.totals.failed=true;window.notify('usagePanel');});
   assert.match(await notice.textContent(),/用量记录读写失败/);
   await page.clock.fastForward(3000);
   await page.clock.fastForward(1100);
-  assert(await notice.isHidden(),'持续读取失败不反复弹出');
+  assert(await noticeHidden(),'持续读取失败不反复弹出');
   await page.evaluate(()=>{window.totals.failed=false;window.totals.unavailable=true;});
   await page.clock.fastForward(3000);
   assert.match(await notice.textContent(),/无法读取部分本机用量/);
   assert.deepEqual(errors,[]);
   await page.close();
+}
+async function checkWindowEdges(browser,url){
+  for (const scale of [1,1.25,1.5,1.75,2]) {
+    const page=await browser.newPage({viewport:{width:390,height:367},deviceScaleFactor:scale});
+    try {
+      await page.addInitScript(preload);
+      await page.goto(url);
+      await page.waitForFunction(()=>window.resizeTarget);
+      const png=await page.screenshot({omitBackground:true});
+      const edges=await page.evaluate(async data=>{
+        const image=await createImageBitmap(new Blob([Uint8Array.fromBase64(data)],{type:'image/png'}));
+        const {width:w,height:h}=image,ctx=new OffscreenCanvas(w,h).getContext('2d');
+        ctx.drawImage(image,0,0);
+        const pixels=ctx.getImageData(0,0,w,h).data;
+        const alpha=(x,y)=>pixels[4*(y*w+x)+3];
+        const r=Math.ceil(devicePixelRatio*18);
+        return [[0,0],[w-1,0],[0,h-1],[w-1,h-1]].map(([x,y])=>{
+          const a=(i,j)=>alpha(x?x-i:i,y?y-j:j);
+          let partial=0;
+          for(let i=0;i<r;i++) for(let j=0;j<r;j++) if(a(i,j)>0 && a(i,j)<255) partial++;
+          return [a(0,0),a(r+2,0),a(0,r+2),partial>0];
+        });
+      },png.toString('base64'));
+      for(const edge of edges) assert.deepEqual(edge,[0,255,255,true],scale+'× 外角透明、直边无留白、弧线抗锯齿');
+    } finally {await page.close();}
+  }
 }
 async function run(){
   const root=path.join(__dirname,'..');
@@ -424,8 +469,9 @@ async function run(){
     for(const f of ['index.html','style.css','renderer.js'])fs.copyFileSync(path.join(root,'Windows',f),path.join(tmp,f));
     fs.cpSync(path.join(root,'Resources','Lucide'),path.join(tmp,'Lucide'),{recursive:true});
     for(const f of ['Icon.png','Share.svg','Usage.svg','ChironGoRoundTCVF.ttf'])fs.copyFileSync(path.join(root,'Resources',f),path.join(tmp,f));
+    await checkWindowEdges(browser,pathToFileURL(path.join(tmp,'index.html')).href);
     await checkUsageUpdates(browser,pathToFileURL(path.join(tmp,'index.html')).href);
-    const page=await browser.newPage({viewport:{width:390,height:370},locale:'zh-CN',deviceScaleFactor:2});
+    const page=await browser.newPage({viewport:{width:390,height:370},locale:'zh-CN',deviceScaleFactor:2,reducedMotion:'no-preference'});
     const errors=[];
     page.on('pageerror',e=>errors.push(e.message));
     page.on('console',msg=>{if(msg.type()==='error')errors.push(msg.text());});
@@ -464,6 +510,7 @@ async function run(){
     await page.keyboard.press('Escape');
     await checkRetry(page);
     await page.reload();
+    assert(await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches));
     await page.waitForFunction(()=>window.resizeTarget && window.calls.length>1);
     await page.waitForTimeout(340);
     await view('main');
@@ -488,6 +535,25 @@ async function run(){
       6:'#badges span,#count,#contextLimit'
     });
     const normalModel=await page.evaluate(async()=>(await window.glimmer.invoke('state')).selected);
+    const normalModels=await page.evaluate(async()=>(await window.glimmer.invoke('state')).models);
+    await page.evaluate(selected=>window.setState({selected,models:[selected]}),{id:'strata',backend:'Strata',
+      path:'C:\\Strata\\models\\qwen4-35b-a3b\\prepared\\UD-Q4_K_XL\\trunk40.gguf',capabilities:['文本','视觉'],
+      name:'qwen4-35b-a3b-ud-q4_k_xl',badges:['Strata','UD-Q4_K_XL']});
+    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B');
+    assert.equal(await page.textContent('#badges'),'STRATAUD-Q4_K_XL');
+    await view('strata');
+    await page.click('#model');
+    assert.equal(await page.textContent('.entry.current .title'),'Qwen4 35B-A3B');
+    assert(!/trunk40/i.test(await page.getAttribute('.entry.current','title')));
+    await page.keyboard.press('Escape');
+    await page.evaluate(t=>{window.totals=t;window.notify('usagePanel');},
+      {periods:[0,1,2].map(i=>require('../Windows/usage.cjs').report([],i,new Date()))});
+    assert.equal(await page.locator('#usageRows .usageName').last().textContent(),'Qwen4 35B-A3B');
+    await page.keyboard.press('Escape');
+    await page.evaluate(()=>window.setState({selected:{backend:'GGUF',id:'file',name:'weights-Q4_K_M',
+      modelName:'Llama-3.2-3B-Instruct',badges:['GGUF','Q4_K_M']}}));
+    assert.equal(await page.getAttribute('#model','aria-label'),'Llama-3.2 3B-Instruct');
+    await page.evaluate(models=>window.setState({models,selected:models[0]}),normalModels);
     for (const [name,badges,expected] of require('./model-titles.json')) {
       await page.evaluate(selected=>window.setState({selected}),{...normalModel,name,badges});
       assert.equal(await page.getAttribute('#model','aria-label'),expected,name);
@@ -735,9 +801,7 @@ async function run(){
     await page.waitForTimeout(160);
     assert.deepEqual(await entries(80),Array(3).fill([300,'0','translateY(-16px)']));
     await grid.evaluate(el=>el.getAnimations({subtree:true}).forEach(a=>a.finish()));
-    await page.emulateMedia({reducedMotion:'reduce'});
-    assert.deepEqual(await entries(0),[]);
-    await page.emulateMedia({reducedMotion:'no-preference'});
+    await entries(0);
     await grid.hover();
     await page.mouse.wheel(0,600);
     await page.waitForFunction(()=>{const el=document.getElementById('sizes');return el.scrollTop+el.clientHeight===el.scrollHeight;});
@@ -887,6 +951,10 @@ async function run(){
     await page.getByRole('button',{name:'今日'}).click();
     assert(await page.isHidden('#speedMark'));
     assert.equal(await page.textContent('#usageSpeed'),'30.0');
+    records.at(-1).estimated=true;
+    await updateUsage(totals());
+    await checkSpeedMark('≈');
+    assert.equal(await page.textContent('#usageSpeed'),'30.0');
     assert.deepEqual(await rowCalls.allTextContents(),['00','01','01']);
     assert.equal(await page.textContent('#tokenSum'),'0.00');
     assert.equal(await page.getAttribute('#tokenSum','aria-description'),'45 Token');
@@ -975,6 +1043,9 @@ async function run(){
     assert(!/\d\s*G[I]?B/i.test(await page.textContent('#items')));
     assert(await page.locator('.entry').evaluateAll(rows=>rows.every(el=>el.getBoundingClientRect().height===74)));
     await view('picker');
+    await page.click('#footer .refresh');
+    assert.deepEqual(await refreshMotion('#footer .refresh'),spin);
+    await page.waitForFunction(()=>!document.querySelector('#footer .refresh').disabled);
     const savedModels=await page.evaluate(async()=>(await window.glimmer.invoke('state')).models);
     for (const n of [1,12,128]) {
       await page.evaluate(({models,n})=>window.setState({models:Array.from({length:n},(_,i)=>({...models[0],id:'test'+i}))}),{models:savedModels,n});
@@ -1328,6 +1399,13 @@ async function run(){
     await page.evaluate(()=>window.setState({selected:null,models:[],borrowed:false,actualContext:null,error:''}));
     assert(await page.locator('#toggle').isDisabled());
     assert.equal(await page.textContent('#badges'),'点击刷新查找本机模型');
+    await page.evaluate(()=>window.setState({scanning:true}));
+    assert.equal(await page.getAttribute('main .refresh','aria-busy'),'true');
+    assert(await page.isDisabled('main .refresh'));
+    assert(await page.locator('main .refresh svg').evaluate(el=>el.getAnimations().some(a=>a.animationName==='spin')));
+    assert.equal(await page.textContent('#badges'),'点击刷新查找本机模型');
+    await page.evaluate(()=>window.setState({scanning:false}));
+    assert(await page.isEnabled('main .refresh'));
     await openShare();
     assert(await page.isDisabled('#shareToggle'));
     assert(await page.isEnabled('#shareReset'));

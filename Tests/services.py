@@ -3,6 +3,7 @@ from threading import Thread
 from pathlib import Path
 import hashlib,json,os,sqlite3,subprocess,sys,tempfile,time
 posts=[]
+compat_probes=[]
 def pause(stage):
  (signals/stage).touch()
  for _ in range(500):
@@ -12,6 +13,12 @@ def pause(stage):
 class Echo(BaseHTTPRequestHandler):
  def do_GET(self):
   if (signals/'folder-only').exists():(signals/'reprobed').touch()
+  mode=self.server.studio_mode
+  if mode and self.path=='/api/v1/models':
+   if mode=='empty':return self.answer('{"models":[]}')
+   if mode=='malformed':return self.answer('{"wrong":[]}')
+   return self.answer('{"error":"not available"}',mode)
+  if mode and self.path=='/v1/models':compat_probes.append(mode)
   if self.path=='/test/stop' and str(self.server.server_port)==ports[2]:
    self.server.shutdown()
    self.server.server_close()
@@ -64,8 +71,9 @@ class Echo(BaseHTTPRequestHandler):
   if msg.startswith((":","data:")):self.send_header("Content-Type","text/event-stream")
   self.end_headers();self.wfile.write(msg.encode())
 ports=[]
-for port in [0,0,0]:
- server=ThreadingHTTPServer(('127.0.0.1',port),Echo)
+for mode in [None,None,None,404,405,501,401,403,500,'malformed','empty']:
+ server=ThreadingHTTPServer(('127.0.0.1',0),Echo)
+ server.studio_mode=mode
  ports.append(str(server.server_port))
  Thread(target=server.serve_forever,daemon=True).start()
 d=sys.argv[1]
@@ -85,6 +93,7 @@ with tempfile.TemporaryDirectory() as tmp:
  library.mkdir(parents=True)
  subprocess.run([sys.executable,Path(__file__).with_name('tiny.py'),library/'Tiny.gguf',test_home/'.ollama/models'],check=True)
  subprocess.run([d+'/Services',d,tmp,*ports],check=True,timeout=90,env={**os.environ,'HOME':str(test_home)})
+assert set(compat_probes)=={404,405,501},compat_probes
 assert not any(path=='/api/generate' for path,_ in posts)
 assert [b['context_length'] for path,b in posts if path=='/api/v1/models/load']==[4096,4096]
 assert [b['instance_id'] for path,b in posts if path=='/api/v1/models/unload']==['cancelled-instance','test-instance']

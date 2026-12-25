@@ -575,7 +575,7 @@ test('局域网按成功调用计量，流式统计帧按客户端要求透传�
         const usage={prompt_tokens:100,completion_tokens:20,prompt_tokens_details:{cached_tokens:80}};
         if (!body.stream) return res.end(JSON.stringify({choices:[{message:{content:'ok'}}],usage}));
         assert.deepEqual(body.stream_options,{include_usage:true});
-        res.write('data: {"choices":[{"delta":{"content":"答"}}]}\n\ndata: {"choices":[],"usa');
+        res.write('data: {"choices":[{"delta":{"content":"答"},"finish_reason":"stop"}],"timings":{"prompt_n":20,"cache_n":80,"predicted_n":20,"predicted_ms":500}}\n\ndata: {"choices":[],"usa');
         res.end('ge":'+JSON.stringify(usage)+'}\r\n\r\ndata: [DONE]\n\n');
     });
     await b.invoke('share',true);
@@ -589,7 +589,7 @@ test('局域网按成功调用计量，流式统计帧按客户端要求透传�
     }
     await wait(()=>b.usage.rows.some(r=>r.source==='lan' && r.values.calls===3));
     const report=(await b.usageReport(false)).periods[0];
-    assert.deepEqual(report.lan,{calls:3,reported:3,input:60,output:60,cache:240,timedTokens:0,seconds:0});
+    assert.deepEqual(report.lan,{calls:3,reported:3,input:60,output:60,cache:240,timedTokens:40,seconds:1});
     assert.equal(report.local.calls,0);
 });
 
