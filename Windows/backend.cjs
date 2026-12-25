@@ -167,16 +167,21 @@ const ggufTypes=['F32','F16','Q4_0','Q4_1',null,null,null,'Q8_0','Q5_0','Q5_1','
     'Q4_K_S','Q4_K_M','Q5_K_S','Q5_K_M','Q6_K','IQ2_XXS','IQ2_XS','Q2_K_S','IQ3_XS','IQ3_XXS','IQ1_S',
     'IQ4_NL','IQ3_S','IQ3_M','IQ2_S','IQ2_M','IQ4_XS','IQ1_M','BF16',null,null,null,'TQ1_0','TQ2_0','MXFP4','NVFP4','Q1_0','Q2_0','F8_E4M3'];
 const extraHeaderBytes=64*1024;
-function readGGUF(buf,m,part=0,parts=1) {
-    let offset=4, arch,splitNo,splitCount;
+// ggml_type -> [elements, bytes] per block, including quantization scales and zero points.
+const ggmlBlocks={
+    0:[1,4],1:[1,2],2:[32,18],3:[32,20],6:[32,22],7:[32,24],8:[32,34],9:[32,36],
+    10:[256,84],11:[256,110],12:[256,144],13:[256,176],14:[256,210],15:[256,292],
+    24:[1,1],25:[1,2],26:[1,4],27:[1,8],28:[1,8],30:[1,2]
+};
+function readGGUF(buf,size,m,part=0,parts=1) {
+    let offset=4, alignment=32,arch,splitNo,splitCount;
     const u32=()=>{const n=buf.readUInt32LE(offset);offset+=4;return n;};
     const u64=()=>{const n=Number(buf.readBigUInt64LE(offset));offset+=8;return n;};
     const str=()=>{const n=u64();if(n>buf.length-offset)throw new RangeError();offset+=n;return buf.toString('utf8',offset-n,offset);};
     const widths=[1,1,2,2,4,4,4,1,0,0,8,8,8];
     try {
         if (![2,3].includes(u32())) return false;
-        u64(); // tensor count
-        const count=u64();
+        const tensors=u64(),count=u64();
         for (let i=0;i<count;i++) {
             const key=str();
             let type=u32(), length=1;
@@ -188,6 +193,11 @@ function readGGUF(buf,m,part=0,parts=1) {
                 if (key==='split.no' ? splitNo!==undefined || value!==part : splitCount!==undefined || (value || 1)!==parts) return false;
                 if (key==='split.no') splitNo=value;
                 else splitCount=value;
+                continue;
+            }
+            if (key==='general.alignment' && type===4) {
+                alignment=u32();
+                if (!alignment) return false;
                 continue;
             }
             if (key==='general.file_type' && type===4) {
@@ -231,11 +241,29 @@ function readGGUF(buf,m,part=0,parts=1) {
         }
         // Only the first shard contains the full model metadata.
         if (!arch && !(part>0 && splitNo===part && splitCount===parts)) return false;
+        if (!tensors) return parts>1 && part===0 && splitNo===0 && splitCount===parts;
+        // Relative to this shard's aligned data section. Gaps and out-of-order tensors are valid.
+        let end=0;
+        for (let i=0;i<tensors;i++) {
+            const nameSize=u64();
+            offset+=nameSize;
+            const rank=u32();
+            let elements=1;
+            for (let j=0;j<rank;j++) {
+                elements*=u64();
+                if (!Number.isSafeInteger(elements)) return false;
+            }
+            const block=ggmlBlocks[u32()], start=u64();
+            // Unknown encodings still need an in-file start, but their block size is engine-specific.
+            const length=block && elements%block[0]===0 ? elements/block[0]*block[1]:Math.min(elements,1);
+            end=Math.max(end,start+length);
+            if (end>size) return false;
+        }
+        return end<=size-Math.ceil(offset/alignment)*alignment;
     } catch (e) {
         if (!(e instanceof RangeError)) throw e;
-        if (buf.readBigUInt64LE(8)===0n || buf.length<(part ? extraHeaderBytes:1024*1024)) return false;
+        return buf.readBigUInt64LE(8)!==0n && size>buf.length && buf.length===(part ? extraHeaderBytes:1024*1024);
     }
-    return buf.readBigUInt64LE(8)!==0n || (parts>1 && part===0 && splitNo===0 && splitCount===parts);
 }
 
 const ggufTitle=file=>path.win32.basename(file).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,'');
@@ -260,7 +288,7 @@ async function inspectGGUF(file,active=()=>true) {
         const stat=await fsp.stat(real);
         if (!stat.isFile()) return;
         const header=await ggufHeader(real,n===1 ? undefined:extraHeaderBytes,n===1 && count>1);
-        if (!header || !readGGUF(header,n===1 ? model:{capabilities:[]},n-1,count)) return;
+        if (!header || !readGGUF(header,stat.size,n===1 ? model:{capabilities:[]},n-1,count)) return;
         model.size+=stat.size;
     }
     return readMetadata(model);
@@ -439,7 +467,7 @@ async function localRepository(item,manifest,active=()=>true) {
         if (!stat?.isFile() || !stat.size || (part.size!=null && stat.size!==part.size)) return;
         if (part===weights) {
             const header=await ggufHeader(blob).catch(()=>null);
-            if (!header || !readGGUF(header,manifest ? item:{...item})) return;
+            if (!header || !readGGUF(header,stat.size,manifest ? item:{...item})) return;
         }
     }
     return repo;
@@ -576,12 +604,14 @@ function request(port, route, body, {signal, timeout=240000, stream, upstreamKey
         }, async res=>{
             try {
                 const ok = res.statusCode === 200;
+                // Some engines ignore stream:true and return one (possibly pretty-printed) object.
+                const document=/^application\/json(?:\s*;|$)/i.test(res.headers['content-type'] || '');
                 let buffer = '';
                 res.setEncoding('utf8');
                 for await (const part of res) {
                     buffer += part;
                     if (buffer.length > 16*1024*1024) throw new NoticeError('本机服务返回内容过大。');
-                    if (ok && stream) {
+                    if (ok && stream && !document) {
                         const lines = buffer.split('\n'); buffer = lines.pop();
                         for (const line of lines) if (stream(line)) return resolve();
                     }
@@ -698,11 +728,14 @@ class Backend {
         const portsSaved=Array.isArray(saved?.apiPorts) ? saved.apiPorts :
             (catalog || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
         this.apiPorts=new Set(portsSaved.filter(portsAPI.valid).slice(-12));
+        this.apiRoutes=Array.isArray(saved?.apiRoutes) ? saved.apiRoutes.filter(r=>portsAPI.valid(r?.upstream) &&
+            portsAPI.valid(r.proxy) && r.upstream!==r.proxy && typeof r.owner==='string').slice(-12):[];
         this.s={
             catalogReady:catalog!==null && saved?.catalogVersion===catalogVersion,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
             borrowed:false, folders:Array.isArray(saved?.folders) ? saved.folders.filter(localPath):[],
             endpoint:'http://'+HOST+':'+ports.ollama, error:'', turns:[], replyId:0,
             launchAtLogin:false, autoConnect:saved?.autoConnect===true, hideTrayIcon:saved?.hideTrayIcon===true,
+            autoCheckUpdates:saved?.autoCheckUpdates!==false,
             shareEnabled:false, sharing:false, shareBusy:false, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
             hardware:processorModel(), memoryGB:Math.round(memory/2**30), memoryHint:''
         };
@@ -721,6 +754,14 @@ class Backend {
     snapshot() {
         // Keep the old catalogue for relinking preferences, never present stale entries during migration.
         return structuredClone(this.s.catalogReady ? this.s:{...this.s,models:[]});
+    }
+    updateBusy() {
+        return this.s.generating || this.s.shareBusy || !['off','ready'].includes(this.s.phase) ||
+            !!(this.lan?.jobs.size || this.track?.closeLocal?.busy?.());
+    }
+    updateNeedsConfirmation(hasDraft) {
+        return hasDraft!==false || this.s.phase!=='off' || this.s.sharing || this.s.turns.length>0 ||
+            [...this.histories].some(([id,turns])=>id!==this.s.selected?.id && turns.length>0);
     }
     async usageReport(refresh) {
         const {selected,models}=this.s;
@@ -833,8 +874,9 @@ class Backend {
     }
     save() {
         const prefs={catalogVersion,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,
+            autoCheckUpdates:this.s.autoCheckUpdates,
             autoConnect:this.s.autoConnect,hideTrayIcon:this.s.hideTrayIcon,contexts:[...this.contexts],folders:this.s.folders,
-            apiPorts:[...this.apiPorts],legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
+            apiPorts:[...this.apiPorts],apiRoutes:this.apiRoutes,legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
         try {
             fs.mkdirSync(path.dirname(this.path),{recursive:true});
             fs.writeFileSync(this.path+'.tmp',JSON.stringify(prefs),{mode:0o600});
@@ -867,11 +909,14 @@ class Backend {
         const fallback=[],native=[];
         const groups=await Promise.all(ports.map(async port=>{
             const listing=await request(port,compatible?'/v1/models':studio?'/api/v1/models':'/api/tags',null,{timeout:1500,signal}).catch(error=>{
-                if (studio && [404,405,501].includes(error.statusCode)) fallback.push('compatible:'+port);
+                if (!compatible && [404,405,501].includes(error.statusCode)) fallback.push('compatible:'+port);
                 if (studio && [401,403].includes(error.statusCode)) native.push(port);
             });
             if (listing?.error) return [];
             const items=compatible?listing?.data:listing?.models;
+            // Some compatible servers return a generic 200 response on unknown paths.
+            // Only an explicit port check may try /v1/models in that case.
+            if (!compatible && singlePort && listing && !Object.hasOwn(listing,'models')) fallback.push('compatible:'+port);
             if (!Array.isArray(items)) return [];
             // An empty Studio catalogue is authoritative, including when the port was also added by hand.
             if (studio) native.push(port);
@@ -950,11 +995,23 @@ class Backend {
             if (!active()) return;
             const disk=(roots,files)=>diskModels(roots,active,this.home,this.env,files,()=>{missingStrata=true;},installed);
             if (apiPort) {
+                // A previous native service may have given its port to a new API.
+                // Never use the compatibility route to bypass native filtering or authentication.
+                const prior=this.s.models.filter(m=>m.servicePort===apiPort && (m.backend===LM || m.backend===LIVE));
+                if (prior.length) {
+                    const studio=prior[0].backend===LM;
+                    const native=await this.services(studio?'studio':'ollama',[],[],undefined,apiPort);
+                    if (!active()) return false;
+                    if (!native.fallback.length) {
+                        const live=studio?combine([],null,native):combine([],native);
+                        return live.length===prior.length && live.every(m=>prior.some(p=>
+                            p.backend===m.backend && p.name===m.name && p.size===m.size && p.digest===m.digest));
+                    }
+                }
                 const listing=await this.services('compatible',[],[],undefined,apiPort);
                 const added=combine([],null,null,listing);
                 if (!active() || !added.length) return false;
-                if (this.s.models.some(m=>m.servicePort===apiPort && m.backend!==API)) return true;
-                models=combine([...this.s.models.filter(m=>m.backend!==API || m.servicePort!==apiPort),...added]);
+                models=combine([...this.s.models.filter(m=>m.servicePort!==apiPort),...added]);
                 this.apiPorts.add(apiPort);
                 if (this.apiPorts.size>12) this.apiPorts.delete(this.apiPorts.values().next().value);
             } else if (folder) {
@@ -971,6 +1028,13 @@ class Backend {
                 models=combine([...retained,...added]);
             } else {
                 const entries=portsAPI.configs(this.home,this.env);
+                const routes=[];
+                const sources=entries.map(entry=>{
+                    const route=portsAPI.originalAPI(this.apiRoutes,entry);
+                    if (!route) return entry;
+                    routes.push(route);
+                    return {...entry,port:route.upstream};
+                });
                 const found=portsAPI.listeners();
                 const cached=[...this.apiPorts].map(port=>'compatible:'+port);
                 const native=new Set();
@@ -984,8 +1048,11 @@ class Backend {
                     found.then(list=>this.services('ollama',[...list,...native],entries)),
                     studio,
                     Promise.all([found,studio]).then(([list,result])=>active() &&
-                        this.services('compatible',[...cached,...list,...result.fallback],entries,undefined,undefined,...result.native))
+                        this.services('compatible',[...cached,...list,...result.fallback],sources,undefined,undefined,...result.native))
                 ]),this.s.models);
+                if (routes.length) models=models.filter(m=>m.backend!==API || m.apiEngine || this.apiPorts.has(m.servicePort) ||
+                    !routes.some(r=>r.upstream===m.servicePort) ||
+                    routes.some(r=>r.upstream===m.servicePort && r.name===m.name && r.owner===m.owner));
             }
             if (!active()) return;
             // Service models can still run without a separately installed local executable.
@@ -1329,6 +1396,13 @@ class Backend {
         signal.throwIfAborted();
         this.enginePort=track.clientPort;
         if (!portsAPI.sync(track.client,track.clientPort)) this.s.error='模型已启动，但未能同步 OpenCode 地址。';
+        else if (track.client && track.client.port!==track.clientPort && item.backend===API && !item.apiEngine &&
+            !this.apiPorts.has(track.port) && (track.client.port===track.port ||
+                portsAPI.originalAPI(this.apiRoutes,track.client)?.upstream===track.port)) {
+            const provider=portsAPI.providerID(track.client);
+            this.apiRoutes=this.apiRoutes.filter(r=>r.provider!==provider).slice(-11);
+            this.apiRoutes.push({provider,name:item.name,owner:item.owner || '',upstream:track.port,proxy:track.clientPort});
+        }
         delete track.client;
         this.save();
         this.push({phase:'ready',endpoint:'http://'+HOST+':'+track.clientPort,borrowed:track.borrowed,actualContext:track.actual,
@@ -1467,7 +1541,7 @@ class Backend {
         this.push({error:'',generating:true,replyId});
         // Full snapshots bookend the stream. In between, only send new text.
         const usage=new ReplyUsage();
-        let offset=0,timer;
+        let offset=0,timer,limit=false;
         const publish=()=>{
             timer=undefined;
             if (chat.signal.aborted) return;
@@ -1479,20 +1553,26 @@ class Backend {
             if (raw==='[DONE]') return true;
             if (!raw || raw.startsWith(':') || /^(event|id|retry)(:|$)/.test(raw)) return false;
             const obj=JSON.parse(raw);
-            if (obj.error) throw new NoticeError('模型回复失败，请检查本机服务后重试。');
+            if (ReplyUsage.failed(obj)) throw new NoticeError('模型回复失败，请检查本机服务后重试。');
             usage.update(obj);
-            const text=ollama ? obj.message?.content : obj.choices?.[0]?.delta?.content;
+            const choice=obj.choices?.[0];
+            if ((choice?.finish_reason ?? obj.done_reason)==='length') limit=true;
+            const text=ollama ? obj.message?.content :
+                choice?.delta?.content ?? (!answer.content ? choice?.message?.content : undefined);
             if (typeof text==='string' && text && !chat.signal.aborted) {
                 answer.content+=text;
                 if (!offset) publish();
                 else timer??=setTimeout(publish,50);
             }
-            if (!ollama && obj.choices?.[0]?.finish_reason) stream.finished=true;
+            if (!ollama && (choice?.finish_reason || (choice?.message && !line.startsWith('data:')))) stream.finished=true;
             return obj.done===true;
         };
         const route=ollama?'/api/chat':'/v1/chat/completions';
         track.reply=request(track.port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs,upstreamKey:track.upstreamKey}).then(()=>{
-            if (!chat.signal.aborted && answer.content) this.usage.record(track.item,'chat',usage.result());
+            const counts=usage.result();
+            // A reasoning-only response can consume the entire output budget without visible text.
+            if (!chat.signal.aborted && (answer.content || (limit && counts?.output>0)))
+                this.usage.record(track.item,'chat',counts);
         }).catch(e=>{
             if (chat.signal.aborted) return;
             this.s.error=e instanceof SyntaxError || e.code==='ECONNRESET' ? interruptedReply : errorText(e);
@@ -1531,10 +1611,11 @@ class Backend {
                 case 'launchAtLogin':
                     if (typeof arg==='boolean') this.syncLoginItem(arg);
                     break;
+                case 'autoCheckUpdates':
                 case 'hideTrayIcon':
-                    if (typeof arg!=='boolean' || arg===this.s.hideTrayIcon) break;
-                    this.s.hideTrayIcon=arg;
-                    if (!this.save()) this.s.hideTrayIcon=!arg;
+                    if (typeof arg!=='boolean' || arg===this.s[action]) break;
+                    this.s[action]=arg;
+                    if (!this.save()) this.s[action]=!arg;
                     this.push();
                     break;
                 case 'autoConnect':{

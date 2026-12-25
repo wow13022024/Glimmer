@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.6/Glimmer-v1.0.6-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.6/Glimmer-v1.0.6-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.6">v1.0.6 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.7/Glimmer-v1.0.7-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.7/Glimmer-v1.0.7-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.7">v1.0.7 发布说明</a>
 </p>
 
 <p align="center">
@@ -35,7 +35,9 @@
 
 Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[官方发布页](https://github.com/wow13022024/Glimmer/releases)下载安装包并核对 SHA-256 校验值。
 
-升级前请保存需要保留的对话，再从菜单栏或系统托盘选择「退出软件」。从「微光智能」迁移时，若要沿用共享密钥，请保留原钥匙串条目和用户数据。详见[安装与升级](使用说明.md#安装与升级)。
+从 1.0.6 或更早版本升级时，请手动安装一次。自 1.0.7 起，Glimmer 会自动检查新版，也可在「功能」→「设置」中[手动检查更新](使用说明.md#更新-glimmer)。确认下载后，应用会验证更新并提示重启安装。
+
+手动升级前请保存需要保留的对话，再从菜单栏或系统托盘选择「退出软件」。从「微光智能」迁移时，若要沿用共享密钥，请保留原钥匙串条目和用户数据。详见[安装与升级](使用说明.md#安装与升级)。
 
 </details>
 
@@ -63,12 +65,12 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ### 功能、设置与网络共享
 
-点击左上角的应用图标或「功能」，再点右上角的齿轮，可设置开机自启、自动连接和图标显隐。自动连接只会尝试启动上次选择的模型。
+点击左上角的应用图标或「功能」，再点右上角的齿轮，可设置开机自启、自动连接、图标显隐和自动检查更新。自动连接只会尝试启动上次选择的模型。
 
 要让局域网内的其他设备使用当前模型，进入「网络共享」并启用共享。点击 API 地址、模型 ID 或密钥圆点即可复制对应内容。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="29%" alt="macOS 功能页，含设置、网络共享与用量统计入口">&emsp;<img src="docs/screenshots/mac-settings.png" width="29%" alt="macOS 设置页，含开机自启、自动连接和隐藏菜单栏图标">&emsp;<img src="docs/screenshots/share.png" width="29%" alt="macOS 网络共享，显示开关、密钥重置和连接信息">
+  <img src="docs/screenshots/mac-functions.png" width="29%" alt="macOS 功能页，含设置、网络共享与用量统计入口">&emsp;<img src="docs/screenshots/mac-settings.png" width="29%" alt="macOS 设置页，含开机自启、自动连接、隐藏菜单栏图标和自动检查更新">&emsp;<img src="docs/screenshots/share.png" width="29%" alt="macOS 网络共享，显示开关、密钥重置和连接信息">
 </p>
 
 > [!IMPORTANT]

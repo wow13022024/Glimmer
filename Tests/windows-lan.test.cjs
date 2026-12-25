@@ -39,6 +39,8 @@ async function local(t, answer, autostart=true) {
             case '/api/v1/models':return reply({models:[]});
             case '/api/show':return reply({capabilities:['completion']});
             case '/api/ps':return reply({models:[{name:'local-a'},{name:'local-b'}]});
+            case '/api/generate':
+            case '/api/chat':
             case '/v1/responses':
             case '/v1/chat/completions':{
                 const payload=JSON.parse(body);
@@ -581,6 +583,56 @@ test('本机与局域网生成允许空闲 20 分钟，查询与模型详情仍�
     }
     await (await chat()).text();
     assert.deepEqual(timeouts,[['/api/ps',240000],['/api/show',240000],['/v1/responses',1200000],['/v1/chat/completions',1200000]]);
+});
+
+test('兼容引擎退回完整 JSON 时内置聊天和共享均正常，思考耗尽上限仅统计一次',async t=>{
+    const usage={prompt_tokens:30,completion_tokens:2};
+    const {b,chat}=await local(t,({messages},res)=>{
+        const prompt=messages.at(-1).content;
+        if (prompt==='limit' || prompt==='error') {
+            res.writeHead(200,{'Content-Type':'text/event-stream'});
+            const choice={delta:{reasoning_content:'hidden'},finish_reason:'length'};
+            res.write('data: '+JSON.stringify({choices:[choice]})+'\n\n');
+            res.write('data: '+JSON.stringify({choices:[],usage})+'\n\n');
+            if (prompt==='error') res.write('data: {"error":{"message":"interrupted"}}\n\n');
+            return res.end('data: [DONE]\n\n');
+        }
+        res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
+        const choice={message:{content:'完整回复'},finish_reason:'stop'};
+        if (prompt==='pretty') delete choice.finish_reason;
+        res.end(JSON.stringify({choices:[choice],usage},null,prompt==='pretty'?2:0));
+    });
+    b.track.item.backend='本机 API';
+    for (const prompt of ['single','pretty']) {
+        const state=await b.invoke('send',prompt);
+        assert.equal(state.error,'');
+        assert.equal(state.turns.at(-1).content,'完整回复');
+    }
+    for (const prompt of ['limit','error']) {
+        const state=await b.invoke('send',prompt);
+        assert.ok(state.error);
+        assert.equal(state.turns.length,4);
+    }
+    await b.invoke('share',true);
+    const res=await chat({stream:true,messages:[{role:'user',content:'pretty'}]});
+    assert.match(res.headers.get('content-type'),/^application\/json/);
+    assert.equal((await res.json()).choices[0].message.content,'完整回复');
+    const {local:here,lan}= (await b.usageReport(false)).periods[2];
+    assert.deepEqual([here.calls,here.input,here.output],[3,90,6]);
+    assert.deepEqual([lan.calls,lan.input,lan.output],[1,30,2]);
+});
+
+test('Ollama 预载和卸载不计量，正常生成按终态计一次',async t=>{
+    const {b}=await local(t,({stream,prompt},res)=>{
+        res.writeHead(200,{'Content-Type':stream?'application/x-ndjson':'application/json'});
+        res.end(JSON.stringify({done:true,done_reason:prompt,response:prompt==='stop'?'ok':''})+'\n');
+    });
+    for (const stream of [false,true]) for (const prompt of ['load','unload','stop']) {
+        const res=await fetch(b.snapshot().endpoint+'/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model:'local-a',stream,prompt})});
+        assert.equal((await res.json()).done_reason,prompt);
+    }
+    assert.equal((await b.usageReport(false)).periods[2].local.calls,2);
 });
 
 test('局域网按成功调用计量，流式统计帧按客户端要求透传，鉴权失败不计入',async t=>{

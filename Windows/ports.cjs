@@ -130,7 +130,7 @@ function candidates(kind,env,defaults,found,configured,limit=12) {
 }
 function parse(text) {
     // Keep strings intact, including URLs and comment delimiters inside them.
-    const without=text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n\r]*|\/\*[\s\S]*?\*\//g,s=>s.startsWith('"')?s:' ');
+    const without=text.replace(/^\uFEFF/,'').replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n\r]*|\/\*[\s\S]*?\*\//g,s=>s.startsWith('"')?s:' ');
     return JSON.parse(without.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g,s=>s===','?'':s));
 }
 function configs(home,env) {
@@ -170,6 +170,15 @@ function binding(entries,item,catalog=[]) {
     const [entry]=options;
     if (!catalog.some(m=>m.id!==item.id && m.name===item.name && matches(entry,m))) return entry;
 }
+// Remember only the upstream behind a successfully rewritten, single-model provider.
+// A new provider, a different model or a user-edited port invalidates the association.
+function providerID(entry) {
+    return JSON.stringify([entry.file,entry.group,entry.key,entry.section]);
+}
+function originalAPI(routes,entry) {
+    if (entry.kind || entry.models.length!==1 || !entry.base || /\/api\/?$/i.test(entry.base)) return;
+    return routes.find(r=>r.provider===providerID(entry) && r.name===entry.models[0] && r.proxy===entry.port);
+}
 // Splice only the address. Reparse and verify the whole document before an atomic swap.
 function sync(entry,port) {
     if (!entry || entry.port===port) return true;
@@ -199,4 +208,4 @@ function sync(entry,port) {
     } catch {} finally {if (created) try {fs.unlinkSync(tmp);} catch {}}
     return false;
 }
-module.exports={valid,localPort,configs,binding,sync,listeners,apiEngine,candidates};
+module.exports={valid,localPort,configs,binding,sync,providerID,originalAPI,listeners,apiEngine,candidates};

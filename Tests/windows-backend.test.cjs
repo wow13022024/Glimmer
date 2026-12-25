@@ -286,7 +286,9 @@ test('GGUF 读取上下文时跳过字符串数组，截断时排除，未知上
     const tagged=Buffer.concat([header,str('tokenizer.chat_template'),u32(8),str('tools tool_calls enable_thinking')]);
     tagged.writeBigUInt64LE(4n,16);
     engineFile(home);
-    file(home,'Models/a.gguf',tagged);
+    const directory=Buffer.concat([tagged,str('a'),u32(1),u64(1),u32(0),u64(0)]);
+    const dataStart=Math.ceil(directory.length/32)*32;
+    file(home,'Models/a.gguf',Buffer.concat([directory,Buffer.alloc(dataStart-directory.length+4)]));
     file(home,'Models/b.gguf',header.subarray(0,-1));
     file(home,'Models/c.gguf',gguf());
     const first=await b.invoke('scan');
@@ -1077,6 +1079,73 @@ test('只询问明确配置的本机兼容 API，离线目录不妨碍现有服�
     assert.equal(requests.length,2);
 });
 
+test('OpenCode 改写独用地址后仍能找回原 API，只在配置仍指向本机入口时复核原服务',async t=>{
+    const {b,home,opts}=await fixture(t);
+    let owner='original',probes=0;
+    const upstream=await service(t,(route,_,json)=>{
+        if (route==='/v1/models') {
+            probes++;
+            return json({data:owner?[{id:'custom',owned_by:owner}]:[]});
+        }
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    const config=file(home,'.config/opencode/opencode.json',JSON.stringify({provider:{
+        local:{options:{baseURL:'http://127.0.0.1:'+upstream+'/v1'},models:{custom:{}}}
+    }}));
+    const {selected}=await b.invoke('initialize');
+    assert.equal(selected.servicePort,upstream);
+    const ready=await b.invoke('start');
+    assert.equal(ready.phase,'ready',ready.error);
+    assert.equal(JSON.parse(fs.readFileSync(config)).provider.local.options.baseURL,ready.endpoint+'/v1');
+    await b.invoke('stop');
+    assert.equal((await b.invoke('scan')).selected?.id,selected.id);
+    assert.deepEqual([...b.apiPorts],[]);
+    await b.invoke('quit');
+    const again=new Backend(opts);
+    t.after(()=>again.invoke('quit'));
+    await again.invoke('initialize');
+    owner=null;
+    assert.deepEqual((await again.invoke('scan')).models,[]);
+    owner='other';
+    assert.deepEqual((await again.invoke('scan')).models,[]);
+    owner='original';
+    assert.equal((await again.invoke('scan')).selected?.id,selected.id);
+    const before=probes;
+    fs.writeFileSync(config,'{}');
+    assert.deepEqual((await again.invoke('scan')).models,[]);
+    assert.equal(probes,before);
+});
+
+test('接入本机复核缓存的 Studio 端口，原生服务仍有权威结果时不回退，换用兼容接口时替换缓存',async t=>{
+    let status=200,requests=0;
+    const {b,opts}=await fixture(t,null,(route,_,json,res)=>{
+        if (route==='/api/v1/models') {
+            if (status===200) return json({models:[{key:'before',type:'llm'}]});
+            if (status==='empty') return json({models:[]});
+            if (status==='generic') return json({data:[{id:'after'}]});
+            return res.writeHead(status).end();
+        }
+        if (route==='/v1/models') {requests++;return json({data:[{id:'after'}]});}
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    const port=opts.ports.studio;
+    assert.equal((await b.invoke('initialize')).selected.name,'before');
+    assert.equal((await b.invoke('addService',port)).addedService,true);
+    for (status of [401,403,'empty',500]) assert.equal((await b.invoke('addService',port)).addedService,false);
+    assert.equal(requests,0);
+    status=404;
+    const result=await b.invoke('addService',port);
+    assert.equal(result.addedService,true);
+    assert.deepEqual(result.models.map(m=>m.name),['after']);
+    assert.equal(result.selected.backend,'本机 API');
+    assert.deepEqual([...b.apiPorts],[port]);
+    status=200;
+    assert.equal((await b.invoke('scan')).selected.name,'before');
+    status='generic';
+    assert.equal((await b.invoke('addService',port)).selected.name,'after');
+    assert.equal((await b.invoke('start')).phase,'ready');
+});
+
 test('读取磁盘和已选服务模型的功能，去重并保留 LM Studio 的量化和推理信息',async t=>{
     const {b,home}=await fixture(t,(route,_data,json)=>json(route==='/api/tags' ?
         {models:[{name:'a',size:125,max_context_length:4096}]} : {capabilities:['completion','tools','tools','thinking']}),
@@ -1159,6 +1228,10 @@ test('OpenCode 仅修改独用的本机地址，保留注释、远程配置和�
     assert.equal(ports.sync(initial,11435),true);
     assert.equal(fs.readFileSync(config,'utf8'),before.replace('localhost:11434','localhost:11435'));
     assert.equal(ports.sync(initial,11436),false);
+    fs.writeFileSync(config,'\uFEFF'+before);
+    assert.equal(read()?.port,11434);
+    assert.equal(ports.sync(read(),11435),true);
+    assert.equal(fs.readFileSync(config,'utf8'),'\uFEFF'+before.replace('localhost:11434','localhost:11435'));
     const multi=before.replace('"a":{}','"a":{},"b":{}');
     fs.writeFileSync(config,multi);
     assert.equal(ports.sync(read(),11436),false);

@@ -23,15 +23,15 @@ func checkMLXCatalog() throws {
     func put(_ file:String,_ data:String="test") throws {
         try Data(data.utf8).write(to:folder.appendingPathComponent(file))
     }
-    @discardableResult func weights(_ file:String,_ names:[String]) throws -> Int64 {
+    @discardableResult func weights(_ file:String,_ names:[String],dtype:String="U8",shape:[Int]=[1],bytes:Int=1) throws -> Int64 {
         var tensors=Object()
         for (i,name) in names.enumerated() {
-            tensors[name]=["dtype":"U8","shape":[1],"data_offsets":[i,i+1]] as Object
+            tensors[name]=["dtype":dtype,"shape":shape,"data_offsets":[i*bytes,(i+1)*bytes]] as Object
         }
         var header=try JSONSerialization.data(withJSONObject:tensors)
         while !header.count.isMultiple(of:8) {header.append(32)}
         var size=UInt64(header.count).littleEndian
-        let data=withUnsafeBytes(of:&size){Data($0)}+header+Data(repeating:1,count:names.count)
+        let data=withUnsafeBytes(of:&size){Data($0)}+header+Data(repeating:1,count:names.count*bytes)
         try data.write(to:folder.appendingPathComponent(file))
         return Int64(data.count)
     }
@@ -170,6 +170,16 @@ func checkMLXCatalog() throws {
     let weightURL=folder.appendingPathComponent("model.safetensors")
     try Data(contentsOf:weightURL).dropLast().write(to:weightURL)
     precondition(scan().isEmpty)
+    for dimensions in [[128],[-1],[Int.max,Int.max]] {
+        try weights("model.safetensors",["a"],dtype:"F32",shape:dimensions,bytes:4)
+        precondition(scan().isEmpty)
+    }
+    try weights("model.safetensors",["a"],dtype:"F32",shape:[],bytes:4)
+    precondition(scan().count==1)
+    try weights("model.safetensors",["a"],dtype:"U32",shape:[2,3],bytes:24)
+    precondition(scan().count==1)
+    try weights("model.safetensors",["a"],dtype:"U8",shape:[3,0],bytes:0)
+    precondition(scan().count==1)
     try put("config.json",#"{"model_type":"llama","quantization_config":{"quant_method":"awq","bits":4}}"#)
     try weights("model.safetensors",["l.qweight","l.scales"])
     precondition(scan().first?.badges==["MLX","AWQ"])

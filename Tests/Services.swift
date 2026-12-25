@@ -316,6 +316,48 @@ import SQLite3
         precondition(read()==nil)
         print("OpenCode default, conflict, edit protection, shared/remote exclusions and listener filters OK")
     }
+    @MainActor static func checkAPIRoutes(_ root:URL,ports:[Int])async throws {
+        let home=root.appendingPathComponent("api-home")
+        let config=home.appendingPathComponent(".config/opencode/opencode.json")
+        try fm.createDirectory(at:config.deletingLastPathComponent(),withIntermediateDirectories:true)
+        let initial=#"{"provider":{"example":{"options":{"baseURL":"http://127.0.0.1:\#(ports[0])/v1"},"models":{"other-model":{}}}}}"#
+        try Data(initial.utf8).write(to:config)
+        let m=Model()
+        m.portHome=home
+        let (_,listing)=await m.studioAndAPI([],[ports[0]])
+        m.models=Catalog.serviceModels(.compatible,listing)
+        precondition(m.models.count==1)
+        let selected=m.models[0]
+        m.apply(selected)
+        m.start()
+        for _ in 0..<100 where m.phase != .ready {try await Task.sleep(for:.milliseconds(50))}
+        precondition(m.phase == .ready && m.port != ports[0])
+        precondition(OpenCodeEndpoint.read(home:home,env:[:]).first?.port==m.port)
+        m.stop()
+        for _ in 0..<100 where m.phase != .off {try await Task.sleep(for:.milliseconds(50))}
+        precondition(m.phase == .off && m.preferences.array(forKey:"apiPorts")==nil)
+        let restored=Model(preferences:m.preferences)
+        restored.portHome=home
+        restored.scan()
+        for _ in 0..<240 where restored.scanning {try await Task.sleep(for:.milliseconds(50))}
+        precondition(!restored.scanning && restored.models.contains{$0.id==selected.id})
+        try Data("{}".utf8).write(to:config)
+        restored.scan()
+        for _ in 0..<240 where restored.scanning {try await Task.sleep(for:.milliseconds(50))}
+        precondition(!restored.scanning && !restored.models.contains{$0.id==selected.id})
+
+        let manual=Model()
+        for port in [ports[3],ports[4],ports[5],ports.last!,ports[0]] {
+            let stale=LocalModel(backend:.studio,name:"previous",servicePort:port)
+            manual.models=[stale]
+            manual.apply(stale)
+            let accepted=await manual.addService(port)
+            precondition(accepted==(port==ports[0]) && !manual.scanning)
+        }
+        precondition(manual.models.count==1 && manual.selected?.id==selected.id)
+        precondition(manual.preferences.array(forKey:"apiPorts") as? [Int]==[ports[0]])
+        print("OpenCode upstream restoration and stale native API port replacement OK")
+    }
     @MainActor static func main()async throws {
         let retry=Model()
         retry.showNotice("未找到 llama.cpp， 请检查 MLX-LM 环境。")
@@ -352,6 +394,7 @@ import SQLite3
         try checkPorts(signals)
         let file=try checkCatalog(in:signals)
         let studioTests=CommandLine.arguments.dropFirst(6).compactMap{Int($0)}
+        try await checkAPIRoutes(signals,ports:studioTests)
         let studioProbe=Model()
         let (native,compat)=await studioProbe.studioAndAPI(studioTests,[studioTests[3],studioTests[4],studioTests.last!])
         let fallback=Catalog.merge([],nil,native,compat)

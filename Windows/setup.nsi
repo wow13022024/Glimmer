@@ -1,6 +1,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 !include "Win\COM.nsh"
 !define PRODUCT "Glimmer"
 !define PREVIOUS "微光智能"
@@ -11,6 +12,9 @@ Name "${PRODUCT}"
 OutFile "installer.exe"
 InstallDir "$LOCALAPPDATA\Programs\GlimmerLocalAI"
 RequestExecutionLevel user
+Var UpdateDir
+Var Stage
+Var PreviousDir
 SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 SetDatablockOptimize on
@@ -39,6 +43,56 @@ Function .onInit
     MessageBox MB_ICONSTOP "请使用 64 位 Windows。"
     Abort
   ${EndIf}
+  ; Only our signed-feed updater supplies a parent PID. Ordinary /S installs
+  ; and the interactive wizard keep their original behavior.
+  IfSilent 0 done
+  ${GetParameters} $0
+  ${GetOptions} $0 "/UPDATEPID=" $1
+  IfErrors done
+  IntOp $2 $1 + 0
+  StrCmp $2 $1 0 invalid
+  IntCmp $2 0 invalid invalid
+  StrCmp $INSTDIR "$LOCALAPPDATA\Programs\GlimmerLocalAI" 0 invalid
+  IfFileExists "$INSTDIR\${PRODUCT}.exe" 0 invalid
+  System::Call 'kernel32::OpenProcess(i 0x100000, i 0, i r1) p.r0 ?e'
+  Pop $2
+  StrCmp $0 0 gone
+  System::Call 'kernel32::WaitForSingleObject(p r0, i 300000) i.r2'
+  System::Call 'kernel32::CloseHandle(p r0)'
+  StrCmp $2 0 ready invalid
+gone:
+  ; ERROR_INVALID_PARAMETER when the original process has already exited.
+  StrCmp $2 87 ready
+invalid:
+  SetErrorLevel 2
+  Abort
+ready:
+  StrCpy $UpdateDir "$INSTDIR"
+done:
+FunctionEnd
+
+; Never recursively delete an existing installation. Only remove packaged files.
+Function CleanStage
+  StrCmp $Stage "" done
+  SetOutPath "$LOCALAPPDATA\Programs"
+  StrCpy $INSTDIR "$Stage"
+  !include "remove.nsh"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  StrCpy $INSTDIR "$UpdateDir"
+  StrCpy $Stage ""
+done:
+FunctionEnd
+
+Function RestoreApp
+  StrCmp $UpdateDir "" done
+  Call CleanStage
+  Exec '"$UpdateDir\${PRODUCT}.exe" --update-failed'
+  StrCpy $UpdateDir ""
+done:
+FunctionEnd
+Function .onInstFailed
+  Call RestoreApp
 FunctionEnd
 ; Leave unrelated or retargeted shortcuts in place, even on uninstall.
 !macro RemoveAppLink folder productName
@@ -63,10 +117,48 @@ FunctionEnd
 !macroend
 Section
   SetShellVarContext current
+  ${If} $UpdateDir != ""
+    ; Stage beside the existing installation so both renames stay on one volume.
+    ClearErrors
+    GetTempFileName $0 "$LOCALAPPDATA\Programs"
+    IfErrors failed
+    Delete "$0"
+    CreateDirectory "$0"
+    IfErrors failed
+    StrCpy $Stage "$0"
+    StrCpy $PreviousDir "$Stage.previous"
+    StrCpy $INSTDIR "$Stage"
+  ${EndIf}
+  ClearErrors
   SetOutPath "$INSTDIR"
+  IfErrors failed
   SetOverwrite on
   File /r "payload\*.*"
+  IfErrors failed
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  IfErrors failed
+  ${If} $UpdateDir != ""
+    StrCpy $INSTDIR "$UpdateDir"
+    SetOutPath "$LOCALAPPDATA\Programs"
+    Rename "$INSTDIR" "$PreviousDir"
+    IfErrors failed
+    Rename "$Stage" "$INSTDIR"
+    IfErrors restore
+    Exec '"$INSTDIR\${PRODUCT}.exe"'
+    IfErrors 0 installed
+    Rename "$INSTDIR" "$Stage"
+    IfErrors rollbackFailed
+restore:
+    Rename "$PreviousDir" "$INSTDIR"
+    IfErrors rollbackFailed failed
+rollbackFailed:
+    MessageBox MB_ICONSTOP "无法恢复安装，请重新安装 Glimmer。原版本保留在 $PreviousDir"
+    StrCpy $UpdateDir ""
+    Goto failed
+installed:
+    StrCpy $Stage "$PreviousDir"
+    Call CleanStage
+  ${EndIf}
   ReadRegStr $4 HKCU "${UNKEY}" "DisplayIcon"
   ${If} $4 == "$INSTDIR\${PREVIOUS}.exe"
     !insertmacro RemoveAppLink "$DESKTOP" "${PREVIOUS}"
@@ -83,6 +175,12 @@ Section
   WriteRegStr HKCU "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNKEY}" "NoRepair" 1
+  Goto complete
+failed:
+  Call RestoreApp
+  SetErrorLevel 2
+  Abort
+complete:
 SectionEnd
 Section "Uninstall"
   SetShellVarContext current

@@ -65,7 +65,7 @@ button, input, textarea {
 button { cursor: pointer; }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
 button:disabled { cursor: default; }
-button:disabled:not(#model,#toggle,#contextControl,#chatToggle,#shareToggle,#shareFields button,#refreshUsage,[data-phase="off"] .refresh) { color: rgb(237 237 237 / 49%); }
+button:disabled:not(#model,#toggle,#contextControl,#chatToggle,#shareToggle,#shareFields button,#refreshUsage,#checkUpdates,#installUpdate,[data-phase="off"] .refresh) { color: rgb(237 237 237 / 49%); }
 button:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
 input, textarea { width: 100%; min-width: 0; outline: none; }
 input::placeholder, textarea::placeholder { color: #aaa8a8; }
@@ -98,7 +98,7 @@ header { gap: 10px; -webkit-app-region: drag; }
 /* Keep border-radius as the fallback on engines without corner-shape. */
 .card, #shortcuts button { border-radius: 16px; corner-shape: var(--curve); }
 .entry, .folder, #sizes button, #shareControls, #shareFields, #usageSummary, .preference { border-radius: 12px; corner-shape: var(--curve); }
-#appIcon, #appIcon img, .preferenceIcon, .actions button, #composer, #searchRow, .bubble, #usagePeriod { border-radius: 10px; corner-shape: var(--curve); }
+#appIcon, #appIcon img, #updateDialog img, .preferenceIcon, .actions button, #composer, #searchRow, .bubble, #usagePeriod { border-radius: 10px; corner-shape: var(--curve); }
 #status, #contextControl, #actual, .cube, #dismiss, #dismissContext, #dismissShare, #dismissUsage, #dismissShortcuts, #showSettings, #dismissSettings { border-radius: 7px; corner-shape: var(--curve); }
 #badges span, #count, #contextLimit { border-radius: 6px; corner-shape: var(--curve); }
 
@@ -210,7 +210,7 @@ body:has(#contextPicker:not([hidden]))::before { background: #303033; }
 .actions button {
   height: 44px; font-weight: 600; font-size: 14px;
 }
-#toggle {
+#toggle, #installUpdate {
   flex: 1; color: #211807;
   background: linear-gradient(105deg, #ffca73, #ffae4a 53%, #ff9b48);
 }
@@ -288,6 +288,23 @@ header #dismissShortcuts { margin-left: 0; }
   flex: none; background: var(--tint);
 }
 .preferenceIcon img { width: 20px; height: 20px; filter: invert(85%) sepia(48%) saturate(1151%) hue-rotate(320deg) brightness(103%); }
+.preferenceIcon svg { width: 20px; height: 20px; color: var(--gold); }
+#checkUpdates { margin-left: auto; }
+#updateDialog::backdrop { background: #08070880; border-radius: 18px; corner-shape: var(--curve); }
+#updateDialog {
+  width: calc(100% - 46px); max-height: min(430px, 100vh - 66px); padding: 18px;
+  border-radius: 16px; corner-shape: var(--curve); border: 1px solid var(--edge);
+  color: var(--text); background: linear-gradient(130deg, #463c33, #333235 60%);
+  box-shadow: 0 5px 18px #0003;
+}
+#updateDialog[open] { display: flex; flex-direction: column; gap: 15px; }
+#updateDialog .row { justify-content: start; gap: 12px; }
+#updateHeading { font-size: 17px; }
+#updateVersion { color: var(--gold); font-size: 12px; font-weight: 500; }
+#updateDialog .actions button { flex: 1; height: 38px; font-size: 13px; }
+#updateProgress { width: 100%; height: 6px; flex: none; appearance: none; }
+#updateProgress::-webkit-progress-bar { border-radius: 3px; background: var(--edge); }
+#updateProgress::-webkit-progress-value { border-radius: 3px; background: var(--gold); }
 #contextPicker { justify-content: center; gap: 20px; overflow: hidden; }
 #contextTitle { line-height: 26px; }
 #shareControls, #shareFields { flex: none; padding: 0 16px; }
@@ -388,8 +405,8 @@ header #dismissShortcuts { margin-left: 0; }
   border-color: #ffbb5966; background-color: transparent;
 }
 #usagePeriod.scrubbing::before { transition-property: height, top, border-radius, background-color, border-color; transition-duration: 280ms,280ms,280ms,320ms,320ms; }
-#refreshUsage { width: 26px; height: 26px; color: #ceccca; }
-#usagePanel #dismissUsage { margin-left: 0; }
+#refreshUsage, #checkUpdates { width: 26px; height: 26px; color: #ceccca; }
+#usagePanel #dismissUsage, #settingsPanel #dismissSettings { margin-left: 0; }
 #usageSummary {
   --dial: 74px; --trailing: 23px;
   display: grid; grid-template-columns: minmax(0,1fr) var(--dial); align-items: center; align-content: center;
@@ -399,11 +416,14 @@ header #dismissShortcuts { margin-left: 0; }
 #usageHeadline { font-size: 12px; white-space: nowrap; }
 #usageHeadline > div { display: flex; align-items: baseline; gap: 6pt; }
 #usageHeadline strong { font-size: 29px; font-weight: 600; color: var(--text); }
-#usageHeadline > span { display: flex; align-items: center; gap: 4pt; margin-top: 4px; font-size: 11px; }
-#usageHeadline > span > span { white-space: nowrap; position: relative; top: -.5px; }
+#usageHeadline > span { display: flex; align-items: center; gap: 4pt; margin-top: 4px; height: 18px; font-size: 11px; }
+#usageHeadline > span > span, #usageSpeed { text-box: trim-both cap alphabetic; }
 #usageHeadline img { width: 16px; height: 16px; filter: invert(75%); transform: translateY(.5px); -webkit-user-drag: none; }
 #usageHeadline b:empty { display: none; }
-#speedMark:has(+ #usageSpeed:not(:empty)) { transform: translateY(-1px); }
+#speedMark:has(+ #usageSpeed:empty) {
+  width: 13px; height: 1.25px; border-radius: 1px; font-size: 0; background: currentColor;
+}
+#speedMark:has(+ #usageSpeed:not(:empty)) { padding-left: 1px; transform: translateY(-1px); }
 #usageHeadline b { color: #dedcda; font-size: 13px; font-weight: 500; }
 #usageDial { width: var(--dial); height: var(--dial); }
 #usageDial svg { display: block; width: 100%; height: 100%; stroke-width: 7px; }

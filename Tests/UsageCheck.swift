@@ -52,6 +52,17 @@ func checkReplyUsage() throws {
     precondition(burst.result?.speed==nil)
 }
 try checkReplyUsage()
+for stream in [false,true] {
+    for reason in ["load","unload","stop"] {
+        var meter=ReplyMeter()
+        meter.native=stream
+        meter.streaming=stream
+        let bytes=Data("{\"done\":true,\"done_reason\":\"\(reason)\"}\n".utf8)
+        precondition(meter.receive(bytes)==bytes)
+        if stream {precondition(meter.terminalUsage?.calls == (reason=="stop" ? 1:nil))}
+        precondition(meter.finish().usage?.calls == (reason=="stop" ? 1:nil))
+    }
+}
 func checkHistoricalUsage() throws {
     let path=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
     var db:OpaquePointer?

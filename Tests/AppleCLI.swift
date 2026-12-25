@@ -71,7 +71,7 @@ seen=False
 class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self,data):
         assert self.headers.get('Authorization')=='Bearer '+key
-        raw=json.dumps(data).encode()
+        raw=json.dumps(data,indent=2).encode()
         self.send_response(200)
         self.send_header('Content-Type','application/json')
         self.send_header('Content-Length',str(len(raw)))
@@ -90,7 +90,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert body['model']==alias and (kind!='basalt' or seen)
         assert self.path=='/v1/chat/completions'
-        self.answer(dict(model=alias,choices=[dict(message=dict(role='assistant',content='ok'))],usage=dict(prompt_tokens=7,completion_tokens=2,total_tokens=9)))
+        choice=dict(message=dict(role='assistant',content='ok'))
+        if body['messages'][-1]['content']=='limit':
+            choice=dict(message=dict(reasoning_content='hidden'),finish_reason='length')
+        self.answer(dict(model=alias,choices=[choice],usage=dict(prompt_tokens=7,completion_tokens=2,total_tokens=9)))
 http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever()
 """#
         let library=home.appendingPathComponent("Models")
@@ -173,6 +176,14 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
             try await wait{usage().calls==1}
             try check(usage().input==7 && usage().output==2,"lost usage")
             if model.backend == .basalt {
+                app.draft="plain";app.send()
+                try await wait{!app.generating}
+                try check(app.turns.last?["content"]=="ok" && usage().calls==2,"lost multi-line JSON reply")
+                app.draft="limit";app.send()
+                try await wait(allowError:true){!app.generating}
+                try check(!app.error.isEmpty && app.turns.count==2 && app.draft=="limit","unexpected reasoning text")
+                try check(usage().calls==3 && usage().output==6,"lost usage for exhausted reasoning budget")
+                app.error=""
                 try fm.removeItem(at:draftWeight)
                 app.select(splash)
                 try await wait(allowError:true){!app.error.isEmpty}

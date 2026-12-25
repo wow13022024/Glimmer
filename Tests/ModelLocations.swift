@@ -2,18 +2,25 @@
 // 56-byte safetensors header and one U8 weight.
 private let mlxWeightFixture="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
 // GGUF v3 fixture with short text fields and optional uint16 split metadata.
-private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)?=nil,tensors:Int=1,format:Int?=nil)->String {
+private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)?=nil,tensors:Int=1,format:Int?=nil,
+                         type:Int=0,elements:Int=1,alignment:Int=32,start:Int=0,payload:Int=4)->String {
     func number(_ n:Int,_ width:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:width-1)}
     func string(_ value:String)->String {number(value.utf8.count)+value}
     var fields=[String]()
     if !arch.isEmpty {fields.append(string("general.architecture")+number(8,4)+string(arch))}
     if let title {fields.append(string("general.name")+number(8,4)+string(title))}
     if let format {fields.append(string("general.file_type")+number(4,4)+number(format,4))}
+    if alignment != 32 {fields.append(string("general.alignment")+number(4,4)+number(alignment,4))}
     if let (part,total)=split {
         fields.append(string("split.no")+number(2,4)+number(part,2))
         fields.append(string("split.count")+number(2,4)+number(total,2))
     }
-    return "GGUF"+number(3,4)+number(tensors)+number(fields.count)+fields.joined()+String(repeating:"\0",count:32)
+    let header="GGUF"+number(3,4)+number(tensors)+number(fields.count)+fields.joined()
+    let descriptor=string("a")+number(1,4)+number(elements)+number(type,4)+number(start)
+    let padding=(alignment-(header.utf8.count+descriptor.utf8.count)%alignment)%alignment
+    // Keep the metadata-only variant the same size to exercise cached-volume revalidation.
+    let info=tensors==0 ? String(repeating:"\0",count:descriptor.utf8.count):descriptor
+    return header+info+String(repeating:"\0",count:padding+payload)
 }
 func checkModelLocations() throws {
     let base=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -23,6 +30,18 @@ func checkModelLocations() throws {
         try fm.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
         try Data(text.utf8).write(to:file)
     }
+    let probe=base.appendingPathComponent("probe.gguf")
+    func accepted(_ contents:String)throws->Bool {
+        try write(probe,contents)
+        return Catalog.validGGUF(LocalModel(backend:.gguf,name:"probe",path:probe.path))
+    }
+    for full in [ggufFixture(elements:16,payload:64),ggufFixture(type:2,elements:32,alignment:64,start:64,payload:82)] {
+        let valid=try accepted(full),truncated=try accepted(String(full.dropLast()))
+        precondition(valid && !truncated)
+    }
+    let unknown=try accepted(ggufFixture(type:77,elements:64))
+    let pastEnd=try accepted(ggufFixture(type:77,start:32))
+    precondition(unknown && !pastEnd)
     let studio=base.appendingPathComponent("custom path/organization/llama")
     try write(studio.appendingPathComponent("studio.gguf"))
     let first=studio.appendingPathComponent("draft-00001-of-00002.gguf")
@@ -115,6 +134,9 @@ func checkModelLocations() throws {
     try write(second,ggufFixture("",split:(1,2)))
     let verified=scan().first{$0.id==split.id}!
     precondition(Catalog.validGGUF(verified))
+    try write(second,ggufFixture("",split:(1,2),elements:16))
+    precondition(!Catalog.validGGUF(verified) && !scan().contains{$0.id==split.id})
+    try write(second,ggufFixture("",split:(1,2)))
     try write(first,ggufFixture(split:(0,2),tensors:0))
     precondition(Catalog.validGGUF(verified))
     try write(second,ggufFixture("",split:(1,2),tensors:0))

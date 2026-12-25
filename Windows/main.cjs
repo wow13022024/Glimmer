@@ -1,7 +1,7 @@
 'use strict';
 const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, dialog, nativeImage, safeStorage}=require('electron');
 const path=require('node:path');
-const {existsSync}=require('node:fs');
+const {existsSync,readFileSync}=require('node:fs');
 const {pathToFileURL}=require('node:url');
 const {Backend}=require('./backend.cjs');
 
@@ -9,8 +9,8 @@ const name='Glimmer';
 const appId='local.mooebing.glimmer';
 const file=path.join(__dirname,'index.html');
 const trayFile=path.join(__dirname,'tray.html');
-const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon']);
-let win, tray, backend, shuttingDown=false, finished=false, picked=null;
+const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','autoCheckUpdates']);
+let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
 let trayIcon, trayPhase='', trayStatus='', trayStopTimer, popup;
 const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
 function loginItem(enabled){
@@ -151,7 +151,12 @@ function bind(){
     });
     ipcMain.handle('glimmer:action', async(e,action,arg)=>{
         if(!trusted(e) || !actions.has(action) || shuttingDown)return;
-        if(['share','launchAtLogin','autoConnect','hideTrayIcon'].includes(action) && typeof arg!=='boolean')return;
+        if(['share','launchAtLogin','autoConnect','hideTrayIcon','autoCheckUpdates'].includes(action) && typeof arg!=='boolean')return;
+        if(action==='autoCheckUpdates'){
+            const state=await backend.invoke(action,arg);
+            updater?.schedule();
+            return state;
+        }
         if(action==='resetShareKey'){
             const {response}=await dialog.showMessageBox(win,{
                 type:'warning',title:'重置密钥',message:'重置访问密钥？',
@@ -169,6 +174,19 @@ function bind(){
     ipcMain.handle('glimmer:window',async(e,cmd,value)=>{
         if(!trusted(e))return;
         switch(cmd){
+            case 'checkUpdates':
+                if(!updater)emit('update',{phase:'error',message:'请先安装正式版 Glimmer'});
+                else void updater.check();
+                break;
+            case 'installUpdate':{
+                if(!updater)break;
+                const expected=path.join(process.env.LOCALAPPDATA || '','Programs','GlimmerLocalAI','Glimmer.exe');
+                if(path.resolve(process.execPath).toLowerCase()!==expected.toLowerCase())
+                    updater.publish('error',{message:'安装目录已更改 请手动更新'});
+                else void updater.install(value);
+                break;
+            }
+            case 'dismissUpdate':updater?.dismiss();break;
             case 'usage':return backend.usageReport(value===true ? true:'auto');
             case 'minimize':win.minimize();break;
             case 'close':closeWindow();break;
@@ -208,12 +226,34 @@ async function launch(){
     win.webContents.on('will-navigate',e=>e.preventDefault());
     win.webContents.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
     win.on('close',e=>{if(!finished){e.preventDefault();closeWindow();}});
-    win.on('focus',()=>backend.syncLoginItem());
+    win.on('focus',()=>{backend.syncLoginItem();updater?.replay();});
     win.once('ready-to-show',show);
     nativeTheme.on('updated',updatePopup);
     syncTray(backend.snapshot());
     bind();
     await win.loadFile(file);
+    if(app.isPackaged && process.platform==='win32' && !shuttingDown){
+        const {Updater}=require('./updater.cjs');
+        let key='';
+        try{key=readFileSync(path.join(__dirname,'UpdateKey.txt'),'utf8').trim();}catch{}
+        updater=new Updater({
+            backend,dir:path.join(app.getPath('userData'),'Updates'),installed:require('./package.json'),
+            key,notify:data=>emit('update',data),quit:()=>app.quit(),
+            async confirm(version){
+                const {response}=await dialog.showMessageBox(win,{
+                    type:'question',title:'软件更新',message:'安装 Glimmer '+version+' 并重启？',
+                    detail:'临时对话和草稿将清空，模型和共享连接会断开。设置和用量记录会保留。',
+                    buttons:['稍后','安装并重启'],defaultId:1,cancelId:0
+                });
+                return response===1 && !shuttingDown;
+            }
+        });
+        win.webContents.on('did-finish-load',()=>updater.replay());
+        const failed=app.commandLine.hasSwitch('update-failed');
+        void updater.start(failed);
+        if(failed)
+            updater.publish('error',{message:'安装失败 已恢复原版本'});
+    }
 }
 app.setName(name);
 app.setAppUserModelId(appId);
@@ -232,6 +272,7 @@ else {
         e.preventDefault();
         if(shuttingDown)return;
         shuttingDown=true;
+        updater?.close();
         clearTimeout(trayStopTimer);
         closePopup();
         backend.invoke('quit').finally(()=>{finished=true;tray?.destroy();app.quit();});

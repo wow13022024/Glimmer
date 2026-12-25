@@ -149,12 +149,17 @@ struct UsagePanel:View {
         }
     }
 
+    // The first digit's left bearing is part of the gap seen beside the ≈ sign.
+    private func speedMarkOffset(_ speed:String)->CGFloat {
+        let digit=NSAttributedString(string:String(speed.prefix(1)),attributes:[.font:NSFont.glimmer(13,500)])
+        return CTLineGetBoundsWithOptions(CTLineCreateWithAttributedString(digit),.useGlyphPathBounds).minX/2
+    }
+
     private func summary(_ c:UsageCount,estimated:Bool)->some View {
         let speed=c.speed.map { value in
             if value<1e10 {return String(format:"%.1f",value)}
             return value.formatted(.number.locale(Locale(identifier:"zh_CN")).notation(.scientific).precision(.fractionLength(2)))
         }
-        let sign=speed == nil ? "—" : (estimated ? "≈":"")
         let counts=[c.input,c.output,c.cache]
         return VStack(spacing:expanded ? 20:11){
             HStack(spacing:0) {
@@ -167,11 +172,14 @@ struct UsagePanel:View {
                     }
                     HStack(alignment:.center,spacing:4){
                         lucideIcon("gauge",size:16).foregroundStyle(.secondary).offset(y:0.5)
-                        if !sign.isEmpty {
-                            Text(sign).centeredText(.glimmer(13,500),lift:1.5).fixedSize()
-                        }
                         if let speed {
+                            if estimated {
+                                Text("≈").centeredText(.glimmer(13,500),lift:1.5)
+                                    .fixedSize().offset(x:speedMarkOffset(speed))
+                            }
                             Text(speed).tracking(dataTracking).centeredText(.glimmer(13,500),lift:0.5).lineLimit(1)
+                        }else{
+                            Capsule().frame(width:13,height:1.25)
                         }
                         spacedText("Token / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
                     }

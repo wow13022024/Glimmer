@@ -75,6 +75,10 @@ if checkingShare {
     check("opened fields",values,light:true,comparedTo:pixels("HaloOpeningShare"),reference:active)
     exit(0)
 }
+for (name,rect) in [("GlimmerPages",NSRect(x:40,y:115,width:159,height:195)),
+                    ("GlimmerSettings",NSRect(x:86,y:85,width:154,height:249))] {
+    check(name+" fully visible on open",rect,light:true,comparedTo:pixels(name+"Open"),reference:pixels(name))
+}
 check("model title",NSRect(x:40,y:116,width:263,height:32),light:true)
 check("launch label",NSRect(x:55,y:307,width:104,height:32),light:false)
 check("model held down",NSRect(x:40,y:116,width:263,height:32),light:true,comparedTo:pixels("HaloPressed"))
@@ -92,6 +96,28 @@ func checkCenter(_ image:NSBitmapImageRep,_ name:String,_ columns:Range<Int>) {
     let dy=ink.midY/CGFloat(scale)-53
     print(name,"vertical offset",dy)
     precondition(!ink.isNull && abs(dy)<=1/CGFloat(scale))
+}
+// Compare the visible strokes, including the leading bearing of the digit 1.
+for name in ["Empty","Estimated","Exact"] {
+    let image=pixels("HaloSpeed"+name)
+    var groups=[CGRect]()
+    for x in 39*scale..<178*scale {
+        for y in 141*scale..<160*scale {
+            guard image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.greenComponent>0.54 else{continue}
+            let pixel=CGRect(x:x,y:y,width:1,height:1)
+            if let last=groups.last, pixel.minX-last.maxX<=CGFloat(scale)*3 {
+                groups[groups.count-1]=last.union(pixel)
+            }else{groups.append(pixel)}
+        }
+    }
+    precondition(groups.count>=3,"Missing speed elements: "+name)
+    let centers=groups.map(\.midY)
+    precondition(centers.max()!-centers.min()!<=CGFloat(scale),"Speed vertical alignment: "+name)
+    if name != "Exact" {
+        let left=groups[1].minX-groups[0].maxX,right=groups[2].minX-groups[1].maxX
+        print(name,"symbol gaps",left,right)
+        precondition(abs(left-right)<=CGFloat(scale),"Speed symbol position: "+name)
+    }
 }
 let usage=pixels("HaloUsage")
 for center in [187,231,276] {

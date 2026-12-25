@@ -207,7 +207,8 @@ enum Catalog {
             return name.hasSuffix(".gguf") && !auxiliaryGGUF(name)
         }
         if let gguf {
-            guard let file=blob(gguf,in:root),let header=ggufHeader(file),readGGUF(header,into:&model) else{return nil}
+            guard let file=blob(gguf,in:root),let size=regularSize(file),let header=ggufHeader(file,size:size),
+                  readGGUF(header,size:size,into:&model) else{return nil}
         }else if !parts.contains(where:{
             $0["mediaType"] as? String=="application/vnd.ollama.image.tensor" || ($0["name"] as? String)?.hasSuffix(".safetensors")==true
         }) {return nil}
@@ -280,8 +281,13 @@ enum Catalog {
     private static let ggufTypes:[String?]=["F32","F16","Q4_0","Q4_1",nil,nil,nil,"Q8_0","Q5_0","Q5_1","Q2_K","Q3_K_S","Q3_K_M","Q3_K_L",
         "Q4_K_S","Q4_K_M","Q5_K_S","Q5_K_M","Q6_K","IQ2_XXS","IQ2_XS","Q2_K_S","IQ3_XS","IQ3_XXS","IQ1_S",
         "IQ4_NL","IQ3_S","IQ3_M","IQ2_S","IQ2_M","IQ4_XS","IQ1_M","BF16",nil,nil,nil,"TQ1_0","TQ2_0","MXFP4","NVFP4","Q1_0","Q2_0","F8_E4M3"]
+    // ggml_type is per tensor. Quantized blocks include their scales and zero points.
+    private static let ggmlBlocks:[UInt32:(elements:UInt64,bytes:UInt64)]=[
+        0:(1,4),1:(1,2),2:(32,18),3:(32,20),6:(32,22),7:(32,24),8:(32,34),9:(32,36),
+        10:(256,84),11:(256,110),12:(256,144),13:(256,176),14:(256,210),15:(256,292),
+        24:(1,1),25:(1,2),26:(1,4),27:(1,8),28:(1,8),30:(1,2)]
     // Read a bounded prefix only. Skip metadata by GGUF type, never search arbitrary tokenizer strings.
-    @discardableResult private static func readGGUF(_ data:Data,into model:inout LocalModel,part:Int=0,total:Int=1)->Bool {
+    private static func readGGUF(_ data:Data,size:Int64,into model:inout LocalModel,part:Int=0,total:Int=1)->Bool {
         data.withUnsafeBytes { bytes -> Bool in
             var offset=4
             func read<T:FixedWidthInteger>(_ type:T.Type)->T? {
@@ -298,8 +304,9 @@ enum Catalog {
             guard let version=read(UInt32.self),version==2 || version==3,
                   let tensors=read(UInt64.self),let count=read(UInt64.self),count>0 else{return false}
             // Tokenizer metadata can extend past the bounded prefix of a valid file.
-            let partial=tensors>0 && data.count==headerLimit(part)
+            let partial=tensors>0 && data.count==headerLimit(part) && size>data.count
             let widths=[1,1,2,2,4,4,4,1,0,0,8,8,8]
+            var alignment=32
             var contextKey:String?
             var hasIndex=false,hasTotal=false
             for _ in 0..<count {
@@ -321,6 +328,12 @@ enum Catalog {
                         guard !hasTotal,value==UInt64(total) || (total==1 && value==0) else{return false}
                         hasTotal=true
                     }
+                    continue
+                }
+                if key=="general.alignment",type==4 {
+                    guard let value=read(UInt32.self) else{return partial}
+                    guard value>0 else{return false}
+                    alignment=Int(value)
                     continue
                 }
                 if key=="general.file_type",type==4,part==0,model.backend == .gguf {
@@ -381,12 +394,38 @@ enum Catalog {
             }
             // Some writers include only the split metadata after the first volume.
             if tensors==0 {return part==0 && total>1 && hasIndex && hasTotal && contextKey != nil}
-            return contextKey != nil || (part>0 && hasIndex && hasTotal)
+            guard contextKey != nil || (part>0 && hasIndex && hasTotal) else{return false}
+            // Offsets are relative to this shard's aligned data section. Allow gaps and out-of-order tensors.
+            var end:UInt64=0
+            for _ in 0..<tensors {
+                guard let nameSize=read(UInt64.self),nameSize<=bytes.count-offset else{return partial}
+                offset+=Int(nameSize)
+                guard let rank=read(UInt32.self),rank<=(bytes.count-offset)/8 else{return partial}
+                var elements:UInt64=1
+                for _ in 0..<rank {
+                    guard let dim=read(UInt64.self) else{return partial}
+                    let (product,overflow)=elements.multipliedReportingOverflow(by:dim)
+                    guard !overflow else{return false}
+                    elements=product
+                }
+                guard let type=read(UInt32.self),let start=read(UInt64.self) else{return partial}
+                guard start<=size else{return false}
+                // For new or nonstandard encodings only check that the tensor starts inside the file.
+                var length:UInt64=elements>0 ? 1:0
+                if let block=ggmlBlocks[type],elements.isMultiple(of:block.elements) {
+                    let blocks=elements/block.elements
+                    guard blocks<=UInt64(size)/block.bytes else{return false}
+                    length=blocks*block.bytes
+                }
+                end=max(end,start+length)
+            }
+            let dataStart=(offset+alignment-1)/alignment*alignment
+            return end<=size-Int64(dataStart)
         }
     }
     private static func headerLimit(_ part:Int)->Int {part==0 ? 1024*1024 : 64*1024}
-    static func ggufHeader(_ url:URL,part:Int=0,total:Int=1)->Data? {
-        guard let size=regularSize(url),size>=24,let f=try? FileHandle(forReadingFrom:url) else{return nil}
+    static func ggufHeader(_ url:URL,size knownSize:Int64?=nil,part:Int=0,total:Int=1)->Data? {
+        guard let size=knownSize ?? regularSize(url),size>=24,let f=try? FileHandle(forReadingFrom:url) else{return nil}
         defer {try? f.close()}
         guard let data=try? f.read(upToCount:headerLimit(part)),data.count>=24,data.starts(with:"GGUF".utf8),
               [2,3].contains(data[4]),data[5..<8].allSatisfy({$0==0}) else{return nil}
@@ -544,12 +583,12 @@ enum Catalog {
                 prefix+String(format:"-%05d-of-%05d.",part+1,total)+u.pathExtension)
             let real=file.resolvingSymlinksInPath()
             guard volumes.insert(real.path).inserted,localItem(real),!auxiliaryGGUF(real.path),
-                  let bytes=regularSize(real),bytes<=Int64.max-fresh.size,let header=ggufHeader(real,part:part,total:total) else{return nil}
+                  let bytes=regularSize(real),bytes<=Int64.max-fresh.size,let header=ggufHeader(real,size:bytes,part:part,total:total) else{return nil}
             if part==0 {
-                guard readGGUF(header,into:&fresh,total:total) else{return nil}
+                guard readGGUF(header,size:bytes,into:&fresh,total:total) else{return nil}
             }else{
                 var check=fresh
-                guard readGGUF(header,into:&check,part:part,total:total) else{return nil}
+                guard readGGUF(header,size:bytes,into:&check,part:part,total:total) else{return nil}
             }
             fresh.size+=bytes
         }
@@ -1294,6 +1333,10 @@ enum MLXRuntime {
         return (q["bits"] as? Int).map{"\($0)bit"}
     }
 
+    private static let tensorWidths:[String:Int64]=[
+        "BOOL":1,"U8":1,"I8":1,"F8_E4M3":1,"F8_E5M2":1,"F8_E8M0":1,
+        "U16":2,"I16":2,"F16":2,"BF16":2,"U32":4,"I32":4,"F32":4,
+        "U64":8,"I64":8,"F64":8,"C64":8]
     // Read only the safetensors header. A nonempty file can be a Git LFS pointer or an incomplete download.
     fileprivate static func tensorNames(in url:URL,bytes:Int64)->Set<String>? {
         guard bytes>8,Catalog.localItem(url.resolvingSymlinksInPath()),
@@ -1307,9 +1350,20 @@ enum MLXRuntime {
         let available=bytes-8-Int64(n)
         var ranges=[Range<Int64>]()
         for (key,entry) in header where key != "__metadata__" {
-            guard let tensor=entry as? Object,tensor["dtype"] is String,tensor["shape"] is [Int],
+            guard let tensor=entry as? Object,let dtype=tensor["dtype"] as? String,!dtype.isEmpty,
+                  let shape=tensor["shape"] as? [Int64],shape.allSatisfy({$0>=0}),
                   let bounds=tensor["data_offsets"] as? [Int64],bounds.count==2,
                   bounds[0]>=0,bounds[0]<=bounds[1],bounds[1]<=available else{return nil}
+            var length=bounds[1]-bounds[0]
+            guard (length==0)==shape.contains(0) else{return nil}
+            if length>0,let width=tensorWidths[dtype] {
+                // Divide the byte span instead of multiplying untrusted dimensions.
+                for dim in shape {
+                    guard length.isMultiple(of:dim) else{return nil}
+                    length/=dim
+                }
+                guard length==width else{return nil}
+            }
             if bounds[0] != bounds[1] {ranges.append(bounds[0]..<bounds[1])}
         }
         var end:Int64=0

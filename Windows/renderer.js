@@ -541,7 +541,7 @@ $('showShare').onclick=openShare;
 $('showUsage').onclick=openUsage;
 const shareToggle = $('shareToggle');
 let shareIntent = null, resetPending = false, switchDrag = null, suppressClick = null;
-const preferences = [$('launchAtLogin'), $('autoConnect'), $('hideTrayIcon')];
+const preferences = [...$('settingRows').querySelectorAll('[role="switch"]')];
 const pendingSettings = new Map();
 function renderSettings() {
   for (const button of preferences) {
@@ -575,6 +575,51 @@ function closeSettings(back=true) {
   }
 }
 $('dismissSettings').onclick = () => closeSettings();
+const updateDialog=$('updateDialog');
+let deferredUpdate;
+function renderUpdate(data) {
+  const {phase,version,progress,message}=data;
+  deferredUpdate=null;
+  $('checkUpdates').disabled=phase==='checking';
+  setAttr($('checkUpdates'),'aria-busy',String(phase==='checking'));
+  if (phase==='checking') return;
+  if (!['available','downloading','installing'].includes(phase)) {
+    updateDialog.close();
+    if (phase==='current') showNotice(message || '已是最新版本');
+    if (phase==='error') showNotice(message || '更新失败 请稍后重试');
+    return;
+  }
+  // Never interrupt typing or Chinese input method composition for a background check.
+  if (phase==='available' && data.automatic && document.activeElement?.matches('input,textarea')) {
+    deferredUpdate=data;
+    return;
+  }
+  const downloading=phase==='downloading', installing=phase==='installing';
+  const fraction=Number.isFinite(progress) ? Math.max(0,Math.min(1,progress)) : 0;
+  setText($('updateHeading'),message || (downloading ? '正在下载更新' : installing ? '正在安装更新' : '发现新版本'));
+  if (version || !updateDialog.open) setText($('updateVersion'),version ? 'Glimmer '+version : 'Glimmer');
+  $('updateProgress').hidden=!downloading;
+  $('updateProgress').value=fraction;
+  $('dismissUpdate').disabled=installing;
+  setText($('dismissUpdate'),downloading ? '取消下载' : '稍后提醒');
+  $('installUpdate').disabled=downloading || installing;
+  setText($('installUpdate'),downloading ? Math.round(fraction*100)+'%' : installing ? '正在安装' : '立即更新');
+  if (!updateDialog.open) updateDialog.showModal();
+}
+document.addEventListener('focusout',()=>{
+  if (deferredUpdate) requestAnimationFrame(()=>{if (deferredUpdate) renderUpdate(deferredUpdate);});
+});
+$('checkUpdates').onclick=event=>{
+  dismissNotice();
+  spinRefresh(event.currentTarget);
+  command('checkUpdates');
+};
+$('installUpdate').onclick=()=>command('installUpdate',$('message').value.length>0);
+$('dismissUpdate').onclick=()=>command('dismissUpdate');
+updateDialog.oncancel=event=>{
+  event.preventDefault();
+  $('dismissUpdate').click();
+};
 function renderShare() {
   const enabled = shareIntent ?? Boolean(state.shareEnabled);
   const active = enabled && state.phase === 'ready' && state.sharing && !state.shareBusy;
@@ -970,7 +1015,7 @@ $('add').onclick = async () => {
   if (!$('picker').hidden) renderPicker();
 };
 document.addEventListener('keydown',e => {
-  if (e.isComposing || e.keyCode === 229) return;
+  if (e.isComposing || e.keyCode === 229 || updateDialog.open) return;
   if (!$('usagePanel').hidden) {
     if (e.key==='Escape') {e.preventDefault();closeUsage();}
     return;
@@ -1065,16 +1110,13 @@ function openContext() {
   current?.scrollIntoView({block:'nearest'});
   trackScrollEntries($('sizes'));
 }
-function showPageEntries(grid) {
-  grid.scrollTop = 0;
-  trackScrollEntries(grid,grid);
-  const height = grid.clientHeight;
-  for (const [index,card] of Array.from(grid.children).entries()) {
-    if (card.offsetTop >= height) break;
-    for (const motion of card.getAnimations()) motion.cancel();
-    card.animate([{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'none'}],
-      {duration:250,delay:index*45,easing:'ease-out',fill:'backwards'});
+function showPageEntries(grid,list=grid,top=0) {
+  // A rapid return can reuse rows still animating from the previous scroll.
+  for (const motion of list.getAnimations({subtree:true})) {
+    if (motion.id==='scroll-entry') motion.cancel();
   }
+  grid.scrollTop=top;
+  trackScrollEntries(grid,list);
 }
 function trackScrollEntries(grid,list=grid.firstElementChild) {
   // Sample only after the selected row has been positioned. Layout offsets ignore the animation itself.
@@ -1098,7 +1140,7 @@ function trackScrollEntries(grid,list=grid.firstElementChild) {
       } else if (bottom<=previous || top>=previous+height) {
         const frames=fast ? [{opacity:.8},{opacity:1,offset:.35},{opacity:1}] :
           [{opacity:0,transform:y>previous ? 'translateY(16px)' : 'translateY(-16px)'},{opacity:1,transform:'none'}];
-        card.animate(frames,{duration:fast ? 100:300,easing:'ease-out',fill:'backwards'});
+        card.animate(frames,{id:'scroll-entry',duration:fast ? 100:300,easing:'ease-out',fill:'backwards'});
       } else if (fast) {
         for (const motion of card.getAnimations()) {
           if (motion.effect.getTiming().duration>100) motion.updatePlaybackRate(10);
@@ -1127,8 +1169,7 @@ $('chatToggle').onclick = () => {
   if (visible) {
     renderChat(false);
     $('message').focus({preventScroll:true});
-    $('turns').scrollTop = $('turns').scrollHeight;
-    trackScrollEntries($('turns'));
+    showPageEntries($('turns'),$('messages'),$('turns').scrollHeight);
   } else $('turns').onscroll=null;
 };
 $('clear').onclick = () => { focusMessage(); invoke('clear'); };
@@ -1163,6 +1204,7 @@ new ResizeObserver(() => {
   if (height !== lastHeight) { lastHeight = height; command('height',height); }
 }).observe($('main'));
 api.on((event,data) => {
+  if (event === 'update') renderUpdate(data);
   if (event === 'state') { revision++; update(data); }
   if (event === 'reply' && state.generating && data.replyId === state.replyId) {
     const turn = state.turns.at(-1);

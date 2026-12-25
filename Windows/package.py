@@ -19,12 +19,12 @@ with zipfile.ZipFile(binary) as z:
         if name.startswith('locales/') and name not in ('locales/zh-CN.pak','locales/en-US.pak'):continue
         if name=='resources/default_app.asar':continue
         z.extract(name,payload)
-for file in ['index.html','style.css','main.cjs','preload.cjs','tray.html','tray.cjs','backend.cjs','discovery.cjs','strata.cjs','engines.cjs','ports.cjs','lan.cjs','usage.cjs','renderer.js']:
+for file in ['index.html','style.css','main.cjs','preload.cjs','tray.html','tray.cjs','backend.cjs','discovery.cjs','strata.cjs','engines.cjs','ports.cjs','lan.cjs','usage.cjs','updater.cjs','renderer.js']:
     if file.endswith(('.js','.cjs')):subprocess.run(['node','--check',here/file],check=True)
     shutil.copy2(here/file,app/file)
 shutil.copy2(work/'Halo.iconset/icon_128x128.png',app/'Icon.png')
 shutil.copytree(root/'Resources/Lucide',app/'Lucide')
-for asset in ['Share.svg','Usage.svg','ChironGoRoundTCVF.ttf','ChironGoRoundTC-LICENSE.md']:
+for asset in ['Share.svg','Usage.svg','ChironGoRoundTCVF.ttf','ChironGoRoundTC-LICENSE.md','UpdateKey.txt']:
     shutil.copy2(root/'Resources'/asset,app/asset)
 (app/'package.json').write_text(json.dumps(dict(name='glimmer-local',productName=v['name'],main='main.cjs',version=v['version'],build=v['build']),ensure_ascii=False))
 shutil.copytree(deps['ollama'],engine)

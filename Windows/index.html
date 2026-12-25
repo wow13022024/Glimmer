@@ -117,6 +117,7 @@
   <section id="settingsPanel" role="dialog" aria-labelledby="settingsTitle" hidden>
     <div class="row">
       <h2 id="settingsTitle">设置</h2>
+      <button id="checkUpdates" title="检查更新" aria-label="检查更新"><svg><use href="#i-refresh"/></svg></button>
       <button id="dismissSettings" class="glass" aria-label="返回功能"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="settingRows">
@@ -135,8 +136,24 @@
         <span class="preferenceText"><strong id="trayTitle">隐藏托盘图标</strong><span id="trayHint">关闭窗口时最小化到任务栏</span></span>
         <span class="switchTrack" aria-hidden="true"><span></span></span>
       </button>
+      <button id="autoCheckUpdates" class="glass preference" role="switch" aria-checked="true" aria-labelledby="updateTitle" aria-describedby="updateHint">
+        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
+        <span class="preferenceText"><strong id="updateTitle">自动检查更新</strong><span id="updateHint">发现新版本时提醒我</span></span>
+        <span class="switchTrack" aria-hidden="true"><span></span></span>
+      </button>
     </div>
   </section>
+  <dialog id="updateDialog" aria-labelledby="updateHeading updateVersion">
+    <div class="row">
+      <img src="Icon.png" alt="" width="42" height="42" draggable="false">
+      <div><h2 id="updateHeading" aria-live="polite">发现新版本</h2><span id="updateVersion"></span></div>
+    </div>
+    <progress id="updateProgress" max="1" aria-label="更新下载进度" hidden></progress>
+    <div class="actions">
+      <button id="dismissUpdate" class="glass" autofocus>稍后提醒</button>
+      <button id="installUpdate">立即更新</button>
+    </div>
+  </dialog>
   <section id="sharePanel" role="dialog" aria-labelledby="shareTitle" hidden>
     <div class="row">
       <h2 id="shareTitle">网络共享</h2>

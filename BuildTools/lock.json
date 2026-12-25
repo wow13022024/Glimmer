@@ -1,5 +1,6 @@
 {
   "versions": {
+    "sparkle": "2.11.1",
     "ollama_macos": "0.40.25-mlx0.33.0-arm64",
     "ollama_windows": "0.40.25-win-x64",
     "electron": "44.4.3",
@@ -13,6 +14,10 @@
     }
   },
   "macos": {
+    "sparkle": {
+      "path": "sparkle/{sparkle}/Sparkle-{sparkle}.tar.xz",
+      "sha256": "d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98"
+    },
     "engine": {
       "path": "ollama/{ollama_macos}/Engine",
       "sha256": "e815b3cf146c2a8c37dfe71194c2e7ad4ce42a26c6b0d5211a4b3f3edc9bba73"

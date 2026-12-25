@@ -1,5 +1,12 @@
 import Foundation
 
+// Only a single-model provider that Glimmer actually rewrote can recover an
+// upstream this way. Keep these separate from manually pinned API ports.
+struct OpenCodeRoute:Codable {
+    let provider:String, name:String, owner:String
+    let upstream:Int, proxy:Int
+}
+
 // Only local HTTP endpoints are eligible. No token, host or URL from a model
 // response is ever used to choose a listener or a client configuration file.
 struct OpenCodeEndpoint {
@@ -54,6 +61,13 @@ struct OpenCodeEndpoint {
         let kind:Backend=model.backend == .ollama ? .external:model.backend
         let found=entries.filter{($0.backend==nil || $0.backend==kind) && $0.models.contains(model.name)}
         return found.count==1 ? found[0]:nil
+    }
+    var providerID:String {[file.path,group,key,section].joined(separator:"\0")}
+    func originalAPI(_ routes:[OpenCodeRoute])->OpenCodeRoute? {
+        guard backend==nil,models.count==1,let base,let path=URLComponents(string:base)?.path,
+              !["/api","/api/"].contains(path) else{return nil}
+        return routes.first{$0.provider==providerID && $0.name==models[0] && $0.proxy==port &&
+            Self.valid($0.upstream) && $0.upstream != port}
     }
 
     // Splice the one field and compare the entire parsed result before atomic replacement.
@@ -267,7 +281,7 @@ struct LocalPorts {
         }
         return result
     }
-    static func candidates(_ kind:Backend,env:[String:String],entries:[OpenCodeEndpoint],found:[Backend:[Int]],cached:[Int]=[])->[Int] {
+    static func candidates(_ kind:Backend,env:[String:String],entries:[OpenCodeEndpoint],found:[Backend:[Int]],cached:[Int]=[],routes:[OpenCodeRoute]=[])->[Int] {
         var seen=Set<Int>()
         func candidates(_ hints:[Int])->[Int] {
             let ports=hints+cached+(found[kind] ?? [])
@@ -277,7 +291,7 @@ struct LocalPorts {
             let configured=(env["GLIMMER_API_PORTS"] ?? "").split(separator:",").compactMap{Int($0.trimmingCharacters(in:.whitespaces))}
             return candidates(configured+entries.filter{
                 $0.backend==nil && !$0.models.isEmpty && !["/api","/api/"].contains(URLComponents(string:$0.base ?? "")?.path)
-            }.map(\.port))
+            }.map{$0.originalAPI(routes)?.upstream ?? $0.port})
         }
         let studio=kind == .studio
         let address=studio ? env["LM_STUDIO_HOST"] ?? env["LMSTUDIO_HOST"]:env["OLLAMA_HOST"]

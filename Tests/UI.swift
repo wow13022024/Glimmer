@@ -287,10 +287,23 @@ extension Delegate {
             precondition(ModelBadges.visibleIndices([42,51,30,10],width:175,gap:7)==[0,1])
             precondition(ModelBadges.visibleIndices([42,400,30,25],width:308,gap:7)==[0,2])
             let initialSharing=m.shareEnabled
-            click(46,60);await pause();snapshot("GlimmerPages")
+            click(46,60)
+            try? await Task.sleep(for:.milliseconds(65));snapshot("GlimmerPagesOpen")
+            await pause();snapshot("GlimmerPages")
             precondition(m.page == .navigation && w.frame==initialWindow)
-            click(318,60);await pause();snapshot("GlimmerSettings")
+            click(318,60)
+            try? await Task.sleep(for:.milliseconds(65));snapshot("GlimmerSettingsOpen")
+            await pause();snapshot("GlimmerSettings")
             precondition(m.page == .settings && w.frame==initialWindow)
+            var checks=0
+            m.checkUpdates={checks+=1}
+            precondition(m.autoCheckUpdates)
+            click(130,308);await pause()
+            precondition(!m.autoCheckUpdates && w.frame==initialWindow)
+            click(318,52);await pause()
+            precondition(checks==1 && !m.autoCheckUpdates)
+            click(130,308);await pause()
+            precondition(m.autoCheckUpdates && w.frame==initialWindow)
             click(130,242);await pause()
             precondition(m.hideMenuBarIcon && !status.isVisible && w.isVisible)
             click(130,242);await pause()
@@ -320,6 +333,15 @@ extension Delegate {
             status.menu!.performActionForItem(at:3)
             await pause()
             precondition(m.page == .usage && w.frame==initialWindow)
+            let originalSelection=m.selected
+            for (name,rate,estimate) in [("Empty",0,false),("Estimated",120,true),("Exact",68,false)] {
+                let item=LocalModel(backend:.gguf,name:"Speed"+name,path:"/test/"+name+".gguf")
+                m.selected=item
+                if rate>0 {m.usage.record(UsageCount(calls:1,reported:1,output:rate,timedTokens:rate,seconds:1,estimated:estimate),model:item)}
+                await pause()
+                snapshot("HaloSpeed"+name)
+            }
+            m.selected=originalSelection
             click(268,52);await pause();snapshot("HaloUsage")
             click(320,52);try? await Task.sleep(for:.milliseconds(120));snapshot("HaloUsageRefresh")
             await pause()

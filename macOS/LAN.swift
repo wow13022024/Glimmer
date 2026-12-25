@@ -105,7 +105,11 @@ actor LANKeyStore {
     private var testKey: Data?
     private var testVerifier: Data?
     private(set) var secretReads = 0
-    init(legacyKey: Data? = nil) {testKey = legacyKey}
+    private let failReset: Bool
+    init(legacyKey: Data? = nil, failReset: Bool = false) {
+        testKey = legacyKey
+        self.failReset = failReset
+    }
     #endif
 
     // The Keychain service identifies the existing credential independently of the app bundle ID.
@@ -188,7 +192,12 @@ actor LANKeyStore {
         #endif
     }
 
-    func reset() throws -> LANVerifier {try generate(replace:true)}
+    func reset() throws -> LANVerifier {
+        #if DEBUG
+        if failReset {throw ShareError.keychain}
+        #endif
+        return try generate(replace:true)
+    }
 
     private func generate(replace: Bool) throws -> LANVerifier {
         var bytes = [UInt8](repeating:0,count:32)
@@ -221,6 +230,7 @@ actor LANKeyStore {
 // for that session are serialized on its private queue.
 final class LANServer {
     private var relay: LANRelay?
+    var hasRequests:Bool { relay?.hasRequests ?? false }
     func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier, upstreamModel:String?=nil,
                preferredPort:Int=0, upstreamKey:String?=nil, onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
         stop()
@@ -577,6 +587,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         }
     }
 
+    var hasRequests:Bool { queue.sync { !clients.isEmpty } }
     func stop() { queue.sync { shutdownRelay() } }
 
     func replaceKey(_ next: LANVerifier) {

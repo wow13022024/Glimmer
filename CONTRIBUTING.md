@@ -15,10 +15,12 @@ node --test Tests/windows-*.test.cjs
 **Apple Silicon Mac** 可使用 Xcode 27.3 或兼容工具链检查 Swift 源码、用量统计和本机回环共享。
 
 ```sh
-swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift
+swiftc -DDEBUG -typecheck -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift Tests/UI.swift
 cat macOS/Catalog.swift macOS/Strata.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 -B Tests/lan.py
 ```
+
+调试模式不启动更新服务。准备好[构建依赖](构建说明.md#2-准备构建环境)后，可运行 `python3 -B Tests/updates.py`，使用一次性密钥检查更新清单和 Windows 客户端验签。
 
 **引擎与界面**　已有 Ollama 引擎时，可按[回归测试说明](构建说明.md#3-运行回归测试)运行 `Tests/windows-engines.cjs`，用临时小模型检查识别、启动和用量保存。测试模型启停前请确认本机端口空闲，避免打断已有请求。Windows 界面测试可通过 `PLAYWRIGHT_PACKAGE` 指向本地已安装的 Playwright。完整打包另需准备[依赖清单](BuildTools/lock.json)中的外部组件。
 

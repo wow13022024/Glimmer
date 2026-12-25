@@ -32,6 +32,51 @@ import ServiceManagement
             return model
         }
         let first=app()
+        precondition(first.autoCheckUpdates && !first.updateBusy && !first.updateNeedsConfirmation)
+        var checks=[Bool]()
+        first.configureUpdateChecks={checks.append($0)}
+        first.setAutoCheckUpdates(false)
+        first.setAutoCheckUpdates(false)
+        precondition(!app().autoCheckUpdates && checks==[false])
+        first.setAutoCheckUpdates(true)
+        precondition(app().autoCheckUpdates && checks==[false,true])
+        first.draft="未发送"
+        precondition(first.updateNeedsConfirmation)
+        first.draft=""
+        first.histories=["previous":[["role":"user","content":"临时对话"]]]
+        precondition(first.updateNeedsConfirmation)
+        first.histories=[:]
+        first.generating=true
+        precondition(first.updateBusy)
+        first.generating=false
+        first.phase = .loading
+        precondition(first.updateBusy && first.updateNeedsConfirmation)
+        first.phase = .ready
+        precondition(!first.updateBusy && first.updateNeedsConfirmation)
+        first.phase = .off
+        precondition(!first.updateBusy && !first.updateNeedsConfirmation)
+        // A model can become ready while the keychain is servicing a reset.
+        let sharing=Model(shareKeys:LANKeyStore(failReset:true),preferences:prefs,loginItem:item)
+        sharing.portHome=root
+        sharing.apply(LocalModel(backend:.ollama,name:"share-reset:latest",path:root.path))
+        sharing.setSharing(true)
+        sharing.phase = .loading
+        sharing.resetShareKey()
+        sharing.phase = .ready
+        precondition(sharing.showSharedModelLoading && sharing.updateBusy)
+        try await wait{!sharing.resettingKey}
+        precondition(!sharing.shareError.isEmpty && sharing.shareEnabled && sharing.access==nil)
+        precondition(!sharing.showSharedModelLoading && !sharing.updateBusy)
+        sharing.setSharing(false)
+        sharing.setSharing(true)
+        try await wait{sharing.access != nil}
+        let original=sharing.access!.verifier
+        sharing.resetShareKey()
+        try await wait{!sharing.resettingKey}
+        precondition(sharing.access?.verifier==original && !sharing.updateBusy)
+        sharing.setSharing(false)
+        sharing.phase = .off
+        print("Failed key reset releases pending share and keeps active key OK")
         precondition(!first.launchAtLogin && !first.loginBusy && !first.autoConnect)
         precondition(!first.hideMenuBarIcon)
         first.setHideMenuBarIcon(true)

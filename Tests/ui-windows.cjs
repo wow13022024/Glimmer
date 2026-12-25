@@ -13,7 +13,7 @@ function preload(){
     {id:'l',name:'Lab/DeepSeek-Long-Name-Model-Example',title:'Lab/DeepSeek-Long-Name-Model-Example',backend:'LM Studio',badges:['LM Studio'],size:7e9}
   ];
   const state={models,selected:models[0],context:32,contextOptions:[8,16,32,64],phase:'off',endpoint:'http://127.0.0.1:11434',turns:[],folders:[],hardware:'AMD Ryzen 7 9700X',memoryGB:32,generating:false,error:'',
-    launchAtLogin:false,autoConnect:false,hideTrayIcon:false};
+    launchAtLogin:false,autoConnect:false,hideTrayIcon:false,autoCheckUpdates:true};
   const shareOff={sharing:false,shareBusy:false,shareURL:'',shareModel:'',shareError:''};
   const sharedModels=new Set();
   const refreshSharing=()=>{
@@ -40,6 +40,7 @@ function preload(){
         case 'context':state.context=arg;break;
         case 'launchAtLogin':
         case 'autoConnect':
+        case 'autoCheckUpdates':
         case 'hideTrayIcon':state[action]=arg;break;
         case 'start':state.phase='ready';state.readySince=Date.now();refreshSharing();break;
         case 'stop':state.phase='off';state.readySince=null;refreshSharing();break;
@@ -68,6 +69,9 @@ function preload(){
     },
     async window(action,arg){
       window.calls.push([action,arg]);
+      if (action==='checkUpdates') window.notify('update',{phase:'checking'});
+      if (action==='dismissUpdate') window.notify('update',{phase:'idle'});
+      if (action==='installUpdate') window.notify('update',{phase:'downloading',progress:0});
       if (action==='height') window.resizeTarget=arg;
       if (action==='usage') return window.delayUsage ? new Promise(resolve=>window.releaseUsage=resolve):structuredClone(window.totals);
       if (action==='folder') return 'C:\\Models';
@@ -77,12 +81,10 @@ function preload(){
   };
 }
 async function checkPageEntries(page,selector,count){
-  const delays=await page.locator(selector).evaluate(async el=>{
-    const motions=Array.from(el.children,row=>row.getAnimations()[0]);
-    await Promise.all(motions.map(a=>a?.finished));
-    return motions.map(a=>a?.effect.getTiming().delay);
-  });
-  assert(delays.length>=2 && delays.every((delay,i)=>!i || delay>delays[i-1]),selector+' 卡片应依次入场');
+  assert(await page.locator(selector).evaluate(el=>Array.from(el.children).every(row=>{
+    const style=getComputedStyle(row);
+    return !row.getAnimations().length && style.opacity==='1' && style.transform==='none';
+  })),selector+' 进入页面时应直接显示全部可见卡片');
   const result=await page.locator(selector).evaluate((el,count)=>{
     const rows=Array.from({length:count+1-el.children.length},()=>{
       const row=el.firstElementChild.cloneNode(true);
@@ -110,6 +112,73 @@ async function checkPageEntries(page,selector,count){
   assert(result[0],selector+' 应完整容纳 '+count+' 项');
   assert(result[1],selector+' 滚动时只让新进入视野的卡片入场');
 }
+async function checkUpdates(page,view){
+  const auto=page.getByRole('switch',{name:'自动检查更新',exact:true});
+  const check=page.getByRole('button',{name:'检查更新',exact:true});
+  const dialog=page.locator('#updateDialog');
+  const signal=data=>page.evaluate(data=>window.notify('update',data),data);
+  const available={phase:'available',version:'1.2.3'};
+  assert.equal(await auto.getAttribute('aria-checked'),'true');
+  const icon=await check.boundingBox(),back=await page.locator('#dismissSettings').boundingBox();
+  assert.equal(icon.y,back.y);
+  assert.equal(icon.x+icon.width+10,back.x);
+  await auto.click();
+  assert.equal(await auto.getAttribute('aria-checked'),'false');
+  await check.click();
+  assert(await check.isDisabled() && await check.locator('svg').evaluate(el=>el.getAnimations().length===1));
+  await signal({phase:'current'});
+  assert(await check.isEnabled() && await dialog.isHidden());
+  assert.equal(await page.textContent('#notice'),'已是最新版本');
+  await page.click('#notice');
+  await page.locator('#notice').waitFor({state:'hidden'});
+  await check.click();
+  await signal(available);
+  assert(await dialog.isVisible() && await page.isVisible('#settingsPanel'));
+  assert.equal(await page.textContent('#updateVersion'),'Glimmer 1.2.3');
+  const compact=await dialog.boundingBox();
+  assert(await dialog.evaluate(el=>{
+    const header=el.querySelector('.row'),actions=el.querySelector('.actions');
+    return Math.abs(actions.getBoundingClientRect().top-header.getBoundingClientRect().bottom-
+      parseFloat(getComputedStyle(el).rowGap))<1;
+  }),'版本信息和按钮间不为说明留空');
+  await view('update-available');
+  await page.keyboard.press('Escape');
+  assert(await dialog.isHidden() && await page.isVisible('#settingsPanel'));
+  await check.click();
+  await signal({...available,notes:'• 旧清单中的说明 <img src=x>\n'.repeat(80)});
+  assert(!(await dialog.textContent()).includes('旧清单中的说明'));
+  assert.deepEqual(await dialog.boundingBox(),compact,'有无说明都使用同一紧凑布局');
+  assert(await dialog.evaluate(el=>el.scrollHeight===el.clientHeight && el.scrollWidth===el.clientWidth));
+  await page.click('#installUpdate');
+  await signal({phase:'downloading',progress:0.42});
+  assert(await page.isVisible('#updateProgress'));
+  assert.equal(await page.textContent('#updateVersion'),'Glimmer 1.2.3');
+  assert.equal(await page.textContent('#installUpdate'),'42%');
+  assert(await page.locator('#updateProgress').evaluate(el=>el.value===0.42));
+  assert(await page.evaluate(()=>Array.from({length:101},(_,i)=>i).every(i=>{
+    window.notify('update',{phase:'downloading',progress:i/100});
+    return document.getElementById('installUpdate').textContent===i+'%';
+  })),'整数进度不重复向下取整');
+  assert(await page.isDisabled('#installUpdate'));
+  await signal({phase:'downloading',progress:1,message:'正在等待模型请求完成'});
+  assert.equal(await page.textContent('#updateHeading'),'正在等待模型请求完成');
+  await page.getByRole('button',{name:'取消下载'}).click();
+  assert(await dialog.isHidden());
+  await auto.click();
+  await signal({...available,automatic:true});
+  assert.deepEqual(await dialog.boundingBox(),compact);
+  await page.click('#installUpdate');
+  await signal({phase:'downloading',progress:0.56});
+  await view('update-downloading');
+  await signal({phase:'installing'});
+  await page.keyboard.press('Escape');
+  assert(await dialog.isVisible() && await page.isDisabled('#dismissUpdate'));
+  await signal({phase:'error',message:'更新校验失败'});
+  assert(await dialog.isHidden() && await page.isVisible('#settingsPanel'));
+  assert.equal(await page.textContent('#notice'),'更新校验失败');
+  await page.click('#notice');
+  assert.equal(await auto.getAttribute('aria-checked'),'true');
+}
 async function checkSettingsPanel(page,view,homeHeight){
   const gear=page.locator('#showSettings'),panel=page.locator('#settingsPanel');
   const close=await page.locator('#dismissShortcuts').boundingBox(),icon=await gear.boundingBox();
@@ -122,7 +191,7 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert(await page.getByRole('dialog',{name:'设置',exact:true}).isVisible());
   assert(await page.isHidden('#shortcuts') && await gear.isHidden());
   assert.deepEqual(await panel.getByRole('switch').evaluateAll(rows=>rows.map(el=>[el.id,el.offsetHeight])),
-    [['launchAtLogin',56],['autoConnect',56],['hideTrayIcon',56]]);
+    [['launchAtLogin',56],['autoConnect',56],['hideTrayIcon',56],['autoCheckUpdates',56]]);
   assert(await panel.locator('.preferenceText').evaluateAll(labels=>labels.length>0 && labels.every(label=>{
     const [title,detail]=label.children;
     return detail.offsetTop>=title.offsetTop+title.offsetHeight &&
@@ -166,6 +235,7 @@ async function checkSettingsPanel(page,view,homeHeight){
   };
   await check(false,false);
   await view('settings-panel');
+  await checkUpdates(page,view);
   assert.equal(await tray.getAttribute('aria-checked'),'false');
   await drag(tray,true);
   assert.equal(await tray.getAttribute('aria-checked'),'true');
@@ -199,7 +269,7 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>['launchAtLogin','autoConnect'].includes(op))),
     [['launchAtLogin',true],['launchAtLogin',false],['autoConnect',true],['launchAtLogin',true],['autoConnect',false]]);
   await page.click('#dismissSettings');
-  await page.locator('#shortcuts').evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+  assert(await page.locator('#shortcuts').evaluate(el=>!el.getAnimations({subtree:true}).length),'从设置返回功能时不播放入场动画');
 }
 async function checkShareSwitch(page){
   const track=page.locator('#shareTrack');
@@ -719,9 +789,9 @@ async function run(){
       }
     };
     await checkCorners({
-      16:'.card,#shortcuts button',
+      16:'.card,#shortcuts button,#updateDialog',
       12:'#shareControls,#shareFields,#usageSummary,.preference',
-      10:'#appIcon,#appIcon img,.actions button,#composer,#searchRow,#usagePeriod,.preferenceIcon',
+      10:'#appIcon,#appIcon img,.actions button,#composer,#searchRow,#usagePeriod,.preferenceIcon,#updateDialog img',
       7:'#status,#contextControl,#actual,#dismiss,#dismissContext,#dismissShare,#dismissUsage,#dismissShortcuts,#showSettings,#dismissSettings',
       6:'#badges span,#count,#contextLimit'
     });
@@ -1082,9 +1152,29 @@ async function run(){
     assert.deepEqual(await rowTotals.allTextContents(),['0.00 M','0.00 M','0.00 M']);
     const checkSpeedMark=async mark=>{
       assert.equal(await page.textContent('#speedMark'),mark);
-      const [icon,symbol,value]=await page.locator('#usageHeadline > span > :visible').evaluateAll(
-        items=>items.map(el=>el.getBoundingClientRect()));
-      assert(Math.abs((symbol.left-icon.right)-(value.left-symbol.right))<.5);
+      const row=page.locator('#usageHeadline > span');
+      const png=await row.screenshot();
+      const ink=await row.evaluate(async(el,data)=>{
+        const image=await createImageBitmap(new Blob([Uint8Array.fromBase64(data)],{type:'image/png'}));
+        const {width:w,height:h}=image,ctx=new OffscreenCanvas(w,h).getContext('2d');
+        ctx.drawImage(image,0,0);
+        const pixels=ctx.getImageData(0,0,w,h).data;
+        const origin=el.getBoundingClientRect().left;
+        return [...el.children].filter(n=>n.offsetWidth).map(n=>{
+          const box=n.getBoundingClientRect(),scale=devicePixelRatio;
+          let left=w,right=-1,top=h,bottom=-1;
+          for(let x=Math.floor((box.left-origin)*scale);x<Math.ceil((box.right-origin)*scale);x++)
+            for(let y=0;y<h;y++) if(pixels[4*(y*w+x)+1]>128) {
+              left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+            }
+          return {left,right,y:(top+bottom)/2};
+        });
+      },png.toString('base64'));
+      assert(ink.every(b=>b.right>=b.left && Math.abs(b.y-ink[0].y)<=1.5),'速度图标、符号、数字和单位应垂直居中');
+      if(mark){
+        const [icon,symbol,value]=ink;
+        assert(Math.abs((symbol.left-icon.right)-(value.left-symbol.right))<=2,'速度符号左右净空应一致');
+      }
     };
     await checkTracking('#tokenSum,#tokenUnit,#usageSpeed,#usageHeadline > span > span,#tokenParts b,#usageRows .usageRow span:not(:first-child)');
     await checkSpeedMark('—');
@@ -1145,6 +1235,7 @@ async function run(){
     assert.equal(await page.getAttribute('#tokenSum','title'),'1,080,045 Token');
     await page.getByRole('button',{name:'今日'}).click();
     assert(await page.isHidden('#speedMark'));
+    await checkSpeedMark('');
     assert.equal(await page.textContent('#usageSpeed'),'30.0');
     records.at(-1).estimated=true;
     await updateUsage(totals());
@@ -1481,8 +1572,14 @@ async function run(){
     await stablePress('#send');
     await checkEditor('#message');
     await page.fill('#message','输入中');
+    await page.evaluate(()=>window.notify('update',{phase:'available',automatic:true,version:'1.2.3'}));
+    assert(await page.isHidden('#updateDialog') && await focused()==='message');
+    await page.locator('#message').blur();
+    await page.locator('#updateDialog').waitFor();
+    await page.click('#dismissUpdate');
+    assert.equal(await page.inputValue('#message'),'输入中');
     await page.click('#settings');
-    await page.locator('#shortcuts').evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+    assert(await page.locator('#shortcuts').evaluate(el=>!el.getAnimations({subtree:true}).length));
     await view('shortcuts-expanded');
     const expandedShare=await page.locator('#showShare').boundingBox();
     const expandedUsage=await page.locator('#showUsage').boundingBox();
@@ -1559,6 +1656,12 @@ async function run(){
     assert.deepEqual(await entries(null,turns),[],'自动定位不播放滚动动画');
     assert((await entries(end-50,turns)).length>0,'滚动历史消息时播放入场动画');
     assert.equal(await turns.evaluate(el=>el.scrollHeight-el.clientHeight),end);
+    assert(await turns.evaluate(el=>{
+      const toggle=document.getElementById('chatToggle');
+      toggle.click();
+      toggle.click();
+      return el.scrollTop===el.scrollHeight-el.clientHeight && !el.getAnimations({subtree:true}).length;
+    }),'动画未完就收起再展开对话应直接显示最新消息');
     await page.evaluate(()=>window.setState({turns:[]}));
     const history=[{role:'user',content:'第一问'},{role:'assistant',content:'长回复'.repeat(300)}];
     await page.evaluate(turns=>window.setState({turns}),history);

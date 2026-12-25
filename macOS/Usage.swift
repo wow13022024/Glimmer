@@ -32,6 +32,19 @@ struct ReplyUsage {
     private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
     private var first:TimeInterval?, last:TimeInterval?
 
+    static func failed(_ obj:Object)->Bool {
+        func hasError(_ data:Object)->Bool {
+            guard let error=data["error"] else{return false}
+            return !(error is NSNull)
+        }
+        let response=obj["response"] as? Object ?? obj
+        let choice=(obj["choices"] as? [Object])?.first
+        let errors=["failed","cancelled","canceled","error"]
+        return hasError(obj) || hasError(response) || errors.contains(response["status"] as? String ?? "")
+            || errors.contains(choice?["finish_reason"] as? String ?? obj["done_reason"] as? String ?? "")
+            || ["response.failed","response.cancelled","response.canceled","error"].contains(obj["type"] as? String ?? "")
+    }
+
     private func hasOutput(_ obj:Object)->Bool {
         let choice=(obj["choices"] as? [Object])?.first
         let delta=choice?["delta"] as? Object ?? obj["message"] as? Object
@@ -144,11 +157,6 @@ struct ReplyMeter {
         return output
     }
 
-    private func hasError(_ obj:[String:Any])->Bool {
-        guard let error=obj["error"] else{return false}
-        return !(error is NSNull)
-    }
-
     private mutating func consumeLine()->Bool {
         guard native || buffer.starts(with:"data:".utf8) else{return false}
         let payload=buffer.dropFirst(native ? 0:5)
@@ -164,8 +172,9 @@ struct ReplyMeter {
         let response=obj["response"] as? [String:Any] ?? obj
         let status=response["status"] as? String ?? ""
         let event=obj["type"] as? String ?? ""
-        if hasError(obj) || hasError(response) || ["failed","cancelled","canceled"].contains(status)
-            || ["response.failed","response.cancelled","response.canceled","error"].contains(event) {failed=true}
+        if ReplyUsage.failed(obj) || (obj["done"] as? Bool == true && ["load","unload"].contains(obj["done_reason"] as? String ?? "")) {
+            failed=true
+        }
         let choices=obj["choices"] as? [[String:Any]]
         let hasCounts=measured.update(obj)
         // Responses can stop at the token limit without a separate [DONE] event.

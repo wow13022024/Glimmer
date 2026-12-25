@@ -43,6 +43,12 @@ function responseCounts(obj) {
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
     counts=null;
+    static failed(obj) {
+        const errors=['failed','cancelled','canceled','error'];
+        return !!(obj.error || obj.response?.error || errors.includes(obj.response?.status ?? obj.status) ||
+            errors.includes(obj.choices?.[0]?.finish_reason ?? obj.done_reason) ||
+            ['response.failed','response.cancelled','response.canceled','error'].includes(obj.type));
+    }
     update(obj,now=performance.now()) {
         const choice=obj?.choices?.[0], delta=choice?.delta ?? obj?.message;
         const text=delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.thinking ||

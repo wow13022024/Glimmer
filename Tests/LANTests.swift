@@ -62,7 +62,7 @@ private func check(_ condition: Bool, _ description: String) throws {
                   "expected only the shared model")
     }
 
-    static func queue(_ access: Client, backend: Int) async throws {
+    static func queue(_ access: Client, backend: Int, server:LANServer) async throws {
         // The fixture holds the first generation open without producing tokens.
         // Cancelling it must free the slot so the next stream can start.
         let (pending, headers) = try await session.bytes(for: chat(access, "cancel", stream: true))
@@ -73,6 +73,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         var lines = stream.lines.makeAsyncIterator()
         let first = try await lines.next()
         try check(first?.contains("first") == true, "missing first streamed chunk")
+        try check(server.hasRequests, "update must wait for active requests")
         // The stream is deliberately held open. Exactly three of four further
         // requests should wait, with the fourth refused before we release it.
         try await withThrowingTaskGroup(of: Int.self) { group in
@@ -158,12 +159,13 @@ private func check(_ condition: Bool, _ description: String) throws {
         let choice = (json?["choices"] as? [[String: Any]])?.first
         let answer = (choice?["message"] as? [String: Any])?["content"] as? String
         try check(code == 200 && answer == "已收到", "chat reply missing")
-        try await queue(a, backend: backend)
+        try await queue(a, backend: backend, server:server)
         let (early,_) = try await session.bytes(for: chat(a,"early-close",stream:true))
         var final=early.lines.makeAsyncIterator()
         try check(try await final.next()=="data: [DONE]", "missing terminal frame")
         early.task.cancel()
         server.stop()
+        try check(!server.hasRequests, "stopped relay blocks updates")
         try check(measured==UsageCount(calls:6,reported:6,input:75,output:20,cache:12),"missing terminal usage or cancellation counted")
         var probe=ReplyMeter()
         probe.streaming=true

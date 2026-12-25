@@ -84,6 +84,8 @@ struct SettingsPanel: View {
             HStack {
                 Text("设置").centeredText(.modelTitle)
                 Spacer()
+                RefreshButton(title:"检查更新"){m.checkUpdates?()}
+                    .font(.system(size:14,weight:.medium)).foregroundStyle(.primary.opacity(0.75))
                 Button {m.page = .navigation} label:{
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
                         .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
@@ -93,13 +95,16 @@ struct SettingsPanel: View {
                 VStack(spacing:rowGap) {
                     row("power","开机自启","登录系统后打开 Glimmer",
                         Binding(get:{m.launchAtLogin},set:m.setLaunchAtLogin))
-                        .disabled(m.loginBusy).pageEntry(0)
+                        .disabled(m.loginBusy).scrollEntry()
                     row("plug-zap","自动连接","打开软件时启动上次选择的模型",
                         Binding(get:{m.autoConnect},set:m.setAutoConnect))
-                        .pageEntry(1)
+                        .scrollEntry()
                     row("eye-off","隐藏菜单栏图标","关闭窗口后可从程序坞重新打开",
                         Binding(get:{m.hideMenuBarIcon},set:m.setHideMenuBarIcon))
-                        .pageEntry(2)
+                        .scrollEntry()
+                    row("arrow.clockwise","自动检查更新","发现新版本时提醒我",
+                        Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates))
+                        .scrollEntry()
                 }.coordinateSpace(name:"entryList")
             }.scrollBounceBehavior(.basedOnSize)
                 .frame(maxHeight:m.chat ? .infinity : 4*rowHeight+3*rowGap)
@@ -113,7 +118,11 @@ struct SettingsPanel: View {
         HStack(spacing:0) {
             Button {value.wrappedValue.toggle()} label:{
                 HStack(spacing:12) {
-                    lucideIcon(icon,size:20).foregroundStyle(accent)
+                    Group {
+                        if icon=="arrow.clockwise" {
+                            Image(systemName:icon).font(.system(size:19,weight:.medium))
+                        }else{lucideIcon(icon,size:20)}
+                    }.foregroundStyle(accent)
                         .frame(width:38,height:38).background(accent.opacity(0.11),in:HaloShape.control)
                     let labels = VStack(alignment:.leading,spacing:2) {
                         Text(title).centeredText(.glimmer(15,600))

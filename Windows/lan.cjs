@@ -179,8 +179,7 @@ async function* meter(source,stream,include,onUsage,native=false) {
     function consume(obj) {
         if (!object(obj)) return true;
         const status=obj.response?.status ?? obj.status;
-        if (obj.error || obj.response?.error || ['failed','cancelled','canceled'].includes(status) ||
-            ['response.failed','response.cancelled','response.canceled','error'].includes(obj.type)) failed=true;
+        if (ReplyUsage.failed(obj) || (obj.done===true && ['load','unload'].includes(obj.done_reason))) failed=true;
         const counts=usage.update(obj);
         // Responses can stop at the token limit without a separate [DONE] event.
         if (status==='incomplete' || obj.type==='response.incomplete') {
@@ -242,9 +241,9 @@ async function forward(port,body,res,signal,onUsage,localRoute,upstreamKey) {
         // Native error bodies may contain model paths. Never relay them.
         return fail(res,502,'本地模型未完成请求。');
     }
-    const mime=upstream.headers['content-type']?.split(';')[0];
+    const mime=upstream.headers['content-type']?.split(';')[0].trim().toLowerCase();
     const native=localRoute && mime==='application/x-ndjson';
-    const stream=localRoute ? (native || mime==='text/event-stream') : body.stream;
+    const stream=native || mime==='text/event-stream' || (!localRoute && !mime && body.stream);
     res.writeHead(upstream.statusCode,{
         'Content-Type':native ? 'application/x-ndjson' : stream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
         'Connection':'close','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'
@@ -256,10 +255,12 @@ async function forward(port,body,res,signal,onUsage,localRoute,upstreamKey) {
 
 // Only the launcher-selected model is reachable. The LAN listener below remains authenticated.
 async function openLocal({port,backendPort,name,model,ollama,onUsage,upstreamKey}) {
+    let active=0;
     const calls=['/v1/chat/completions','/v1/completions','/v1/responses'];
     if (ollama) calls.push('/api/chat','/api/generate','/api/show');
     const server=http.createServer(async (req,res)=>{
         const abort=new AbortController();
+        ++active;
         res.once('close',()=>abort.abort());
         try {
             if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.origin!==undefined ||
@@ -294,7 +295,7 @@ async function openLocal({port,backendPort,name,model,ollama,onUsage,upstreamKey
         } catch(e) {
             if (res.headersSent) res.destroy();
             else if (!res.destroyed) fail(res,e instanceof SyntaxError || e instanceof Invalid ? 400:502,'本机请求失败。');
-        }
+        } finally {--active;}
     });
     server.maxConnections=16;
     server.requestTimeout=15000;
@@ -303,7 +304,9 @@ async function openLocal({port,backendPort,name,model,ollama,onUsage,upstreamKey
         server.once('listening',resolve);
         server.listen({port,host:'127.0.0.1',exclusive:true});
     });
-    return ()=>{server.close();server.closeAllConnections();};
+    const close=()=>{server.close();server.closeAllConnections();};
+    close.busy=()=>active>0;
+    return close;
 }
 
 class NoticeError extends Error {}
