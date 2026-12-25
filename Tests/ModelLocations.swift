@@ -1,4 +1,6 @@
 // cat macOS/Catalog.swift macOS/Strata.swift Tests/ModelLocations.swift | swift -
+// 56-byte safetensors header and one U8 weight.
+private let mlxWeightFixture="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
 // GGUF v3 fixture with short text fields and optional uint16 split metadata.
 private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)?=nil,tensors:Int=1,format:Int?=nil)->String {
     func number(_ n:Int,_ width:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:width-1)}
@@ -31,6 +33,9 @@ func checkModelLocations() throws {
     try write(studio.appendingPathComponent("not-llm.gguf"),ggufFixture("clip"))
     try write(studio.appendingPathComponent("Qwen-speed-projection.gguf"))
     try write(studio.appendingPathComponent("projector.gguf"))
+    try write(studio.appendingPathComponent("Qwen3-Embedding-8B-Q4_K_M.gguf"),ggufFixture("qwen3"))
+    try write(studio.appendingPathComponent("qwen4-mtp-q4_k_m.gguf"))
+    try write(studio.appendingPathComponent("Llama-lora-adapter.gguf"))
     let trunk=studio.appendingPathComponent("prepared/UD-Q4_K_XL/trunk40.gguf")
     try write(trunk)
     for name in ["metal/compact/Compact.gguf","mtp/mtp-q2_0.gguf","Qwen4-35B-A3B-PLE-Q4.gguf","Qwen4-35B-A3B-PLE-Q8_0.gguf"] {
@@ -52,7 +57,8 @@ func checkModelLocations() throws {
     try fm.createDirectory(at:snapshot,withIntermediateDirectories:true)
     for name in ["config.json","tokenizer.json","model.safetensors"] {
         let blob=hf.appendingPathComponent("blobs/"+name+".blob")
-        try write(blob,name=="config.json" ? #"{"model_type":"llama","architectures":["LlamaForCausalLM"]}"#:"test")
+        try write(blob,name=="config.json" ? #"{"model_type":"llama","architectures":["LlamaForCausalLM"]}"#:
+                  name=="model.safetensors" ? mlxWeightFixture : "{}")
         try fm.createSymbolicLink(at:snapshot.appendingPathComponent(name),withDestinationURL:blob)
     }
     for (folder,config) in [
@@ -66,7 +72,7 @@ func checkModelLocations() throws {
         let path=user.appendingPathComponent("Models/"+folder)
         try write(path.appendingPathComponent("config.json"),config)
         try write(path.appendingPathComponent("tokenizer.json"))
-        try write(path.appendingPathComponent("model.safetensors"))
+        try write(path.appendingPathComponent("model.safetensors"),mlxWeightFixture)
     }
     let ollama=base.appendingPathComponent("relocated")
     let db=user.appendingPathComponent("Library/Application Support/Ollama/db.sqlite")
@@ -157,7 +163,7 @@ func checkSpotlightLocations() throws {
     let dir=URL(fileURLWithPath:"/Users/Shared").appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
     defer {try? fm.removeItem(at:dir)}
-    for (name,contents) in ["test.gguf":ggufFixture(),"model.safetensors":"test","tokenizer.json":"test",
+    for (name,contents) in ["test.gguf":ggufFixture(),"model.safetensors":mlxWeightFixture,"tokenizer.json":"test",
                             "config.json":#"{"model_type":"llama","architectures":["LlamaForCausalLM"]}"#] {
         try Data(contents.utf8).write(to:dir.appendingPathComponent(name))
     }

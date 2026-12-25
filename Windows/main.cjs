@@ -6,21 +6,60 @@ const {pathToFileURL}=require('node:url');
 const {Backend}=require('./backend.cjs');
 
 const name='Glimmer';
+const appId='local.mooebing.glimmer';
 const file=path.join(__dirname,'index.html');
-const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey']);
+const trayFile=path.join(__dirname,'tray.html');
+const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon']);
 let win, tray, backend, shuttingDown=false, finished=false, picked=null;
-let trayPhase='', trayStatus='', trayStopTimer;
+let trayIcon, trayPhase='', trayStatus='', trayStopTimer, popup;
+const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
+function loginItem(enabled){
+    if(!app.isPackaged)return false;
+    // Electron parses this lookup as a command line. Quote even when passing
+    // only an executable so a space in the user profile doesn't split its path.
+    const read=()=>app.getLoginItemSettings({path:'"'+process.execPath+'"',args:[]}).launchItems
+        .some(item=>item.scope==='user' && item.name===appId && !item.args.length && item.enabled);
+    const active=read();
+    if(typeof enabled!=='boolean' || active===enabled)return active;
+    app.setLoginItemSettings({name:appId,path:process.execPath,args:[],openAtLogin:enabled,enabled});
+    return read();
+}
 function show(){
     if (!win || win.isDestroyed()) return;
     if(win.isMinimized())win.restore();
     win.show();
     win.focus();
 }
+function closeWindow(){
+    if(tray)win.hide();
+    else win.minimize();
+}
 function emit(event,data){
     if(win && !win.isDestroyed())win.webContents.send('glimmer:update',event,data);
 }
 function syncTray(state,showStopping=false){
-    if(!tray || shuttingDown)return;
+    if(shuttingDown)return;
+    if(state.hideTrayIcon){
+        if(!tray)return;
+        clearTimeout(trayStopTimer);
+        trayStopTimer=null;
+        closePopup();
+        tray.destroy();
+        tray=null;
+        // A close event may have hidden the window just before the preference arrived.
+        if(!win.isVisible() && !win.isMinimized()){
+            win.showInactive();
+            win.minimize();
+        }
+        return;
+    }
+    if(!tray){
+        tray=new Tray(trayIcon);
+        tray.on('click',show);
+        tray.on('right-click',openPopup);
+        trayPhase=trayStatus='';
+        showStopping=true;
+    }
     const phase=state.phase==='starting'?'loading':state.phase;
     if(phase==='stopping' && !showStopping && trayPhase!=='stopping'){
         trayStopTimer ??= setTimeout(()=>syncTray(backend.snapshot(),true),300);
@@ -28,24 +67,68 @@ function syncTray(state,showStopping=false){
     }
     clearTimeout(trayStopTimer);
     trayStopTimer=null;
-    const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
     const status=name+' · '+phases[phase]+(state.sharing?' · 网络共享中':'');
     if(status!==trayStatus){tray.setToolTip(status);trayStatus=status;}
     if(phase===trayPhase)return;
     trayPhase=phase;
-    tray.setContextMenu(Menu.buildFromTemplate([
-        {label:'显示窗口',click:show},
-        {label:phase==='off'?'启动模型':phase==='ready'?'停止模型':phases[phase],
-         enabled:phase!=='stopping',click(){
+    updatePopup();
+}
+function trayItems(){
+    return [
+        {id:'show',label:'显示窗口',click:show},
+        {id:'toggle',label:trayPhase==='off'?'启动模型':trayPhase==='ready'?'停止模型':phases[trayPhase],
+         enabled:trayPhase!=='stopping',click(){
             const {phase,selected}=backend.snapshot();
             if(phase==='stopping' || shuttingDown)return;
             if(phase==='off'){show();if(!selected){emit('browse');return;}}
             void backend.invoke(phase==='off'?'start':'stop');
          }},
-        {label:'网络共享',click(){show();emit('sharePanel');}},
-        {label:'用量统计',click(){show();emit('usagePanel');}},
-        {label:'退出软件',click:()=>app.quit()}
-    ]));
+        {id:'share',label:'网络共享',click(){show();emit('sharePanel');}},
+        {id:'usage',label:'用量统计',click(){show();emit('usagePanel');}},
+        {id:'quit',label:'退出软件',click:()=>app.quit()}
+    ];
+}
+function closePopup(){
+    const menu=popup;
+    popup=null;
+    if(menu && !menu.isDestroyed())menu.destroy();
+}
+function updatePopup(){
+    if(!popup || popup.isDestroyed())return;
+    const items=trayItems().map(({id,label,enabled=true})=>({id,label,enabled}));
+    popup.webContents.send('tray:state',{items,dark:nativeTheme.shouldUseDarkColorsForSystemIntegratedUI});
+}
+function openPopup(){
+    if(!tray || shuttingDown)return;
+    closePopup();
+    const fallback=()=>tray.popUpContextMenu(Menu.buildFromTemplate(trayItems()));
+    if(nativeTheme.shouldUseHighContrastColors || nativeTheme.inForcedColorsMode)return fallback();
+    // Electron reports the cursor and display work area in the same logical units.
+    const point=screen.getCursorScreenPoint(),area=screen.getDisplayNearestPoint(point).workArea;
+    const width=112,height=170; // Five 30 DIP rows, 4 DIP inset and 6 DIP shadow on each edge.
+    if(area.width<width || area.height<height)return fallback();
+    const x=Math.max(area.x,Math.min(point.x-width/2,area.x+area.width-width));
+    const y=Math.max(area.y,Math.min(point.y-height>=area.y ? point.y-height:point.y,area.y+area.height-height));
+    const menu=popup=new BrowserWindow({x,y,width,height,frame:false,show:false,title:name,
+        resizable:false,maximizable:false,minimizable:false,fullscreenable:false,skipTaskbar:true,
+        transparent:true,backgroundColor:'#00000000',thickFrame:false,hasShadow:false,roundedCorners:false,alwaysOnTop:true,
+        webPreferences:{preload:path.join(__dirname,'tray.cjs'),sandbox:true,contextIsolation:true,
+            nodeIntegration:false,webSecurity:true,devTools:false}});
+    const failed=()=>{if(popup===menu){closePopup();if(!shuttingDown)fallback();}};
+    menu.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    menu.webContents.on('will-navigate',e=>e.preventDefault());
+    menu.webContents.once('render-process-gone',failed);
+    menu.webContents.once('preload-error',failed);
+    menu.webContents.once('dom-ready',()=>{if(popup===menu)updatePopup();});
+    menu.once('ready-to-show',()=>{
+        if(popup!==menu || shuttingDown)return;
+        updatePopup();
+        menu.show();
+        menu.focus();
+    });
+    menu.on('blur',()=>{if(popup===menu)closePopup();});
+    menu.on('closed',()=>{if(popup===menu)popup=null;});
+    menu.loadFile(trayFile).catch(failed);
 }
 function trusted(sender){
     return win && !win.isDestroyed() && sender.senderFrame===win.webContents.mainFrame &&
@@ -58,9 +141,17 @@ function resize(height){
     win.setBounds({width:390,height:h,x:b.x,y:Math.max(a.y,Math.min(b.y,a.y+a.height-h))});
 }
 function bind(){
+    ipcMain.on('tray:action',(e,id)=>{
+        if(shuttingDown || !popup || !popup.isVisible() || e.sender!==popup.webContents ||
+           e.senderFrame!==popup.webContents.mainFrame || e.senderFrame.url!==pathToFileURL(trayFile).href)return;
+        const item=trayItems().find(row=>row.id===id);
+        if(id!=='close' && (!item || item.enabled===false))return;
+        closePopup();
+        item?.click();
+    });
     ipcMain.handle('glimmer:action', async(e,action,arg)=>{
         if(!trusted(e) || !actions.has(action) || shuttingDown)return;
-        if(action==='share' && typeof arg!=='boolean')return;
+        if(['share','launchAtLogin','autoConnect','hideTrayIcon'].includes(action) && typeof arg!=='boolean')return;
         if(action==='resetShareKey'){
             const {response}=await dialog.showMessageBox(win,{
                 type:'warning',title:'重置密钥',message:'重置访问密钥？',
@@ -80,7 +171,7 @@ function bind(){
         switch(cmd){
             case 'usage':return backend.usageReport(value===true ? true:'auto');
             case 'minimize':win.minimize();break;
-            case 'close':win.hide();break;
+            case 'close':closeWindow();break;
             case 'height':resize(value);break;
             case 'copy':clipboard.writeText(backend.snapshot().endpoint);return true;
             case 'shareCopy':{
@@ -100,10 +191,11 @@ function bind(){
     });
 }
 async function launch(){
+    // The main window opts into dark colors in its own stylesheet.
     Menu.setApplicationMenu(null);
-    nativeTheme.themeSource='dark';
     const icon=nativeImage.createFromPath(path.join(__dirname,'Icon.png'));
-    backend=new Backend({dataDir:app.getPath('userData'),resourcesDir:process.resourcesPath,safeStorage,
+    trayIcon=icon.resize({width:32,height:32});
+    backend=new Backend({dataDir:app.getPath('userData'),resourcesDir:process.resourcesPath,safeStorage,loginItem,
         notify(event,data){emit(event,data);if(event==='state')syncTray(data);}});
     // Let Chromium antialias the CSS outline at the current DPI. Native window regions
     // clip whole pixels and a system backdrop paints beyond the transparent corners.
@@ -115,15 +207,16 @@ async function launch(){
     win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
     win.webContents.on('will-navigate',e=>e.preventDefault());
     win.webContents.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
-    win.on('close',e=>{if(!finished){e.preventDefault();win.hide();}});
+    win.on('close',e=>{if(!finished){e.preventDefault();closeWindow();}});
+    win.on('focus',()=>backend.syncLoginItem());
     win.once('ready-to-show',show);
-    tray=new Tray(icon.resize({width:32,height:32}));
-    tray.on('click',show);syncTray(backend.snapshot());
+    nativeTheme.on('updated',updatePopup);
+    syncTray(backend.snapshot());
     bind();
     await win.loadFile(file);
 }
 app.setName(name);
-app.setAppUserModelId('local.mooebing.glimmer');
+app.setAppUserModelId(appId);
 app.commandLine.appendSwitch('lang','zh-CN');
 // Keep upgrades on the same profile and single-instance lock as the old product.
 const previous=path.join(app.getPath('appData'),'微光智能');
@@ -140,6 +233,7 @@ else {
         if(shuttingDown)return;
         shuttingDown=true;
         clearTimeout(trayStopTimer);
+        closePopup();
         backend.invoke('quit').finally(()=>{finished=true;tray?.destroy();app.quit();});
     });
     app.whenReady().then(launch).catch(()=>{dialog.showErrorBox(name+' 启动失败','请检查应用文件和访问权限后重试。');app.quit();});

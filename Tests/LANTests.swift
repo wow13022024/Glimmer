@@ -230,8 +230,12 @@ private func check(_ condition: Bool, _ description: String) throws {
         var localUsage=UsageCount(), sharedUsage=UsageCount()
         try localServer.startLocal(port:taken,backendPort:backend,name:a.model,model:a.model,ollama:false,
                                    upstreamKey:engineKey) {localUsage.add($0)}
-        let shared=try server.start(host:host,backendPort:backend,model:a.model,verifier:replacement,
+        let shared=try server.start(host:host,backendPort:backend,model:"disk-model",verifier:replacement,upstreamModel:a.model,
                                     upstreamKey:engineKey,onUsage:{sharedUsage.add($0)},onLoss:{})
+        try check(shared.model=="disk-model","engine alias published instead of disk name")
+        try await list(Client(access:shared,key:saved))
+        let alias=Client(access:LANAccess(url:shared.url,verifier:replacement,model:a.model),key:saved)
+        try check(try await fetch(chat(alias,"strata")).0==400,"backend alias accepted as public model")
         try check(try await fetch(request(shared.url+"/models",key:engineKey)).0==401,"upstream token accepted by public gateway")
         try await checkEngineRelay(Client(access:access,key:"client-only"),engineKey:engineKey)
         try await checkEngineRelay(Client(access:shared,key:saved),engineKey:engineKey)

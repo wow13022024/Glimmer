@@ -326,7 +326,7 @@ struct PageCard:View {
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .haloSurface(HaloShape.panel)
             .contentShape(HaloShape.panel)
-        }.buttonStyle(QuietButton()).frame(height:expanded ? nil:114)
+        }.buttonStyle(QuietButton())
         .accessibilityLabel(title).accessibilityHint(subtitle)
     }
 }
@@ -500,8 +500,23 @@ private struct ScrollEntry:ViewModifier {
     }
 }
 
+// The opening stagger belongs to the row's lifetime, independent of switch or model updates.
+private struct PageEntry: ViewModifier {
+    let index: Int
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        content.opacity(appeared ? 1 : 0).offset(y: appeared ? 0 : 10)
+            .onAppear {
+                withAnimation(.easeOut(duration: 0.25).delay(Double(index) * 0.045)) { appeared = true }
+            }
+            .scrollEntry()
+    }
+}
+
 extension View {
     func scrollEntry(start:CGFloat?=0)->some View {modifier(ScrollEntry(start:start))}
+    func pageEntry(_ index:Int)->some View {modifier(PageEntry(index:index))}
 }
 
 struct ContextBrowser:View {

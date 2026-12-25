@@ -2,12 +2,13 @@ import SwiftUI
 import AppKit
 
 // Keep the hit target fixed. Stretch the visual only, with the far end anchored.
-private struct ShareSwitch: View {
+private struct GlimmerSwitch: View {
+    let label:String
     @Binding var isOn: Bool
     @Environment(\.isEnabled) private var enabled
     @State private var translation: CGFloat?
 
-    private let width: CGFloat = 38
+    private let width: CGFloat = 40
     private let thumb: CGFloat = 18
     private let inset: CGFloat = 2
     private var travel: CGFloat { width - thumb - 2 * inset }
@@ -68,8 +69,76 @@ private struct ShareSwitch: View {
             return .handled
         }
         .accessibilityRepresentation {
-            Toggle("启用共享", isOn: $isOn).toggleStyle(.switch)
+            Toggle(label, isOn: $isOn).toggleStyle(.switch)
         }
+    }
+}
+
+struct SettingsPanel: View {
+    @ObservedObject var m:Model
+    private let rowHeight:CGFloat = 56
+    private let rowGap:CGFloat = 10
+
+    var body:some View {
+        VStack(spacing:14) {
+            HStack {
+                Text("设置").centeredText(.modelTitle)
+                Spacer()
+                Button {m.page = .navigation} label:{
+                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
+                        .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
+                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("返回功能")
+            }
+            ScrollView {
+                VStack(spacing:rowGap) {
+                    row("power","开机自启","登录系统后打开 Glimmer",
+                        Binding(get:{m.launchAtLogin},set:m.setLaunchAtLogin))
+                        .disabled(m.loginBusy).pageEntry(0)
+                    row("plug-zap","自动连接","打开软件时启动上次选择的模型",
+                        Binding(get:{m.autoConnect},set:m.setAutoConnect))
+                        .pageEntry(1)
+                    row("eye-off","隐藏菜单栏图标","关闭窗口后可从程序坞重新打开",
+                        Binding(get:{m.hideMenuBarIcon},set:m.setHideMenuBarIcon))
+                        .pageEntry(2)
+                }.coordinateSpace(name:"entryList")
+            }.scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight:m.chat ? .infinity : 4*rowHeight+3*rowGap)
+        }
+        .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        .onExitCommand {m.page = .navigation}
+    }
+
+    private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>)->some View {
+        HStack(spacing:0) {
+            Button {value.wrappedValue.toggle()} label:{
+                HStack(spacing:12) {
+                    lucideIcon(icon,size:20).foregroundStyle(accent)
+                        .frame(width:38,height:38).background(accent.opacity(0.11),in:HaloShape.control)
+                    let labels = VStack(alignment:.leading,spacing:2) {
+                        Text(title).centeredText(.glimmer(15,600))
+                        spacedText(detail).centeredText(.glimmer(12),lift:0.5).foregroundStyle(.secondary)
+                    }
+                    labels.lineLimit(1).truncationMode(.tail)
+                    .frame(minWidth:0,maxWidth:.infinity,alignment:.leading)
+                    #if DEBUG
+                    // Measure the full copy independently of the visible text's truncation.
+                    .background {
+                        labels.fixedSize().hidden().onGeometryChange(for:Bool.self) { proxy in
+                            guard let column=proxy.bounds(of:.named("settingColumn")),column.width>0 else{return true}
+                            return proxy.size.width<=column.width
+                        } action:{ fits in
+                            assert(fits,"设置文案超宽，请精简名称或描述：\(title)")
+                        }
+                    }
+                    .coordinateSpace(name:"settingColumn")
+                    #endif
+                    .padding(.trailing,12)
+                }.frame(height:rowHeight).contentShape(Rectangle())
+            }.buttonStyle(QuietButton()).accessibilityHidden(true)
+            GlimmerSwitch(label:title,isOn:value).accessibilityHint(detail)
+        }
+        .padding(.leading,16).padding(.trailing,8).haloSurface(HaloShape.row)
     }
 }
 
@@ -96,7 +165,7 @@ struct SharingPanel: View {
                     .foregroundStyle(m.access != nil ? accent : .secondary)
                 Text("启用共享").centeredBody(500)
                 Spacer(minLength: 0)
-                ShareSwitch(isOn: Binding(get: { m.shareEnabled }, set: m.setSharing))
+                GlimmerSwitch(label:"启用共享",isOn: Binding(get: { m.shareEnabled }, set: m.setSharing))
                     .id(m.selected?.id).disabled(m.selected == nil)
                 Divider().frame(height: 16)
                 Button { confirmReset = true } label: {

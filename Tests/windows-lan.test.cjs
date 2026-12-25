@@ -110,6 +110,19 @@ async function local(t, answer, autostart=true) {
         peer:p=>peer=p,nic:n=>interfaces=n,conflict:()=>busy=true};
 }
 
+test('复用磁盘模型时共享列表和客户端用磁盘 ID，只有本机引擎用服务别名',async t=>{
+    const {b,send,chat,calls}=await local(t);
+    b.track.item.backend='GGUF';
+    b.track.instance='engine-alias';
+    const state=await b.invoke('share',true);
+    assert.equal(state.shareModel,'local-a');
+    assert.equal((await (await send('/v1/models')).json()).data[0].id,'local-a');
+    assert.equal((await chat({model:'engine-alias'})).status,400);
+    assert.equal((await chat()).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),['engine-alias']);
+    await b.invoke('share',false);
+});
+
 test('只选择物理私网 IPv4 并按实际掩码限制网段',t=>{
     t.mock.method(os,'networkInterfaces',()=>({
         ...wifi('169.254.1.1'),

@@ -63,7 +63,7 @@ import SQLite3
         weight["mediaType"]="application/vnd.ollama.image.tensor"
         draft["name"]="draft/config.json"
         for tag in ["a","b"] {
-            let manifest:Object=["config":config,"layers":[draft,weight,
+            let manifest:Object=["config":config,"runner":"mlx","layers":[draft,weight,
                 ["name":"config.json","digest":"sha256:"+digest,"size":990]]]
             try JSONSerialization.data(withJSONObject:manifest).write(to:dir.appendingPathComponent(tag))
         }
@@ -77,6 +77,7 @@ import SQLite3
         let merged=Catalog.merge(disk,api,["models":[lm,lm]])
         precondition(merged.filter{$0.name=="local:a"}.map{$0.backend} == [.external])
         precondition(merged.first{$0.name=="local:a"}?.usageID==disk.first{$0.name=="local:a"}?.usageID)
+        precondition(merged.first{$0.name=="local:a"}?.badges==["MLX"])
         precondition(merged.first{$0.name=="local:a"}?.contexts==[8,16,32,64,128,256,512,1024])
         precondition(Catalog.contextLimit(["max_position_embeddings":true])==nil)
         precondition(Catalog.contextLimit(["max_position_embeddings":Int.max])==nil)
@@ -84,6 +85,39 @@ import SQLite3
         precondition(merged.filter{$0.name=="local:b"}.map{$0.size}.sorted() == [1409,1500])
         precondition(merged.first{$0.backend == .studio}?.badges == ["LM Studio","Q4_K_M"])
         precondition(merged.first{$0.backend == .studio}?.capabilities == ["文本","视觉","工具","思考"])
+        let variants:[Object]=[
+            ["key":"gemma-4-26b-a4b","type":"llm","format":"gguf","quantization":["name":"unknown"],"selected_variant":"google/gemma-4-26b-a4b@q4_k_m"],
+            ["key":"qwen3.5-9b","type":"llm","format":"mlx","quantization":["name":"4bit"]]]
+        let studioModels=Catalog.serviceModels(.studio,["models":variants])
+        precondition(studioModels.map(\.badges)==[["LM Studio","GGUF","Q4_K_M"],["LM Studio","MLX","4bit"]])
+        let mixed:[Object]=[
+            ["id":"mistral-small-awq","meta":["n_ctx_train":131072,"n_ctx":4096],"input_modalities":["text","image"]],
+            ["id":"vec","task":"text-embedding"],["id":"rank","type":"reranking"],["id":"voice","type":"tts"],
+            ["id":"audio","task":"automatic-speech-recognition"],["id":"embed","capabilities":["embedding"]],
+            ["id":"BAAI/bge-m3"],["id":"Qwen/Qwen3-Embedding-8B"],["id":"nomic-embed-text-v1.5"],
+            ["id":"bge-reranker-v2-m3"],["id":"text-embedding-3-small"],["id":"gemma","task":"text_to_speech"],
+            ["id":"vision","output_modalities":["image"]],["id":"bad\nid"],["id":"broken","status":"FAILED"]]
+        let filtered=Catalog.serviceModels(.compatible,["models":mixed.map{$0.merging(["servicePort":14211]){a,_ in a}}])
+        precondition(filtered.count==1 && filtered[0].maxContext==131072 && filtered[0].serviceContext==4096)
+        precondition(filtered[0].capabilities==["文本","视觉"] && filtered[0].badges.contains("AWQ"))
+        let pathID="/home/user/hub/models--mlx-community--qwen3.5-9b-4bit/snapshots/123abc"
+        let pathModels=Catalog.serviceModels(.compatible,["models":[
+            ["id":pathID,"servicePort":14211],["id":"/tmp/Kimi-K2.5-00001-of-00002.gguf","servicePort":14212],
+            ["id":"bge-m3","servicePort":14213,"task":"text-generation"]]],engines:[14211:.mlx,14212:.llamafile])
+        precondition(pathModels.map(\.title)==["Qwen3.5 9B","Kimi-K2.5","bge-M3"])
+        precondition(pathModels[0].name==pathID && pathModels[0].badges.contains("4bit"))
+        let apple:[Object]=[
+            ["id":"claude-local/org--qwen4-35b-a3b-4bit","servicePort":14214,"owned_by":"basalt","is_loaded":true,
+             "display_name":"org/qwen4-35b-a3b-4bit","context_window":32768,"capabilities":["completion","tools"]],
+            ["id":"claude-local/org--other","servicePort":14214,"owned_by":"basalt","is_loaded":false],
+            ["id":"vectors","servicePort":14214,"owned_by":"basalt","is_loaded":true,"task":"embedding"],
+            ["id":"qwen4","servicePort":14215,"owned_by":"splash","input_modalities":["text","image"],"context_length":65536],
+            ["id":"default","servicePort":14215,"owned_by":"splash","root":"qwen4"]]
+        let macEngines=Catalog.serviceModels(.compatible,["models":apple],engines:[14214:.basalt,14215:.splash])
+        precondition(macEngines.count==2 && macEngines[0].title=="org/Qwen4 35B-A3B" && macEngines[0].name.hasPrefix("claude-local/"))
+        precondition(macEngines[0].serviceContext==32768 && macEngines[0].badges.contains("BASALT"))
+        precondition(macEngines[1].name=="qwen4" && macEngines[1].serviceContext==65536 && macEngines[1].capabilities==["文本","视觉"])
+        precondition(Catalog.serviceModels(.compatible,["models":apple]).count==2)
         precondition(merged.count==4 && Set(merged.map{$0.id}).count==4)
         let file=disk.first{$0.name=="local:a"}!
         let fingerprint=file.manifestDigest!
@@ -189,7 +223,25 @@ import SQLite3
             return LocalPorts.pythonEngine(pid==4 ? "/opt/bin/python3 -u -m mlx_lm.server --model x":"python -m http.server")
         }
         precondition(detected.engines==[15104:.mlx,15106:.llama])
+        let exact=LocalPorts.parseListeners("p8\ncmlx_lm.server_v2\nn127.0.0.1:15108\nn127.0.0.1:15108->127.0.0.1:15109\n")
+        precondition(exact.engines==[15108:.mlx])
+        let native=LocalPorts.parseListeners("p9\ncllamafile\nn*:15109\np10\ncmistralrs-server\nn127.0.0.1:15110\np11\ncmistralrs-other\nn*:15111\n")
+        precondition(native.engines==[15109:.llamafile,15110:.mistralrs])
+        let apple=LocalPorts.parseListeners("p20\ncbasalt\nn*:15112\np21\ncBasalt\nn127.0.0.1:15113\np22\ncBasalt-other\nn*:15114\n")
+        precondition(apple.engines==[15112:.basalt,15113:.basalt])
+        precondition(LocalPorts.pythonEngine("/Applications/Splash.app/python/bin/python3 -u -P -m server.server /My Models/Qwen --model qwen4 --binary /My Apps/Splash/engine/splash --port 8000 --serve-record /tmp/record")==APIEngine.splash)
+        precondition(LocalPorts.pythonEngine("python -m server.server /data --model q --binary /src/build/splash --port 8877")==APIEngine.splash)
+        precondition(LocalPorts.pythonEngine("python -m server.server /data --model q --binary /src/build/other --port 8877")==nil)
         precondition(LocalPorts.pythonEngine("python /opt/bin/vllm serve model")==APIEngine.vllm)
+        precondition(LocalPorts.pythonEngine("python -m vllm.entrypoints.cli.main serve model")==APIEngine.vllm)
+        precondition(LocalPorts.pythonEngine("python /opt/bin/sglang serve --model-path model")==APIEngine.sglang)
+        precondition(LocalPorts.pythonEngine(#"python -m "sglang.cli.main" "serve" --model-path tiny"#)==APIEngine.sglang)
+        precondition(LocalPorts.pythonEngine("python -m mlx_lm server --model tiny")==APIEngine.mlx)
+        precondition(LocalPorts.pythonEngine(#""/AI Lab/bin/python3" "/AI Lab/bin/mlx_lm" server_v2"#)==APIEngine.mlx)
+        precondition(LocalPorts.pythonEngine("python -m mlx_lm.server_v2 --model tiny")==APIEngine.mlx)
+        precondition(LocalPorts.pythonEngine("python -m mlx_vlm server --model tiny")==APIEngine.vlm)
+        precondition(LocalPorts.pythonEngine("python -I -X utf8 -m llama_cpp.server")==APIEngine.llama)
+        precondition(LocalPorts.pythonEngine(#"python "-m" "serve.server" "--engine=strata""#)==APIEngine.strata)
         precondition(LocalPorts.pythonEngine("python -m llama_cpp.server")==APIEngine.llama)
         precondition(LocalPorts.pythonEngine("python -m mlx_vlm.server")==APIEngine.vlm)
         precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --config model.json")==APIEngine.strata)
@@ -219,6 +271,11 @@ import SQLite3
         precondition(LocalPorts.pythonEngine(#""/AI Lab/bin/Python" '/AI Lab/bin/mlx_vlm.server' --port 8123"#)==APIEngine.vlm)
         precondition(LocalPorts.pythonEngine(#"'/AI Lab/python3' -m "sglang.launch_server""#)==APIEngine.sglang)
         for invalid in ["python -c test -m mlx_lm.server","python unrelated.py vllm serve","python -m llama_cpp.server.unknown",
+                        "python -m mlx_lm generate --prompt server","python /bin/mlx_lm server_v22",
+                        "python -m mlx_vlm generate server","python -m mlx_lm.server_v2.inspect",
+                        "python /bin/sglang generate serve","python unrelated.py sglang serve",
+                        "python -m sglang.cli.main version","python -m vllm.entrypoints.cli.main bench serve",
+                        "python -X utf8 -c print(1) -m mlx_lm server",
                         "python /opt/server.py --engine strata","python -m serve.server --engine strata-other",
                         "python -m serve.server --prompt --engine strata","python arbitrary.py /opt/serve/server.py --engine strata",
                         "python -m serve.server --engine mock","python strata.py inspect",
@@ -235,6 +292,7 @@ import SQLite3
         precondition(LocalPorts.output("/bin/echo",["ok"],deadline:.now()+2)=="ok\n")
         precondition(OpenCodeEndpoint.localPort("https://elsewhere:15000")==nil)
         precondition(OpenCodeEndpoint.localPort("127.0.0.1:99999")==nil)
+        precondition(OpenCodeEndpoint.localPort("http://localhost:15100/v1/")==15100)
         let config=root.appendingPathComponent("client-test.jsonc")
         let env=["OPENCODE_CONFIG":config.path]
         let local=LocalModel(backend:.ollama,name:"qwen:4b")
@@ -354,8 +412,9 @@ import SQLite3
         m.base=engine
         let fixturePath=m.portHome.appendingPathComponent("Models/auto-test")
         try fm.createDirectory(at:fixturePath,withIntermediateDirectories:true)
-        for name in ["config.json","tokenizer.json","model.safetensors"] {
-            try Data(#"{"model_type":"glimmer_test_only"}"#.utf8).write(to:fixturePath.appendingPathComponent(name))
+        let weight="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
+        for (name,value) in ["config.json":#"{"model_type":"glimmer_test_only"}"#,"tokenizer.json":"{}","model.safetensors":weight] {
+            try Data(value.utf8).write(to:fixturePath.appendingPathComponent(name))
         }
         m.folders.append(signals.path)
         // Select a cached disk model while refresh is waiting on the old service.
@@ -379,10 +438,49 @@ import SQLite3
         try fm.createDirectory(at:server.deletingLastPathComponent(),withIntermediateDirectories:true)
         try fm.createDirectory(at:module.deletingLastPathComponent(),withIntermediateDirectories:true)
         try Data("fixture".utf8).write(to:module)
-        try Data("#!/bin/sh\nexit 1".utf8).write(to:server)
+        let fixtureScript="""
+        #!/usr/bin/python3
+        import http.server,json,sys
+        if len(sys.argv)!=3: sys.exit(1)
+        class Endpoint(http.server.BaseHTTPRequestHandler):
+            def send(self,obj):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(obj).encode())
+            def do_GET(self):
+                self.send({'data':[{'id':sys.argv[1],'context_length':4096}]})
+            def do_POST(self):
+                body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                assert body['model']==sys.argv[1]
+                self.send({'choices':[{}],'usage':{'prompt_tokens':8,'completion_tokens':1}})
+        with http.server.HTTPServer(('127.0.0.1',0),Endpoint) as server:
+            open(sys.argv[2],'w').close()
+            server.serve_forever()
+        """
+        try Data(fixtureScript.utf8).write(to:server)
         try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:server.path)
+        let ready=signals.appendingPathComponent("mlx-ready")
+        let listener=Process()
+        listener.executableURL=URL(fileURLWithPath:"/usr/bin/python3")
+        listener.arguments=[server.path,fixturePath.path,ready.path]
+        listener.standardError=FileHandle.nullDevice
+        try listener.run()
+        defer {if listener.isRunning {listener.terminate()}}
+        try await wait{fm.fileExists(atPath:ready.path)}
         m.scan();try await wait{!m.scanning}
         precondition(m.models.filter{$0.name=="auto-test"}.count==1 && !m.folders.contains(fixturePath.path))
+        guard let diskMLX=m.models.first(where:{$0.backend == .mlx && $0.name=="auto-test"}),
+              m.models.contains(where:{$0.apiEngine == .mlx && $0.name==fixturePath.path}) else{throw Issue("Missing test MLX listener")}
+        m.select(diskMLX);m.start();try await wait{m.phase == .ready}
+        precondition(m.borrowed && m.process==nil && m.chatName==fixturePath.path && m.actualContext==4096)
+        precondition(m.selected?.id==diskMLX.id)
+        m.stop();try await wait{m.phase == .off}
+        precondition(listener.isRunning)
+        listener.terminate();listener.waitUntilExit()
+        m.apply(m.models.first{$0.usageID==file.usageID}!)
+        m.scan();try await wait{!m.scanning}
+        precondition(!m.models.contains{$0.name==fixturePath.path})
+        print("Discovered MLX-LM test listener, matched exact directory without a second process and detached OK")
         let folderOnly=signals.appendingPathComponent("folder-only")
         try Data().write(to:folderOnly)
         let unrelated=URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("added-later.gguf")
@@ -450,7 +548,7 @@ import SQLite3
         try Data().write(to:signals.appendingPathComponent("refresh-continue"))
         try await wait{m.phase == .ready}
         precondition(m.selected?.id==api.id)
-        precondition(m.borrowed && m.port != api.servicePort && m.usage.rows.isEmpty)
+        precondition(m.borrowed && m.port != api.servicePort && m.usage.rows.isEmpty && m.actualContext==8192)
         let stale=m.models.first{$0.backend == .ollama && $0.name=="local:b" && $0.path==file.path}!
         try Data("{}".utf8).write(to:URL(fileURLWithPath:stale.manifestPath!))
         precondition(stale.verifiedRepository()==nil)
@@ -606,6 +704,17 @@ import SQLite3
         defer {if original.isRunning {original.terminate()}}
         model.scan();try await wait{!model.scanning}
         guard let automatic=model.models.first(where:{$0.apiEngine == .llama && $0.name==name}) else{throw Issue("No automatic llama.cpp endpoint")}
+        guard let disk=model.models.first(where:{$0.backend == .gguf && $0.name=="Tiny"}) else{throw Issue("Missing GGUF")}
+        model.select(disk)
+        let earlier=model.usage.rows.filter{$0.modelID==disk.usageID}.reduce(0){$0+$1.values.calls}
+        model.start();try await wait{model.phase == .ready}
+        precondition(model.borrowed && model.process==nil && model.chatName==name && model.actualContext==1024)
+        precondition(model.selected?.id==disk.id && model.selected?.servicePort==nil)
+        _=try await model.json("/v1/chat/completions",["model":disk.name,"messages":[["role":"user","content":"hello"]],"max_tokens":1],at:model.endpoint)
+        try await wait{model.usage.rows.filter{$0.modelID==disk.usageID}.reduce(0){$0+$1.values.calls}>earlier}
+        model.stop();try await wait{model.phase == .off}
+        precondition(original.isRunning)
+        print("Disk GGUF matched the running llama.cpp path, alias, context, usage and safe disconnect OK")
         model.select(automatic)
         original.terminate();original.waitUntilExit()
         let second=try freePort(11602,excluding:first)
@@ -613,6 +722,7 @@ import SQLite3
         defer {if replacement.isRunning {replacement.terminate()}}
         model.start();try await wait{model.phase == .ready}
         precondition(model.selected?.servicePort==second && model.selected?.id==automatic.id && model.port != second)
+        precondition(model.actualContext==1024)
         _=try await model.json("/v1/chat/completions",["model":name,"messages":[["role":"user","content":"hello"]],"max_tokens":1],at:model.endpoint)
         try await wait{model.usage.rows.contains{$0.modelID==automatic.usageID && $0.values.total>0}}
         model.stop();try await wait{model.phase == .off}

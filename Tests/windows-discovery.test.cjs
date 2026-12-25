@@ -48,6 +48,66 @@ test('无需 Windows 索引即可找到 Strata 默认库和自定义数据目录
     assert(!roots.includes(root));
 });
 
+test('Windows 索引和常用目录仅按模型特征文件匹配 Basalt、Seppia 和 OpenVINO',async t=>{
+    const home=fixture(t);
+    const at=name=>path.join(home,name);
+    const hits=['a/model.safetensors','a/model.safetensors.index.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia',
+        'd/config.json','e/notes.xml','f/arbitrary.safetensors','OneDrive/cloud.basalt'];
+    await indexed('C:\\Windows',async(_file,args)=>{
+        const query=args.at(-1);
+        for (const marker of ['.basalt','.seppia','openvino_model.xml','model.safetensors','model.safetensors.index.json'])
+            assert(query.includes("'"+marker+"'"),marker);
+        assert(!query.includes("'config.json'"));
+        return 'C:\\\r\n';
+    });
+    fs.mkdirSync(at('Downloads/本地权重'),{recursive:true});
+    fs.writeFileSync(at('Downloads/本地权重/model.safetensors'),'');
+    const {roots,files}=await locations(home,{},()=>true,()=>hits.map(at));
+    assert.deepEqual(files.sort(),['a/config.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia','Downloads/本地权重/config.json'].map(at).sort());
+    for (const dir of ['a','b','c','Downloads/本地权重']) assert(!roots.includes(at(dir)));
+});
+
+test('已安装引擎的模型库、配置文件和单个模型路径，独立于 Windows 索引且不展开父目录',async t=>{
+    const home=fixture(t);
+    const at=name=>path.join(home,name);
+    const env={SEPPIA_MODELS:'%USERPROFILE%/本机库',SEPPIA_MODEL_PATH:'%USERPROFILE%/私有/指定模型',
+        SEPPIA_MODELS_PRESET:at('saved/models.ini'),OVMS_MODEL_REPOSITORY_PATH:at('IR')};
+    const engines={Basalt:{cwd:at('program/b')},Seppia:{cwd:at('program/s')},OpenVINO:{cwd:at('program/o')}};
+    for (const folder of ['program/b','saved','IR']) fs.mkdirSync(at(folder),{recursive:true});
+    fs.writeFileSync(at('program/b/basalt_config.json'),'\uFEFF{ // model pack\n"models":'+JSON.stringify([
+        {model:'../../outside/甲.basalt'},{model:'https://host/x.basalt'},{model:'\\\\server\\models\\n.basalt'},
+        {model:at('OneDrive/cloud.basalt')},{model:'tool.exe'},{model:null},null])+'}');
+    fs.writeFileSync(env.SEPPIA_MODELS_PRESET,'\uFEFF[one]\r\nmodel = '+at('私有/乙.gguf')+'\r\nple = '+at('私有/ple.gguf')+
+        '\r\n[two]\r\nmodel = '+at('私有/丙')+'\r\n[three]\r\nmodel = \\\\server\\data\\bad.gguf\r\n');
+    fs.writeFileSync(at('IR/config.json'),JSON.stringify({
+        mediapipe_config_list:[{name:'vision',base_path:'../outside/视觉模型'},{base_path:'s3://remote/forbidden'}],
+        model_config_list:[{config:{base_path:at('outside/语言模型')}}]
+    }));
+    const {roots,files}=await locations(home,env,()=>true,()=>[],engines);
+    for (const dir of ['本机库','IR','program/b/models','program/s/models','program/o/models']) assert(roots.includes(at(dir)),dir);
+    for (const dir of ['program/b','program/s','program/o','outside','私有']) assert(!roots.includes(at(dir)),dir);
+    assert.deepEqual(files.sort(),['outside/甲.basalt','私有/乙.gguf','私有/指定模型/config.json','私有/丙/config.json',
+        'outside/视觉模型/openvino_model.xml','outside/语言模型/openvino_model.xml'].map(at).sort());
+});
+
+test('Seppia 默认目录与 off 设置，损坏、过大或已取消的引擎配置不扩大扫描',async t=>{
+    const home=fixture(t);
+    const at=name=>path.join(home,name);
+    const cwd=at('installed');
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(at('installed/basalt_config.json'),'not json');
+    const preset=at('installed/huge.ini');
+    fs.writeFileSync(preset,'[model]\nmodel = '+at('outside/model.gguf')+'\n;'+ 'x'.repeat(1024*1024));
+    const defaults=await locations(home,{},()=>true,()=>[]);
+    for (const dir of ['.seppia/models','.cache/seppia/models']) assert(defaults.roots.includes(at(dir)),dir);
+    const env={SEPPIA_MODELS:'off',SEPPIA_MODELS_PRESET:preset,OVMS_MODEL_REPOSITORY_PATH:path.parse(home).root};
+    const {roots,files}=await locations(home,env,()=>true,()=>[],{Basalt:{cwd}});
+    assert(!roots.some(r=>r.includes('seppia') || r===path.parse(home).root));
+    assert.deepEqual(files,[]);
+    const cancelled=await locations(home,env,()=>false,()=>assert.fail('已取消的扫描不能调用 Windows Search'));
+    assert.deepEqual(cancelled,{roots:[],files:[]});
+});
+
 test('盘根目录内的仓库只返回清单目录，不把整盘和权重目录加入递归搜索',async t=>{
     const home=fixture(t),drive=path.parse(home).root;
     const io=require('node:fs/promises');

@@ -30,18 +30,42 @@ async function inside(dir,file) {
     const rel=path.relative(await fs.realpath(dir),await fs.realpath(file));
     return !path.isAbsolute(rel) && !rel.startsWith('..');
 }
-async function runtime(root,store,preferred) {
+const release=/^\d+(?:\.\d+)+(?:[-+][a-z\d._-]+)?$/i;
+async function runtime(root,store,preferred,explicit) {
     const controls=path.join(store,'control');
     const pointer=await json(path.join(controls,'active.json'));
     const versions=[pointer?.folder];
     if (local(preferred) && same(path.dirname(preferred),controls)) versions.push(path.basename(preferred));
     const dirs=versions.filter(v=>typeof v==='string' && /^\d[\w.+-]*$/.test(v)).map(v=>path.join(controls,v));
-    dirs.push(path.join(root,'terminal','current'),path.join(root,'control'));
-    for (const dir of new Set(dirs)) {
+    if (local(explicit)) dirs.unshift(explicit);
+    const terminal=path.join(root,'terminal'),current=path.join(terminal,'current');
+    dirs.push(current,path.join(root,'control'));
+    async function valid(dir) {
+        if (!local(dir) || /(?:^|[\\/])(?:models|prepared|packs)(?:[\\/]|$)/i.test(dir)) return;
         const exe=path.join(dir,'python','python.exe'),server=path.join(dir,'serve','server.py');
-        if (!await exists(exe) || !await exists(server)) continue;
-        const base=path.dirname(dir);
-        if (await inside(base,exe) && await inside(base,server)) return {cwd:dir,exe};
+        if (await exists(exe) && await exists(server) && await inside(path.dirname(dir),dir) &&
+            await inside(dir,exe) && await inside(dir,server)) return {cwd:dir,exe};
+    }
+    for (const dir of new Set(dirs)) {
+        const found=await valid(dir);
+        if (found) return found;
+    }
+    // Strata Terminal writes current.txt when the volume doesn't support junctions.
+    const marker=path.join(current,'current.txt'),stat=await fs.lstat(marker).catch(()=>null);
+    if (stat?.isFile() && stat.size<=4096) {
+        const value=(await fs.readFile(marker,'utf8').catch(()=>'')).trim();
+        if (local(value) && same(path.dirname(value),terminal) && release.test(path.basename(value))) {
+            const found=await valid(value);
+            if (found) return found;
+        }
+    }
+    // A stale active.json must not hide an otherwise complete Control installation.
+    const installed=await fs.readdir(controls,{withFileTypes:true}).catch(()=>[]);
+    const versionsByAge=installed.filter(d=>d.isDirectory() && release.test(d.name))
+        .sort((a,b)=>b.name.localeCompare(a.name,'en',{numeric:true}));
+    for (const entry of versionsByAge.slice(0,64)) {
+        const found=await valid(path.join(controls,entry.name));
+        if (found) return found;
     }
 }
 
@@ -95,10 +119,11 @@ async function installDirs(home,env,root,store) {
     for (const file of new Set([cli,path.join(app,'app-settings.json'),path.join(root,'app-settings.json')])) {
         const saved=await json(file);
         if (Array.isArray(saved?.installs)) for (const dir of saved.installs.slice(0,20)) if (local(dir)) dirs.add(dir);
+        if (local(saved?.data_dir)) dirs.add(path.join(saved.data_dir,'install'));
     }
     return dirs;
 }
-async function check(cfg,root,store,ggufHeader,plans,engines,target) {
+async function check(cfg,root,store,ggufHeader,plans,engines,target,explicit) {
     const name=cfg?.model_name;
     if (!Array.isArray(cfg?.args) || cfg.args.length>512 ||
         !cfg.args.every(a=>typeof a==='string' && !/[\0\n\r]/.test(a))) return;
@@ -115,7 +140,7 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target) {
     if (target && !target(primary)) return;
     if (!plans.has(primary)) plans.set(primary,null);
     const weights=new Set([file]);
-    for (const flag of ['--native-dense-gguf','--ple-gguf','--embd-gguf','--engram','--dmtp5','--vision']) {
+    for (const flag of ['--native-dense-gguf','--ple-gguf','--embd-gguf','--engram','--dmtp5','--vision','--vision-shard']) {
         const part=arg(flag);
         if (flag!=='--vision' && args.includes(flag) && !part) return;
         if (!part) continue;
@@ -137,7 +162,7 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target) {
         if (!plans.has(key(dest))) plans.set(key(dest),null);
     }
     const component=typeof cfg.exe==='string' && cfg.exe.match(/^component:strata-([\w-]+)$/)?.[1];
-    if (!shapes.has(component) || typeof name!=='string' || !/^[\w][\w./:+-]{0,255}$/.test(name) ||
+    if (!shapes.has(component) || cfg.backend==='metal' || typeof name!=='string' || !/^[\w][\w./:+-]{0,255}$/.test(name) ||
         args.some(a=>/^--(?:host|port|api-key|log|env|remote|plugin|exec|cmd|config|expert-profile-save)(?:-|$)/i.test(a) ||
             /^--/.test(a) && args.indexOf(a)!==args.lastIndexOf(a))) return;
     if (['--native','--model','--gguf'].filter(flag=>args.includes(flag)).length!==1 ||
@@ -155,7 +180,25 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target) {
     if (cfg.exe==='component:strata-hy4' && /\.strata$/i.test(file) && !arg('--engram')) return;
     if (args.includes('--pack') && (!local(pack) || !(await exists(path.join(pack,'native_experts.txt')) ||
         await exists(path.join(pack,'experts.bin')) || await exists(path.join(pack,'index.txt'))))) return;
-    if (args.includes('--expert-profile') && (!local(arg('--expert-profile')) || !await exists(arg('--expert-profile')))) return;
+    const control=await runtime(root,store,cfg.cwd,explicit);
+    if (!control) return;
+    if (args.includes('--expert-profile')) {
+        const profile=arg('--expert-profile');
+        if (!local(profile)) return;
+        if (!await exists(profile)) {
+            // Only replace a missing bundled Control/data profile, never a user-supplied file.
+            const data=path.dirname(profile),previous=path.dirname(data),name=path.basename(profile);
+            if (await fs.lstat(profile).catch(()=>null) || path.basename(data)!=='data' ||
+                !/^expert-profile(?:-coder|-sycl)?\.bin$/.test(name) ||
+                !(same(previous,cfg.cwd) || same(path.dirname(previous),path.join(store,'control')) ||
+                    same(path.dirname(previous),path.join(root,'terminal'))) ||
+                !(path.basename(previous)==='control' || release.test(path.basename(previous)) &&
+                    ['control','terminal'].includes(path.basename(path.dirname(previous))))) return;
+            const replacement=path.join(control.cwd,'data',name);
+            if (!await exists(replacement) || !await inside(control.cwd,replacement)) return;
+            args[args.indexOf('--expert-profile')+1]=replacement;
+        }
+    }
     const mtp=arg('--mtp');
     if (mtp && !/^\d+$/.test(mtp) && (!local(mtp) || !await exists(mtp) &&
         !await exists(path.join(mtp,'experts.bin')) && !await exists(path.join(mtp,'experts.txt')))) return;
@@ -171,8 +214,6 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target) {
         } else if (!/\.strata$/i.test(weight) || !await nativeHeader(weight,stat.size)) return;
         size+=stat.size;
     }
-    const control=await runtime(root,store,cfg.cwd);
-    if (!control) return;
     if (!engines.has(component)) engines.set(component,await engineInstalled(store,'strata-'+component));
     if (!engines.get(component)) return;
     // Only data fields go to the private config. No hooks, custom programs, logs or secrets.
@@ -185,7 +226,8 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target) {
         await inside(store,vision.exe)) config.vision={exe:vision.exe,mmproj:vision.mmproj,model:file,elastic:true};
     if (!config.vision && !arg('--vision')) config.args=args.filter(v=>v!=='--vision');
     const quant=name.match(/(?:^|-)((?:ud-|gsq-rco-)?i?q[1-8][\w]*|sq-\d+|compact|balanced|ultra|nvfp4|fp8)$/i)?.[1]?.toUpperCase();
-    const plan={...control,store,config,file,name,size,quant,contextFlag,maxContext,port:cfg.port,vision:!!(config.vision || arg('--vision'))};
+    const plan={...control,store,config,file,name,size,quant,contextFlag,maxContext,port:cfg.port,
+        vision:!!(config.vision || arg('--vision') || arg('--vision-shard'))};
     const previous=plans.get(primary);
     if (previous===null) plans.set(primary,plan);
     else if (!isDeepStrictEqual(previous,plan)) plans.set(primary,false);
@@ -209,10 +251,10 @@ async function catalog(home,env,ggufHeader,active=()=>true,target) {
         if (!files) continue;
         for await (const entry of files) {
             if (!active() || budget<=0) break;
-            if (!entry.isFile() || !/^strata-[\w.-]+\.json$/i.test(entry.name) || entry.name.endsWith('.shared-settings.json')) continue;
+            if (!entry.isFile() || !/^strata-.+\.json$/i.test(entry.name) || /\.shared-settings\.json$/i.test(entry.name)) continue;
             budget--;
             const cfg=await json(path.join(dir,entry.name));
-            await check(cfg,root,store,ggufHeader,plans,engines,target).catch(()=>{});
+            await check(cfg,root,store,ggufHeader,plans,engines,target,env.STRATA_CONTROL_DIR).catch(()=>{});
         }
     }
     for (const [k,v] of plans) if (v===false) plans.set(k,null);

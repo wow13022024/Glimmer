@@ -328,6 +328,62 @@ test('Strata 搬移数据目录后仍使用标准组件，显式指定组件时�
     await app.invoke('stop');
 });
 
+test('Control 更新后重新匹配内置专家配置，保留自定义路径与原始文件',options,async t=>{
+    const {app,root,cfg,original,profile}=await fixture(t);
+    const old=path.join(root,'components/control/0.1.2');
+    const bundled=file(cfg.cwd,'data/expert-profile.bin','profile');
+    const saved={...cfg,cwd:old,args:cfg.args.map(arg=>arg===profile ? path.join(old,'data/expert-profile.bin'):arg)};
+    fs.writeFileSync(original,JSON.stringify(saved));
+    file(root,'components/control/active.json',JSON.stringify({folder:'0.1.2'}));
+    assert.equal((await app.invoke('initialize')).selected?.name,name);
+    await app.invoke('context',8);
+    assert.equal((await app.invoke('start')).phase,'ready');
+    const launched=JSON.parse(fs.readFileSync(path.join(app.track.sessionDir,'model.json')));
+    assert(launched.args.includes(bundled));
+    await app.invoke('stop');
+    assert.deepEqual(JSON.parse(fs.readFileSync(original)),saved);
+    saved.args=cfg.args.map(arg=>arg===profile ? path.join(root,'custom/data/expert-profile.bin'):arg);
+    fs.writeFileSync(original,JSON.stringify(saved));
+    assert.deepEqual((await app.invoke('scan')).models,[]);
+});
+
+test('Terminal 无法建立 current 联接时使用同目录受限版本指针',options,async t=>{
+    const {app,root,opts,cfg}=await fixture(t);
+    const version=path.join(root,'terminal/0.2.42');
+    const outside=path.join(opts.home,'Models/0.2.42');
+    const pointer=file(root,'terminal/current/current.txt','\uFEFF'+version+'\r\n');
+    fs.renameSync(cfg.cwd,version);
+    assert.equal((await app.invoke('initialize')).selected?.name,name);
+    fs.mkdirSync(path.dirname(outside),{recursive:true});
+    fs.renameSync(version,outside);
+    fs.writeFileSync(pointer,outside);
+    assert.deepEqual((await app.invoke('scan')).models,[]);
+});
+
+test('按设置中的数据目录和独立 Control 匹配中文配置，检查 HY4 视觉分片',options,async t=>{
+    const {app,root,opts,cfg,original}=await fixture(t);
+    const data=path.join(opts.home,'已迁移的数据');
+    file(root,'app-settings.json',JSON.stringify({data_dir:data}));
+    const control=opts.env.STRATA_CONTROL_DIR=path.join(opts.home,'运行组件','control');
+    fs.mkdirSync(path.dirname(control),{recursive:true});
+    fs.renameSync(cfg.cwd,control);
+    fs.unlinkSync(original);
+    const first=file(data,'models/Hy4-00001-of-00002.gguf',gguf());
+    file(data,'models/Hy4-00002-of-00002.gguf',gguf());
+    const vision=file(data,'models/mmproj-Hy4.gguf',gguf());
+    const component=path.join(root,'components/engine/main');
+    file(component,'engine-component.json',JSON.stringify({id:'strata-engine',entrypoint:'strata.exe'}));
+    file(component,'strata.exe','MZ');
+    const profile={...cfg,model_name:'hy4-flash-iq2_ch',arch:'hy4-flash',exe:'component:strata-engine',
+        args:['--native',first,'--pack',cfg.args[1],'--context','32768','--vision-shard',vision]};
+    file(data,'install/strata-主力 模型.json',JSON.stringify(profile));
+    const current=(await app.invoke('initialize')).models.filter(m=>m.backend==='Strata');
+    assert.deepEqual(current.map(m=>m.name),[profile.model_name]);
+    assert(current[0].capabilities.includes('视觉'));
+    fs.unlinkSync(vision);
+    assert(!(await app.invoke('scan')).models.some(m=>m.name===profile.model_name));
+});
+
 test('Qwen4 原生三档只需配套 PLE，GGUF 预处理版本仍须有专家文件',options,async t=>{
     const {app,root,cfg,profile}=await fixture(t);
     const ple=file(root,'Strata-data/models/Qwen4-35B-A3B-PLE-Q4.gguf',gguf());

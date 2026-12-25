@@ -4,6 +4,8 @@ Unicode true
 !include "Win\COM.nsh"
 !define PRODUCT "Glimmer"
 !define PREVIOUS "微光智能"
+!define STARTUP_ID "local.mooebing.glimmer"
+!define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GlimmerLocalAI"
 Name "${PRODUCT}"
 OutFile "installer.exe"
@@ -84,6 +86,16 @@ Section
 SectionEnd
 Section "Uninstall"
   SetShellVarContext current
+  ; Electron x64 registers a bare or quoted executable path, without arguments.
+  ; Do not touch another installation or a user-retargeted startup command.
+  SetRegView 64
+  ReadRegStr $4 HKCU "${RUNKEY}" "${STARTUP_ID}"
+  ${If} $4 == "$INSTDIR\${PRODUCT}.exe"
+  ${OrIf} $4 == '"$INSTDIR\${PRODUCT}.exe"'
+    DeleteRegValue HKCU "${RUNKEY}" "${STARTUP_ID}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${STARTUP_ID}"
+  ${EndIf}
+  SetRegView lastused
   !insertmacro RemoveAppLink "$DESKTOP" "${PRODUCT}"
   !insertmacro RemoveAppLink "$SMPROGRAMS" "${PRODUCT}"
   !include "remove.nsh"

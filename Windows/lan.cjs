@@ -310,10 +310,11 @@ class NoticeError extends Error {}
 class LANShare {
     #secret='';
     #upstreamKey;
-    constructor({model,port,onLost,secret,onUsage,upstreamKey}) {
+    constructor({model,upstreamModel=model,port,onLost,secret,onUsage,upstreamKey}) {
         this.#upstreamKey=upstreamKey;
         this.onUsage=onUsage;
         this.model=model;
+        this.upstreamModel=upstreamModel;
         this.port=port;
         this.onLost=onLost;
         this.waiting=[];
@@ -428,6 +429,7 @@ class LANShare {
         let body;
         try {
             body=payload(JSON.parse(Buffer.concat(chunks).toString('utf8')),this.model);
+            body.model=this.upstreamModel;
         } catch {return fail(res,400,'仅支持当前模型的文本对话及函数工具。');}
         this.waiting.push({body,res,job});
         void this.pump();

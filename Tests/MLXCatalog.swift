@@ -23,9 +23,21 @@ func checkMLXCatalog() throws {
     func put(_ file:String,_ data:String="test") throws {
         try Data(data.utf8).write(to:folder.appendingPathComponent(file))
     }
+    @discardableResult func weights(_ file:String,_ names:[String]) throws -> Int64 {
+        var tensors=Object()
+        for (i,name) in names.enumerated() {
+            tensors[name]=["dtype":"U8","shape":[1],"data_offsets":[i,i+1]] as Object
+        }
+        var header=try JSONSerialization.data(withJSONObject:tensors)
+        while !header.count.isMultiple(of:8) {header.append(32)}
+        var size=UInt64(header.count).littleEndian
+        let data=withUnsafeBytes(of:&size){Data($0)}+header+Data(repeating:1,count:names.count)
+        try data.write(to:folder.appendingPathComponent(file))
+        return Int64(data.count)
+    }
     try put("config.json",#"{"model_type":"llama","max_position_embeddings":8192}"#)
     try put("tokenizer.json")
-    try put("model.safetensors")
+    let firstSize=try weights("model.safetensors",["a"])
     let models=Catalog.files([folder.path],defaults:false)
     precondition(models.count==1 && models[0].backend == .mlx && models[0].maxContext==8192)
     func resolve(_ preferred:String?=nil)throws->URL {try MLXRuntime.resolve(models[0],preferredEnvironment:preferred,environment:[:],userHome:root)}
@@ -89,6 +101,40 @@ func checkMLXCatalog() throws {
     try Data(#"MODEL_REMAPPING = {"mistral": "llama", "unavailable": "missing"}"#.utf8).write(to:aliases)
     let mapped=MLXRuntime.engines(for:["mistral","unavailable"],environment:[:],userHome:root)
     precondition(mapped.count==1 && mapped["mistral"]?.path==tool.path)
+    let newer=venv.appendingPathComponent("lib/python3.12/site-packages/mlx_lm/models")
+    try Data("""
+        MODEL_REMAPPING = {"qwen3_5_moe":"qwen3_5"}
+        MODEL_ARCHITECTURE_REMAPPING = {("bailing_hybrid", "BailingMoeV3ForCausalLM"): "bailing_moe_v3"}
+        def lookup_name(name): return name.lower().replace("-", "_")
+        """.utf8).write(to:newer.appendingPathComponent("__init__.py"))
+    for module in ["qwen3_5","bailing_moe_v3"] {
+        try Data("fixture".utf8).write(to:newer.appendingPathComponent(module+".py"))
+    }
+    try put("config.json",#"{"model_type":"Qwen3-5-MoE"}"#)
+    let moe=try resolve(venv.path)
+    precondition(moe.path==local.path)
+    try put("config.json",#"{"model_type":"bailing_hybrid","architectures":["BailingMoeV3ForCausalLM"]}"#)
+    let ling=try resolve(venv.path)
+    precondition(ling.path==local.path)
+    let lingArchitecture=Catalog.files([folder.path],defaults:false)[0].mlxArchitecture!
+    try put("config.json",#"{"model_type":"bailing_hybrid","architectures":"OtherForCausalLM"}"#)
+    try rejects("架构")
+    let otherArchitecture=Catalog.files([folder.path],defaults:false)[0].mlxArchitecture!
+    let sameType=MLXRuntime.engines(for:[lingArchitecture,otherArchitecture],preferredEnvironment:venv.path,environment:[:],userHome:root)
+    precondition(sameType.count==1 && sameType[lingArchitecture]?.path==local.path)
+    // A copied launcher uses its interpreter's environment, not arbitrary sibling packages.
+    let wrapper=try entry(root.appendingPathComponent("copied"))
+    let command=other.deletingLastPathComponent().appendingPathComponent("python")
+    try fm.createSymbolicLink(at:command,withDestinationURL:URL(fileURLWithPath:"/bin/sh"))
+    try Data("#!\(command.path)\n".utf8).write(to:wrapper)
+    try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:wrapper.path)
+    for (base,name) in [(other,"from_interpreter"),(wrapper,"stale_sibling")] {
+        let source=base.deletingLastPathComponent().deletingLastPathComponent()
+        try Data("fixture".utf8).write(to:source.appendingPathComponent("lib/python3.12/site-packages/mlx_lm/models/\(name).py"))
+    }
+    let copied=MLXRuntime.engines(for:["from_interpreter","stale_sibling"],
+                                  environment:["UV_TOOL_BIN_DIR":wrapper.deletingLastPathComponent().path],userHome:root)
+    precondition(copied.count==1 && copied["from_interpreter"]?.path==wrapper.path)
     try put("config.json",#"{"model_type":"fixture_moe"}"#)
     try rejects("架构")
     try Data("fixture".utf8).write(to:modules.appendingPathComponent("fixture_moe.py"))
@@ -110,22 +156,44 @@ func checkMLXCatalog() throws {
     try rejects("分卷")
     func scan()->[LocalModel]{ Catalog.files([folder.path],defaults:false) }
     precondition(scan().isEmpty)
-    try put("model-2.safetensors")
-    precondition(scan().first?.size==8)
+    let secondSize=try weights("model-2.safetensors",["b"])
+    precondition(scan().first?.size==firstSize+secondSize)
     _ = try resolve()
+    try put("model.safetensors.index.json",#"{"weight_map":{"b":"model.safetensors","a":"model-2.safetensors"}}"#)
+    precondition(scan().isEmpty)
     try fm.removeItem(at:folder.appendingPathComponent("model.safetensors.index.json"))
     try fm.removeItem(at:folder.appendingPathComponent("model.safetensors"))
     try fm.removeItem(at:folder.appendingPathComponent("model-2.safetensors"))
+    try put("model.safetensors","version https://git-lfs.github.com/spec/v1")
+    precondition(scan().isEmpty)
+    try weights("model.safetensors",["a"])
+    let weightURL=folder.appendingPathComponent("model.safetensors")
+    try Data(contentsOf:weightURL).dropLast().write(to:weightURL)
+    precondition(scan().isEmpty)
+    try put("config.json",#"{"model_type":"llama","quantization_config":{"quant_method":"awq","bits":4}}"#)
+    try weights("model.safetensors",["l.qweight","l.scales"])
+    precondition(scan().first?.badges==["MLX","AWQ"])
+    _=try resolve()
+    try weights("model.safetensors",["l.qweight","l.scales","l.g_idx"])
+    precondition(scan().isEmpty)
+    try put("config.json",#"{"model_type":"llama"}"#)
+    try weights("model.safetensors",["a"])
+    try put("hf_quant_config.json",#"{"quant_method":"modelopt","quantization":{"quant_algo":"NVFP4"}}"#)
+    precondition(scan().first?.badges==["MLX","NVFP4"])
+    try put("hf_quant_config.json",#"{"quant_method":"modelopt","quantization":{"quant_algo":"unsupported"}}"#)
+    precondition(scan().isEmpty)
+    try fm.removeItem(at:folder.appendingPathComponent("hf_quant_config.json"))
+    try fm.removeItem(at:weightURL)
     try put("adapter.safetensors")
     precondition(scan().isEmpty)
-    try put("model-00001-of-00002.safetensors")
+    try weights("model-00001-of-00002.safetensors",["a"])
     precondition(scan().isEmpty)
     try put("model.safetensors.index.json",#"{"weight_map":{"a":"model-00001-of-00002.safetensors"}}"#)
     precondition(scan().isEmpty)
     try rejects("分卷")
     try fm.removeItem(at:folder.appendingPathComponent("model.safetensors.index.json"))
-    try put("model-00002-of-00002.safetensors")
-    precondition(scan().first?.size==8)
+    try weights("model-00002-of-00002.safetensors",["b"])
+    precondition(scan().first?.size==firstSize+secondSize)
     try put("config.json",#"{"model_type":"llama","text_config":{"quantization":{"bits":5}}}"#)
     precondition(scan().first?.badges==["MLX","5bit"])
     try put("config.json",#"{"model_type":"llama","quantization_config":{"quant_method":"bitsandbytes"}}"#)
@@ -141,6 +209,8 @@ func checkMLXCatalog() throws {
     try put("config.json",#"{"model_type":"unknown"}"#)
     try rejects("架构")
     try put("config.json",#"{"model_type":"llama","model_file":"custom.py"}"#)
+    try rejects("架构")
+    try put("config.json",#"{"model_type":"llama","model_file":["custom.py"]}"#)
     try rejects("架构")
     try put("tokenizer.json","")
     try rejects("分词器")

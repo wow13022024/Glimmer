@@ -6,7 +6,7 @@ const {isDeepStrictEqual}=require('node:util');
 
 function valid(port) {return Number.isInteger(port) && port>=1024 && port<=65535;}
 function localPort(value) {
-    const match=typeof value==='string' && value.match(/^(?:http:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{1,5})\/?$/i);
+    const match=typeof value==='string' && value.match(/^(?:http:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{1,5})(?:\/(?:v1|api))?\/?$/i);
     if (match && valid(+match[1])) return +match[1];
 }
 
@@ -15,6 +15,11 @@ function localPort(value) {
 const native=[
     ['ollama',/^ollama(?: app)?$/i],
     ['studio',/^(?:llmster|LM Studio(?: Helper)?)$/i],
+    ['llamafile',/^llamafile$/i],
+    ['mistralrs',/^mistralrs(?:-server)?$/i],
+    ['ovms',/^ovms$/i],
+    ['seppia',/^seppia$/i],
+    ['basalt',/^basalt$/i],
     ['llama.cpp',/^(?:llama-server(?:[-_](?:avx[0-9]*|cuda[0-9]*|vulkan|cpu))?|llama_cpp\.server)$/i],
     ['koboldcpp',/^koboldcpp(?:[-_](?:nocuda|cuda|rocm|vulkan|cpu|windows|avx[0-9]*|[0-9.]+))*$/i],
     ['vllm',/^vllm$/i],
@@ -22,15 +27,27 @@ const native=[
 ];
 // Match the interpreter's entry point, never a module name embedded in a prompt,
 // arbitrary script argument, environment or a Python -c string.
+// Quoted options are accepted only as complete arguments.
+const word=name=>'(?:"'+name+'"|'+name+')';
+const moduleArg=name=>word('-m')+'\\s+'+word(name);
+const scriptArg=name=>'(?:"(?!-)(?:[^"]*[\\\\/])?'+name+'"|(?:(?!-)[^\\s"]*[\\\\/])?'+name+')';
+const serveCLI=(cli,entry)=>'(?:'+moduleArg(entry)+'|'+scriptArg(cli+'\\.exe')+')\\s+'+word('serve');
 const python=[
-    ['vllm',/(?:-m\s+"?vllm\.entrypoints\.openai\.api_server"?|(?:-m\s+"?vllm"?|"[^"]*[\\/]vllm\.exe"|\S*[\\/]vllm\.exe)\s+serve)/],
-    ['sglang',/-m\s+"?sglang\.(?:launch_server|srt\.entrypoints\.http_server)"?/],
-    ['llama.cpp',/-m\s+"?llama_cpp\.server"?/],
+    ['vllm',moduleArg('vllm\\.entrypoints\\.openai\\.api_server')],
+    ['vllm',serveCLI('vllm','vllm(?:\\.entrypoints\\.cli\\.main)?')],
+    ['sglang',moduleArg('sglang\\.(?:launch_server|srt\\.entrypoints\\.http_server)')],
+    ['sglang',serveCLI('sglang','sglang(?:\\.cli\\.main)?')],
+    ['llama.cpp',moduleArg('llama_cpp\\.server')],
+    // Basalt and Strata both use serve.server. Require the engine-specific first argument.
+    ['basalt',moduleArg('serve\\.server')+'\\s+'+word('--engine-bin')+'(?:\\s+|=)'+
+        '(?:"[a-z]:[\\\\/][^"]*[\\\\/]basalt\\.exe"|[a-z]:[\\\\/][^\\s"]*[\\\\/]basalt\\.exe)'],
     // The generic serve.server launcher needs an explicit engine before any other arguments.
-    ['strata',/(?:-m\s+(?:"serve\.server"|serve\.server)|"(?:[^"]*[\\/])?serve[\\/]server\.py"|(?:(?!-)[^\s"]*[\\/])?serve[\\/]server\.py)\s+(?:"--engine"|--engine)(?:\s+|=)(?:"strata"|strata)/],
-    ['strata',/(?:"(?:[^"]*[\\/])?strata\.py"|(?:(?!-)[^\s"]*[\\/])?strata\.py)\s+serve/],
-    ['koboldcpp',/(?:-m\s+"?koboldcpp"?|"[^"]*[\\/]koboldcpp\.py"|\S*[\\/]koboldcpp\.py|koboldcpp\.py)/]
-].map(([engine,pattern])=>[engine,new RegExp(/^("[^"]+"|\S+)\s+(?:-[uEsBIOSq]+\s+)*/.source+pattern.source+/(?:\s|$)/.source,'i')]);
+    ['strata','(?:'+moduleArg('serve\\.server')+'|'+scriptArg('serve[\\\\/]server\\.py')+')\\s+'+
+        '(?:"--engine=strata"|'+word('--engine')+'(?:\\s+|=)'+word('strata')+')'],
+    ['strata',scriptArg('strata\\.py')+'\\s+'+word('serve')],
+    ['koboldcpp',moduleArg('koboldcpp')+'|'+scriptArg('koboldcpp\\.py')]
+].map(([engine,pattern])=>[engine,new RegExp(
+    /^(?:"[^"]+"|[^\s"]+)\s+(?:(?:-[uEsBIOSq]+|-X\s*utf8(?:=[01])?)\s+)*/.source+'(?:'+pattern+')'+/(?:\s|$)/.source,'i')]);
 
 function classify(rules,variable) {
     return rules.map(([engine,regex],i)=>(i?'elseif':'if')+
@@ -100,11 +117,11 @@ function apiEngine(found,port) {
     const engines=found.filter(row=>row.startsWith('compatible:'+port+':')).map(row=>row.split(':')[2]);
     return engines.length===1 && listener(engines[0],port)?.startsWith('compatible:') ? engines[0]:undefined;
 }
-function candidates(kind,env,defaults,found,configured) {
+function candidates(kind,env,defaults,found,configured,limit=12) {
     if (kind==='compatible') {
         const explicit=(env.GLIMMER_API_PORTS || '').split(',').map(Number);
         const ports=found.filter(s=>s.startsWith('compatible:')).map(s=>Number(s.split(':')[1]));
-        return [...new Set([...explicit,...ports,...configured].filter(valid))].slice(0,12);
+        return [...new Set([...explicit,...ports,...configured].filter(valid))].slice(0,limit);
     }
     const hint=kind==='ollama' ? localPort(env.OLLAMA_HOST) :
         localPort(env.LM_STUDIO_HOST || env.LMSTUDIO_HOST) || Number(env.LM_STUDIO_PORT || env.LMSTUDIO_PORT);

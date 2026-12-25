@@ -72,7 +72,7 @@ extension Delegate {
                 if test=="share" {
                     let height=w.frame.height
                     m.testingHost=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
-                    for name in ["play","square","chevron-up","message-square","settings","gauge","monitor","globe","box"] {
+                    for name in ["play","square","chevron-up","message-square","layout-grid","settings","power","plug-zap","eye-off","gauge","monitor","globe","box"] {
                         precondition(NSImage(named:name+".svg") != nil,"缺少图标 "+name)
                     }
                     snapshot("HaloBeforeStart")
@@ -139,6 +139,7 @@ extension Delegate {
                     snapshot("HaloShare")
                     click(354,51);await pause()
                     precondition(m.page==nil && m.access != nil && m.readySince==start)
+                    snapshot("HaloStopAction")
                     status.menu!.performActionForItem(at:2)
                     await pause()
                     m.phase = .stopping
@@ -175,7 +176,19 @@ extension Delegate {
                     m.phase = .ready
                     await pause()
                     precondition(!m.shareEnabled && m.access==nil)
+                    click(354,51);await pause()
+                    m.phase = .stopping
+                    await pause()
+                    precondition(m.page==nil && m.displayPhase == .stopping)
+                    snapshot("HaloStopping")
                     m.phase = .off
+                    m.borrowed=true
+                    m.phase = .ready
+                    await pause()
+                    precondition(m.readySince==nil)
+                    snapshot("HaloDisconnect")
+                    m.phase = .off
+                    m.borrowed=false
                     print("share UI toggle, restore, reset, revoke and stop OK")
                     NSApp.terminate(nil)
                     return
@@ -275,6 +288,15 @@ extension Delegate {
             precondition(ModelBadges.visibleIndices([42,400,30,25],width:308,gap:7)==[0,2])
             let initialSharing=m.shareEnabled
             click(46,60);await pause();snapshot("GlimmerPages")
+            precondition(m.page == .navigation && w.frame==initialWindow)
+            click(318,60);await pause();snapshot("GlimmerSettings")
+            precondition(m.page == .settings && w.frame==initialWindow)
+            click(130,242);await pause()
+            precondition(m.hideMenuBarIcon && !status.isVisible && w.isVisible)
+            click(130,242);await pause()
+            precondition(!m.hideMenuBarIcon && status.isVisible && w.frame==initialWindow)
+            expectMenu("启动模型")
+            click(354,52);await pause()
             precondition(m.page == .navigation && w.frame==initialWindow)
             click(46,60);await pause()
             precondition(m.page==nil)

@@ -81,6 +81,33 @@ import Foundation
         }
         try check(item.title=="Qwen4 35B-A3B" && item.badges.contains("UD-Q4_K_XL") && item.contexts.last==128,"name, quantization or context")
         try check(files(root).map(\.id)==[item.id] && files(prepared).map(\.id)==[item.id],"custom folder and trunk alias")
+        do {
+            // Updates can remove both the old Control and its bundled expert profile.
+            let previous=components.appendingPathComponent("control/0.1.2")
+            let bundled=cwd.appendingPathComponent("data/expert-profile.bin")
+            let pointer=components.appendingPathComponent("control/active.json")
+            try write(bundled,"profile")
+            try save(pointer,["folder":"0.1.2"])
+            var old=cfg
+            old["cwd"]=previous.path
+            old["args"]=args.map{$0==profile.path ? previous.appendingPathComponent("data/expert-profile.bin").path:$0}
+            try save(original,old)
+            let saved=try Data(contentsOf:original)
+            guard let plan=StrataProfile.catalog(environment:app.portEnvironment,userHome:home)[trunk.path] ?? nil
+            else{throw Issue("Lost Strata model after Control update")}
+            let temp=home.appendingPathComponent("launch")
+            try fm.createDirectory(at:temp,withIntermediateDirectories:true)
+            let launch=try plan.prepare(port:19350,context:8192,directory:temp,apiKey:"test",environment:[:])
+            let copy=dict(temp.appendingPathComponent("model.json"))?["args"] as? [String]
+            try check(launch.cwd.path==cwd.path && copy?.contains(bundled.path)==true,"Control profile not repointed")
+            try check(try Data(contentsOf:original)==saved,"Control update modified original profile")
+            old["args"]=args.map{$0==profile.path ? home.appendingPathComponent("custom/data/expert-profile.bin").path:$0}
+            try save(original,old)
+            try check(files().isEmpty,"replaced missing custom profile with bundled expert profile")
+            try save(original,cfg)
+            try save(pointer,["folder":"0.1.85"])
+            print("Strata Control version fallback and in-memory expert profile resolution OK")
+        }
         // Never borrow a user's existing Qwen service during a test.
         let name="glimmer-"+UUID().uuidString.lowercased()+"-"+slug
         cfg["model_name"]=name
@@ -145,6 +172,13 @@ import Foundation
         app.portEnvironment["STRATA_INSTALL_DIR"]=registry.path
         let matches=files().filter{$0.name=="ling-3.2-air"}
         try check(matches.count==1 && matches.first?.maxContext==65536,"native model aliases or context")
+        let settings=home.appendingPathComponent("settings.json")
+        try save(settings,["installs":[NSNull(),registry.path] as [Any]])
+        app.portEnvironment["STRATA_INSTALL_DIR"]=nil
+        app.portEnvironment["STRATA_SETTINGS_FILE"]=settings.path
+        try check(files().filter{$0.name=="ling-3.2-air"}.count==1,"invalid registry entry masked valid ones")
+        app.portEnvironment["STRATA_SETTINGS_FILE"]=nil
+        app.portEnvironment["STRATA_INSTALL_DIR"]=registry.path
         try native.prefix(4096).write(to:weight)
         try check(!files().contains{$0.name=="ling-3.2-air"},"truncated native section")
         app.portEnvironment["STRATA_INSTALL_DIR"]=nil

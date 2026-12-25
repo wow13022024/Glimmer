@@ -94,7 +94,10 @@ struct LocalPorts {
     var byKind=[Backend:[Int]]()
     var engines=[Int:APIEngine]()
     private static let native:[String:APIEngine]=["llama-server":.llama,"koboldcpp":.kobold,"vllm":.vllm,
-                                                 "sglang":.sglang,"mlx_lm.server":.mlx,"mlx_vlm.server":.vlm]
+                                                 "sglang":.sglang,"mlx_lm.server":.mlx,"mlx_lm.server_v2":.mlx,
+                                                 "mlx_vlm.server":.vlm,"llamafile":.llamafile,
+                                                 "mistralrs":.mistralrs,"mistralrs-server":.mistralrs,
+                                                 "basalt":.basalt,"Basalt":.basalt,"BasaltApp":.basalt,"splash":.splash]
 
     static func output(_ file:String,_ arguments:[String],deadline:DispatchTime)->String {
         guard !Task.isCancelled,DispatchTime.now()<deadline else{return ""}
@@ -196,25 +199,43 @@ struct LocalPorts {
             return result
         }
         guard entry(interpreter:true,{isPython($0) ? $0:nil}) != nil else{return nil}
-        while let flag=args.first,flag.wholeMatch(of:#/-[uEsBIOSq]+/#) != nil {args=args.dropFirst()}
-        let module=args.first=="-m"
+        func token(_ value:Substring)->Substring {
+            if let q=value.first,q=="\"" || q=="'",value.last==q {return value.dropFirst().dropLast()}
+            return value
+        }
+        while let flag=args.first.map(token) {
+            if flag.wholeMatch(of:#/-(?:[uEsBIOSqP]+|Xutf8(?:=[01])?)/#) != nil {args=args.dropFirst()}
+            else if flag=="-X",let mode=args.dropFirst().first,token(mode).wholeMatch(of:#/utf8(?:=[01])?/#) != nil {args=args.dropFirst(2)}
+            else {break}
+        }
+        let module=args.first.map(token)=="-m"
         if module {args.removeFirst()}
         func engine(_ name:String)->APIEngine? {
+            let action=args.first.map(token)
             switch name {
-            case "mlx_lm.server":return .mlx
+            case "mlx_lm.server","mlx_lm.server_v2":return .mlx
+            case "mlx_lm" where action=="server" || action=="server_v2":return .mlx
             case "mlx_vlm.server":return .vlm
+            case "mlx_vlm" where action=="server":return .vlm
             case "llama_cpp.server":return .llama
             case "koboldcpp","koboldcpp.py":return .kobold
             case "vllm.entrypoints.openai.api_server":return .vllm
-            case "vllm" where args.first=="serve":return .vllm
+            case "vllm","vllm.entrypoints.cli.main":return action=="serve" ? .vllm:nil
             case "sglang.launch_server","sglang.srt.entrypoints.http_server":return .sglang
-            case "strata.py" where !module && args.first=="serve":return .strata
+            case "sglang","sglang.cli.main":return action=="serve" ? .sglang:nil
+            case "server.server" where module:
+                // Splash launches Python and a separate Metal binary. The module name alone is generic.
+                let flags=args.map(token)
+                guard let model=flags.firstIndex(of:"--model"),model>0,
+                      let binary=flags.firstIndex(of:"--binary"),binary>model+1,
+                      let port=flags.firstIndex(of:"--port"),port>binary+1,port+1<flags.count,
+                      Int(flags[port+1]).map(OpenCodeEndpoint.valid)==true else{return nil}
+                let file=flags[(binary+1)..<port].joined(separator:" ").trimmingCharacters(in:CharacterSet(charactersIn:"\"'"))
+                return file.hasPrefix("/") && (file.hasSuffix("/engine/splash") || file.hasSuffix("/build/splash")) ? .splash:nil
+            case "strata.py" where !module && action=="serve":return .strata
             case "serve.server" where module, "serve/server.py" where !module:
                 // Neither a generic server nor an engine name in a later argument is enough.
-                let flags=args.prefix(2).map{value in
-                    if let q=value.first,q=="\"" || q=="'",value.last==q {return String(value.dropFirst().dropLast())}
-                    return String(value)
-                }
+                let flags=args.prefix(2).map(token)
                 return flags.first=="--engine=strata" || flags==["--engine","strata"] ? .strata:nil
             default:return nil
             }
@@ -227,7 +248,8 @@ struct LocalPorts {
             if line.first=="p" {pid=Int32(line.dropFirst());command="";engine=nil}
             if line.first=="c" {command=String(line.dropFirst());engine=native[command]}
             guard line.hasPrefix("n127.0.0.1:") || line.hasPrefix("n*:"),
-                  let last=line.split(separator:":").last,let port=Int(last),OpenCodeEndpoint.valid(port) else{continue}
+                  let split=line.firstIndex(of:":"),let port=Int(line[line.index(after:split)...]),
+                  OpenCodeEndpoint.valid(port) else{continue}
             let backend:Backend
             switch command {
             case "ollama":backend = .external

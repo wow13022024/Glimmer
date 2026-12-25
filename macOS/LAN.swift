@@ -221,13 +221,13 @@ actor LANKeyStore {
 // for that session are serialized on its private queue.
 final class LANServer {
     private var relay: LANRelay?
-    func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier,
+    func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier, upstreamModel:String?=nil,
                preferredPort:Int=0, upstreamKey:String?=nil, onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
         stop()
         guard host.available, host.accepts(host.ip), (1...65535).contains(backendPort), !model.isEmpty else {
             throw ShareError.network
         }
-        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, upstreamKey:upstreamKey, onUsage:onUsage)
+        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, upstreamModel:upstreamModel, upstreamKey:upstreamKey, onUsage:onUsage)
         let access = try next.listen(preferredPort,onLoss)
         relay = next
         return access
@@ -442,14 +442,14 @@ private struct ChatHeader {
         return result
     }
 
-    static func payload(_ input: Data, model: String, meter: inout ReplyMeter) throws -> Data {
+    static func payload(_ input: Data, model: String, upstreamModel:String, meter: inout ReplyMeter) throws -> Data {
         guard let obj = (try? JSONSerialization.jsonObject(with: input)) as? JSON,
               obj["model"] as? String == model, let messages = obj["messages"] as? [JSON],
               (1...4096).contains(messages.count),
               Set(obj.keys).isDisjoint(with: ["images","files","image_url","audio","input_audio","video_url","attachments","web_search_options"])
         else { throw Rejection.bad }
         // Never hand a remote URL, arbitrary header or model management option to the local engine.
-        var clean: JSON = ["model":model, "messages":try messages.map(message)]
+        var clean: JSON = ["model":upstreamModel, "messages":try messages.map(message)]
         for key in ["stream","parallel_tool_calls"] {
             if let flag = obj[key] as? Bool { clean[key] = flag }
         }
@@ -500,6 +500,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     let local:LocalAPI?
     let endpoint: URL
     let model: String
+    let upstreamModel:String
     private var verifier: LANVerifier
     private let upstreamKey: String?
     private let queue = DispatchQueue(label: "local.mooebing.glimmer.share")
@@ -512,7 +513,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var session: URLSession?
 
     private let onUsage:(UsageCount)->Void
-    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, upstreamKey:String?, onUsage:@escaping (UsageCount)->Void) {
+    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, upstreamModel:String?=nil, upstreamKey:String?, onUsage:@escaping (UsageCount)->Void) {
+        self.upstreamModel=upstreamModel ?? model
         self.onUsage=onUsage
         self.upstreamKey=upstreamKey
         self.local=local
@@ -668,7 +670,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             if let local {
                 if header.length>0 {c.body=try local.payload(c.input,route:header.route,model:model,meter:&c.meter)}
             }else{
-                c.body = try ChatHeader.payload(c.input, model: model, meter:&c.meter)
+                c.body = try ChatHeader.payload(c.input, model:model, upstreamModel:upstreamModel, meter:&c.meter)
             }
             c.input = Data()
             c.deadline = .now() + 300

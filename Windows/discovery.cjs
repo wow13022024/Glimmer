@@ -17,7 +17,7 @@ $db=New-Object -ComObject ADODB.Connection
 try {
     $db.CommandTimeout=2
     $db.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
-    $rows=$db.Execute("SELECT TOP 2048 System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.FileExtension='.gguf' OR System.FileName='manifests' OR System.FileName='manifests-v2'")
+    $rows=$db.Execute("SELECT TOP 2048 System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.FileExtension='.gguf' OR System.FileExtension='.basalt' OR System.FileExtension='.seppia' OR System.FileName='openvino_model.xml' OR System.FileName='model.safetensors' OR System.FileName='model.safetensors.index.json' OR System.FileName='manifests' OR System.FileName='manifests-v2'")
     while (!$rows.EOF) {
         $file=[string]$rows.Fields.Item(0).Value
         if ($file.Length -gt 3 -and $drives -contains $file.Substring(0,3)) {
@@ -53,13 +53,43 @@ function strataRoot(home,env) {
     return localPath(env.STRATA_DATA_DIR) ? env.STRATA_DATA_DIR :
         path.join(localPath(env.LOCALAPPDATA) ? env.LOCALAPPDATA:path.join(home,'AppData','Local'),'Strata');
 }
-async function locations(home,env,active,search=indexed) {
+async function locations(home,env,active,search=indexed,engines={}) {
+    if (!active()) return {roots:[],files:[]};
     function configured(value) {
         if (typeof value!=='string') return;
         const file=value.trim().replace(/^"(.*)"$/,'$1')
             .replace(/^(?:~|%USERPROFILE%)(?=[\\/]|$)/i,()=>home)
             .replace(/^%(LOCALAPPDATA|APPDATA|PUBLIC|SYSTEMDRIVE)%(?=[\\/]|$)/i,(token,key)=>env[key.toUpperCase()] || token);
         if (localPath(file)) return path.normalize(file);
+    }
+    const library=p=>localPath(p) && p!==path.parse(p).root && !cloud.test(p) && path.relative(home,p)!=='';
+    const files=new Set();
+    function candidate(file) {
+        if (!localPath(file) || cloud.test(file)) return;
+        const name=path.basename(file);
+        if (/\.(?:gguf|basalt|seppia)$/i.test(name) || /^openvino_model\.xml$/i.test(name)) files.add(file);
+        else if (/^model\.safetensors(?:\.index\.json)?$/i.test(name)) files.add(path.join(path.dirname(file),'config.json'));
+    }
+    // Installed engines can register individual weights outside their libraries. Read only model paths.
+    async function settings(file) {
+        if (!active() || !library(file)) return '';
+        try {
+            const stat=await fs.lstat(file);
+            if (stat.isFile() && stat.size<=1024*1024 && library(await fs.realpath(file)))
+                return (await fs.readFile(file,'utf8')).replace(/^\uFEFF/,'');
+        } catch {} // Settings are optional.
+        return '';
+    }
+    async function json(file,comments=false) {
+        let raw=await settings(file);
+        if (comments) raw=raw.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n\r]*/g,s=>s.startsWith('//')?'':s);
+        try {if (raw) return JSON.parse(raw);} catch {}
+    }
+    function relative(value,base) {
+        const absolute=configured(value);
+        if (absolute) return absolute;
+        if (typeof value==='string' && value && !/^[\\/~%]|[:\0\r\n]/.test(value) && library(base))
+            return path.resolve(base,value);
     }
     const roots=['.ollama/models','.lmstudio/models','.cache/lm-studio/models','.cache/huggingface/hub',
         '.cache/modelscope/hub','.cache/llama.cpp','Models','模型'].map(dir=>path.join(home,dir));
@@ -72,21 +102,55 @@ async function locations(home,env,active,search=indexed) {
     const roaming=configured(env.APPDATA) || path.join(home,'AppData','Roaming');
     roots.push(path.join(roaming,'LM Studio/models'),path.join(roaming,'Jan/data/models'),path.join(roaming,'Jan/data/llamacpp/models'));
     if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA,'llama.cpp'),path.join(env.LOCALAPPDATA,'nomic.ai/GPT4All'));
+    for (const engine of [engines.Basalt,engines.Seppia,engines.OpenVINO])
+        if (library(engine?.cwd)) roots.push(path.join(engine.cwd,'models'));
+    const basalt=engines.Basalt?.cwd;
+    if (library(basalt)) {
+        const catalog=await json(path.join(basalt,'basalt_config.json'),true);
+        if (Array.isArray(catalog?.models)) for (const entry of catalog.models.slice(0,256)) {
+            const file=relative(entry?.model,basalt);
+            if (file && /\.basalt$/i.test(file)) candidate(file);
+        }
+    }
+    if (!/^\s*off\s*$/i.test(env.SEPPIA_MODELS)) {
+        roots.push(configured(env.SEPPIA_MODELS),path.join(home,'.seppia/models'),path.join(home,'.cache/seppia/models'));
+    }
+    function seppia(target) {
+        if (!library(target)) return;
+        if (/\.(?:gguf|seppia)$/i.test(target)) files.add(target);
+        else files.add(path.join(target,'config.json'));
+    }
+    seppia(configured(env.SEPPIA_MODEL || env.SEPPIA_MODEL_PATH));
+    const preset=await settings(configured(env.SEPPIA_MODELS_PRESET));
+    if (preset) {
+        let count=0;
+        for (const m of preset.matchAll(/^[ \t]*model[ \t]*=[ \t]*([^\r\n]+)/gim)) {
+            if (++count>256) break;
+            seppia(relative(m[1].trim(),engines.Seppia?.cwd));
+        }
+    }
+    const ov=configured(env.OVMS_MODEL_REPOSITORY_PATH);
+    if (library(ov)) {
+        roots.push(ov);
+        const catalog=await json(path.join(ov,'config.json'));
+        for (const rows of [catalog?.mediapipe_config_list,catalog?.model_config_list]) {
+            if (!Array.isArray(rows)) continue;
+            for (const row of rows.slice(0,256)) {
+                const dir=relative(row?.base_path ?? row?.config?.base_path,ov);
+                if (library(dir)) candidate(path.join(dir,'openvino_model.xml'));
+            }
+        }
+    }
     // AppData usually isn't indexed. Only inspect Strata's model library, never its component cache.
     const strata=strataRoot(home,env);
     roots.push(path.join(strata,'Strata-data','models'),path.join(home,'Documents','Strata','models'));
     for (const file of [path.join(strata,'app-settings.json'),configured(env.STRATA_SETTINGS_FILE) || path.join(roaming,'Strata','settings.json')]) {
-        if (!localPath(file)) continue;
-        try {
-            const stat=await fs.lstat(file);
-            if (!stat.isFile() || stat.size>1024*1024) continue;
-            const data=configured(JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,'')).data_dir);
-            if (data) roots.push(path.join(data,'models'));
-        } catch {} // Optional in a terminal-only installation.
+        const data=configured((await json(file))?.data_dir);
+        if (data) roots.push(path.join(data,'models'));
     }
-    const files=[];
     const target=configured(env.LLAMA_ARG_MODEL);
-    if (target && /\.gguf$/i.test(target) && !cloud.test(target)) files.push(target);
+    if (target && /\.gguf$/i.test(target)) candidate(target);
+    if (!active()) return {roots:[],files:[]};
     const probe=[[home,0]];
     const results=search(env.SystemRoot || env.windir);
     const ollama=env.LOCALAPPDATA && path.join(env.LOCALAPPDATA,'Ollama');
@@ -106,19 +170,14 @@ async function locations(home,env,active,search=indexed) {
     for (const folder of [path.join(home,'.lmstudio'),path.join(home,'.cache/lm-studio'),
         env.APPDATA && path.join(env.APPDATA,'LM Studio'),ollama]) {
         if (!localPath(folder)) continue;
-        try {
-            const file=path.join(folder,folder===ollama?'config.json':'settings.json');
-            const stat=await fs.lstat(file);
-            if (!stat.isFile() || stat.size>1024*1024) continue;
-            const prefs=JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
-            roots.push(configured(folder===ollama ? prefs?.settings?.Models : prefs?.downloadsFolder));
-        } catch {} // Optional settings. The default library remains available.
+        const prefs=await json(path.join(folder,folder===ollama?'config.json':'settings.json'));
+        roots.push(configured(folder===ollama ? prefs?.settings?.Models : prefs?.downloadsFolder));
     }
     for (const file of await results) {
         if (!localPath(file) || cloud.test(file)) continue;
         if (file===path.parse(file).root) probe.push([file,1]);
-        else if (/\.gguf$/i.test(file)) files.push(file);
         else if (/^manifests(?:-v2)?$/i.test(path.basename(file))) roots.push(file);
+        else candidate(file);
     }
     // Without Windows Search, inspect only the top of each drive and common user folders.
     for (const dir of ['Desktop','Downloads','Documents']) probe.push([path.join(home,dir),1]);
@@ -130,11 +189,11 @@ async function locations(home,env,active,search=indexed) {
                 if (!active() || --budget<=0) break;
                 const file=path.join(dir,child.name);
                 if (cloud.test(file) || child.isSymbolicLink()) continue;
-                if (child.isFile() && /\.gguf$/i.test(child.name)) files.push(file);
+                if (child.isFile()) candidate(file);
                 if (!child.isDirectory() || /^(?:Windows|Program Files(?: \(x86\))?|ProgramData|Users|System Volume Information|Recovery|AppData|node_modules|blobs)$/i.test(child.name)) continue;
                 if (/^Strata$/i.test(child.name)) {
                     roots.push(path.join(file,'Strata-data','models'),path.join(file,'models'));
-                } else if (/^(?:Strata-data|\.(?:ollama|lmstudio))$/i.test(child.name)) {
+                } else if (/^(?:Strata-data|\.(?:ollama|lmstudio)|basalt|seppia|ovms|OpenVINO Model Server)$/i.test(child.name)) {
                     roots.push(path.join(file,'models'));
                 } else if (/^(?:manifests(?:-v2)?|ai|jan|(?:ai|llm|ollama|lm[-_ ]?studio|gguf)models?)$/i.test(child.name) ||
                     /(?:^|[-_ .])(?:llms?|models?|gguf|ollama|lm[-_ ]?studio|huggingface|modelscope|llama\.cpp|gpt4all)(?:$|[-_ .])|模型/i.test(child.name)) {
@@ -143,8 +202,7 @@ async function locations(home,env,active,search=indexed) {
             }
         } catch {} // A locked or unavailable directory must not stop other libraries.
     }
-    const library=p=>localPath(p) && p!==path.parse(p).root && !cloud.test(p) && path.relative(home,p)!=='';
-    return {roots:[...new Set(roots.filter(library))],files};
+    return {roots:[...new Set(roots.filter(library))],files:[...files]};
 }
 
 module.exports={locations,localPath,indexed,strataRoot};

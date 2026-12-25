@@ -199,6 +199,7 @@ test('本机目录、分卷、云端过滤、刷新不闪、偏好、无引擎�
     const folder=path.join(home,'自选资料');
     file(folder,'a.gguf',gguf());
     file(folder,'mmproj-vision.gguf',gguf());
+    file(folder,'Qwen3-Embedding-8B-Q4_K_M.gguf',gguf());
     file(folder,'garbage.gguf','text');
     file(folder,'b-00001-of-00002.gguf',gguf());
     file(folder,'b-00002-of-00002.gguf',gguf());
@@ -1164,6 +1165,11 @@ test('OpenCode 仅修改独用的本机地址，保留注释、远程配置和�
     assert.equal(fs.readFileSync(config,'utf8'),multi);
     assert.deepEqual(fs.readdirSync(path.dirname(config)),['opencode.jsonc']);
     assert.deepEqual(ports.candidates('ollama',{OLLAMA_HOST:'https://other:12345'},{ollama:11434},['studio:1235','ollama:11777'],[]),[11434,11777]);
+    assert.deepEqual(ports.candidates('studio',{LM_STUDIO_HOST:'http://localhost:15100/v1/'},{studio:1234},[],[]),[15100,1234]);
+    assert.equal(ports.localPort('127.0.0.1:15101/api'),15101);
+    for (const address of ['http://example.org:15000/v1','http://localhost:15000/v1/chat','http://user@localhost:15000/api']) {
+        assert.equal(ports.localPort(address),undefined);
+    }
 });
 
 test('本地服务按模型统计不同客户端，流式和普通响应均只计一次',async t=>{
@@ -1468,6 +1474,15 @@ test('Windows 仅从本机监听进程识别引擎，Python 限定显式服务�
         assert.equal(engine('"C:\\Python Tools\\python.exe" -u -m sglang.launch_server --model-path tiny'),'sglang');
         assert.equal(engine('python -I -m llama_cpp.server --model test.gguf'),'llama.cpp');
         assert.equal(engine('python "C:\\my env\\Scripts\\vllm.exe" serve tiny'),'vllm');
+        assert.equal(engine('python -m vllm.entrypoints.cli.main serve tiny'),'vllm');
+        assert.equal(engine('python "C:\\AI Env\\Scripts\\sglang.exe" serve --model-path tiny'),'sglang');
+        assert.equal(engine('python -m "sglang.cli.main" "serve" --model-path tiny'),'sglang');
+        assert.equal(engine('python.exe "-m" "serve.server" "--engine=strata"'),'strata');
+        assert.equal(engine('python.exe -m serve.server --engine-bin "D:\\AI Tools\\bin\\basalt.exe" --config local.json'),'basalt');
+        assert.equal(engine('python.exe -m serve.server --engine-bin=D:/bin/basalt.exe'),'basalt');
+        assert.equal(engine('python.exe -m serve.server --engine-bin D:/bin/notbasalt.exe'),undefined);
+        assert.equal(engine('python.exe -m serve.server --prompt "--engine-bin D:/bin/basalt.exe"'),undefined);
+        assert.equal(engine('python.exe -I -X utf8 "D:\\AI Tools\\strata.py" "serve" --profile tiny'),'strata');
         assert.equal(engine('python koboldcpp.py --model a.gguf'),'koboldcpp');
         assert.equal(engine('python.exe -m serve.server --engine strata --config local.json'),'strata');
         assert.equal(engine('"D:\\Strata\\python.exe" "D:\\Strata\\serve\\server.py" "--engine" "strata" "--config" "local.json"'),'strata');
@@ -1476,6 +1491,11 @@ test('Windows 仅从本机监听进程识别引擎，Python 限定显式服务�
         assert.equal(engine('python.exe D:\\AI\\strata.py serve --config local.json'),'strata');
         assert.equal(engine('python "C:/AI Tools/strata.py" serve'),'strata');
         for (const invalid of ['python -m http.server','python -m llama_cpp.server.unknown','python -m proxy --desc vllm',
+            'python -m vllm.entrypoints.cli.main bench serve','python -m sglang.cli.main version',
+            'python "C:\\Tools\\sglang.exe" generate serve','python -m sglang.cli.main serve-other',
+            'python other.py sglang.exe serve','python -m "llama_cpp.server','python -m llama_cpp.server"',
+            'python -cfoo\\vllm.exe serve tiny','python -cfoo\\koboldcpp.py --model tiny','python -X utf8 -c test -m llama_cpp.server',
+            'python "-cfoo\\sglang.exe" serve tiny',
             'python -m serve.server --engine mock','python -m serve.server --engine strata-other',
             'python -m serve.server --prompt "--engine strata"','python server.py --engine strata',
             'python C:\\unrelated\\server.py --engine strata','python -m unrelated.serve.server --engine strata',
@@ -1495,7 +1515,8 @@ test('Windows PowerShell 不可用时按原生程序 PID 匹配回环监听，�
     const ports=require('../Windows/ports.cjs');
     const found=await ports.listeners('C:\\Windows',async (exe,args)=>{
         if (exe.endsWith('powershell.exe')) return null;
-        if (exe.endsWith('tasklist.exe')) return ['llama-server','koboldcpp_nocuda','LM Studio Helper','ollama','python','web-proxy','vllm']
+        if (exe.endsWith('tasklist.exe')) return ['llama-server','koboldcpp_nocuda','LM Studio Helper','ollama','python','web-proxy','vllm',
+            'llamafile','mistralrs-server','mistralrs-other','ovms','seppia','basalt']
             .map((name,i)=>'"'+name+'.exe","'+(i+10)+'","Console"').join('\r\n');
         assert(exe.endsWith('netstat.exe'));
         return ['  TCP    127.0.0.1:19110     0.0.0.0:0     LISTENING     10',
@@ -1505,9 +1526,17 @@ test('Windows PowerShell 不可用时按原生程序 PID 匹配回环监听，�
             '  TCP    127.0.0.1:19114     0.0.0.0:0     LISTENING     14',
             '  TCP    127.0.0.1:19115     0.0.0.0:0     LISTENING     15',
             '  TCP    192.168.1.2:19116     0.0.0.0:0     LISTENING     16',
+            '  TCP    127.0.0.1:19118     0.0.0.0:0     LISTENING     17',
+            '  TCP    127.0.0.1:19119     0.0.0.0:0     LISTENING     18',
+            '  TCP    127.0.0.1:19120     0.0.0.0:0     LISTENING     19',
+            '  TCP    127.0.0.1:19121     0.0.0.0:0     LISTENING     20',
+            '  TCP    127.0.0.1:19122     0.0.0.0:0     LISTENING     21',
+            '  TCP    127.0.0.1:19123     0.0.0.0:0     LISTENING     22',
             '  TCP    127.0.0.1:19117     127.0.0.1:1111     ESTABLISHED     10'].join('\r\n');
     });
-    assert.deepEqual(found,['compatible:19110:llama.cpp','compatible:19111:koboldcpp','studio:19112','ollama:19113']);
+    assert.deepEqual(found,['compatible:19110:llama.cpp','compatible:19111:koboldcpp','studio:19112','ollama:19113',
+        'compatible:19118:llamafile','compatible:19119:mistralrs','compatible:19121:ovms',
+        'compatible:19122:seppia','compatible:19123:basalt']);
 });
 
 test('自动发现的 API 要求引擎和原始 ID 一致，跨端口保留身份，拒绝同名歧义、失效缓存与伪装响应',async t=>{
@@ -1588,7 +1617,7 @@ test('Studio 原生空列表、嵌入模型、鉴权失败和内部错误不触�
     });
     for (response of [401,403,500,{error:'forbidden'}]) assert.deepEqual((await b.invoke('scan')).models,[]);
     opts.env.GLIMMER_API_PORTS=String(opts.ports.studio);
-    for (response of [{models:[]},{models:[{type:'embedding',key:'embed'}]}])
+    for (response of [401,403,{models:[]},{models:[{type:'embedding',key:'embed'}]}])
         assert.deepEqual((await b.invoke('scan')).models,[]);
 });
 
@@ -1606,4 +1635,140 @@ test('取消扫描后 Studio 迟到的不支持响应不再触发兼容请求',a
     res.writeHead(405).end();
     await scan;
     assert.equal(calls,1);
+});
+
+test('识别 LM Studio 的实际格式和变体，过滤非对话模型，区分服务上下文和训练上限',async t=>{
+    const {b,opts}=await fixture(t,null,(_url,_,json)=>json({models:[
+        {type:'llm',key:'gemma-4-26b-a4b',format:'gguf',quantization:{name:'unknown'},selected_variant:'google/gemma-4-26b-a4b@q4_k_m'},
+        {type:'llm',key:'qwen3.5-9b',format:'mlx',quantization:{name:'4bit'}}
+    ]}));
+    const p=await service(t,(url,_,json)=>json(url==='/v1/models' ? {data:[
+        {id:'mistral-small-awq',meta:{n_ctx_train:131072,n_ctx:4096},input_modalities:['text','image']},
+        {id:'vec',task:'text-embedding'}, {id:'rank',type:'reranking'}, {id:'asr',task:'automatic-speech-recognition'},
+        {id:'BAAI/bge-m3'},{id:'Qwen/Qwen3-Embedding-8B'},{id:'nomic-embed-text-v1.5'},
+        {id:'bge-reranker-v2-m3'},{id:'text-embedding-3-small'},{id:'gemma',task:'text_to_speech'},
+        {id:'bad',status:'FAILED'}, {id:'voice',type:'tts'}, {id:'remote',remote_host:'host'}
+    ]}:{choices:[{}]}));
+    opts.env.GLIMMER_API_PORTS=String(p);
+    const {models}=await b.invoke('initialize');
+    assert.equal(models.length,3);
+    assert.deepEqual(models.find(m=>m.name==='gemma-4-26b-a4b').badges,['LM Studio','GGUF','Q4_K_M']);
+    assert.deepEqual(models.find(m=>m.name==='qwen3.5-9b').badges,['LM Studio','MLX','4bit']);
+    const model=models.find(m=>m.name==='mistral-small-awq');
+    assert.equal(model.maxContext,131072);
+    assert.deepEqual(model.capabilities,['文本','视觉']);
+    assert(model.badges.includes('AWQ'));
+    await b.invoke('select',model.id);
+    assert.equal((await b.invoke('start')).actualContext,4096);
+    await b.invoke('stop');
+});
+
+test('识别 Basalt、Seppia 和 OpenVINO Model Server，保留按需加载项并过滤失败模型',async t=>{
+    const ports=require('../Windows/ports.cjs');
+    const {b}=await fixture(t);
+    const listeners=[],requests=[];
+    for (const [engine,model] of [
+        ['basalt',{id:'qwen4',owned_by:'basalt',status:{value:'unloaded'},architecture:{input_modalities:['text','image']},meta:{n_ctx:8192}}],
+        ['seppia',{id:'inkling',owned_by:'seppia',state:'ready',max_model_len:32768,input_modalities:['text']}],
+        ['ovms',{id:'OpenVINO/Qwen3-8B-int4-ov',object:'model'}]
+    ]) {
+        const p=await service(t,(url,body,json)=>{
+            if (url==='/v1/models') return json({data:[model,{id:'invalid',state:'failed'}]});
+            requests.push(body.model);
+            json({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:8,completion_tokens:2}});
+        });
+        listeners.push('compatible:'+p+':'+engine);
+    }
+    t.mock.method(ports,'listeners',async()=>listeners);
+    const {models}=await b.invoke('initialize');
+    assert.equal(models.length,3);
+    assert.deepEqual(requests,[]);
+    for (const [engine,label,actual] of [['basalt','Basalt',8192],['seppia','Seppia',32768],['ovms','OpenVINO',null]]) {
+        const model=models.find(m=>m.apiEngine===engine);
+        assert(model.badges.includes(label));
+        if (engine==='ovms') assert(model.badges.includes('INT4'));
+        await b.invoke('select',model.id);
+        const ready=await b.invoke('start');
+        assert.equal(ready.phase,'ready',ready.error);
+        assert.equal(ready.actualContext,actual);
+        assert(ready.borrowed);
+        assert.equal(requests.at(-1),model.name);
+        assert.equal((await b.usageReport(true)).periods[2].local.calls,0);
+        const reply=await fetch(ready.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model:model.name,messages:[{role:'user',content:'hello'}]})});
+        assert.equal(reply.status,200);
+        await reply.json();
+        const usage=(await b.usageReport(true)).periods[2].local;
+        assert.deepEqual([usage.calls,usage.input,usage.output],[1,8,2]);
+        await b.invoke('stop');
+    }
+});
+
+test('按路径识别服务模型和量化标签，向引擎传回完整 ID',async t=>{
+    const ports=require('../Windows/ports.cjs');
+    const {b}=await fixture(t);
+    const id='D:\\AI 缓存\\models--org--qwen3.5-9b-4bit\\snapshots\\abcdef';
+    const calls=[];
+    const p=await service(t,(url,body,json)=>{
+        if (url==='/v1/models') return json({data:[{id},{id:'bge-m3',task:'text-generation'},
+            {id:'C:\\models\\Kimi-K2.5-00001-of-00002.gguf'}]});
+        calls.push(body.model);
+        json({choices:[{}]});
+    });
+    t.mock.method(ports,'listeners',async()=>['compatible:'+p+':mistralrs']);
+    const {models}=await b.invoke('initialize');
+    assert.equal(models.length,3);
+    const model=models.find(m=>m.name===id);
+    assert.equal(model.modelName,'qwen3.5-9b-4bit');
+    assert.deepEqual(model.badges,['本机 API','mistral.rs','4bit']);
+    assert(models.some(m=>m.modelName==='Kimi-K2.5'));
+    await b.invoke('select',model.id);
+    assert.equal((await b.invoke('start')).phase,'ready');
+    assert.deepEqual(calls,[id]);
+    await b.invoke('stop');
+});
+
+test('选中 GGUF 时按完整路径复用现有 llama.cpp，沿用别名和用量，拒绝歧义',async t=>{
+    const ports=require('../Windows/ports.cjs');
+    const {b,home}=await fixture(t);
+    engineFile(home);
+    const source=file(home,'Models/one/Small.gguf',gguf());
+    const calls=[];
+    const listener=(id,modelPath)=>service(t,(url,body,json)=>{
+        if (url==='/v1/models') return json({data:[{id}]});
+        if (url==='/props') return json({model_path:modelPath,default_generation_settings:{n_ctx:1536}});
+        calls.push([url,body.model]);
+        json({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:5,completion_tokens:2}});
+    });
+    const match=await listener('running',source);
+    const other=await listener('other',path.join(home,'Models/two/Small.gguf'));
+    const found=[other,match];
+    t.mock.method(ports,'listeners',async()=>found.map(p=>'compatible:'+p+':llama.cpp'));
+    const initial=await b.invoke('initialize');
+    const disk=initial.models.find(m=>m.backend==='GGUF');
+    await b.invoke('select',disk.id);
+    const run=await b.invoke('start');
+    assert.equal(run.phase,'ready',run.error);
+    assert.equal(run.actualContext,1536);
+    assert.equal(run.borrowed,true);
+    assert.equal(run.selected.id,disk.id);
+    assert.equal(run.selected.servicePort,undefined);
+    const chat=await fetch(run.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:disk.name,messages:[{role:'user',content:'hi'}]})});
+    assert.equal(chat.status,200);
+    await chat.json();
+    assert.equal((await b.usageReport(true)).periods[0].total.calls,1);
+    await b.invoke('stop');
+    assert.deepEqual(calls,Array(2).fill(['/v1/chat/completions','running']));
+    assert.equal((await fetch('http://127.0.0.1:'+match+'/v1/models')).status,200);
+    found.push(await listener('twin',source));
+    const duplicate=await b.invoke('start');
+    assert.equal(duplicate.phase,'off');
+    assert.match(duplicate.error,/端口/);
+    assert.equal(calls.length,2);
+    await b.invoke('select',initial.models.find(m=>m.servicePort===match).id);
+    const api=await b.invoke('start');
+    assert.equal(api.phase,'ready',api.error);
+    assert.equal(api.actualContext,1536);
+    await b.invoke('stop');
 });

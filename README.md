@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.5/Glimmer-v1.0.5-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.5/Glimmer-v1.0.5-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.5">v1.0.5 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.6/Glimmer-v1.0.6-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.6/Glimmer-v1.0.6-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.6">v1.0.6 发布说明</a>
 </p>
 
 <p align="center">
@@ -45,9 +45,11 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 2. **设定上下文**　可先保留默认档位。内存紧张时，停止模型后点击上下文数字调低一档。显示「引擎管理」时无需在这里设置。
 3. **启动并对话**　点击「启动模型」，等状态变为「运行中」，打开「对话」即可发送消息。
 
-使用 Strata 时，先在本机用 Strata 安装模型，再回到 Glimmer 刷新列表，选择带有 `STRATA` 标签的模型。详见[查找和管理模型](使用说明.md#查找和管理模型)。
+使用 Strata 时，先在本机用 Strata 安装模型，再回到 Glimmer 刷新列表，选择带有 `STRATA` 标签的模型。安装好对应引擎和模型后，Mac 还可直接启动 Basalt 和 Splash，Windows 可直接启动 Basalt、Seppia 和 OpenVINO Model Server。详见[各引擎的运行条件](使用说明.md#直接启动-basaltseppiaopenvino-和-splash)。
 
-要在编辑器里使用模型，点击主窗口的「本地服务」地址即可复制。使用 OpenAI 兼容接口时，在地址末尾加上 `/v1`。若 OpenCode 中有唯一匹配的单模型本机配置，Glimmer 会在端口变化后尝试[同步地址](使用说明.md#端口与-opencode-同步)。关闭窗口后，仍可从 macOS 菜单栏或 Windows 系统托盘控制模型。
+要在编辑器里使用模型，点击主窗口的「本地服务」地址即可复制。使用 OpenAI 兼容接口时，在地址末尾加上 `/v1`。若 OpenCode 中有唯一匹配的单模型本机配置，Glimmer 会在端口变化后尝试[同步地址](使用说明.md#端口与-opencode-同步)。
+
+关闭窗口后，仍可从 macOS 菜单栏或 Windows 系统托盘控制模型。若在[设置](使用说明.md#启动和图标设置)中隐藏了图标，可从 Mac 程序坞或 Windows 任务栏恢复窗口。
 
 ## 功能截图
 
@@ -59,12 +61,14 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
   <img src="docs/screenshots/picker.png" width="45%" alt="macOS 模型列表，显示引擎、量化格式和能力标签">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="macOS 上下文选择，显示可选档位及模型上限">
 </p>
 
-### 连接局域网设备
+### 功能、设置与网络共享
 
-点击左上角的应用图标或「设置」，进入「网络共享」。启用后，点击 API 地址、模型 ID 或密钥圆点即可复制对应内容。
+点击左上角的应用图标或「功能」，再点右上角的齿轮，可设置开机自启、自动连接和图标显隐。自动连接只会尝试启动上次选择的模型。
+
+要让局域网内的其他设备使用当前模型，进入「网络共享」并启用共享。点击 API 地址、模型 ID 或密钥圆点即可复制对应内容。
 
 <p align="center">
-  <img src="docs/screenshots/mac-settings.png" width="45%" alt="macOS 设置中的网络共享与用量统计入口">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="macOS 网络共享，显示开关、密钥重置和连接信息">
+  <img src="docs/screenshots/mac-functions.png" width="29%" alt="macOS 功能页，含设置、网络共享与用量统计入口">&emsp;<img src="docs/screenshots/mac-settings.png" width="29%" alt="macOS 设置页，含开机自启、自动连接和隐藏菜单栏图标">&emsp;<img src="docs/screenshots/share.png" width="29%" alt="macOS 网络共享，显示开关、密钥重置和连接信息">
 </p>
 
 > [!IMPORTANT]

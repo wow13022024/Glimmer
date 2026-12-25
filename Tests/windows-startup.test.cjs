@@ -1,0 +1,143 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const os=require('node:os');
+const {Backend}=require('../Windows/backend.cjs');
+
+function fixture(t) {
+    const home=fs.mkdtempSync(path.join(os.tmpdir(),'Glimmer 启动 ')),apps=[],loads=[];
+    // Two identically named files must never be substituted on cold start.
+    const models=['one','two'].map(dir=>{
+        const file=path.join(home,dir,'local.gguf'),name='local',backend='GGUF';
+        const id=[backend,process.platform==='win32'?file.toLowerCase():file,name].join('|');
+        return {name,backend,id,path:file,size:128,badges:['GGUF'],capabilities:['文本']};
+    });
+    function boot(){
+        const app=new Backend({home,dataDir:home,env:{}});
+        apps.push(app);
+        app.load=async track=>{
+            loads.push(track.item.id);
+            await new Promise(resolve=>track.signal.addEventListener('abort',resolve,{once:true}));
+        };
+        return app;
+    }
+    t.after(async()=>{
+        for (const app of apps) await app.invoke('quit');
+        fs.rmSync(home,{recursive:true,force:true});
+    });
+    const first=boot();
+    first.s.models=models;
+    first.s.catalogReady=true;
+    return {home,models,first,loads,boot};
+}
+
+test('默认不开启，选择模型后下次冷启动只触发一次且可取消', {timeout:3000},async t=>{
+    const {first,models,loads,boot}=fixture(t);
+    const initial=await first.invoke('initialize');
+    assert.equal(initial.launchAtLogin,false);
+    assert.equal(initial.autoConnect,false);
+    assert.equal((await first.invoke('autoConnect','true')).autoConnect,false);
+    await first.invoke('autoConnect',true);
+    await first.invoke('select',models[1].id);
+    await first.invoke('initialize');
+    assert.deepEqual(loads,[]);
+    const second=boot();
+    const [restored]=await Promise.all([second.invoke('initialize'),second.invoke('initialize')]);
+    assert.equal(restored.autoConnect,true);
+    assert.equal(restored.launchAtLogin,false);
+    assert.equal(restored.phase,'starting');
+    assert.deepEqual(loads,[models[1].id]);
+    assert.equal((await second.invoke('stop')).phase,'off');
+    await second.invoke('initialize');
+    second.scanCatalog=async()=>true;
+    await second.invoke('scan');
+    assert.deepEqual(loads,[models[1].id]);
+    await second.invoke('autoConnect',false);
+    const third=await boot().invoke('initialize');
+    assert.equal(third.autoConnect,false);
+    assert.equal(third.selected.id,models[1].id);
+    assert.deepEqual(loads,[models[1].id]);
+});
+
+test('自动连接等待目录恢复，扫描过程中关闭开关可取消本次计划',async t=>{
+    const {first,boot,loads,models}=fixture(t);
+    await first.invoke('initialize');
+    await first.invoke('autoConnect',true);
+    for (const cancel of [true,false]) {
+        first.save();
+        const app=boot(),gate=Promise.withResolvers();
+        app.s.catalogReady=false;
+        app.scanCatalog=async()=>{
+            await gate.promise;
+            app.s.catalogReady=true;
+            app.apply(models[0],false);
+        };
+        const init=app.invoke('initialize');
+        await app.invoke('initialize');
+        assert.deepEqual(loads,[]);
+        if (cancel) await app.invoke('autoConnect',false);
+        gate.resolve();
+        await init;
+        assert.deepEqual(loads,cancel?[]:[models[0].id]);
+    }
+});
+
+test('原模型消失后，即使名称相同或再次重启也不会启动兜底项',async t=>{
+    const {first,boot,models,loads}=fixture(t);
+    await first.invoke('initialize');
+    await first.invoke('autoConnect',true);
+    first.s.models=[models[1]];
+    first.save();
+    const second=boot();
+    const missing=await second.invoke('initialize');
+    assert.equal(missing.selected.id,models[1].id);
+    assert.match(missing.error,/模型不可用/);
+    second.save();
+    const third=boot();
+    await third.invoke('initialize');
+    assert.deepEqual(loads,[]);
+    await third.invoke('select',models[1].id);
+    await boot().invoke('initialize');
+    assert.deepEqual(loads,[models[1].id]);
+});
+
+test('无模型时可开启自动连接，手动启动后才记住目标，加载报错后不重试',async t=>{
+    const {first,models,boot,loads}=fixture(t);
+    first.s.models=[];
+    await first.invoke('initialize');
+    await first.invoke('autoConnect',true);
+    first.s.models=models;
+    first.apply(models[0],false);
+    first.save();
+    const second=boot();
+    await second.invoke('initialize');
+    assert.deepEqual(loads,[]);
+    const manual=second.invoke('start');
+    await second.invoke('stop');
+    await manual;
+    const third=boot();
+    let attempts=0;
+    third.load=async()=>{attempts++;throw Object.assign(new Error(),{code:'ENOENT'});};
+    await third.invoke('initialize');
+    await new Promise(setImmediate);
+    const state=await third.invoke('initialize');
+    assert.match(state.error,/找不到/);
+    assert.equal(state.phase,'off');
+    assert.equal(attempts,1);
+});
+
+test('偏好保存失败回滚开关并报告错误',async t=>{
+    const {first,home}=fixture(t);
+    await first.invoke('initialize');
+    const file=path.join(home,'file');
+    fs.writeFileSync(file,'');
+    first.path=path.join(file,'local-models.json');
+    const state=await first.invoke('autoConnect',true);
+    assert.equal(state.autoConnect,false);
+    assert.match(state.error,/未能保存/);
+    const failed=await first.invoke('hideTrayIcon',true);
+    assert.equal(failed.hideTrayIcon,false);
+    assert.match(failed.error,/未能保存/);
+});

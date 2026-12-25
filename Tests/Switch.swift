@@ -151,6 +151,7 @@ import Combine
         precondition(model.turns.isEmpty)
         print("Qwen ready",model.actualContext ?? -1,model.port);precondition(model.port==11434)
         if q.name=="qwen4:35b-a3b-dflash2-nvfp4" {
+            precondition(q.badges==["MLX","NVFP4","DFlash2"])
             precondition(q.maxContext==1048576 && q.contexts==[8,16,32,64,128,256,512,1024])
             precondition(model.actualContext==model.contextTokens && model.context<=32)
         }

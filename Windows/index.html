@@ -27,13 +27,14 @@
     <button id="minimize" aria-label="最小化"><svg><use href="#i-minimize"/></svg></button>
     <button id="close" aria-label="关闭窗口"><svg><use href="#i-close"/></svg></button>
   </div>
-  <main id="main">
+  <div id="homeViewport"><main id="main">
     <header>
-      <button id="appIcon" aria-label="选择界面" aria-controls="shortcuts" aria-expanded="false" title="网络共享与用量统计">
+      <button id="appIcon" aria-label="选择界面" aria-controls="shortcuts" aria-expanded="false" title="功能">
         <img src="Icon.png" alt="" width="46" height="46" draggable="false">
       </button>
       <div><h1>GLIMMER</h1><div class="brand">智能助手启动器</div></div>
       <div id="status" role="status" class="glass"><span id="phase">已停止</span></div>
+      <button id="showSettings" class="glass" aria-label="设置" title="设置" aria-haspopup="dialog" aria-controls="settingsPanel" hidden><img src="Lucide/settings.svg" alt="" draggable="false"></button>
       <button id="dismissShortcuts" class="glass" aria-label="返回主界面" hidden><svg><use href="#i-close"/></svg></button>
     </header>
     <nav id="shortcuts" aria-label="选择界面" hidden>
@@ -68,7 +69,7 @@
     <div class="actions">
       <button id="toggle" disabled><img class="play" src="Lucide/play.svg" alt=""><img class="stop" src="Lucide/square.svg" alt=""><svg class="progress" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity=".22"/><circle cx="8" cy="8" r="6" stroke-dasharray="14 24"/></svg><span>启动模型</span><time id="runtime" hidden></time></button>
       <button id="chatToggle" class="glass" aria-expanded="false" aria-controls="chat" disabled><img class="openChat" src="Lucide/message-square.svg" alt=""><img class="collapse" src="Lucide/chevron-up.svg" alt=""><span>对话</span></button>
-      <button id="settings" class="glass" aria-controls="shortcuts" title="网络共享与用量统计"><img src="Lucide/settings.svg" alt="">设置</button>
+      <button id="settings" class="glass" aria-controls="shortcuts"><img src="Lucide/layout-grid.svg" alt="">功能</button>
     </div>
     <section id="chat" hidden>
       <div class="row"><h2>本地对话</h2><button id="clear">清空</button></div>
@@ -78,7 +79,7 @@
         <button id="send" aria-label="发送"><svg><use href="#i-send"/></svg></button>
       </div>
     </section>
-  </main>
+  </main></div>
   <div id="notice" role="alert" hidden></div>
   <section id="usagePanel" role="dialog" aria-labelledby="usageTitle" hidden>
     <div class="row">
@@ -113,6 +114,29 @@
       <div id="usageRows" aria-live="polite" tabindex="0"></div>
     </div>
   </section>
+  <section id="settingsPanel" role="dialog" aria-labelledby="settingsTitle" hidden>
+    <div class="row">
+      <h2 id="settingsTitle">设置</h2>
+      <button id="dismissSettings" class="glass" aria-label="返回功能"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="settingRows">
+      <button id="launchAtLogin" class="glass preference" role="switch" aria-checked="false" aria-labelledby="loginTitle" aria-describedby="loginHint">
+        <span class="preferenceIcon"><img src="Lucide/power.svg" alt="" draggable="false"></span>
+        <span class="preferenceText"><strong id="loginTitle">开机自启</strong><span id="loginHint">登录系统后打开 Glimmer</span></span>
+        <span class="switchTrack" aria-hidden="true"><span></span></span>
+      </button>
+      <button id="autoConnect" class="glass preference" role="switch" aria-checked="false" aria-labelledby="connectTitle" aria-describedby="connectHint">
+        <span class="preferenceIcon"><img src="Lucide/plug-zap.svg" alt="" draggable="false"></span>
+        <span class="preferenceText"><strong id="connectTitle">自动连接</strong><span id="connectHint">打开软件时启动上次选择的模型</span></span>
+        <span class="switchTrack" aria-hidden="true"><span></span></span>
+      </button>
+      <button id="hideTrayIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="trayTitle" aria-describedby="trayHint">
+        <span class="preferenceIcon"><img src="Lucide/eye-off.svg" alt="" draggable="false"></span>
+        <span class="preferenceText"><strong id="trayTitle">隐藏托盘图标</strong><span id="trayHint">关闭窗口时最小化到任务栏</span></span>
+        <span class="switchTrack" aria-hidden="true"><span></span></span>
+      </button>
+    </div>
+  </section>
   <section id="sharePanel" role="dialog" aria-labelledby="shareTitle" hidden>
     <div class="row">
       <h2 id="shareTitle">网络共享</h2>
@@ -122,7 +146,7 @@
       <button id="shareToggle" role="switch" aria-checked="false" disabled>
         <svg><use href="#i-network"/></svg>
         <span class="title">启用共享</span>
-        <span id="shareTrack" aria-hidden="true"><span id="shareThumb"></span></span>
+        <span id="shareTrack" class="switchTrack" aria-hidden="true"><span id="shareThumb"></span></span>
       </button>
       <button id="shareReset" disabled>重置密钥</button>
     </div>

@@ -37,6 +37,29 @@ if checkingShare {
         check("context during start",NSRect(x:273,y:211,width:72,height:22),light:true,comparedTo:frame)
     }
     check("loading action",NSRect(x:96,y:307,width:48,height:32),light:false,comparedTo:loading,reference:after)
+    // Only sample the spinner slot, so text or timer updates cannot count as motion.
+    func arc(_ image:NSBitmapImageRep)->Set<Int> {
+        var points=Set<Int>()
+        let midY=image.pixelsHigh-45*scale
+        for y in (midY-9*scale)..<(midY+9*scale) {
+            for x in (73*scale)..<(93*scale) {
+                if image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.redComponent<0.55 {
+                    points.insert(y*image.pixelsWide+x)
+                }
+            }
+        }
+        return points
+    }
+    let startArc=arc(after),loadingArc=arc(loading)
+    precondition(min(startArc.count,loadingArc.count)>8*scale*scale)
+    precondition(startArc.symmetricDifference(loadingArc).count>8*scale*scale)
+    for name in ["HaloStopAction","HaloStopping","HaloDisconnect"] {
+        let image=pixels(name)
+        let c=image.colorAt(x:31*scale,y:image.pixelsHigh-45*scale)!.usingColorSpace(.sRGB)!
+        let red=c.redComponent-c.greenComponent
+        precondition(name=="HaloDisconnect" ? abs(red)<0.1 : red>0.3,name)
+    }
+    print("Rotating arc, coral stop and neutral disconnect OK")
     let active=pixels("HaloShare")
     let inactive=pixels("HaloClosedShare")
     for name in ["HaloShareOff","HaloClosingShare","HaloClosedShare","HaloOpeningShare"] {

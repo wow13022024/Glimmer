@@ -26,6 +26,9 @@ struct StrataProfile:Sendable,Equatable {
         let real=url.resolvingSymlinksInPath()
         return Catalog.localItem(real) && (regularSize(real) ?? 0)>0
     }
+    private static func release(_ name:String)->Bool {
+        name.range(of:#"^[0-9]+(?:\.[0-9]+)+(?:[-+][a-zA-Z0-9._-]+)?$"#,options:.regularExpression) != nil
+    }
 
     // Configuration files cannot choose a Python interpreter. Use Control from
     // the component store, the official Terminal installer or the signed app's layout.
@@ -45,19 +48,27 @@ struct StrataProfile:Sendable,Equatable {
         for apps in [URL(fileURLWithPath:"/Applications"),home.appendingPathComponent("Applications")] {
             candidates.append(apps.appendingPathComponent("Strata.app/Contents/Resources/control"))
         }
-        var selected:URL?,best=""
-        for candidate in candidates {
+        func valid(_ candidate:URL)->URL? {
             let dir=candidate.resolvingSymlinksInPath()
             let py=dir.appendingPathComponent("python/bin/python3"), server=dir.appendingPathComponent("serve/server.py")
             guard dir.path.hasPrefix(candidate.deletingLastPathComponent().path+"/"),
                   !dir.pathComponents.contains(where:{["models","prepared","packs"].contains($0.lowercased())}),
                   (try? dir.resourceValues(forKeys:[.volumeIsLocalKey]).volumeIsLocal)==true,
                   [py,server].allSatisfy({$0.resolvingSymlinksInPath().path.hasPrefix(dir.path+"/") && (regularSize($0) ?? 0)>0}),
-                  fm.isExecutableFile(atPath:py.path) else{continue}
+                  fm.isExecutableFile(atPath:py.path) else{return nil}
+            return dir
+        }
+        var selected:URL?,best=""
+        for candidate in candidates {
+            guard let dir=valid(candidate) else{continue}
             let version=dict(dir.appendingPathComponent("BUNDLE.json"))?["version"] as? String ?? ""
             if selected==nil || version.compare(best,options:.numeric) == .orderedDescending {selected=dir;best=version}
         }
-        return selected
+        if let selected {return selected}
+        // A Control update may have removed both the saved cwd and the active.json target.
+        let folders=(try? fm.contentsOfDirectory(atPath:controls.path)) ?? []
+        let versions=folders.filter(release).sorted{$0.compare($1,options:.numeric) == .orderedDescending}
+        return versions.prefix(64).lazy.compactMap{valid(controls.appendingPathComponent($0))}.first
     }
     private static let shapes=["engine":"","q4-lite":"q4_lite","ling32":"ling32","hy4":"hy4","inkling":"inkling2","nemochonk":"nemochonk"]
     private static func packages(_ component:String,_ store:URL)->Set<String> {
@@ -152,7 +163,7 @@ struct StrataProfile:Sendable,Equatable {
                 (configured(env["XDG_CONFIG_HOME"]) ?? userHome.appendingPathComponent(".config")).appendingPathComponent("strata/settings.json")
             for settings in [cli,app.appendingPathComponent("app-settings.json"),root.appendingPathComponent("app-settings.json")] {
                 guard let prefs=read(settings) else{continue}
-                if let saved=prefs["installs"] as? [String] {dirs += saved.prefix(20).compactMap(configured)}
+                if let saved=prefs["installs"] as? [Any] {dirs += saved.prefix(20).compactMap{configured($0 as? String)}}
                 if let data=configured(prefs["data_dir"] as? String) {dirs.append(data.appendingPathComponent("install"))}
             }
         }
@@ -204,8 +215,9 @@ struct StrataProfile:Sendable,Equatable {
         if result[original.path]==nil {result.updateValue(nil,forKey:original.path)}
         return true
     }
-    private static func check(_ cfg:Object,_ args:[String],_ primary:URL,_ store:URL,_ root:URL,_ home:URL,_ explicit:URL?,
+    private static func check(_ cfg:Object,_ source:[String],_ primary:URL,_ store:URL,_ root:URL,_ home:URL,_ explicit:URL?,
                               _ engines:inout [String:Set<String>],_ result:inout [String:StrataProfile?])->StrataProfile? {
+        var args=source
         let flags=args.filter{$0.hasPrefix("--")}
         func arg(_ key:String)->String? {
             guard let i=args.firstIndex(of:key),i+1<args.count,!args[i+1].hasPrefix("--") else{return nil}
@@ -244,6 +256,23 @@ struct StrataProfile:Sendable,Equatable {
         guard shapes[component] != nil else{return nil}
         if engines[component]==nil {engines[component]=packages(component,store)}
         guard let installed=engines[component],!installed.isEmpty,let control=runtime(store,root,home,cfg["cwd"] as? String,explicit) else{return nil}
+        // Only repair missing profiles shipped under Control/data. Never substitute a model's own profile.
+        if let i=args.firstIndex(of:"--expert-profile") {
+            guard let profile=path(arg("--expert-profile")) else{return nil}
+            if !fm.fileExists(atPath:profile.path) {
+                let data=profile.deletingLastPathComponent(),previous=data.deletingLastPathComponent()
+                let name=profile.lastPathComponent
+                let parent=previous.deletingLastPathComponent()
+                guard data.lastPathComponent=="data",["expert-profile.bin","expert-profile-coder.bin","expert-profile-sycl.bin"].contains(name),
+                      previous.path==path(cfg["cwd"] as? String)?.path || parent.path==store.appendingPathComponent("control").path ||
+                          parent.path==root.appendingPathComponent("terminal").path,
+                      previous.lastPathComponent=="control" || (release(previous.lastPathComponent) &&
+                          ["control","terminal"].contains(parent.lastPathComponent)) else{return nil}
+                let replacement=control.appendingPathComponent("data/"+name)
+                guard replacement.resolvingSymlinksInPath().path==replacement.path,present(replacement) else{return nil}
+                args[i+1]=replacement.path
+            } else if !present(profile) {return nil}
+        }
 
         // Admit only data and inference options written by the Metal setup. No
         // executable paths, hooks, server options or credentials from the profile.
@@ -289,7 +318,7 @@ struct StrataProfile:Sendable,Equatable {
             guard primary.pathExtension.lowercased()=="gguf",
                   ple?.pathExtension.lowercased()=="gguf" || (component=="engine" && volumes==4 && ple==nil),
                   let pack=path(arg("--pack")),present(pack.appendingPathComponent("native_experts.txt")),
-                  let profile=path(arg("--expert-profile")),present(profile) else{return nil}
+                  arg("--expert-profile") != nil else{return nil}
             if component=="q4-lite" {
                 guard arg("--native-dense-gguf") != nil,ple != primary else{return nil}
                 if name.range(of:#"-(compact|balanced|ultra)$"#,options:[.regularExpression,.caseInsensitive]) != nil {

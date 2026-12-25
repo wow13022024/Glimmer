@@ -223,6 +223,7 @@ function renderPhase(retry = false) {
 }
 function paintPhase(phase) {
   if (document.body.dataset.phase !== phase) document.body.dataset.phase = phase;
+  $('toggle').toggleAttribute('data-borrowed',Boolean(state.borrowed));
   setText($('phase'),labels[phase]);
   const label = phase === 'off' ? '启动模型' : phase === 'ready' ?
     (state.borrowed ? '断开连接' : '停止模型') : labels[phase];
@@ -232,7 +233,9 @@ function paintPhase(phase) {
 // Only presentation changes. Paths, service names, preference keys and usage IDs stay raw.
 const spellings=new Map(['Qwen','DeepSeek','Llama','Gemma','Mistral','Mixtral','Phi','GLM','MiniMax','Yi','GPT','OSS','QwQ',
     'Instruct','Chat','Coder','Thinking','Base','Distill','VL','MoE','IT','MLX','GGUF','DFlash2','NVFP4',
-    'HY','Flash','Inkling','Ling','NemoChonk']
+    'HY','Flash','Inkling','Ling','NemoChonk','Hunyuan','Kimi','InternVL','InternLM','Baichuan',
+    'ERNIE','MistralSmall','Magistral','NVIDIA','Nemotron','Granite','SmolLM','LFM','OLMo',
+    'MiniCPM','Command','Codestral','Devstral','Nano','Mini','Small','Medium','Large','Next','Pro']
     .map(word=>[word.toLowerCase(),word]));
 function displayTitle({name,modelName,badges=[]},labels=badges) {
     name=modelName || name;
@@ -248,7 +251,7 @@ function displayTitle({name,modelName,badges=[]},labels=badges) {
     return name.slice(0,start)+text.replace(/(^|[-_: ]+)([a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)(?=$|[-_: ])/g,(_,before,word)=>{
         const sep=!before ? '' : before.startsWith(' ') ? ' ':'-';
         if (/^\d+(?:\.\d+)?b$/i.test(word)) return (sep?' ':'')+word.toUpperCase();
-        if (/^[rv]\d+(?:\.\d+)?$/i.test(word)) return sep+word.toUpperCase();
+        if (/^[rvkm]\d+(?:\.\d+)?$/i.test(word)) return sep+word.toUpperCase();
         if (/^a\d+(?:\.\d+)?b$/i.test(word)) return (sep?'-':'')+word.toUpperCase();
         const key=word.toLowerCase();
         if (spellings.has(key)) return sep+spellings.get(key);
@@ -343,6 +346,7 @@ function fitBadges() {
 function update(next) {
   const old = state;
   state = next;
+  setAttr($('close'),'aria-label',state.hideTrayIcon ? '关闭窗口并最小化到任务栏' : '关闭窗口');
   const {phase, selected, borrowed, actualContext, context, generating} = state;
   const off = phase === 'off';
   const ready = phase === 'ready';
@@ -361,7 +365,8 @@ function update(next) {
     button.toggleAttribute('data-searching',!!state.scanning && !selected);
     setAttr(button,'aria-busy',String(!!state.scanning));
   }
-  $('contextControl').toggleAttribute('hidden',Boolean(selected?.backend==='本机 API' || borrowed || (actualContext && actualContext !== context*1024)));
+  const engineContext=['本机 API','OpenVINO'].includes(selected?.backend);
+  $('contextControl').toggleAttribute('hidden',Boolean(engineContext || borrowed || (actualContext && actualContext !== context*1024)));
   $('contextControl').toggleAttribute('disabled',!off || !selected);
   setAttr($('contextControl'),'aria-label','选择上下文，当前 '+contextLabel(context));
   if (!$('contextPicker').hidden) {
@@ -370,7 +375,7 @@ function update(next) {
   }
   setContextValue($('contextText'),contextLabel(context));
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
-  setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) : selected?.backend==='本机 API' ? '引擎管理' : '已有服务');
+  setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) : engineContext ? '引擎管理' : '已有服务');
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
   if (state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
   else if (state.error && state.error !== old.error) showNotice(state.error);
@@ -391,6 +396,7 @@ function update(next) {
     loadUsage();
   }
   if (!$('sharePanel').hidden || (old.sharing && !state.sharing)) renderShare();
+  if (!$('settingsPanel').hidden) renderSettings();
   if (!$('picker').hidden) {
     if (!selectable()) closePicker();
     else if (changed || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB || old.borrowed!==state.borrowed || JSON.stringify([state.models,state.folders,phase]) !== JSON.stringify([old.models,old.folders,old.phase])) renderPicker();
@@ -485,7 +491,7 @@ function modelRow(m) {
   row.onclick = () => {
     if (!selectable()) return;
     closePicker();
-    if (!current) invoke('select',m.id);
+    if (!current || state.autoConnect) invoke('select',m.id);
   };
   return row;
 }
@@ -516,12 +522,14 @@ function returnHome() {
   $(target).focus({preventScroll:true});
 }
 function setShortcuts(open) {
+  if (!open && !$('settingsPanel').hidden) closeSettings(false);
   if ($('shortcuts').hidden===!open) return;
   $('status').hidden=open;
-  $('shortcuts').hidden=$('dismissShortcuts').hidden=!open;
+  $('shortcuts').hidden=$('dismissShortcuts').hidden=$('showSettings').hidden=!open;
   $('appIcon').setAttribute('aria-expanded',String(open));
   $('appIcon').setAttribute('aria-label',open ? '返回主界面':'选择界面');
-  $('appIcon').title=open ? '返回主界面':'网络共享与用量统计';
+  $('appIcon').title=open ? '返回主界面':'功能';
+  if (open) showPageEntries($('shortcuts'));
 }
 function toggleShortcuts() {
   setShortcuts($('shortcuts').hidden);
@@ -531,16 +539,50 @@ function toggleShortcuts() {
 $('appIcon').onclick=$('settings').onclick=$('dismissShortcuts').onclick=toggleShortcuts;
 $('showShare').onclick=openShare;
 $('showUsage').onclick=openUsage;
-const shareToggle = $('shareToggle'), shareTrack = $('shareTrack');
-let shareIntent = null, resetPending = false, shareDrag = null, suppressClick = false;
+const shareToggle = $('shareToggle');
+let shareIntent = null, resetPending = false, switchDrag = null, suppressClick = null;
+const preferences = [$('launchAtLogin'), $('autoConnect'), $('hideTrayIcon')];
+const pendingSettings = new Map();
+function renderSettings() {
+  for (const button of preferences) {
+    const enabled = Boolean(state[button.id]);
+    if (switchDrag?.button === button && switchDrag.enabled !== enabled) finishSwitchDrag(false);
+    setAttr(button,'aria-checked',String(pendingSettings.get(button.id) ?? enabled));
+  }
+}
+async function setPreference(button,enabled) {
+  if (pendingSettings.has(button.id) || Boolean(state[button.id]) === enabled) return;
+  pendingSettings.set(button.id,enabled);
+  renderSettings();
+  try { await invoke(button.id,enabled); }
+  finally { pendingSettings.delete(button.id); renderSettings(); }
+}
+$('showSettings').onclick = () => {
+  setShortcuts(false);
+  $('main').inert = true;
+  $('settingsPanel').hidden = false;
+  renderSettings();
+  showPageEntries($('settingRows'));
+  $('dismissSettings').focus({preventScroll:true});
+};
+function closeSettings(back=true) {
+  finishSwitchDrag(false);
+  $('settingsPanel').hidden = true;
+  $('main').inert = false;
+  if (back) {
+    setShortcuts(true);
+    $('showSettings').focus({preventScroll:true});
+  }
+}
+$('dismissSettings').onclick = () => closeSettings();
 function renderShare() {
   const enabled = shareIntent ?? Boolean(state.shareEnabled);
   const active = enabled && state.phase === 'ready' && state.sharing && !state.shareBusy;
   const loading = enabled && (displayPhase(state.phase) === 'loading' ||
     (state.phase === 'ready' && !active && !state.shareError && $('shareModel').textContent === '加载中'));
   shareToggle.toggleAttribute('disabled',!state.selected || (state.shareBusy && shareIntent === null));
-  if (shareDrag && (shareToggle.disabled || shareDrag.model !== state.selected?.id ||
-      shareDrag.enabled !== state.shareEnabled)) finishShareDrag(false);
+  if (switchDrag?.button === shareToggle && (shareToggle.disabled || switchDrag.model !== state.selected?.id ||
+      switchDrag.enabled !== Boolean(state.shareEnabled))) finishSwitchDrag(false);
   setAttr(shareToggle,'aria-checked',String(enabled));
   shareToggle.classList.toggle('active',Boolean(active));
   $('shareReset').toggleAttribute('disabled',resetPending);
@@ -810,7 +852,7 @@ function openShare() {
   $('dismissShare').focus({preventScroll:true});
 }
 function closeShare() {
-  finishShareDrag(false);
+  finishSwitchDrag(false);
   clearFeedback();
   $('sharePanel').hidden = true;
   $('main').inert = false;
@@ -824,22 +866,39 @@ async function setShare(enabled) {
   try { await invoke('share',enabled); }
   finally { shareIntent = null; renderShare(); }
 }
-shareToggle.onclick = e => {
-  // A captured pointer still dispatches a click after a drag. Keyboard clicks have detail 0.
-  if (!shareDrag && (!e.detail || !suppressClick)) setShare(!state.shareEnabled);
-};
-shareToggle.onpointerdown = e => {
-  if (!e.isPrimary || e.button !== 0 || shareDrag) return;
-  suppressClick = false;
-  if (e.target !== shareTrack || shareToggle.disabled || shareIntent !== null) return;
-  shareTrack.setPointerCapture(e.pointerId);
-  const bounds = shareTrack.getBoundingClientRect();
-  const start = Number(getComputedStyle(shareTrack).getPropertyValue('--share-progress'));
-  shareDrag = {id:e.pointerId,x:e.clientX,y:e.clientY,start,position:start,
-    travel:bounds.width-bounds.height,enabled:state.shareEnabled,model:state.selected.id};
-};
-function moveShareDrag(e) {
-  const drag = shareDrag;
+function bindSwitch(button,commit,pending) {
+  const track = button.querySelector('.switchTrack');
+  const enabled = () => button.getAttribute('aria-checked') === 'true';
+  button.onclick = e => {
+    // A captured pointer still dispatches a click after a drag. Keyboard clicks have detail 0.
+    if (!switchDrag && !pending() && (!e.detail || suppressClick !== button)) commit(!enabled());
+  };
+  button.onpointerdown = e => {
+    if (!e.isPrimary || e.button !== 0 || switchDrag) return;
+    suppressClick = null;
+    if (e.target !== track || button.disabled || pending()) return;
+    track.setPointerCapture(e.pointerId);
+    const bounds = track.getBoundingClientRect();
+    const start = Number(getComputedStyle(track).getPropertyValue('--share-progress'));
+    switchDrag = {button,track,commit,id:e.pointerId,x:e.clientX,y:e.clientY,start,position:start,
+      travel:bounds.width-bounds.height,enabled:enabled(),model:state.selected?.id};
+  };
+  track.onpointermove = moveSwitchDrag;
+  track.onpointerup = e => {
+    if (switchDrag?.id !== e.pointerId) return;
+    moveSwitchDrag(e);
+    finishSwitchDrag(true);
+  };
+  track.onpointercancel = track.onlostpointercapture = e => {
+    if (switchDrag?.id === e.pointerId) finishSwitchDrag(false);
+  };
+}
+bindSwitch(shareToggle,setShare,()=>shareIntent !== null);
+for (const button of preferences) {
+  bindSwitch(button,value=>setPreference(button,value),()=>pendingSettings.has(button.id));
+}
+function moveSwitchDrag(e) {
+  const drag = switchDrag;
   if (!drag || drag.id !== e.pointerId) return;
   const dx = e.clientX - drag.x;
   if (!drag.moved && Math.hypot(dx,e.clientY-drag.y) < 3) return;
@@ -848,35 +907,26 @@ function moveShareDrag(e) {
   drag.position = Math.max(0, Math.min(1,raw));
   const excess = Math.abs(raw - drag.position);
   const stretch = excess / (excess + .8);
-  shareTrack.classList.add('dragging');
-  shareTrack.style.setProperty('--share-progress',drag.position);
-  shareTrack.style.transformOrigin = raw < 0 ? 'right center' : 'left center';
-  shareTrack.style.transform = 'scale('+(1 + .09*stretch)+','+(1 - .06*stretch)+')';
+  drag.track.classList.add('dragging');
+  drag.track.style.setProperty('--share-progress',drag.position);
+  drag.track.style.transformOrigin = raw < 0 ? 'right center' : 'left center';
+  drag.track.style.transform = 'scale('+(1 + .09*stretch)+','+(1 - .06*stretch)+')';
 }
-function finishShareDrag(commit) {
-  const drag = shareDrag;
+function finishSwitchDrag(commit) {
+  const drag = switchDrag;
   if (!drag) return;
-  shareDrag = null;
-  suppressClick = !commit || drag.moved;
-  if (shareTrack.hasPointerCapture(drag.id)) shareTrack.releasePointerCapture(drag.id);
+  switchDrag = null;
+  suppressClick = !commit || drag.moved ? drag.button : null;
+  if (drag.track.hasPointerCapture(drag.id)) drag.track.releasePointerCapture(drag.id);
   if (!drag.moved) return;
   // Start the return transition at the final tracked position, even on a fast flick.
-  void shareTrack.offsetWidth;
-  shareTrack.classList.remove('dragging');
-  shareTrack.style.removeProperty('--share-progress');
-  shareTrack.style.removeProperty('transform');
-  if (commit && drag.position !== .5) setShare(drag.position > .5);
+  void drag.track.offsetWidth;
+  drag.track.classList.remove('dragging');
+  drag.track.style.removeProperty('--share-progress');
+  drag.track.style.removeProperty('transform');
+  if (commit && drag.position !== .5) drag.commit(drag.position > .5);
 }
-shareTrack.onpointermove = moveShareDrag;
-shareTrack.onpointerup = e => {
-  if (shareDrag?.id !== e.pointerId) return;
-  moveShareDrag(e);
-  finishShareDrag(true);
-};
-shareTrack.onpointercancel = shareTrack.onlostpointercapture = e => {
-  if (shareDrag?.id === e.pointerId) finishShareDrag(false);
-};
-window.addEventListener('blur',()=>finishShareDrag(false));
+window.addEventListener('blur',()=>finishSwitchDrag(false));
 $('shareReset').onclick = async () => {
   if (resetPending) return;
   resetPending = true;
@@ -925,8 +975,13 @@ document.addEventListener('keydown',e => {
     if (e.key==='Escape') {e.preventDefault();closeUsage();}
     return;
   }
-  if (!$('sharePanel').hidden) {
-    if (e.key === 'Escape') { e.preventDefault(); shareDrag ? finishShareDrag(false) : closeShare(); }
+  if (!$('settingsPanel').hidden || !$('sharePanel').hidden) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (switchDrag) finishSwitchDrag(false);
+      else if (!$('settingsPanel').hidden) closeSettings();
+      else closeShare();
+    }
     return;
   }
   const sizes = !$('contextPicker').hidden, shortcuts = !$('shortcuts').hidden;
@@ -1010,7 +1065,18 @@ function openContext() {
   current?.scrollIntoView({block:'nearest'});
   trackScrollEntries($('sizes'));
 }
-function trackScrollEntries(grid) {
+function showPageEntries(grid) {
+  grid.scrollTop = 0;
+  trackScrollEntries(grid,grid);
+  const height = grid.clientHeight;
+  for (const [index,card] of Array.from(grid.children).entries()) {
+    if (card.offsetTop >= height) break;
+    for (const motion of card.getAnimations()) motion.cancel();
+    card.animate([{opacity:0,transform:'translateY(10px)'},{opacity:1,transform:'none'}],
+      {duration:250,delay:index*45,easing:'ease-out',fill:'backwards'});
+  }
+}
+function trackScrollEntries(grid,list=grid.firstElementChild) {
   // Sample only after the selected row has been positioned. Layout offsets ignore the animation itself.
   let y=grid.scrollTop, at=0, speed=0;
   grid.onscroll=()=>{
@@ -1025,7 +1091,7 @@ function trackScrollEntries(grid) {
     speed=elapsed>120 ? distance/.15 : speed+(distance*1000/elapsed-speed)*-Math.expm1(-elapsed/150);
     at=now;
     const fast=speed>=2;
-    for (const card of grid.firstElementChild.children) {
+    for (const card of list.children) {
       const top=card.offsetTop, bottom=top+card.offsetHeight;
       if (bottom<=y || top>=y+height) {
         for (const motion of card.getAnimations()) motion.cancel();
