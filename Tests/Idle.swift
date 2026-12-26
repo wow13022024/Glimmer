@@ -29,11 +29,14 @@ import Foundation
         defaults.set(11485,forKey:"unifiedPort")
         let legacy=Model(preferences:defaults)
         precondition(!legacy.unifiedAccess && !legacy.shareEnabled)
-        precondition(legacy.oneLocalURL=="http://127.0.0.1:11485/v1")
+        legacy.port=11789
+        precondition(legacy.localAPIURL=="http://127.0.0.1:11789/v1")
         legacy.setUnifiedAccess(true)
         precondition(legacy.unifiedPort==11485 && legacy.unifiedAccess && !legacy.shareEnabled)
+        precondition(legacy.localAPIURL=="http://127.0.0.1:11485/v1")
         legacy.setUnifiedAccess(false)
         precondition(!legacy.unifiedAccess && legacy.unifiedPort==nil)
+        precondition(legacy.localAPIURL==legacy.endpoint+"/v1" && legacy.port != 11485)
         defaults.removeObject(forKey:"unifiedPort")
         precondition(Model.idleChoices==[5,15,30,60])
         for legacy in [0,1,-5,5,15,30,60] {
@@ -82,6 +85,7 @@ import Foundation
         }
         model.start()
         try await wait("initial"){model.phase == .ready && model.access != nil}
+        guard let originalStart=model.readySince else{throw Issue("No initial runtime")}
         let port=model.port,host=model.endpoint
         guard let access=model.access,let key=await model.shareKeyForCopy(),let original=model.process else{throw Issue("Missing engine")}
         let normal=try await listing(access.url,key),wrongNormal=try await listing(access.url,oneKey)
@@ -141,7 +145,7 @@ import Foundation
         let recovered=try await listing(access.url,key)
         precondition(model.shareEnabled && model.oneSharing.access==nil && recovered==normal)
         let single=try await ids()
-        precondition(single==[a.name] && model.unifiedPort==nil)
+        precondition(single==[a.name] && model.unifiedPort==nil && model.localAPIURL==host+"/v1")
         model.setUnifiedAccess(true)
         precondition(model.shareEnabled && model.shareURL(one:true)==oneURL)
         try await wait("One resumed"){model.oneSharing.access?.url==oneURL}
@@ -158,6 +162,7 @@ import Foundation
         precondition(!model.sleeping && original.isRunning && model.idleMinutes==5)
         model.setIdleEnabled(true)
         try await wait("idle"){model.sleeping && model.process==nil}
+        precondition(model.readySince==nil)
         let asleep=try await ids()
         precondition(asleep==list && !original.isRunning && model.phase == .ready && model.oneSharing.access?.url==oneURL && model.access==nil)
         let payload:Object=["model":alias,"messages":[["role":"user","content":"hi"]],"max_tokens":1,"stream":false]
@@ -211,8 +216,10 @@ import Foundation
             "one":["options":["baseURL":"http://127.0.0.1:11733/v1"],"models":[alias:Object()]]
         ]] as Object
         try JSONSerialization.data(withJSONObject:providers).write(to:config)
+        guard let run=model.readySince,run>originalStart else{throw Issue("Wake did not restart runtime")}
         model.select(b)
         try await wait("same port across switch"){model.phase == .ready && model.selected?.id==b.id}
+        precondition(model.readySince==run)
         let switched=try await ids()
         precondition(switched==[alias] && model.endpoint==host)
         let configured=OpenCodeEndpoint.read(home:root,env:model.portEnvironment)
@@ -235,6 +242,7 @@ import Foundation
         let normalB=try await listing(access.url,key)
         precondition(normalB==[b.name])
         model.setSharing(false)
+        precondition(model.localAPIURL==host+"/v1" && model.sharedModelID==b.name)
         model.generating=true
         precondition(model.shareStatus=="当前连接 1 台设备")
         model.generating=false
@@ -244,12 +252,65 @@ import Foundation
         try await expectClosed(access.url,key)
         try await expectClosed(oneURL,replacement)
         let onlyLocal=try await ids()
-        precondition(onlyLocal==[alias] && model.oneLocalURL==host+"/v1")
+        precondition(onlyLocal==[alias] && model.localAPIURL==host+"/v1")
         let (_,localOnlyReply)=try await model.session.data(for:local)
         precondition((localOnlyReply as? HTTPURLResponse)?.statusCode==200)
         try await wait("local only usage"){model.usage.rows.contains{$0.modelID==b.usageID && $0.source != "lan" && $0.values.calls==2}}
         precondition(!model.shareEnabled && model.access==nil && model.oneSharing.access==nil)
         print("One local chat HTTP 200, both LAN listeners closed, usage attributed to B")
+        model.select(a)
+        try await wait("switch in progress"){model.selected?.id==a.id && model.phase == .starting}
+        precondition(model.readySince==run && model.displayPhase != .off)
+        model.stop()
+        try await wait("switch cancelled"){model.phase == .off}
+        precondition(model.readySince==nil)
+        model.start()
+        try await wait("restart after cancellation"){model.phase == .ready}
+        guard let restarted=model.readySince,restarted>run else{throw Issue("Cancelled runtime carried over")}
+        // A second stop may arrive before the old process has finished unloading.
+        model.changed={
+            guard model.phase == .stopping else{return}
+            model.changed=nil
+            model.stop()
+        }
+        model.select(b)
+        try await wait("stop during unload"){model.phase == .off}
+        precondition(model.pending==nil && model.selected?.id==a.id && model.readySince==nil)
+        model.start()
+        try await wait("restart after unload"){model.phase == .ready}
+        // A destination may disappear after preflight but before the second engine starts.
+        model.changed={
+            guard model.phase == .stopping else{return}
+            model.changed=nil
+            try? fm.removeItem(at:second)
+        }
+        model.select(b)
+        try await wait("switch failed"){model.phase == .off && model.selected?.id==b.id}
+        precondition(model.readySince==nil && !model.error.isEmpty)
+        try fm.copyItem(at:first,to:second)
+        model.start()
+        try await wait("restart after failure"){model.phase == .ready}
+        guard let recoveredStart=model.readySince,recoveredStart>restarted else{throw Issue("Failed runtime carried over")}
+        model.stop()
+        try await wait("manual stop"){model.phase == .off}
+        precondition(model.readySince==nil)
+        model.start()
+        try await wait("manual restart"){model.phase == .ready}
+        guard let newRun=model.readySince,newRun>recoveredStart else{throw Issue("Manual restart kept old runtime")}
+        // Borrow the test's own tiny engine from a second controller, without probing other services.
+        guard let args=model.process?.arguments,let index=args.firstIndex(of:"--port"),
+              let enginePort=Int(args[index+1]) else{throw Issue("No fixture port")}
+        legacy.portHome=root
+        legacy.apply(a)
+        legacy.phase = .ready
+        precondition(legacy.readySince != nil)
+        legacy.select(LocalModel(backend:.compatible,name:b.name,servicePort:enginePort))
+        try await wait("switch to borrowed engine"){legacy.phase == .ready && legacy.borrowed}
+        precondition(legacy.readySince==nil && legacy.process==nil)
+        legacy.stop()
+        try await wait("disconnect"){legacy.phase == .off}
+        precondition(model.process?.isRunning==true && model.readySince==newRun)
+        print("Runtime across direct switches, borrowed engines, sleep, cancellation, failure and manual restarts OK")
         model.setSharing(true,one:true)
         try await wait("One after B"){model.oneSharing.access?.url==oneURL}
         model.setIdleMinutes(60)
@@ -262,7 +323,7 @@ import Foundation
         model.stop()
         _=await request.value
         try await wait("stop during wake"){model.phase == .off}
-        precondition(!model.waking && model.process==nil)
+        precondition(!model.waking && model.process==nil && model.readySince==nil)
         let blocker=LANServer()
         try blocker.startLocal(port:port,backendPort:port==11525 ? 11526:11525,name:"fixture",model:"fixture",ollama:false){_ in}
         defer {blocker.stop()}

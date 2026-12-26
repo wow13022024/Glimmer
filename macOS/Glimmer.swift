@@ -30,8 +30,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     private(set) var readySince:ContinuousClock.Instant?
     @Published var phase = Phase.off {
         didSet {
-            if phase == .ready && oldValue != .ready {readySince=borrowed ? nil:.now}
-            if phase == .off {readySince=nil}
+            // A direct switch passes through .off while the old engine hands over.
+            if phase == .off && pending==nil {readySince=nil}
+            if phase == .ready && oldValue != .ready {readySince=borrowed ? nil:(readySince ?? .now)}
             if phase != .starting && phase != .loading {autoConnecting=false}
             updateDisplayPhase()
             if phase == .ready {
@@ -51,6 +52,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     @Published private(set) var displayPhase = Phase.off
     private var phaseLabel: Task<Void, Never>?
     private func updateDisplayPhase() {
+        if phase == .off && pending != nil {return}
         let next:Phase = phase == .starting ? .loading : phase
         // Starting and loading share a single deadline. Fast failures never paint either state.
         if phase == .loading && phaseLabel != nil {return}
@@ -315,8 +317,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let saved=preferences.integer(forKey:"unifiedPort")
         return OpenCodeEndpoint.valid(saved) ? saved:nil
     }
-    var oneLocalURL:String {
-        let target=phase == .off ? (previousOnePort ?? port):port
+    var localAPIURL:String {
+        let target=unifiedAccess && phase == .off ? (unifiedPort ?? port):port
         return "http://127.0.0.1:\(target)/v1"
     }
     func setUnifiedAccess(_ enabled:Bool) {
@@ -1689,7 +1691,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
 
     func stop(){
         cancelLaunchTask()
-        guard phase != .off,phase != .stopping else{return}
+        if phase == .stopping {pending=nil;return}
+        guard phase != .off else{return}
         checking?.cancel();checking=nil
         phase = .stopping;localAPI.stop();reply?.cancel()
         let opening=work,resuming=wakeTask,releasing=idleRelease,answering=reply

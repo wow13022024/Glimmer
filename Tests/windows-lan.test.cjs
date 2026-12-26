@@ -269,7 +269,7 @@ test('旧本机偏好不授权网络共享，保留端口直到用户手动开�
     fs.writeFileSync(file,JSON.stringify({...prefs,unifiedAccess:true,unifiedPort:port}));
     const migrated=make();
     await migrated.invoke('initialize');
-    assert.equal(migrated.shareInfo().localURL,'http://127.0.0.1:'+port+'/v1');
+    assert.equal(migrated.shareInfo().localURL,migrated.s.endpoint+'/v1');
     const started=await migrated.invoke('start');
     assert.equal(started.phase,'ready');
     assert(!started.unifiedAccess && !started.oneSharing && !started.unifiedPort);
@@ -279,11 +279,13 @@ test('旧本机偏好不授权网络共享，保留端口直到用户手动开�
     const next=make();
     await next.invoke('initialize');
     assert.equal((await next.invoke('unifiedAccess',true)).unifiedPort,port);
+    assert.equal(next.shareInfo().localURL,'http://127.0.0.1:'+port+'/v1');
     const blocked=await next.invoke('start');
     assert.equal(blocked.phase,'off');
     assert.match(blocked.error,new RegExp(port+'.*占用'));
     assert.deepEqual(attempts,[]);
     await next.invoke('unifiedAccess',false);
+    assert.equal(next.shareInfo().localURL,next.s.endpoint+'/v1');
     const live=await next.invoke('start');
     const enabled=await next.invoke('unifiedAccess',true);
     assert(enabled.unifiedAccess && !enabled.oneShareEnabled && !enabled.oneSharing);

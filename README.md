@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.9/Glimmer-v1.0.9-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.9/Glimmer-v1.0.9-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.9">v1.0.9 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.10/Glimmer-v1.0.10-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.10/Glimmer-v1.0.10-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.10">v1.0.10 发布说明</a>
 </p>
 
 <p align="center">
@@ -74,7 +74,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 
 ### 本地对话与用量统计
 
-对话在主窗口下方独立显示，宽度相同，移动时跟随主窗口。你可以在上方查看用量，在下方继续对话。收起对话后，回答会继续生成。切换模型再切回来，当前会话中的对话和草稿仍在。退出软件前请保存需要的内容。
+对话区在主界面下方展开，两块界面同宽，一起移动。你可以在上方查看用量，在下方继续对话。收起对话后，回答会继续生成。直接切换由 Glimmer 加载的模型时，运行时长会连续计时。切回原模型后，当前会话中的对话和草稿仍在。退出软件前请保存需要的内容。
 
 <p align="center">
   <img src="docs/screenshots/chat.png" width="40%" alt="本地对话，左侧显示 Glimmer 图标和模型回复，右侧显示用户头像和提问">
@@ -93,7 +93,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 
 ### 本机接入与网络共享
 
-点击「本地服务」可复制本机地址。客户端使用 OpenAI 兼容接口时，请在这个地址末尾加上 `/v1`。「功能 → 网络共享」中的 API 地址已包含 `/v1`，点击地址、模型 ID 或密钥圆点即可复制。
+打开「功能 → 网络共享」，本机客户端复制「本机 API」，局域网设备复制「网络 API」。两个地址都已包含 `/v1`。点击模型 ID 或密钥圆点可复制完整内容。主界面「本地服务」提供不带 `/v1` 的本机地址。
 
 | 模式 | 开启方式 | 客户端使用的模型 ID |
 | --- | --- | --- |

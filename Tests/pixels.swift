@@ -14,12 +14,15 @@ if !chatTest.isEmpty && !checkingShare {
     let reply=pixels(chatTest=="live" ? "ChatAnswer":"ChatMessages")
     let scale=main.pixelsWide/390
     precondition(scale>0 && main.pixelsWide==draft.pixelsWide && reply.pixelsWide==draft.pixelsWide)
-    precondition(draft.pixelsHigh==reply.pixelsHigh && (160*scale...300*scale).contains(reply.pixelsHigh))
+    precondition(main.pixelsHigh==367*scale && draft.pixelsHigh==679*scale && reply.pixelsHigh==draft.pixelsHigh)
+    for image in [draft,reply] {
+        precondition(image.colorAt(x:195*scale,y:373*scale)!.alphaComponent<0.1,"Gap between panels must stay transparent")
+    }
     // Both fixture messages fit at normal height. A live answer may scroll the user offscreen.
-    if chatTest != "live" && reply.pixelsHigh>=240*scale {
+    if chatTest != "live" {
         for (left,mine) in [(23,false),(335,true)] {
             var ink=0
-            for y in 52*scale..<(reply.pixelsHigh-73*scale) {
+            for y in (379+52)*scale..<(reply.pixelsHigh-73*scale) {
                 for x in left*scale..<(left+32)*scale {
                     let c=reply.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
                     let tint=c.blueComponent-c.redComponent
@@ -29,7 +32,7 @@ if !chatTest.isEmpty && !checkingShare {
             precondition(ink>40*scale*scale,mine ? "Missing user avatar":"Missing Glimmer avatar")
         }
     }
-    print("Chat width and separate message window OK")
+    print("Fixed panels, transparent gap and chat avatars OK")
     exit(0)
 }
 let before=pixels(checkingShare ? "HaloBeforeStart" : "HaloMain")
@@ -86,15 +89,24 @@ if checkingShare {
     print("Rotating arc, coral stop and neutral disconnect OK")
     let active=pixels("HaloShare")
     let inactive=pixels("HaloClosedShare")
-    for name in ["HaloShareOff","HaloClosingShare","HaloClosedShare","HaloOpeningShare"] {
+    for name in ["HaloShareOff","HaloShareOne","HaloClosingShare","HaloClosedShare","HaloOpeningShare"] {
         let frame=pixels(name)
         check(name+" toggle label",NSRect(x:70,y:99,width:98,height:22),light:true,comparedTo:frame,reference:active)
-        for y in [170,221,272] {
+        for y in [169,212,255,298] {
             check(name+" field \(y)",NSRect(x:38,y:y,width:57,height:24),light:true,comparedTo:frame,reference:active)
         }
+        // Four 42 pt rows and three dividers end at 331 pt. Compare the visible text to both edges.
+        let cardBottom=331*scale
+        let statusRows=(cardBottom..<frame.pixelsHigh).filter { y in
+            (75*scale..<315*scale).contains { x in
+                frame.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.greenComponent>0.52
+            }
+        }
+        guard let top=statusRows.first,let bottom=statusRows.last else{fatalError("缺少共享状态文字")}
+        precondition(abs((top-cardBottom)-(frame.pixelsHigh-bottom-1))<=2*scale,"共享状态上下留白不一致")
     }
     // The switch can still be moving, but the values must already be a single, legible layer.
-    let values=NSRect(x:104,y:165,width:248,height:137)
+    let values=NSRect(x:104,y:165,width:248,height:161)
     check("closed fields",values,light:true,comparedTo:pixels("HaloClosingShare"),reference:inactive)
     check("opened fields",values,light:true,comparedTo:pixels("HaloOpeningShare"),reference:active)
     exit(0)

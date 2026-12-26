@@ -1,15 +1,68 @@
 import SwiftUI
 import Combine
 
-@MainActor final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
+// A single key window keeps the title bar, shadow and field editor active in both panels.
+@MainActor final class LauncherWindow:NSWindow {
+    private static let mainSize=NSSize(width:390,height:367)
+    private static let chatSize=NSSize(width:mainSize.width,height:300)
+    private static let expandedHeight=mainSize.height+12+chatSize.height
+    let mainPanel:NSView
+    private(set) var chatPanel:NSView?
+    private var chatChanges:AnyCancellable?
+
+    private static func panel<Content:View>(_ content:Content,size:NSSize)->NSView {
+        let container=NSView(frame:NSRect(origin:.zero,size:size))
+        container.wantsLayer=true
+        container.layer?.cornerCurve = .continuous
+        container.layer?.cornerRadius=18
+        container.layer?.masksToBounds=true
+        let host=NSHostingView(rootView:content)
+        host.sizingOptions=[]
+        host.frame=container.bounds
+        host.autoresizingMask=[.width,.height]
+        container.addSubview(host)
+        return container
+    }
+
+    init(model:Model) {
+        mainPanel=Self.panel(Panel(m:model),size:Self.mainSize)
+        super.init(contentRect:NSRect(origin:.zero,size:Self.mainSize),
+                   styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
+        isOpaque=false;backgroundColor = .clear;hasShadow=true
+        appearance=NSAppearance(named:.darkAqua);title="Glimmer";titleVisibility = .hidden;titlebarAppearsTransparent=true
+        contentMinSize=Self.mainSize
+        contentMaxSize=NSSize(width:Self.mainSize.width,height:Self.expandedHeight)
+        isReleasedWhenClosed=false
+        mainPanel.autoresizingMask=[.minYMargin]
+        contentView?.addSubview(mainPanel)
+        chatChanges=model.$chat.removeDuplicates().receive(on:DispatchQueue.main).sink { [weak self] open in
+            guard let self,model.chat==open,open != (chatPanel != nil) else{return}
+            if let chatPanel {
+                if let view=firstResponder as? NSView,view.isDescendant(of:chatPanel) {makeFirstResponder(nil)}
+                chatPanel.removeFromSuperview()
+                self.chatPanel=nil
+            }
+            // Anchor the upper panel even if the conversation extends off screen.
+            let height=open ? Self.expandedHeight : Self.mainSize.height
+            setFrame(NSRect(x:frame.minX,y:frame.maxY-height,width:frame.width,height:height),display:false)
+            if open {
+                let chat=Self.panel(ChatPanel(m:model),size:Self.chatSize)
+                contentView?.addSubview(chat)
+                chatPanel=chat
+            }
+            contentView?.layoutSubtreeIfNeeded()
+            invalidateShadow()
+            displayIfNeeded()
+        }
+    }
+}
+
+@MainActor final class Delegate:NSObject,NSApplicationDelegate {
     let m=Model()
     #if !DEBUG
     private lazy var updates=AppUpdates(model:m)
     #endif
-    var window:NSWindow!
-    private(set) var chatWindow:NSWindow?
-    private var chatChanges:AnyCancellable?
-    private let chatSpaceHint="请上移主窗口以显示对话"
+    var window:LauncherWindow!
     var status:NSStatusItem!
     private var modelItems=[NSMenuItem]()
     private var sharingItems=[NSMenuItem]()
@@ -65,24 +118,7 @@ import Combine
         }
         #endif
         m.beginLaunch(startNow:CommandLine.arguments.contains("--start"))
-        let host=NSHostingController(rootView:Panel(m:m))
-        host.sizingOptions=[]
-        window=NSWindow(contentViewController:host)
-        window.styleMask=[.titled,.closable,.miniaturizable,.fullSizeContentView]
-        window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=true
-        window.appearance=NSAppearance(named:.darkAqua);window.title="Glimmer";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true
-        let mainSize=NSSize(width:390,height:367)
-        window.setContentSize(mainSize)
-        window.contentMinSize=mainSize
-        window.contentMaxSize=mainSize
-        window.isReleasedWhenClosed=false
-        window.delegate=self
-        chatChanges=m.$chat.removeDuplicates().dropFirst().sink { [weak self] open in
-            DispatchQueue.main.async {
-                guard let self,self.m.chat==open else{return}
-                self.syncChat(focus:open)
-            }
-        }
+        window=LauncherWindow(model:m)
         backgroundDrag=m.$choosingContext.map { !$0 }.assign(to:\.isMovableByWindowBackground,on:window)
         watchUsage()
         window.contentView?.superview?.layoutSubtreeIfNeeded()
@@ -109,8 +145,7 @@ import Combine
         if showIcon && status?.isVisible == false {status.isVisible=true}
         let policy:NSApplication.ActivationPolicy = m.hideDockIcon ? .accessory:.regular
         if NSApp.activationPolicy() != policy {
-            let active=NSApp.keyWindow
-            let wasKey=NSApp.isActive && active != nil && (active===window || active===chatWindow)
+            let wasKey=NSApp.isActive && NSApp.keyWindow===window
             let canHide=window.canHide
             window.canHide=false
             defer {window.canHide=canHide}
@@ -129,10 +164,10 @@ import Combine
                     let elapsed=ProcessInfo.processInfo.systemUptime-changedAt
                     let input:[CGEventType]=[.leftMouseDown,.rightMouseDown,.otherMouseDown,.keyDown]
                     guard input.allSatisfy({CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0)>=elapsed}) else{return}
-                    NSApp.activate()
-                    (active?.isVisible==true ? active:window)?.makeKeyAndOrderFront(nil)
+                    // Finder may already be active after the Dock removes our icon.
+                    self.show()
                 }
-            } else if wasKey {active?.makeKeyAndOrderFront(nil)}
+            } else if wasKey {window.makeKeyAndOrderFront(nil)}
         }
         if let status {
             if !showIcon && status.isVisible {status.isVisible=false}
@@ -178,61 +213,7 @@ import Combine
     @objc func show(){
         NSApp.activate(ignoringOtherApps:true)
         window.makeKeyAndOrderFront(nil)
-        syncChat()
     }
-    private func hideChat(){
-        guard let child=chatWindow else{return}
-        let wasKey=child.isKeyWindow
-        if child.parent===window {window.removeChildWindow(child)}
-        child.orderOut(nil)
-        if wasKey && NSApp.isActive && window.isVisible {window.makeKey()}
-    }
-    private func syncChat(focus:Bool=false){
-        if !m.chat {
-            hideChat()
-            chatWindow=nil
-            if m.notice?.text==chatSpaceHint {m.notice=nil}
-            return
-        }
-        guard window.isVisible,!window.isMiniaturized,let screen=window.screen else{return}
-        let frame=window.frame
-        let top=frame.minY-12
-        let height=min(300,floor(top-screen.visibleFrame.minY))
-        guard height>=160 else{
-            hideChat()
-            if focus {m.showNotice(chatSpaceHint)}
-            return
-        }
-        if m.notice?.text==chatSpaceHint {m.notice=nil}
-        let rect=NSRect(x:frame.minX,y:top-height,width:frame.width,height:height)
-        if chatWindow==nil {
-            let child=NSWindow(contentRect:rect,styleMask:[.titled,.fullSizeContentView],backing:.buffered,defer:false)
-            child.title="本地对话";child.titleVisibility = .hidden;child.titlebarAppearsTransparent=true
-            for button in [NSWindow.ButtonType.closeButton,.miniaturizeButton,.zoomButton] {
-                child.standardWindowButton(button)?.isHidden=true
-            }
-            child.isReleasedWhenClosed=false;child.isMovable=false;child.isExcludedFromWindowsMenu=true
-            child.isOpaque=false;child.backgroundColor = .clear;child.appearance=window.appearance
-            child.animationBehavior = .none
-            let host=NSHostingView(rootView:ChatPanel(m:m))
-            host.sizingOptions=[]
-            host.autoresizingMask=[.width,.height]
-            child.contentView=host
-            chatWindow=child
-        }
-        guard let child=chatWindow else{return}
-        if child.frame != rect {child.setFrame(rect,display:true)}
-        if child.parent !== window {window.addChildWindow(child,ordered:.above)}
-        if focus {child.makeKeyAndOrderFront(nil)}
-        else if !child.isVisible {child.orderFront(nil)}
-    }
-    func windowDidMove(_ notification:Notification){syncChat()}
-    func windowDidResize(_ notification:Notification){syncChat()}
-    func windowDidChangeScreen(_ notification:Notification){syncChat()}
-    func applicationDidChangeScreenParameters(_ notification:Notification){if window != nil {syncChat()}}
-    func windowWillClose(_ notification:Notification){hideChat()}
-    func windowWillMiniaturize(_ notification:Notification){hideChat()}
-    func windowDidDeminiaturize(_ notification:Notification){syncChat()}
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
         if m.phase != .off {quitting=true;m.pending=nil;m.stop();return .terminateLater}

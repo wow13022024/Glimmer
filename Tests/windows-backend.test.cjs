@@ -405,6 +405,7 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
     assert.equal(chat.turns[1].content,'早安');
     const switched=await b.invoke('select',lm.id);
     assert.equal(switched.phase,'ready');
+    assert(switched.readySince>0);
     assert.equal(switched.turns.length,0);
     const reply=await b.invoke('send','hello');
     assert.equal(reply.turns[1].content,'test ok');
@@ -416,7 +417,7 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
     assert.deepEqual((await restored.usageReport(false)).periods[2],usage);
     await restored.invoke('quit');
     checkUsagePrivacy(b.usage,'私密消息');
-    await b.invoke('select',ol.id);
+    assert.equal((await b.invoke('select',ol.id)).readySince,null);
     assert.deepEqual((await b.usageReport(false)).periods[2].total,
         {calls:1,reported:1,input:30,output:20,cache:70,seconds:0.5,timedTokens:20});
     const done=await b.invoke('stop');
@@ -454,13 +455,16 @@ test('LM Studio 休眠后重新核对引擎并转发到新实例，唤醒失败�
     const state=await b.invoke('start');
     const generate=()=>fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({model:'Glimmer One',messages:[{role:'user',content:'hi'}]})});
+    const beforeSleep=b.s.readySince=Date.now()-65000;
     await b.sleep(b.track);
+    assert.equal(b.s.readySince,null);
     assert.deepEqual(unloaded,['session-1']);
     available=false;
     assert.equal((await generate()).status,502);
     assert(b.s.sleeping && !b.s.waking);
     available=true;
     assert.equal((await (await generate()).json()).choices[0].message.content,'ok');
+    assert(b.s.readySince>beforeSleep);
     assert.deepEqual(sent,['session-2']);
     assert.equal(b.s.endpoint,state.endpoint);
     await b.sleep(b.track);
@@ -1615,6 +1619,72 @@ test('切换前核验目标，服务离线或磁盘文件已删除时保留运�
     assert.equal(next.phase,'ready',next.error);
     assert.equal(next.selected.name,'target');
     assert.equal(queries,1);
+});
+
+test('连续切换沿用原运行时间，预检失败保留计时，加载失败或手动停止后重新计时',async t=>{
+    let fail=false,available=true;
+    const {b}=await fixture(t,null,(url,data,json)=>{
+        if (url==='/api/v1/models') return json({models:(available?['a','b','c']:['c']).map(key=>({key,type:'llm'}))});
+        if (url==='/api/v1/models/load') return json(fail ? {}:{instance_id:data.model});
+        if (url==='/api/v1/models/unload') return json({});
+        assert.fail(url);
+    });
+    const {models}=await b.invoke('initialize');
+    const pick=name=>b.invoke('select',models.find(m=>m.name===name).id);
+    await pick('a');
+    assert.equal((await b.invoke('start')).phase,'ready');
+    const since=b.s.readySince=Date.now()-65000;
+    const states=[];
+    b.notify=(event,s)=>{if(event==='state')states.push(s);};
+    const [,last]=await Promise.all([pick('b'),pick('c')]);
+    assert(states.some(s=>s.phase==='loading'));
+    assert(states.every(s=>s.phase!=='off' && s.readySince===since));
+    assert.equal(last.selected.name,'c');
+    assert.equal(last.readySince,since);
+    available=false;
+    const rejected=await pick('a');
+    assert(rejected.error);
+    assert.equal(rejected.readySince,since);
+    available=true;
+    assert.equal((await pick('b')).readySince,since);
+    fail=true;
+    const failed=await pick('a');
+    assert.equal(failed.phase,'off');
+    assert.equal(failed.readySince,null);
+    fail=false;
+    assert((await b.invoke('start')).readySince>since);
+    b.s.readySince=since;
+    assert.equal((await b.invoke('stop')).readySince,null);
+    assert((await b.invoke('start')).readySince>since);
+});
+
+test('切换卸载或加载期间主动停止，迟到的响应不会恢复计时或启动下一模型',async t=>{
+    let pause;
+    const {b}=await fixture(t,null,(url,data,json)=>{
+        if (url==='/api/v1/models') return json({models:['a','b'].map(key=>({key,type:'llm'}))});
+        const complete=()=>json({instance_id:data.model});
+        if (pause && url==='/api/v1/models/'+pause.route) return pause.resolve(complete);
+        complete();
+    });
+    const {models}=await b.invoke('initialize');
+    const pick=name=>b.invoke('select',models.find(m=>m.name===name).id);
+    for (const route of ['unload','load']) {
+        await pick('a');
+        assert.equal((await b.invoke('start')).phase,'ready');
+        const since=b.s.readySince=Date.now()-65000;
+        pause={...Promise.withResolvers(),route};
+        const switching=pick('b');
+        const complete=await pause.promise;
+        assert.equal(b.s.readySince,since);
+        pause=null;
+        const stopping=b.invoke('stop');
+        complete();
+        await Promise.all([switching,stopping]);
+        assert.equal(b.s.phase,'off');
+        assert.equal(b.s.readySince,null);
+        assert((await b.invoke('start')).readySince>since);
+        await b.invoke('stop');
+    }
 });
 
 test('切换预检期间主动停止，迟到的响应不能重启模型或更换选择',async t=>{

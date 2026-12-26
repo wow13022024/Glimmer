@@ -56,18 +56,14 @@ function emit(event,data){
     if(chatReady && chat && !chat.isDestroyed() && ['state','reply','chat'].includes(event))
         chat.webContents.send('glimmer:update',event,event==='state'?chatState(data):data);
 }
-function chatBounds(){
-    const bounds=win.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
-    const y=bounds.y+bounds.height+12,height=Math.min(300,area.y+area.height-y);
-    return height<160 ? null:{x:bounds.x,y,width:bounds.width,height};
-}
 function placeChat(focus=false){
     if(!chatReady || !chat || chat.isDestroyed())return;
-    const bounds=chatOpen && win.isVisible() && !win.isMinimized() && chatBounds();
-    if(!bounds){
+    if(!chatOpen || !win.isVisible() || win.isMinimized()){
         if(chat.isVisible())chat.hide();
         return;
     }
+    const {x,y,width,height}=win.getBounds();
+    const bounds={x,y:y+height+12,width,height:300};
     const current=chat.getBounds();
     if(Object.keys(bounds).some(key=>bounds[key]!==current[key]))chat.setBounds(bounds);
     if(focus && win.isFocused()){
@@ -82,12 +78,12 @@ function setChat(open){
     emit('chat',open);
     if(!open){
         // Hide instead of destroying the renderer. Unsent drafts stay in that window.
+        const returnFocus=chat?.isFocused();
         chat?.hide();
+        if(returnFocus && !win.isDestroyed() && win.isVisible() && !win.isMinimized())win.focus();
         return false;
     }
-    const fits=!!chatBounds();
-    if(!fits)emit('chatNoSpace');
-    if(chat){placeChat(fits);return true;}
+    if(chat){placeChat(true);return true;}
     const child=chat=new BrowserWindow({...panelOptions(),parent:win,width:390,height:300,
         movable:false,minimizable:false,skipTaskbar:true,title:'Glimmer · 对话'});
     protect(child);
@@ -113,7 +109,7 @@ function setChat(open){
         chatReady=true;
         child.webContents.send('glimmer:update','state',chatState(backend.snapshot()));
         child.webContents.send('glimmer:update','chat',chatOpen);
-        placeChat(fits);
+        placeChat(true);
     });
     child.loadFile(file,{hash:'chat'}).catch(failed);
     return true;
@@ -309,17 +305,14 @@ function bind(){
             case 'close':closeWindow();break;
             case 'copy':clipboard.writeText(backend.snapshot().endpoint);return true;
             case 'shareInfo':return backend.shareInfo();
-            case 'localCopy':
             case 'oneShareCopy':
             case 'shareCopy':{
                 if(shuttingDown)return false;
-                const one=cmd!=='shareCopy';
+                const one=cmd==='oneShareCopy';
                 if(one!==backend.snapshot().unifiedAccess)return false;
                 let text;
-                if(cmd==='localCopy') {
-                    if(value==='localAlias')text=alias;
-                    if(value==='localURL')text=backend.shareInfo().localURL;
-                } else if(value==='key'){
+                if(value==='localURL')text=backend.shareInfo().localURL;
+                else if(value==='key'){
                     // Keep credentials in the main process, including when copying before startup.
                     text=backend.shareKeyForCopy(one);
                 } else if(value==='url'){

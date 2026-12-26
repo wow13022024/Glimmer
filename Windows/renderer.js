@@ -214,12 +214,13 @@ for (const button of document.querySelectorAll('#copy, [data-copy]')) {
     const field = button.dataset.copy;
     const original = button.firstElementChild;
     if (!original || button.disabled) return;
-    const local = field === 'localURL' || field === 'localAlias';
-    const action = local ? 'localCopy' : button.closest('#unifiedFields') ? 'oneShareCopy' : 'shareCopy';
+    const one = Boolean(state.unifiedAccess);
+    if (field && one !== displayedShareMode) return;
+    const action = one ? 'oneShareCopy' : 'shareCopy';
     const ok = await (field ? command(action,field) : command('copy',state.endpoint));
-    if (button.disabled || button.firstElementChild !== original || button.closest('[hidden]')) return;
+    if (button.disabled || button.firstElementChild !== original || button.closest('[hidden]') || (field && one!==state.unifiedAccess)) return;
     if (!ok) {
-      const keyError=field==='key' && (action==='oneShareCopy' ? state.oneShareKeyError : state.shareKeyError);
+      const keyError=field==='key' && (one ? state.oneShareKeyError : state.shareKeyError);
       showNotice(keyError || '复制失败 请重试');
       if (field) refreshShareInfo();
       return;
@@ -341,7 +342,7 @@ function paintPhase(phase) {
   const label = phase === 'off' ? '启动模型' : phase === 'ready' ?
     (state.borrowed ? '断开连接' : '停止模型') : labels[phase];
   setText($('toggle').querySelector('span'),label);
-  showRuntime(phase === 'ready' && !state.borrowed && !rest ? state.readySince : null);
+  showRuntime(phase !== 'off' && !state.borrowed && !rest ? state.readySince : null);
 }
 // Measure in the rendered font without changing the layout while trying candidates.
 const titleMeasure=document.createElement('canvas').getContext('2d');
@@ -816,40 +817,38 @@ function shareStatus(enabled,active) {
   return state.sleeping ? '模型已休眠 请求时唤醒' : '等待设备接入';
 }
 // Keep connection details available without starting a listener or reading a secret.
-copyLabel($('unifiedAlias'),$('unifiedTitle').textContent);
-for (const key of document.querySelectorAll('[data-copy="key"]')) copyLabel(key,'••••••••••••');
-let shareInfoTimer,shareInfoTicket=0;
+copyLabel($('shareKeyMask'),'••••••••••••');
+let shareInfoTimer,shareInfoTicket=0,displayedShareMode;
 async function refreshShareInfo() {
   clearTimeout(shareInfoTimer);
   const ticket=++shareInfoTicket;
   if (document.hidden || $('sharePanel').hidden) return;
-  const one=state.unifiedAccess;
+  const one=Boolean(state.unifiedAccess);
   const info=await command('shareInfo');
   if (ticket!==shareInfoTicket) return;
   shareInfoTimer=setTimeout(refreshShareInfo,5000);
   if (!info) return;
-  const address=one ? $('unifiedShareURL') : $('shareURL');
+  displayedShareMode=one;
+  const local=$('shareLocalURL');
+  local.disabled=!info.localURL;
+  copyLabel(local,info.localURL);
+  const address=$('shareURL');
   const url=one ? info.oneShareURL : info.shareURL;
   address.toggleAttribute('disabled',!url);
   copyLabel(address,url || '未连接局域网');
   setAttr(address,'title',url);
-  if (one) {
-    copyLabel($('unifiedURL'),info.localURL);
-  } else {
-    const model=$('shareModel');
-    model.toggleAttribute('disabled',!info.shareModel);
-    copyLabel(model,fitName(model,info.shareModel) || '未选择模型');
-    setAttr(model,'aria-description',info.shareModel);
-    setAttr(model,'title',info.shareModel);
-  }
+  const model=$('shareModel');
+  const id=one ? $('unifiedTitle').textContent : info.shareModel;
+  model.toggleAttribute('disabled',!id);
+  copyLabel(model,fitName(model,id) || '未选择模型');
+  setAttr(model,'aria-description',id);
+  setAttr(model,'title',id);
 }
 function renderShare() {
   const one=Boolean(state.unifiedAccess);
-  if ($('shareFields').hidden!==one) {
+  if (displayedShareMode!==one) {
     clearFeedback();
     if (switchDrag?.button===shareToggle) finishSwitchDrag(false);
-    $('shareFields').hidden=one;
-    $('unifiedFields').hidden=!one;
   }
   setAttr($('shareReset'),'aria-description',one ? '重置 Glimmer One 的访问密钥' : '重置网络共享的访问密钥');
   setAttr(shareToggle,'aria-description',one ? '关闭后仍可在本机使用 Glimmer One' : '仅共享选中的模型');
@@ -1442,7 +1441,6 @@ function refitNames() {
 }
 function receive(event,data) {
   if (event === 'chat') setChatOpen(data);
-  if (event === 'chatNoSpace') showNotice('请上移主窗口以显示对话');
   if (event === 'chatFailed') showNotice('对话窗口未能打开 请重试');
   if (event === 'update') renderUpdate(data);
   if (event === 'state') { revision++; update(data); }

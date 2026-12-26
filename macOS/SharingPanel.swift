@@ -225,7 +225,7 @@ struct SharingPanel: View {
             }
             ShareControls(m:m,one:m.unifiedAccess).id(m.unifiedAccess)
         }
-        .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
+        .padding(.horizontal,23).padding(.top,6)
         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         .onExitCommand {m.page=nil}
     }
@@ -242,7 +242,7 @@ private struct ShareControls:View {
     @State private var didReset=false
 
     var body:some View {
-        VStack(spacing:16) {
+        VStack(spacing:0) {
             HStack(spacing:10) {
                 Image(systemName:"globe").font(.system(size:16))
                     .foregroundStyle(share.access != nil ? accent:.secondary)
@@ -264,14 +264,13 @@ private struct ShareControls:View {
                     Text(one ? "旧密钥将立即失效，Glimmer One 的网络连接会断开。":"旧密钥将立即失效，共享中的对话会断开。")
                 }
             }.padding(.horizontal,16).frame(height:60).haloSurface(HaloShape.row)
+            .padding(.bottom,16)
 
             VStack(spacing:0) {
-                if one {
-                    row("本机 API",m.oneLocalURL)
-                    Divider()
-                }
+                row("本机 API",m.localAPIURL)
+                Divider()
                 TimelineView(.periodic(from:.now,by:5)) { _ in
-                    row(one ? "网络 API":"API 地址",m.shareURL(one:one),placeholder:"未连接局域网")
+                    row("网络 API",m.shareURL(one:one),placeholder:"未连接局域网")
                 }
                 Divider()
                 row("模型 ID",one ? LANAccess.alias:m.sharedModelID,modelID:!one,placeholder:"未选择模型")
@@ -279,12 +278,10 @@ private struct ShareControls:View {
                 row("访问密钥",CopyLabel.mask,secret:true)
             }
             .padding(.horizontal,16).haloSurface(HaloShape.row)
-            .overlay(alignment:.bottom) {
-                spacedText(share.needsAuthorization ? "点击访问密钥恢复共享":m.shareStatus(share))
-                    .centeredText(.glimmer(12),lift:0.5).foregroundStyle(.secondary).lineLimit(1)
-                    .frame(maxWidth:.infinity).frame(height:one ? 46:50).offset(y:one ? 46:50)
-                    .allowsHitTesting(false)
-            }
+            spacedText(share.needsAuthorization ? "点击访问密钥恢复共享":m.shareStatus(share))
+                .centeredText(.glimmer(12),lift:0.5).foregroundStyle(.secondary).lineLimit(1)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .allowsHitTesting(false)
         }
         .onDisappear {feedback?.cancel()}
         .onChange(of:share.id) {_,_ in copied=nil}
@@ -313,7 +310,7 @@ private struct ShareControls:View {
     }
 
     private func row(_ title:String,_ value:String?,secret:Bool=false,modelID:Bool=false,placeholder:String="—")->some View {
-        ConnectionField(title:title,value:value,placeholder:placeholder,copied:copied==title,modelID:modelID,height:one ? 38:50) {
+        ConnectionField(title:title,value:value,placeholder:placeholder,copied:copied==title,modelID:modelID) {
             guard let value,!copyingKey else{return}
             if secret {copyingKey=true}
             else {copy(value,title)}
@@ -327,7 +324,6 @@ private struct ConnectionField: View {
     let placeholder:String
     let copied:Bool
     var modelID=false
-    var height:CGFloat=50
     let copy:()->Void
 
     var body:some View {
@@ -341,7 +337,7 @@ private struct ConnectionField: View {
                     .transaction { $0.animation = nil }
             }
             .foregroundStyle(.primary)
-            .frame(height:height).contentShape(Rectangle())
+            .frame(height:42).contentShape(Rectangle())
         }
         .buttonStyle(QuietButton(dimWhenDisabled: false)).disabled(value == nil)
         .accessibilityLabel("复制" + title).help("复制" + title)

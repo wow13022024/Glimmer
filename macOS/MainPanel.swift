@@ -249,7 +249,7 @@ struct Panel:View {
                             else {lucideIcon("square",size:14)}
                         }.frame(width:16,height:16)
                         Text(actionTitle).centeredBody(600)
-                        if m.displayPhase == .ready,m.idleStatus == nil,let start=m.readySince {
+                        if m.idleStatus == nil,let start=m.readySince {
                             ModelRuntime(start:start)
                         }
                     }.frame(maxWidth:.infinity).frame(height:44)
@@ -313,81 +313,75 @@ struct ChatPanel:View {
     }
 
     var body:some View {
-        GeometryReader { bounds in
-            let compact=bounds.size.height<230
-            VStack(spacing:compact ? 8:14) {
-                HStack(spacing:14) {
-                    Text("本地对话").centeredText(.glimmer(17,600))
-                    Spacer()
-                    Button("清空"){m.turns=[];writing=canWrite}
-                        .disabled(m.generating || m.turns.isEmpty).buttonStyle(QuietButton()).foregroundStyle(.secondary)
-                    Button {m.chat=false} label:{
-                        Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
-                            .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
-                    }.buttonStyle(QuietButton()).acceptChatClick().accessibilityLabel("收起对话")
-                }.frame(height:26)
-                ScrollViewReader{reader in
-                    ScrollView{
-                        VStack(alignment:.leading,spacing:10){
-                            ForEach(m.turns.indices,id:\.self){i in
-                                let turn=m.turns[i]
-                                ChatBubble(text:turn["content"] ?? "",mine:turn["role"] == "user")
-                                    .equatable().scrollEntry(start:nil)
-                            }
-                            Color.clear.frame(height:1).id("end")
-                                .onGeometryChange(for:Bool.self){proxy in
-                                    guard let viewport=proxy.bounds(of:.scrollView) else{return true}
-                                    return viewport.maxY >= proxy.size.height-24
-                                } action:{followingReply=$0}
-                        }.coordinateSpace(name:"entryList")
-                    }.overlay {
-                        if m.turns.isEmpty {
-                            Text("对话仅保留在本次应用会话中").foregroundStyle(.secondary).allowsHitTesting(false)
+        VStack(spacing:14) {
+            HStack(spacing:14) {
+                Text("本地对话").centeredText(.glimmer(17,600))
+                Spacer()
+                Button("清空"){m.turns=[];writing=canWrite}
+                    .disabled(m.generating || m.turns.isEmpty).buttonStyle(QuietButton()).foregroundStyle(.secondary)
+                Button {m.chat=false} label:{
+                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
+                        .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
+                }.buttonStyle(QuietButton()).acceptChatClick().accessibilityLabel("收起对话")
+            }.frame(height:26)
+            ScrollViewReader{reader in
+                ScrollView{
+                    VStack(alignment:.leading,spacing:10){
+                        ForEach(m.turns.indices,id:\.self){i in
+                            let turn=m.turns[i]
+                            ChatBubble(text:turn["content"] ?? "",mine:turn["role"] == "user")
+                                .equatable().scrollEntry(start:nil)
                         }
-                    }
-                    .onAppear{reader.scrollTo("end",anchor:.bottom)}
-                    .onChange(of:bounds.size.height){_,_ in
-                        if followingReply {reader.scrollTo("end",anchor:.bottom)}
-                    }
-                    .onChange(of:m.selected?.conversationID){_,_ in
-                        followingReply=true
-                        reader.scrollTo("end",anchor:.bottom)
-                    }
-                    .onChange(of:m.turns){old,new in
-                        if followingReply || new.count>old.count {reader.scrollTo("end",anchor:.bottom)}
+                        Color.clear.frame(height:1).id("end")
+                            .onGeometryChange(for:Bool.self){proxy in
+                                guard let viewport=proxy.bounds(of:.scrollView) else{return true}
+                                return viewport.maxY >= proxy.size.height-24
+                            } action:{followingReply=$0}
+                    }.coordinateSpace(name:"entryList")
+                }.overlay {
+                    if m.turns.isEmpty {
+                        Text("对话仅保留在本次应用会话中").foregroundStyle(.secondary).allowsHitTesting(false)
                     }
                 }
-                HStack(spacing:0){
-                    SpacedField(query:$m.draft,prompt:m.phase == .ready ? "输入消息":"模型就绪后可输入",focus:$writing) {submit()}
-                        .offset(y:-0.5)
-                        .padding(.leading,12).frame(maxWidth:.infinity,minHeight:40)
-                        .contentShape(Rectangle())
-                        .onTapGesture{writing=true}.acceptChatClick()
-                    Button{
-                        if let event=NSApp.currentEvent,event.type == .leftMouseUp,event.clickCount>1 {return}
-                        if m.generating {m.reply?.cancel();writing=true}
-                        else {submit()}
-                    }label:{
-                        Image(systemName:m.generating ? "stop.circle.fill":"arrow.up.circle.fill")
-                            .font(.system(size:20)).foregroundStyle(accent)
-                            .frame(width:40,height:40).contentShape(Rectangle())
-                    }.buttonStyle(QuietButton())
-                    .accessibilityLabel(m.generating ? "停止生成":"发送")
-                }.haloSurface(HaloShape.control).disabled(!canWrite)
-                .task(id:canWrite){
-                    guard canWrite else{writing=false;return}
-                    await Task.yield()
-                    guard !Task.isCancelled else{return}
-                    writing=true
+                .onAppear{reader.scrollTo("end",anchor:.bottom)}
+                .onChange(of:m.selected?.conversationID){_,_ in
+                    followingReply=true
+                    reader.scrollTo("end",anchor:.bottom)
+                }
+                .onChange(of:m.turns){old,new in
+                    if followingReply || new.count>old.count {reader.scrollTo("end",anchor:.bottom)}
                 }
             }
-            .padding(.horizontal,23).padding(.top,compact ? 12:18).padding(.bottom,compact ? 12:23)
+            HStack(spacing:0){
+                SpacedField(query:$m.draft,prompt:m.phase == .ready ? "输入消息":"模型就绪后可输入",focus:$writing) {submit()}
+                    .offset(y:-0.5)
+                    .padding(.leading,12).frame(maxWidth:.infinity,minHeight:40)
+                    .contentShape(Rectangle())
+                    .onTapGesture{writing=true}.acceptChatClick()
+                Button{
+                    if let event=NSApp.currentEvent,event.type == .leftMouseUp,event.clickCount>1 {return}
+                    if m.generating {m.reply?.cancel();writing=true}
+                    else {submit()}
+                }label:{
+                    Image(systemName:m.generating ? "stop.circle.fill":"arrow.up.circle.fill")
+                        .font(.system(size:20)).foregroundStyle(accent)
+                        .frame(width:40,height:40).contentShape(Rectangle())
+                }.buttonStyle(QuietButton())
+                .accessibilityLabel(m.generating ? "停止生成":"发送")
+            }.haloSurface(HaloShape.control).disabled(!canWrite)
+            .task(id:canWrite){
+                guard canWrite else{writing=false;return}
+                await Task.yield()
+                guard !Task.isCancelled,!m.browsing else{return}
+                writing=true
+            }
         }
+        .padding(.horizontal,23).padding(.top,18).padding(.bottom,23)
         .background(WindowSurface(uniform:false))
         .ignoresSafeArea()
         .scrollIndicators(.never)
         .font(.glimmer(13)).tracking(dataTracking)
-        .onExitCommand {m.chat=false}
+        .onExitCommand {if m.page==nil && !m.browsing && !m.choosingContext {m.chat=false}}
     }
 
     private struct ChatBubble:View,Equatable {

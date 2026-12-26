@@ -576,7 +576,7 @@ class Backend {
         let ip;
         try {ip=network()?.address;} catch {}
         const url=port=>ip ? 'http://'+ip+':'+port+'/v1':'';
-        const localPort=this.s.unifiedPort || (this.s.phase==='off' && this.pendingOnePort);
+        const localPort=this.s.unifiedAccess && this.s.unifiedPort;
         return {
             localURL:(localPort ? 'http://'+HOST+':'+localPort:this.s.endpoint)+'/v1',
             shareURL:this.s.shareURL || url(sharePort(this.sharePort,this.oneSharePort,false)),
@@ -1295,7 +1295,7 @@ class Backend {
         delete track.client;
         this.save();
         this.push({phase:'ready',endpoint:'http://'+HOST+':'+track.clientPort,borrowed:track.borrowed,actualContext:track.actual,
-            readySince:track.borrowed ? null : Date.now()});
+            readySince:track.borrowed ? null : this.s.readySince ?? Date.now()});
         this.armIdle(track);
         await this.openShare();
     }
@@ -1382,9 +1382,11 @@ class Backend {
             throw error;
         }
     }
-    stop() {
+    stop(next=null) {
         const track=this.track;
         if (!track) return;
+        // A separate stop during unloading cancels the queued switch.
+        track.next=next;
         if (track.closing) return track.closing;
         if (this.lan || this.s.shareError || this.s.oneShareError) this.closeShare(this.s.unifiedAccess);
         clearTimeout(track.idle);
@@ -1399,6 +1401,13 @@ class Backend {
         track.closeLocal?.();
         await this.unload(track);
         this.track=null;
+        if (track.next && !this.closed && !this.s.error && this.s.selected===track.item) {
+            // Change engines without publishing an idle frame or resetting the running clock.
+            this.s.phase='off';
+            this.s.borrowed=false;
+            this.apply(track.next.item);
+            return this.start(track.next.plan);
+        }
         this.push({phase:'off',readySince:null,generating:false,borrowed:false,actualContext:null,
             endpoint:'http://'+HOST+':'+this.portFor(track.item,this.clientFor(track.item))});
     }
@@ -1477,10 +1486,7 @@ class Backend {
             if (!current()) return;
             checkRequests();
             this.s.error='';
-            await this.stop();
-            if (this.closed || this.s.error || this.s.phase!=='off' || this.track || this.s.selected!==prior.item) return;
-            this.apply(item);
-            return this.start(plan);
+            return this.stop({item,plan});
         }
         this.apply(item);
         this.push();

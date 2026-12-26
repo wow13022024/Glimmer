@@ -49,10 +49,12 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
     assert.deepEqual(folders,[]);
     assert.deepEqual(found.map(m=>m.backend).sort(),['GGUF','Ollama']);
     const totals=async b=>(await b.usageReport(true)).periods[2].local;
-    let fixed;
+    let fixed,continuedSince;
     for (const m of found) {
-        await app.invoke('select',m.id);
-        const state=await app.invoke('start');
+        const selected=await app.invoke('select',m.id);
+        const state=continuedSince ? selected : await app.invoke('start');
+        assert.equal(state.selected.id,m.id);
+        if (continuedSince) assert.equal(state.readySince,continuedSince);
         assert.equal(state.phase,'ready',state.error);
         assert(state.unifiedAccess && !state.oneShareEnabled && !state.sharing && !state.oneSharing && !app.lan);
         assert.equal(state.borrowed,false);
@@ -90,8 +92,12 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         assert.equal(combined.calls,2);
         assert.equal(combined.timedTokens-local.timedTokens,count);
         assert.ok(Math.abs(combined.seconds-local.seconds-timings.predicted_ms/1000)<1e-8);
-        assert.equal((await app.invoke('stop')).phase,'off');
+        continuedSince=app.s.readySince;
+        assert(continuedSince>0);
     }
+    const stopped=await app.invoke('stop');
+    assert.equal(stopped.phase,'off');
+    assert.equal(stopped.readySince,null);
     await app.invoke('quit');
     app=new Backend(opts);
     await app.invoke('initialize');

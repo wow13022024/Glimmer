@@ -138,12 +138,12 @@ function preload(rules){
       if (action==='usage') return window.delayUsage ? new Promise(resolve=>window.releaseUsage=resolve):structuredClone(window.totals);
       if (action==='folder') return 'C:\\Models';
       if (action==='shareInfo') return {
-        localURL:state.unifiedPort ? 'http://127.0.0.1:'+state.unifiedPort+'/v1' : state.endpoint+'/v1',
+        localURL:state.unifiedAccess && state.unifiedPort ? 'http://127.0.0.1:'+state.unifiedPort+'/v1' : state.endpoint+'/v1',
         shareURL:window.offline ? '' : state.shareURL || 'http://192.168.111.233:65535/v1',
         oneShareURL:window.offline ? '' : state.oneShareURL || 'http://192.168.111.233:11439/v1',
         shareModel:state.selected ? state.shareModel || state.selected.name : ''
       };
-      if (action==='copy' || action==='localCopy') return true;
+      if (action==='copy') return true;
       if (action==='shareCopy' || action==='oneShareCopy') return arg!=='url' || !window.offline;
     }
   };
@@ -499,10 +499,10 @@ async function checkSettingsPanel(page,view,homeHeight){
     [['idleMinutes',5],['idleEnabled',true],['idleMinutes',30],['idleMinutes',60],['idleMinutes',15],
       ['idleEnabled',false],['idleEnabled',true]]);
   const unified=panel.getByRole('switch',{name:'Glimmer One',exact:true});
-  assert.equal(await panel.locator('#showUnified,#unifiedFields,#unifiedPanel').count(),0);
+  assert.equal(await panel.locator('#showUnified,#shareFields,#unifiedPanel').count(),0);
   assert.equal(await page.textContent('#unifiedHint'),'切换模型时保持统一的模型 ID');
   await page.click('#unifiedTitle');
-  assert(await unified.isChecked() && await rows.isVisible() && await page.isHidden('#unifiedFields'));
+  assert(await unified.isChecked() && await rows.isVisible() && await page.isHidden('#sharePanel'));
   await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
   const [track,other]=await Promise.all([unified,tray].map(control=>control.locator('.switchTrack').boundingBox()));
   assert.equal(track.x,other.x);
@@ -522,31 +522,32 @@ async function checkSettingsPanel(page,view,homeHeight){
     '关闭网络共享时启用 Glimmer One 不自动开启共享');
   assert.match(await shareSwitch.getAttribute('aria-description'),/本机使用 Glimmer One/);
   assert.equal(await page.getAttribute('#shareToggle svg use','href'),'#i-network');
-  assert(await page.isHidden('#shareFields'));
-  assert(await page.isVisible('#unifiedFields') && await page.isEnabled('#unifiedURL'));
-  assert.equal(await page.textContent('#unifiedURL'),'http://127.0.0.1:11434/v1');
+  assert(await page.isVisible('#shareFields') && await page.isEnabled('#shareLocalURL'));
+  assert.equal(await page.textContent('#shareLocalURL'),'http://127.0.0.1:11434/v1');
   const shareGeometry=()=>sharing.locator('#shareToggle,#shareTrack,#shareReset').evaluateAll(controls=>controls.map(el=>{
     const {x,y,width,height}=el.getBoundingClientRect();
     return [x,y,width,height];
   }));
   const oneControls=await shareGeometry();
+  const oneRows=await page.locator('#shareFields .row').evaluateAll(els=>els.map(el=>[el.firstChild.textContent,el.offsetTop,el.offsetHeight]));
+  assert.deepEqual(oneRows.map(([name,,height])=>[name,height]),[['本机 API',42],['网络 API',42],['模型 ID',42],['访问密钥',42]]);
   const checkOneStatus=async text=>{
     assert.equal(await page.textContent('#shareStatus'),text);
     assert.deepEqual(await shareGeometry(),oneControls);
     assert(await page.locator('#shareStatus').evaluate(status=>{
       const {x,y,width,height}=status.getBoundingClientRect();
-      const bottom=document.getElementById('unifiedFields').getBoundingClientRect().bottom;
+      const bottom=document.getElementById('shareFields').getBoundingClientRect().bottom;
       return status.scrollWidth<=status.clientWidth && x+width/2===innerWidth/2 &&
         Math.abs(y+height/2-(innerHeight+bottom)/2)<=1 && getComputedStyle(status).textAlign==='center';
     }),'Glimmer One 共享状态应完整居中，重置密钥位置不变');
   };
   const checkOneAddress=async()=>{
-    assert.equal(await page.textContent('#unifiedShareURL'),'http://192.168.111.233:11439/v1');
-    assert(await page.isEnabled('#unifiedShareURL') && await page.isEnabled('#unifiedKeyMask'));
+    assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:11439/v1');
+    assert(await page.isEnabled('#shareURL') && await page.isEnabled('#shareKeyMask'));
   };
   await checkOneStatus('开启后可供局域网设备访问');
   await checkOneAddress();
-  assert.equal(await page.textContent('#unifiedAlias'),'Glimmer One');
+  assert.equal(await page.textContent('#shareModel'),'Glimmer One');
   await drag(shareSwitch,true);
   assert(await shareSwitch.isChecked());
   await checkOneStatus('等待模型启动');
@@ -580,11 +581,11 @@ async function checkSettingsPanel(page,view,homeHeight){
   await page.evaluate(()=>window.setState({waking:false,sleeping:false}));
   await checkOneStatus('等待设备接入');
   await page.evaluate(()=>window.setState({unifiedPort:11436}));
-  assert.equal(await page.textContent('#unifiedURL'),'http://127.0.0.1:11436/v1');
-  assert.equal(await page.textContent('#unifiedShareURL'),'http://192.168.111.233:11439/v1');
-  assert.match(await page.textContent('#unifiedKeyMask'),/^•+$/);
-  assert.equal(await page.textContent('#unifiedAlias'),'Glimmer One');
-  assert.equal(await page.getAttribute('#unifiedAlias','aria-label'),'复制模型 ID');
+  assert.equal(await page.textContent('#shareLocalURL'),'http://127.0.0.1:11436/v1');
+  assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:11439/v1');
+  assert.match(await page.textContent('#shareKeyMask'),/^•+$/);
+  assert.equal(await page.textContent('#shareModel'),'Glimmer One');
+  assert.equal(await page.getAttribute('#shareModel','aria-label'),'复制模型 ID');
   await view('share-one');
   for (const height of [360,homeHeight]) {
     await page.setViewportSize({width:390,height});
@@ -593,18 +594,16 @@ async function checkSettingsPanel(page,view,homeHeight){
       return el.scrollHeight<=el.clientHeight && share.right<reset.left &&
         el.querySelector('#shareControls').offsetHeight===60 &&
         Math.abs(share.y+share.height/2-reset.y-reset.height/2)<1 &&
-        [...el.querySelectorAll('#unifiedFields button span')].every(text=>text.scrollWidth<=text.clientWidth);
+        [...el.querySelectorAll('#shareFields button span')].every(text=>text.scrollWidth<=text.clientWidth);
     }),'Glimmer One 共享开关与重置按钮应对齐，四项信息不被裁切');
     await checkOneStatus('等待设备接入');
   }
-  for (const selector of ['#unifiedURL','#unifiedAlias','#unifiedShareURL','#unifiedKeyMask']) {
+  for (const selector of ['#shareLocalURL','#shareModel','#shareURL','#shareKeyMask']) {
     await page.click(selector);
     assert.equal(await page.textContent(selector),'已复制');
   }
-  assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>op==='localCopy')),
-    [['localCopy','localURL'],['localCopy','localAlias']]);
   assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>op==='oneShareCopy')),
-    [['oneShareCopy','url'],['oneShareCopy','key']]);
+    [['oneShareCopy','localURL'],['oneShareCopy','model'],['oneShareCopy','url'],['oneShareCopy','key']]);
   await page.evaluate(()=>window.cancelReset=true);
   await page.click('#shareReset');
   assert.equal(await page.textContent('#shareReset'),'重置密钥');
@@ -626,21 +625,21 @@ async function checkSettingsPanel(page,view,homeHeight){
   await checkOneStatus('当前连接 1 台设备');
   await page.evaluate(()=>window.setOneShareDevices(0));
   await checkOneAddress();
-  await page.click('#unifiedURL');
-  assert.equal(await page.textContent('#unifiedURL'),'已复制');
-  assert.equal(await page.textContent('#unifiedAlias'),'Glimmer One');
-  await page.waitForFunction(()=>document.getElementById('unifiedURL').textContent!=='已复制');
+  await page.click('#shareLocalURL');
+  assert.equal(await page.textContent('#shareLocalURL'),'已复制');
+  assert.equal(await page.textContent('#shareModel'),'Glimmer One');
+  await page.waitForFunction(()=>document.getElementById('shareLocalURL').textContent!=='已复制');
   await page.evaluate(()=>window.setState({phase:'off',oneSharing:false,sharing:false,shareURL:'',shareModel:''}));
   await checkOneStatus('开启后可供局域网设备访问');
-  assert.deepEqual(await page.locator('#unifiedFields button').allTextContents(),
+  assert.deepEqual(await page.locator('#shareFields button').allTextContents(),
     ['http://127.0.0.1:11436/v1','http://192.168.111.233:11439/v1','Glimmer One','••••••••••••']);
-  for (const selector of ['#unifiedURL','#unifiedAlias','#unifiedShareURL','#unifiedKeyMask']) {
+  for (const selector of ['#shareLocalURL','#shareModel','#shareURL','#shareKeyMask']) {
     await page.click(selector);
     assert.equal(await page.textContent(selector),'已复制');
   }
   await page.evaluate(()=>{window.offline=true;document.dispatchEvent(new Event('visibilitychange'));});
-  assert.equal(await page.textContent('#unifiedShareURL'),'未连接局域网');
-  assert(await page.isDisabled('#unifiedShareURL') && await page.isEnabled('#unifiedKeyMask'));
+  assert.equal(await page.textContent('#shareURL'),'未连接局域网');
+  assert(await page.isDisabled('#shareURL') && await page.isEnabled('#shareKeyMask'));
   await page.evaluate(()=>window.offline=false);
   await shareSwitch.click();
   assert(await shareSwitch.isChecked());
@@ -652,7 +651,9 @@ async function checkSettingsPanel(page,view,homeHeight){
   await page.evaluate(()=>window.notify('sharePanel'));
   assert(await shareSwitch.isChecked(),'开启共享时退出 Glimmer One，单模型共享仍开启');
   assert.deepEqual(await shareGeometry(),oneControls,'两种模式复用同一排开关和重置按钮');
-  assert(await page.isHidden('#unifiedFields') && await page.isVisible('#shareFields'));
+  assert(await page.isVisible('#shareFields'));
+  assert.equal(await page.textContent('#shareLocalURL'),'http://127.0.0.1:11434/v1');
+  assert.deepEqual(await page.locator('#shareFields .row').evaluateAll(els=>els.map(el=>[el.firstChild.textContent,el.offsetTop,el.offsetHeight])),oneRows);
   assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:65535/v1');
   assert.notEqual(await page.textContent('#shareModel'),'Glimmer One');
   assert.equal(await page.textContent('#shareReset'),'重置密钥');
@@ -661,7 +662,7 @@ async function checkSettingsPanel(page,view,homeHeight){
   await gear.click();
   await unified.press('Enter');
   await page.evaluate(()=>window.notify('sharePanel'));
-  assert(await shareSwitch.isChecked() && await page.isVisible('#unifiedFields'),'单模型正在共享时开启 Glimmer One，网络共享仍开启');
+  assert(await shareSwitch.isChecked() && await page.isVisible('#shareFields'),'单模型正在共享时开启 Glimmer One，网络共享仍开启');
   await drag(shareSwitch,false);
   await page.keyboard.press('Escape');
   await page.click('#settings');
@@ -1964,7 +1965,9 @@ async function run(){
     assert.equal(await page.textContent('#shareTitle'),'网络共享');
     const shareStatus=page.locator('#sharePanel [role="status"]');
     assert.equal(await shareStatus.textContent(),'开启后可供局域网设备访问');
-    assert.equal(await page.locator('#shareFields .row').first().evaluate(el=>el.firstChild.textContent),'API 地址');
+    assert.deepEqual(await page.locator('#shareFields .row').evaluateAll(els=>els.map(el=>[el.firstChild.textContent,el.offsetHeight])),
+      [['本机 API',42],['网络 API',42],['模型 ID',42],['访问密钥',42]]);
+    assert.equal(await page.textContent('#shareLocalURL'),'http://127.0.0.1:11434/v1');
     assert(await page.isEnabled('#shareToggle'));
     assert(await page.getByRole('switch',{name:'启用共享',exact:true}).isVisible());
     assert(await page.isEnabled('#shareReset'));
@@ -2041,6 +2044,14 @@ async function run(){
     const stopLabel = await page.locator('#toggle span').boundingBox();
     await page.waitForFunction(()=>document.getElementById('runtime').textContent==='00:00:01');
     assert.deepEqual(await page.locator('#toggle span').boundingBox(),stopLabel);
+    const since=Date.now()-65000;
+    await page.evaluate(readySince=>window.setState({readySince}),since);
+    for (const phase of ['stopping','starting','loading','ready']) {
+      await page.evaluate(s=>window.setState(s),{phase,readySince:since});
+      assert(await page.isVisible('#runtime'));
+      assert.match(await page.textContent('#runtime'),/^00:01:/);
+      assert.equal(await page.evaluate(contentHeight),initialHeight);
+    }
     for (const [sleeping,waking,label] of [[true,false,'休眠中'],[true,true,'正在唤醒'],[false,false,'运行中']]) {
       await page.evaluate(s=>window.setState(s),{sleeping,waking});
       assert.equal(await page.textContent('#phase'),label);
@@ -2093,7 +2104,7 @@ async function run(){
     assert(await page.locator('#sharePanel').evaluate(el=>el.scrollHeight<=el.clientHeight));
     assert(await page.locator('#shareURL span:first-child').evaluate(el=>el.scrollWidth<=el.clientWidth));
     await stablePress('#shareFields [data-copy="key"]');
-    for(const field of ['url','model','key']){
+    for(const field of ['localURL','url','model','key']){
       const button=page.locator('#shareFields [data-copy="'+field+'"]');
       await button.click();
       assert.equal(await button.textContent(),'已复制');
@@ -2103,7 +2114,7 @@ async function run(){
       assert.equal(await button.textContent(),'已复制');
     }
     assert.deepEqual(await page.evaluate(()=>window.calls.filter(([k])=>k==='shareCopy')),
-      [['shareCopy','url'],['shareCopy','model'],['shareCopy','key']]);
+      [['shareCopy','localURL'],['shareCopy','url'],['shareCopy','model'],['shareCopy','key']]);
     await page.waitForFunction(()=>/^•+$/.test(document.getElementById('shareKeyMask').textContent));
     assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:65535/v1');
     await page.click('#shareReset');
@@ -2128,7 +2139,7 @@ async function run(){
     assert.equal(await shareStatus.textContent(),'开启后可供局域网设备访问');
     assert.equal(await page.locator('#shareFields button:disabled').count(),0);
     assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:65535/v1');
-    for(const selector of ['#shareURL','#shareModel','#shareKeyMask']) {
+    for(const selector of ['#shareLocalURL','#shareURL','#shareModel','#shareKeyMask']) {
       await page.click(selector);
       assert.equal(await page.textContent(selector),'已复制');
     }
@@ -2191,11 +2202,9 @@ async function run(){
     await chat.keyboard.press('Escape');
     await page.locator('#chatToggle[aria-expanded=false]').waitFor();
     assert(await chat.evaluate(()=>window.calls.filter(([op])=>op==='chat').every(([,flag])=>flag===false)));
-    for(const [event,text] of [['chatNoSpace','请上移主窗口以显示对话'],['chatFailed','对话窗口未能打开 请重试']]){
-      await page.evaluate(event=>window.notify(event),event);
-      assert.equal(await page.textContent('#notice'),text);
-      await page.click('#notice');
-    }
+    await page.evaluate(()=>window.notify('chatFailed'));
+    assert.equal(await page.textContent('#notice'),'对话窗口未能打开 请重试');
+    await page.click('#notice');
     await openChat();
     await page.click('#settings');
     await page.click('#showAbout');
@@ -2466,7 +2475,7 @@ async function run(){
     assert(await page.isDisabled('#shareModel') && await page.isEnabled('#shareKeyMask'));
     await page.evaluate(()=>{window.offline=true;document.dispatchEvent(new Event('visibilitychange'));});
     assert.equal(await page.textContent('#shareURL'),'未连接局域网');
-    assert(await page.isDisabled('#shareURL') && await page.isEnabled('#shareKeyMask'));
+    assert(await page.isDisabled('#shareURL') && await page.isEnabled('#shareKeyMask') && await page.isEnabled('#shareLocalURL'));
     await page.keyboard.press('Escape');
     await page.click('#model');
     assert(await page.locator('.empty').isVisible());

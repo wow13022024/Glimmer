@@ -213,8 +213,9 @@ struct SpacedField:NSViewRepresentable {
         }
         if enabled,focus?.wrappedValue==true,field.currentEditor()==nil {
             DispatchQueue.main.async { [weak field] in
-                guard let field,field.isEnabled,field.focus?.wrappedValue==true,field.currentEditor()==nil else{return}
-                field.window?.makeFirstResponder(field)
+                guard let field,let window=field.window,field.isEnabled,!field.isHiddenOrHasHiddenAncestor,
+                      field.focus?.wrappedValue==true,field.currentEditor()==nil else{return}
+                window.makeFirstResponder(field)
                 field.currentEditor()?.selectedRange=NSRange(location:field.stringValue.utf16.count,length:0)
             }
         }
