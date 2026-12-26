@@ -17,7 +17,7 @@ const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,entry,cleanName,key,v
 const {ggufHeader,readGGUF,inspectGGUF,ggufTitle,nonChatName,auxiliary}=require('./gguf.cjs');
 const direct=require('./engines.cjs');
 const {locations,localPath}=require('./discovery.cjs');
-const {LANShare,openLocal,NoticeError,generationIdleMs}=require('./lan.cjs');
+const {LANShare,openLocal,NoticeError,generationIdleMs,alias,network,sharePort}=require('./lan.cjs');
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
 const HOST = '127.0.0.1';
 const catalogVersion=4;
@@ -214,6 +214,14 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
 
 function digestOf(item) {
     return typeof item.digest==='string' ? item.digest.toLowerCase().replace(/^sha256:/,''):undefined;
+}
+
+function conversationId(item) {
+    const digest=item?.manifest?.digest;
+    // Usage may also be linked by size. Sharing a private conversation requires the exact manifest.
+    const disk=item?.backend===OL ? item.id:item?.backend===LIVE && item.digest===digest && item.usageID;
+    if (!disk || !/^[0-9a-f]{64}$/.test(digest)) return item?.id;
+    return createHash('sha256').update(disk+'\0'+digest).digest('hex');
 }
 
 // Only the exact manifest can authorize reusing another process or falling back to disk.
@@ -464,6 +472,7 @@ class Backend {
         home=os.homedir(), env=process.env, ports={ollama:11434,studio:1234}}) {
         this.path=path.join(dataDir,'local-models.json');
         this.keyPath=path.join(dataDir,'share-key.bin');
+        this.oneKeyPath=path.join(dataDir,'one-share-key.bin');
         this.safeStorage=safeStorage;
         this.loginItem=loginItem;
         this.resources=resourcesDir;
@@ -483,7 +492,9 @@ class Backend {
         this.enginePort=portsAPI.valid(saved?.enginePort)?saved.enginePort:null;
         this.sharePort=saved?.sharePort;
         this.hasShareKey=saved?.hasShareKey===true;
-        this.networkError='';
+        this.oneSharePort=saved?.oneSharePort===this.sharePort ? undefined:saved?.oneSharePort;
+        this.hasOneShareKey=saved?.hasOneShareKey===true;
+        this.networkError=this.oneNetworkError='';
         this.lastId=saved?.lastId;
         this.lastName=saved?.lastName;
         this.connectOnInit=saved?.autoConnect===true && this.lastId;
@@ -505,6 +516,10 @@ class Backend {
         this.apiPorts=new Set(portsSaved.filter(portsAPI.valid).slice(-12));
         this.apiRoutes=Array.isArray(saved?.apiRoutes) ? saved.apiRoutes.filter(r=>portsAPI.valid(r?.upstream) &&
             portsAPI.valid(r.proxy) && r.upstream!==r.proxy && typeof r.owner==='string').slice(-12):[];
+        // The former unifiedAccess setting only allowed loopback. Preserve its port, never infer LAN consent.
+        const oneEnabled=saved?.glimmerOneEnabled===true;
+        const oldPort=saved?.glimmerOneEnabled===undefined && saved?.unifiedAccess===true ? saved.unifiedPort:saved?.pendingOnePort;
+        this.pendingOnePort=!oneEnabled && portsAPI.valid(oldPort) ? oldPort:undefined;
         this.s={
             catalogReady:catalog!==null && saved?.catalogVersion===catalogVersion,models:catalog || [], selected:null, context:32, actualContext:null, phase:'off', readySince:null, scanning:false, generating:false,
             borrowed:false, folders:Array.isArray(saved?.folders) ? saved.folders.filter(localPath):[],
@@ -513,8 +528,10 @@ class Backend {
             hideTaskbarIcon:saved?.hideTaskbarIcon===true && saved.hideTrayIcon!==true,
             idleEnabled:hasIdleMinutes && (saved.idleEnabled===undefined || saved.idleEnabled===true),
             idleMinutes:hasIdleMinutes ? saved.idleMinutes:15,sleeping:false,waking:false,
-            unifiedAccess:saved?.unifiedAccess===true,
-            unifiedPort:saved?.unifiedAccess===true && portsAPI.valid(saved.unifiedPort) ? saved.unifiedPort:null,
+            unifiedAccess:oneEnabled,
+            unifiedPort:oneEnabled && portsAPI.valid(saved.unifiedPort) ? saved.unifiedPort:null,
+            oneShareEnabled:oneEnabled && saved.oneShareEnabled===true,
+            oneSharing:false,oneShareBusy:false,oneShareDevices:0,oneShareURL:'',oneShareModel:'',oneShareError:'',oneShareKeyError:'',
             autoCheckUpdates:saved?.autoCheckUpdates!==false,
             shareEnabled:false, sharing:false, shareBusy:false, shareDevices:0, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
             hardware:processorModel(), memoryGB:Math.round(memory/2**30), memoryHint:''
@@ -537,12 +554,12 @@ class Backend {
         return structuredClone(this.s.catalogReady ? this.s:{...this.s,models:[]});
     }
     updateBusy() {
-        return this.s.generating || this.s.shareBusy || this.s.waking || !!this.track?.parking || !['off','ready'].includes(this.s.phase) ||
+        return this.s.generating || this.s.shareBusy || this.s.oneShareBusy || this.s.waking || !!this.track?.parking || !['off','ready'].includes(this.s.phase) ||
             !!(this.lan?.jobs.size || this.track?.closeLocal?.busy?.());
     }
     updateNeedsConfirmation(hasDraft) {
-        return hasDraft!==false || this.s.phase!=='off' || this.s.sharing || this.s.turns.length>0 ||
-            [...this.histories].some(([id,turns])=>id!==this.s.selected?.id && turns.length>0);
+        return hasDraft!==false || this.chatDraft===true || this.s.phase!=='off' || this.s.sharing || this.s.oneSharing || this.s.turns.length>0 ||
+            [...this.histories].some(([id,turns])=>id!==this.s.conversationId && turns.length>0);
     }
     async usageReport(refresh) {
         const {selected,models}=this.s;
@@ -552,8 +569,36 @@ class Backend {
         const data=external && !this.closed ? await this.usage.readExternal(selected.name,refresh):null;
         return this.usage.snapshot(selected,matches.length===1,data);
     }
-    shareKey() {return this.s.sharing && this.lan ? this.lan.key() : '';}
-    #storedKey(reset=false) {
+    shareKey(one=false) {
+        return (one ? this.s.oneSharing:this.s.sharing) && this.lan ? this.lan.key() : '';
+    }
+    shareInfo() {
+        let ip;
+        try {ip=network()?.address;} catch {}
+        const url=port=>ip ? 'http://'+ip+':'+port+'/v1':'';
+        const localPort=this.s.unifiedPort || (this.s.phase==='off' && this.pendingOnePort);
+        return {
+            localURL:(localPort ? 'http://'+HOST+':'+localPort:this.s.endpoint)+'/v1',
+            shareURL:this.s.shareURL || url(sharePort(this.sharePort,this.oneSharePort,false)),
+            oneShareURL:this.s.oneShareURL || url(sharePort(this.oneSharePort,this.sharePort,true)),
+            shareModel:this.s.selected?.name || ''
+        };
+    }
+    shareKeyForCopy(one) {
+        if (one!==this.s.unifiedAccess) return '';
+        try {
+            const token=this.shareKey(one) || this.#storedKey(one);
+            if (one ? this.s.oneShareKeyError:this.s.shareKeyError)
+                this.pushShare(one,{shareKeyError:'',shareError:one ? this.oneNetworkError:this.networkError});
+            return token;
+        } catch (e) {
+            this.pushShare(one,{shareKeyError:e.message,shareError:e.message});
+            return '';
+        }
+    }
+    #storedKey(one,reset=false) {
+        const keyPath=one ? this.oneKeyPath:this.keyPath;
+        const known=one ? 'hasOneShareKey':'hasShareKey';
         // Electron protects this separate blob with the Windows user's DPAPI.
         // Do not send storage exception details through IPC.
         const storage=this.safeStorage;
@@ -563,9 +608,9 @@ class Backend {
         let token;
         if (!reset) {
             let encrypted;
-            try {encrypted=fs.readFileSync(this.keyPath);}
+            try {encrypted=fs.readFileSync(keyPath);}
             catch (e) {
-                if (e.code!=='ENOENT' || this.hasShareKey)
+                if (e.code!=='ENOENT' || this[known])
                     throw new Error('密钥读取失败，请检查权限或手动重置密钥。');
             }
             if (encrypted) {
@@ -582,88 +627,120 @@ class Backend {
                 const encrypted=storage.encryptString(token);
                 if (!Buffer.isBuffer(encrypted) || encrypted.includes(token) || storage.decryptString(encrypted)!==token)
                     throw new Error();
-                fs.mkdirSync(path.dirname(this.keyPath),{recursive:true});
-                tmp=this.keyPath+'.'+randomBytes(8).toString('hex')+'.tmp';
+                fs.mkdirSync(path.dirname(keyPath),{recursive:true});
+                tmp=keyPath+'.'+randomBytes(8).toString('hex')+'.tmp';
                 fs.writeFileSync(tmp,encrypted,{flag:'wx',mode:0o600,flush:true});
-                fs.renameSync(tmp,this.keyPath);
+                fs.renameSync(tmp,keyPath);
             } catch (e) {
                 if (tmp && e?.code!=='EEXIST') try {fs.unlinkSync(tmp);} catch {}
                 throw new Error('密钥保存失败，请检查安全存储和目录权限。');
             }
         }
         // A missing blob after first use must not silently replace a known key.
-        if (!this.hasShareKey) {this.hasShareKey=true;this.save();}
+        if (!this[known]) {this[known]=true;this.save();}
         return token;
     }
-    resetShareKey() {
-        let token;
-        try {token=this.#storedKey(true);}
-        catch (e) {return this.push({shareKeyError:e.message,shareError:e.message});}
-        this.lan?.rotateKey(token);
-        this.push({shareKeyError:'',shareError:this.networkError});
+    syncDevices(notify=false) {
+        const local=this.s.phase==='ready' && !!(this.s.generating || this.track?.localActive);
+        const count=this.lan ? this.lan.deviceCount(local):Number(local);
+        const field=this.s.unifiedAccess ? 'oneShareDevices':'shareDevices';
+        if (this.s[field]===count) return;
+        this.s[field]=count;
+        if (notify) this.notify(field,count);
     }
-    closeShare(shareError='') {
+    // Keep the existing renderer state shape for ordinary, per-model sharing.
+    pushShare(one,patch) {
+        if (!one) return this.push(patch);
+        for (const [field,value] of Object.entries(patch))
+            this.s['one'+field[0].toUpperCase()+field.slice(1)]=value;
+        this.push();
+    }
+    resetShareKey(one=false) {
+        if (one!==this.s.unifiedAccess) return;
+        let token;
+        try {token=this.#storedKey(one,true);}
+        catch (e) {return this.pushShare(one,{shareKeyError:e.message,shareError:e.message});}
+        this.lan?.rotateKey(token);
+        this.pushShare(one,{shareKeyError:'',shareError:one ? this.oneNetworkError:this.networkError});
+        if (one && !this.lan) return this.openShare();
+    }
+    closeShare(one,shareError='') {
         const share=this.lan;
         this.lan=null;
         share?.close();
-        this.networkError=shareError;
-        this.push({sharing:false,shareBusy:false,shareDevices:0,shareURL:'',shareModel:'',shareError,shareKeyError:''});
+        if (one) this.oneNetworkError=shareError;
+        else this.networkError=shareError;
+        this.pushShare(one,{sharing:false,shareBusy:false,shareDevices:0,shareURL:'',shareModel:'',shareError,shareKeyError:''});
     }
-    share(enabled) {
-        const id=this.s.selected?.id;
-        if (!id || typeof enabled!=='boolean' || this.closed) return;
-        if (enabled && this.s.shareEnabled) return this.openShare();
+    rememberSharing(id,enabled) {
+        if (!id) return;
         if (enabled) this.sharedModels.add(id);
         else this.sharedModels.delete(id);
-        const saved=this.save();
-        if (!saved) this.sharedModels.delete(id);
-        this.s.shareEnabled=enabled && saved;
-        if (!saved) return this.closeShare(enabled ? saveError :
-            '共享已停止但设置未保存，下次启动可能恢复共享。');
-        if (!enabled) return this.closeShare();
-        this.networkError='';
-        if (this.s.phase!=='ready') return this.push({shareError:'',shareKeyError:''});
+    }
+    share(enabled,one=false) {
+        const id=this.s.selected?.id;
+        if (one!==this.s.unifiedAccess || (!one && !id) || typeof enabled!=='boolean' || this.closed) return;
+        const pref=one ? 'oneShareEnabled':'shareEnabled';
+        if (enabled && this.s[pref]) return this.openShare();
+        if (!one) this.rememberSharing(id,enabled);
+        this.s[pref]=enabled;
+        if (!this.save()) {
+            if (!one) this.sharedModels.delete(id);
+            this.s[pref]=false;
+            return this.closeShare(one,enabled ? saveError :'共享已停止但设置未保存，下次启动可能恢复共享。');
+        }
+        if (!enabled) return this.closeShare(one);
+        if (one) this.oneNetworkError='';
+        else this.networkError='';
+        if (this.s.phase!=='ready') return this.pushShare(one,{shareError:'',shareKeyError:''});
         return this.openShare();
     }
     async openShare() {
-        const track=this.track;
-        if (!this.s.shareEnabled || this.lan || this.closed || !track || this.s.phase!=='ready') return;
-        this.networkError='';
+        const one=this.s.unifiedAccess,track=this.track;
+        const enabled=one ? this.s.oneShareEnabled:this.s.shareEnabled;
+        if (!enabled || this.lan || this.closed || !track || this.s.phase!=='ready') return;
+        if (one) this.oneNetworkError='';
+        else this.networkError='';
         let secret;
-        try {secret=this.#storedKey();}
-        catch (e) {return this.push({shareError:e.message,shareKeyError:e.message});}
-        const model=track.item.backend===GG || managed.has(track.item.backend) ? track.item.name:track.instance || track.item.name;
-        const share=this.lan=new LANShare({model,secret,gateway:this.gateway(track),
+        try {secret=this.#storedKey(one);}
+        catch (e) {return this.pushShare(one,{shareError:e.message,shareKeyError:e.message});}
+        const model=one ? alias:track.item.name;
+        // Older clients copied the LM Studio instance ID. Never expose a file's engine alias.
+        const legacyID=!one && track.item.backend===LM ? track.instance:undefined;
+        const share=this.lan=new LANShare({model,legacyID,secret,gateway:this.gateway(track),
             onUsage:count=>this.usage.record(track.item,'lan',count),
-            onDevices:count=>{
-                if (this.lan!==share || this.s.shareDevices===count) return;
-                this.s.shareDevices=count;
-                this.notify('shareDevices',count);
-            },
+            onDevices:()=>{if (this.lan===share) this.syncDevices(true);},
             onLost:()=>{
-                if (this.lan===share) this.closeShare('网络变化导致共享暂停，请检查网络后重新开启。');
+                if (this.lan===share) this.closeShare(one,'网络变化导致共享暂停，请检查网络后重新开启。');
             }
         });
-        this.push({shareBusy:true,shareError:'',shareKeyError:''});
+        this.pushShare(one,{shareBusy:true,shareError:'',shareKeyError:''});
         try {
-            const shareURL=await share.open(this.sharePort);
+            const port=one ? 'oneSharePort':'sharePort';
+            const other=one ? this.sharePort:this.oneSharePort;
+            const preview=sharePort(this[port],other,one);
+            const reserved=sharePort(other,this[port],!one);
+            const shareURL=await share.open(this[port],reserved,one);
             if (this.lan!==share) return;
             const bound=Number(new URL(shareURL).port);
-            if (this.sharePort!==bound) {this.sharePort=bound;this.save();}
-            this.push({sharing:true,shareBusy:false,shareURL,shareModel:model});
+            if (this[port]!==bound) {this[port]=bound;this.save();}
+            const shareError=bound===preview ? '' : (one ? 'Glimmer One 端口':'共享端口')+'已变更 请重新复制地址';
+            this.pushShare(one,{sharing:true,shareBusy:false,shareURL,shareModel:model,shareError});
         } catch (e) {
-            if (this.lan===share) this.closeShare(e instanceof NoticeError ? e.message : '无法开启局域网共享，请检查网络连接。');
+            if (this.lan===share) this.closeShare(one,e instanceof NoticeError ? e.message : '无法开启局域网共享，请检查网络连接。');
         }
     }
     push(patch={}) {
         Object.assign(this.s, patch);
+        this.syncDevices();
         this.notify('state',this.snapshot());
     }
     save() {
         const prefs={catalogVersion,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,
             autoCheckUpdates:this.s.autoCheckUpdates,
             idleEnabled:this.s.idleEnabled,idleMinutes:this.s.idleMinutes,
-            unifiedAccess:this.s.unifiedAccess,unifiedPort:this.s.unifiedPort,
+            glimmerOneEnabled:this.s.unifiedAccess,unifiedPort:this.s.unifiedPort,pendingOnePort:this.pendingOnePort,
+            oneShareEnabled:this.s.oneShareEnabled,oneSharePort:this.oneSharePort,hasOneShareKey:this.hasOneShareKey,
             hideTrayIcon:this.s.hideTrayIcon,hideTaskbarIcon:this.s.hideTaskbarIcon,
             autoConnect:this.s.autoConnect,contexts:[...this.contexts],folders:this.s.folders,
             apiPorts:[...this.apiPorts],apiRoutes:this.apiRoutes,legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
@@ -677,11 +754,15 @@ class Backend {
         } catch {this.savePending=true;this.s.error=saveError;return false;}
     }
     clientFor(item) {
-        return portsAPI.binding(portsAPI.configs(this.home,this.env),item,this.s.models);
+        const entries=portsAPI.configs(this.home,this.env);
+        if (!this.s.unifiedAccess) return portsAPI.binding(entries,item,this.s.models);
+        // A provider for the original model must never be redirected to an alias-only service.
+        const clients=entries.filter(e=>e.models.length===1 && e.models[0]===alias);
+        if (clients.length===1) return clients[0];
     }
     portFor(item,client) {
         if (this.s.unifiedPort) return this.s.unifiedPort;
-        if (item?.scoped) return this.enginePort || this.ports.ollama;
+        if (item?.scoped && !this.s.unifiedAccess) return this.enginePort || this.ports.ollama;
         if (client && client.port===item?.servicePort) return this.enginePort || this.ports.ollama;
         return client?.port || this.enginePort || (item?.backend===OL && portsAPI.localPort(this.env.OLLAMA_HOST)) || this.ports.ollama;
     }
@@ -749,13 +830,14 @@ class Backend {
     apply(item,persist=true) {
         const s=this.s;
         this.usage.cancelQueries();
-        if (s.selected) this.histories.set(s.selected.id,s.turns);
+        if (s.selected) this.histories.set(s.conversationId,s.turns);
         s.selected=item || null;
+        s.conversationId=conversationId(item);
         s.shareEnabled=this.sharedModels.has(item?.id);
-        this.networkError='';
-        s.shareError='';
-        s.shareKeyError='';
-        s.turns=this.histories.get(item?.id) || [];
+        this.networkError=this.oneNetworkError='';
+        s.shareError=s.oneShareError='';
+        s.shareKeyError=s.oneShareKeyError='';
+        s.turns=this.histories.get(s.conversationId) || [];
         s.actualContext=null;
         s.error='';
         this.restoreContext(item);
@@ -879,7 +961,7 @@ class Backend {
             this.s.folders=folders;
             this.s.models=models;
             this.s.catalogReady=true;
-            if (this.s.selected?.id!==next?.id) this.apply(next,false);
+            if (this.s.selected?.id!==next?.id || this.s.conversationId!==conversationId(next)) this.apply(next,false);
             else if (next) {
                 this.s.selected=next;this.restoreContext(next);
                 this.s.endpoint='http://'+HOST+':'+this.portFor(next,this.clientFor(next));
@@ -1191,12 +1273,19 @@ class Backend {
         if (!track.exe && !this.s.unifiedPort) track.clientPort=await freePort(this.ports.ollama,track.clientPort,false,track.port);
         signal.throwIfAborted();
         track.closeLocal=await openLocal({port:track.clientPort,name,gateway:this.gateway(track),unified:()=>this.s.unifiedAccess,
+            onActivity:active=>{
+                if (this.track!==track || track.signal.aborted) return;
+                track.localActive=active;
+                this.syncDevices(true);
+            },
             ollama:item.backend===LIVE || item.backend===OL,onUsage:count=>this.usage.record(item,'chat',count)});
         signal.throwIfAborted();
-        this.enginePort=track.clientPort;
         if (this.s.unifiedAccess) this.s.unifiedPort=track.clientPort;
+        else this.enginePort=track.clientPort;
+        // A switch during model loading invalidates the previously chosen provider.
+        if (track.one!==this.s.unifiedAccess) delete track.client;
         if (!portsAPI.sync(track.client,track.clientPort)) this.s.error='模型已启动，但未能同步 OpenCode 地址。';
-        else if (track.client && track.client.port!==track.clientPort && item.backend===API && !item.apiEngine &&
+        else if (!this.s.unifiedAccess && track.client && track.client.port!==track.clientPort && item.backend===API && !item.apiEngine &&
             !this.apiPorts.has(track.port) && (track.client.port===track.port ||
                 portsAPI.originalAPI(this.apiRoutes,track.client)?.upstream===track.port)) {
             const provider=portsAPI.providerID(track.client);
@@ -1219,7 +1308,7 @@ class Backend {
         const abort=new AbortController();
         const client=this.clientFor(item);
         const track={item,abort,client,automatic,signal:abort.signal,ctx:this.s.context*1024,borrowed:false,loaded:false,
-            clientPort:this.portFor(item,client)};
+            one:this.s.unifiedAccess,clientPort:this.portFor(item,client)};
         this.track=track;
         this.push({phase:'starting',error:'',scanning:false,endpoint:'http://'+HOST+':'+track.clientPort});
         track.loading=this.load(track,prepared);
@@ -1297,7 +1386,7 @@ class Backend {
         const track=this.track;
         if (!track) return;
         if (track.closing) return track.closing;
-        if (this.lan || this.s.shareError) this.closeShare();
+        if (this.lan || this.s.shareError || this.s.oneShareError) this.closeShare(this.s.unifiedAccess);
         clearTimeout(track.idle);
         track.abort.abort();
         track.chat?.abort();
@@ -1519,16 +1608,34 @@ class Backend {
                 }
                 case 'unifiedAccess':{
                     if (typeof arg!=='boolean' || arg===this.s.unifiedAccess) break;
-                    const previous=this.s.unifiedPort;
+                    // Mode chooses the public identity, never whether to share. Only the
+                    // current model inherits One's setting when returning to per-model mode.
+                    const enabled=arg ? this.s.shareEnabled:this.s.oneShareEnabled;
+                    const id=this.s.selected?.id,previousPort=this.s.unifiedPort,pending=this.pendingOnePort;
+                    this.pendingOnePort=undefined;
                     this.s.unifiedAccess=arg;
-                    this.s.unifiedPort=arg && this.s.phase==='ready' ? this.track.clientPort:null;
+                    this.s.oneShareEnabled=arg && enabled;
+                    this.s.unifiedPort=arg ? (this.s.phase==='ready' ? this.track.clientPort:pending ?? null):null;
+                    if (!arg) this.rememberSharing(id,enabled);
                     if (!this.save()) {
+                        if (!arg) this.rememberSharing(id,this.s.shareEnabled);
                         this.s.unifiedAccess=!arg;
-                        this.s.unifiedPort=previous;
+                        this.s.oneShareEnabled=!arg && enabled;
+                        this.s.unifiedPort=previousPort;
+                        this.pendingOnePort=pending;
+                        this.push();
+                        break;
                     }
+                    if (!arg) this.s.shareEnabled=enabled;
                     if (this.s.phase==='off')
                         this.s.endpoint='http://'+HOST+':'+this.portFor(this.s.selected,this.clientFor(this.s.selected));
-                    this.push();
+                    // Revoke old sockets and credentials before listening with the other identity.
+                    if (this.track?.closeLocal) {
+                        this.track.closeLocal.disconnect();
+                        this.track.localActive=false;
+                    }
+                    this.closeShare(!arg);
+                    await this.openShare();
                     break;
                 }
                 case 'hideTrayIcon':
@@ -1567,6 +1674,8 @@ class Backend {
                     const added=!this.s.scanning && portsAPI.valid(arg) && await this.scan(null,false,arg);
                     return {...this.snapshot(),addedService:!!added};
                 }
+                case 'resetOneShareKey':await this.resetShareKey(true);break;
+                case 'oneShare':await this.share(arg,true);break;
                 case 'share':await this.share(arg);break;
                 case 'resetShareKey':this.resetShareKey();break;
                 case 'addFolder':
@@ -1591,7 +1700,13 @@ class Backend {
                 case 'select':await this.select(arg);break;
                 case 'start':await this.start();break;
                 case 'stop':await this.stop();break;
-                case 'send':await this.send(arg);break;
+                case 'send':{
+                    // The renderer may have already moved on to another model by the time this resolves.
+                    const turns=this.s.turns,length=turns.length;
+                    await this.send(arg);
+                    if (turns.length===length) return {...this.snapshot(),chatRolledBack:true};
+                    break;
+                }
                 case 'clear':if (!this.s.generating) this.push({turns:[]});break;
                 case 'cancel':this.track?.chat?.abort();break;
                 case 'quit':

@@ -54,13 +54,17 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         await app.invoke('select',m.id);
         const state=await app.invoke('start');
         assert.equal(state.phase,'ready',state.error);
+        assert(state.unifiedAccess && !state.oneShareEnabled && !state.sharing && !state.oneSharing && !app.lan);
         assert.equal(state.borrowed,false);
         fixed??=state.endpoint;
         assert.equal(state.endpoint,fixed);
         assert.equal((await totals(app)).calls,0);
-        const reply=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({model:m.name,messages:[{role:'user',content:'Hello'}],max_tokens:2,stream:false})});
+        const request=model=>fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model,messages:[{role:'user',content:'Hello'}],max_tokens:2,stream:false})});
+        assert.equal((await request(m.name)).status,404);
+        const reply=await request('Glimmer One');
         assert.equal(reply.status,200);
+        assert(!app.lan,'本机调用不能自动开启网络共享');
         const {usage}=await reply.json(),local=await totals(app);
         assert.equal(local.calls,1);
         assert.equal(local.reported,1);
@@ -70,10 +74,10 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         await app.sleep(app.track);
         assert.equal(app.s.sleeping,true);
         assert(child.exitCode!==null || child.signalCode!==null);
-        assert.deepEqual((await (await fetch(fixed+'/v1/models')).json()).data.map(m=>m.id),[m.name,'Glimmer Current']);
+        assert.deepEqual((await (await fetch(fixed+'/v1/models')).json()).data.map(m=>m.id),['Glimmer One']);
         assert.equal(app.s.sleeping,true);
         const stream=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({model:'Glimmer Current',messages:[{role:'user',content:'Time'}],max_tokens:64,
+            body:JSON.stringify({model:'Glimmer One',messages:[{role:'user',content:'Time'}],max_tokens:64,
                 stream:true,stream_options:{include_usage:true}})});
         assert.equal(stream.status,200);
         assert.equal(app.s.sleeping,false);

@@ -4,6 +4,7 @@ const path=require('node:path');
 const {existsSync,readFileSync}=require('node:fs');
 const {pathToFileURL}=require('node:url');
 const {Backend}=require('./backend.cjs');
+const {alias}=require('./lan.cjs');
 
 const name='Glimmer';
 const project='https://github.com/wow13022024/Glimmer';
@@ -12,9 +13,12 @@ const appVersion=()=>app.isPackaged ? app.getVersion():require('../version.json'
 const appId='local.mooebing.glimmer';
 const file=path.join(__dirname,'index.html');
 const trayFile=path.join(__dirname,'tray.html');
-const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess']);
+const mainURL=pathToFileURL(file).href,chatURL=mainURL+'#chat';
+const chatActions=new Set(['state','send','cancel','clear']);
+const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
 let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
-let trayIcon, trayPhase='', trayStatus='', trayStopTimer, popup, taskbarHidden=false;
+let chat=null,chatOpen=false,chatReady=false;
+let trayIcon, trayPhase='', trayStatus='', trayBorrowed=false, trayStopTimer, popup, taskbarHidden=false;
 const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
 function loginItem(enabled){
     if(!app.isPackaged)return false;
@@ -32,13 +36,87 @@ function show(){
     if(win.isMinimized())win.restore();
     win.show();
     win.focus();
+    placeChat();
 }
 function closeWindow(){
+    chat?.hide();
     if(tray)win.hide();
     else win.minimize();
 }
+function chatState({phase,selected,conversationId,turns,replyId,generating,error}){
+    return {phase,selected:selected && {id:selected.id,name:selected.name,conversationId},turns,replyId,generating,error};
+}
+// Only the chat renderer needs conversation text and streamed tokens.
+function mainState(state){
+    return state.turns?.length ? {...state,turns:[]}:state;
+}
 function emit(event,data){
-    if(win && !win.isDestroyed())win.webContents.send('glimmer:update',event,data);
+    if(event!=='reply' && win && !win.isDestroyed())
+        win.webContents.send('glimmer:update',event,event==='state'?mainState(data):data);
+    if(chatReady && chat && !chat.isDestroyed() && ['state','reply','chat'].includes(event))
+        chat.webContents.send('glimmer:update',event,event==='state'?chatState(data):data);
+}
+function chatBounds(){
+    const bounds=win.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
+    const y=bounds.y+bounds.height+12,height=Math.min(300,area.y+area.height-y);
+    return height<160 ? null:{x:bounds.x,y,width:bounds.width,height};
+}
+function placeChat(focus=false){
+    if(!chatReady || !chat || chat.isDestroyed())return;
+    const bounds=chatOpen && win.isVisible() && !win.isMinimized() && chatBounds();
+    if(!bounds){
+        if(chat.isVisible())chat.hide();
+        return;
+    }
+    const current=chat.getBounds();
+    if(Object.keys(bounds).some(key=>bounds[key]!==current[key]))chat.setBounds(bounds);
+    if(focus && win.isFocused()){
+        chat.show();
+        chat.focus();
+    }else if(!chat.isVisible())chat.showInactive();
+}
+function setChat(open){
+    if(typeof open!=='boolean' || chatOpen===open || shuttingDown)return chatOpen;
+    if(open && backend.snapshot().phase!=='ready')return false;
+    chatOpen=open;
+    emit('chat',open);
+    if(!open){
+        // Hide instead of destroying the renderer. Unsent drafts stay in that window.
+        chat?.hide();
+        return false;
+    }
+    const fits=!!chatBounds();
+    if(!fits)emit('chatNoSpace');
+    if(chat){placeChat(fits);return true;}
+    const child=chat=new BrowserWindow({...panelOptions(),parent:win,width:390,height:300,
+        movable:false,minimizable:false,skipTaskbar:true,title:'Glimmer · 对话'});
+    protect(child);
+    child.on('close',e=>{
+        if(!shuttingDown){e.preventDefault();setChat(false);}
+    });
+    child.on('closed',()=>{
+        if(child!==chat)return;
+        chat=null;
+        chatReady=false;
+        backend.chatDraft=false;
+        if(!shuttingDown)setChat(false);
+    });
+    const failed=()=>{
+        if(child!==chat || shuttingDown)return;
+        child.destroy();
+        emit('chatFailed');
+    };
+    child.webContents.once('render-process-gone',failed);
+    child.webContents.once('preload-error',failed);
+    child.once('ready-to-show',()=>{
+        if(child!==chat || shuttingDown)return;
+        chatReady=true;
+        child.webContents.send('glimmer:update','state',chatState(backend.snapshot()));
+        child.webContents.send('glimmer:update','chat',chatOpen);
+        placeChat(fits);
+    });
+    child.loadFile(file,{hash:'chat'}).catch(failed);
+    return true;
 }
 function syncTray(state,showStopping=false){
     if(shuttingDown)return;
@@ -77,16 +155,18 @@ function syncTray(state,showStopping=false){
     clearTimeout(trayStopTimer);
     trayStopTimer=null;
     const rest=phase==='ready' && (state.waking?'正在唤醒':state.sleeping?'休眠中':'');
-    const status=name+' · '+(rest || phases[phase])+(state.sharing?' · 网络共享中':'');
+    const status=name+' · '+(rest || phases[phase])+(state.sharing || state.oneSharing?' · 网络共享中':'');
     if(status!==trayStatus){tray.setToolTip(status);trayStatus=status;}
-    if(phase===trayPhase)return;
+    const borrowed=phase==='ready' && !!state.borrowed;
+    if(phase===trayPhase && borrowed===trayBorrowed)return;
     trayPhase=phase;
+    trayBorrowed=borrowed;
     updatePopup();
 }
 function trayItems(){
     return [
         {id:'show',label:'显示窗口',click:show},
-        {id:'toggle',label:trayPhase==='off'?'启动模型':trayPhase==='ready'?'停止模型':phases[trayPhase],
+        {id:'toggle',label:trayPhase==='off'?'启动模型':trayBorrowed?'断开连接':trayPhase==='ready'?'停止模型':phases[trayPhase],
          enabled:trayPhase!=='stopping',click(){
             const {phase,selected}=backend.snapshot();
             if(phase==='stopping' || shuttingDown)return;
@@ -140,15 +220,9 @@ function openPopup(){
     menu.on('closed',()=>{if(popup===menu)popup=null;});
     menu.loadFile(trayFile).catch(failed);
 }
-function trusted(sender){
-    return win && !win.isDestroyed() && sender.senderFrame===win.webContents.mainFrame &&
-        sender.senderFrame.url===pathToFileURL(file).href;
-}
-function resize(height){
-    if(!Number.isFinite(height)) return;
-    const b=win.getBounds(),a=screen.getDisplayMatching(b).workArea;
-    const h=Math.min(a.height,Math.max(305,Math.ceil(height)));
-    win.setBounds({width:390,height:h,x:b.x,y:Math.max(a.y,Math.min(b.y,a.y+a.height-h))});
+function trusted(sender,target=win,url=mainURL){
+    return target && !target.isDestroyed() && sender.senderFrame===target.webContents.mainFrame &&
+        sender.senderFrame?.url===url;
 }
 function bind(){
     ipcMain.on('tray:action',(e,id)=>{
@@ -159,32 +233,53 @@ function bind(){
         closePopup();
         item?.click();
     });
-    ipcMain.handle('glimmer:action', async(e,action,arg)=>{
-        if(!trusted(e) || !actions.has(action) || shuttingDown)return;
-        if(['share','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','unifiedAccess'].includes(action) && typeof arg!=='boolean')return;
-        if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
-        if(action==='autoCheckUpdates'){
-            const state=await backend.invoke(action,arg);
-            updater?.schedule();
-            return state;
+    ipcMain.handle('glimmer:action', async(e,action,arg,target)=>{
+        if(trusted(e,chat,chatURL)){
+            if(shuttingDown || !chatActions.has(action))return;
+            const current=chatState(backend.snapshot());
+            if(action==='state')return current;
+            // The main window may have switched models before the child sees the new state.
+            if(!chatOpen || !chat.isVisible() || !current.selected || target?.modelId!==current.selected.id ||
+                target?.conversationId!==current.selected.conversationId || target?.replyId!==current.replyId)
+                return {...current,chatStale:true};
+            const result=await backend.invoke(action,arg);
+            const next=chatState(result);
+            if(result.chatRolledBack)next.chatRolledBack=true;
+            return next;
         }
-        if(action==='resetShareKey'){
+        if(!trusted(e) || !actions.has(action) || shuttingDown)return;
+        if(['share','oneShare','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','unifiedAccess'].includes(action) && typeof arg!=='boolean')return;
+        if((action==='share' || action==='oneShare') && (action==='oneShare')!==backend.snapshot().unifiedAccess)return;
+        if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
+        if(action==='resetShareKey' || action==='resetOneShareKey'){
+            const one=action==='resetOneShareKey';
+            if(one!==backend.snapshot().unifiedAccess)return;
             const {response}=await dialog.showMessageBox(win,{
-                type:'warning',title:'重置密钥',message:'重置访问密钥？',
-                detail:'旧密钥将立即失效，共享中的对话会断开。其他设备需要更新密钥。',
+                type:'warning',title:'重置密钥',message:one?'重置 Glimmer One 访问密钥？':'重置网络共享访问密钥？',
+                detail:'旧密钥将立即失效，使用该密钥的对话会断开。'+(one?'单模型共享的密钥不变。':'Glimmer One 的密钥不变。'),
                 buttons:['取消','重置密钥'],defaultId:0,cancelId:0
             });
-            if(response!==1 || shuttingDown || !trusted(e))return;
+            if(response!==1 || shuttingDown || !trusted(e) || one!==backend.snapshot().unifiedAccess)return;
         }
         if(action==='addFolder'){
-            if(!picked || picked!==arg) return backend.snapshot();
+            if(!picked || picked!==arg) return mainState(backend.snapshot());
             picked=null;
         }
-        return backend.invoke(action,arg);
+        const state=await backend.invoke(action,arg);
+        if(action==='autoCheckUpdates')updater?.schedule();
+        return mainState(state);
     });
     ipcMain.handle('glimmer:window',async(e,cmd,value)=>{
+        if(trusted(e,chat,chatURL)){
+            if(shuttingDown)return;
+            if(cmd==='chatDraft' && typeof value==='boolean')backend.chatDraft=value;
+            if(cmd==='close' || (cmd==='chat' && value===false))return setChat(false);
+            if(cmd==='minimize')win.minimize();
+            return;
+        }
         if(!trusted(e))return;
         switch(cmd){
+            case 'chat':return setChat(value);
             case 'modelRules':return require('./model-metadata.cjs').rules;
             case 'about':return {version:appVersion(),project,feedback};
             case 'openProject':return shell.openExternal(project);
@@ -205,28 +300,32 @@ function bind(){
                 const expected=path.join(process.env.LOCALAPPDATA || '','Programs','GlimmerLocalAI','Glimmer.exe');
                 if(path.resolve(process.execPath).toLowerCase()!==expected.toLowerCase())
                     updater.publish('error',{message:'安装目录已更改 请手动更新'});
-                else void updater.install(value);
+                else void updater.install(value===true || backend.chatDraft===true);
                 break;
             }
             case 'dismissUpdate':updater?.dismiss();break;
             case 'usage':return backend.usageReport(value===true ? true:'auto');
             case 'minimize':win.minimize();break;
             case 'close':closeWindow();break;
-            case 'height':resize(value);break;
             case 'copy':clipboard.writeText(backend.snapshot().endpoint);return true;
-            case 'localCopy':{
-                const {unifiedAccess,unifiedPort}=backend.snapshot();
-                if(shuttingDown || !unifiedAccess)return false;
-                if(value==='localAlias')clipboard.writeText('Glimmer Current');
-                else if(value==='localURL' && unifiedPort)clipboard.writeText('http://127.0.0.1:'+unifiedPort+'/v1');
-                else return false;
-                return true;
-            }
+            case 'shareInfo':return backend.shareInfo();
+            case 'localCopy':
+            case 'oneShareCopy':
             case 'shareCopy':{
-                const state=backend.snapshot();
-                if(shuttingDown || state.phase!=='ready' || !state.sharing || state.shareBusy)return false;
-                // Copy the secret directly, never through the renderer or the state stream.
-                const text=value==='key'?backend.shareKey():value==='url'?state.shareURL:value==='model'?state.shareModel:'';
+                if(shuttingDown)return false;
+                const one=cmd!=='shareCopy';
+                if(one!==backend.snapshot().unifiedAccess)return false;
+                let text;
+                if(cmd==='localCopy') {
+                    if(value==='localAlias')text=alias;
+                    if(value==='localURL')text=backend.shareInfo().localURL;
+                } else if(value==='key'){
+                    // Keep credentials in the main process, including when copying before startup.
+                    text=backend.shareKeyForCopy(one);
+                } else if(value==='url'){
+                    const info=backend.shareInfo();
+                    text=one?info.oneShareURL:info.shareURL;
+                } else if(value==='model')text=one?alias:backend.shareInfo().shareModel;
                 if(!text)return false;
                 clipboard.writeText(text);
                 return true;
@@ -238,6 +337,17 @@ function bind(){
         }
     });
 }
+function panelOptions(){
+    // Chromium clips the matching rounded outlines for both transparent windows.
+    return {frame:false,show:false,resizable:false,maximizable:false,fullscreenable:false,roundedCorners:false,
+        transparent:true,backgroundColor:'#00000000',thickFrame:false,hasShadow:false,
+        webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,
+            nodeIntegration:false,webSecurity:true,devTools:false}};
+}
+function protect(panel){
+    panel.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+    panel.webContents.on('will-navigate',e=>e.preventDefault());
+}
 async function launch(){
     // The main window opts into dark colors in its own stylesheet.
     Menu.setApplicationMenu(null);
@@ -245,18 +355,14 @@ async function launch(){
     trayIcon=icon.resize({width:32,height:32});
     backend=new Backend({dataDir:app.getPath('userData'),resourcesDir:process.resourcesPath,safeStorage,loginItem,
         notify(event,data){emit(event,data);if(event==='state')syncTray(data);}});
-    // Let Chromium antialias the CSS outline at the current DPI. Native window regions
-    // clip whole pixels and a system backdrop paints beyond the transparent corners.
-    win=new BrowserWindow({width:390,height:370,frame:false,show:false,title:name,icon,
-        resizable:false,maximizable:false,fullscreenable:false,roundedCorners:false,
-        transparent:true,backgroundColor:'#00000000',thickFrame:false,hasShadow:false,
-        webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,
-            nodeIntegration:false,webSecurity:true,devTools:false}});
-    win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
-    win.webContents.on('will-navigate',e=>e.preventDefault());
+    win=new BrowserWindow({...panelOptions(),width:390,height:366,title:name,icon});
+    protect(win);
     win.webContents.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
     win.on('close',e=>{if(!finished){e.preventDefault();closeWindow();}});
     win.on('focus',()=>{backend.syncLoginItem();updater?.replay();});
+    for(const event of ['move','resize','restore','show'])win.on(event,()=>placeChat());
+    for(const event of ['hide','minimize'])win.on(event,()=>chat?.hide());
+    for(const event of ['display-metrics-changed','display-removed'])screen.on(event,()=>placeChat());
     win.once('ready-to-show',show);
     nativeTheme.on('updated',updatePopup);
     syncTray(backend.snapshot());

@@ -10,4 +10,4 @@ cp Resources/ModelRules.json Resources/Lucide/* Resources/{Share,Usage,UserAvata
 sips -z 128 128 Resources/Icon.png --out "$d/HaloTest.app/Contents/Resources/icon_128x128.png" >/dev/null
 swiftc -DDEBUG -parse-as-library macOS/*.swift Tests/UI.swift -o "$d/HaloTest.app/Contents/MacOS/HaloTest"
 "$d/HaloTest.app/Contents/MacOS/HaloTest" --ui-test
-if [[ -z "${CHAT_TEST:-}" || "${CHAT_TEST:-}" == share ]]; then swift Tests/pixels.swift; fi
+swift Tests/pixels.swift

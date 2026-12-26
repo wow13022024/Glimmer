@@ -26,7 +26,10 @@ struct WindowSurface: View {
                 RadialGradient(colors:[accent.opacity(0.17),.clear],center:.topLeading,startRadius:0,endRadius:280)
                 RadialGradient(colors:[Color.orange.opacity(0.09),.clear],center:.bottomTrailing,startRadius:0,endRadius:215)
             }
-        }.ignoresSafeArea().allowsHitTesting(false)
+        }
+        .ignoresSafeArea()
+        // Without Backdrop, the fill must keep empty areas in the window's hit region.
+        .allowsHitTesting(uniform || opaque)
     }
 }
 
@@ -160,7 +163,7 @@ struct SpacedField:NSViewRepresentable {
             if focus?.wrappedValue==true, currentEditor()==nil {focus?.wrappedValue=false}
         }
 
-        private func space(_ text:NSMutableAttributedString){
+        static func space(_ text:NSMutableAttributedString){
             text.beginEditing()
             text.removeAttribute(.kern,range:NSRange(location:0,length:text.length))
             let value=text.string
@@ -172,13 +175,13 @@ struct SpacedField:NSViewRepresentable {
         }
         func display(_ value:String) {
             let label=NSMutableAttributedString(string:value,attributes:[.font:NSFont.glimmer(13),.foregroundColor:NSColor.labelColor])
-            space(label)
+            Self.space(label)
             attributedStringValue=label
         }
         override func textDidChange(_ notification:Notification) {
             super.textDidChange(notification)
             guard let editor=currentEditor() as? NSTextView,!editor.hasMarkedText(),let text=editor.textStorage else{return}
-            space(text)
+            Self.space(text)
             changed?(editor.string)
         }
     }
@@ -295,11 +298,10 @@ struct PageCard:View {
     let title:String
     let subtitle:String
     let artwork:String
-    let expanded:Bool
     let open:()->Void
 
     private var caption:some View {
-        VStack(alignment:expanded ? .center:.leading,spacing:7) {
+        VStack(alignment:.leading,spacing:7) {
             HStack(spacing:7) {
                 Text(title).centeredText(.glimmer(17,600))
                 Image(systemName:"chevron.right").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
@@ -310,22 +312,16 @@ struct PageCard:View {
     @ViewBuilder private var illustration:some View {
         if let image=NSImage(named:artwork+".svg") {
             Image(nsImage:image).resizable().scaledToFit()
-                .frame(width:expanded ? 166:134).accessibilityHidden(true)
+                .frame(width:134).accessibilityHidden(true)
         }
     }
     var body:some View {
         Button(action:open) {
-            Group {
-                if expanded {
-                    VStack(spacing:12) {illustration;caption}
-                } else {
-                    HStack(spacing:0) {caption;Spacer(minLength:0);illustration}
-                        .padding(.leading,20).padding(.trailing,10)
-                }
-            }
-            .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .haloSurface(HaloShape.panel)
-            .contentShape(HaloShape.panel)
+            HStack(spacing:0) {caption;Spacer(minLength:0);illustration}
+                .padding(.leading,20).padding(.trailing,10)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .haloSurface(HaloShape.panel)
+                .contentShape(HaloShape.panel)
         }.buttonStyle(QuietButton())
         .accessibilityLabel(title).accessibilityHint(subtitle)
     }

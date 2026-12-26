@@ -100,6 +100,42 @@ test('旧记录损坏时保留原文件并单独保存新用量，不覆盖损�
     assert.equal(fs.readFileSync(b.file,'utf8'),'corrupt');
 });
 
+test('逐条隔离损坏的历史与 SQLite 计数，同日同模型新用量仍能独立保存且不覆盖原数据',t=>{
+    const {dir,open}=profile(t),item={name:'local',id:'a'},other={name:'another',id:'b'};
+    const when=new Date(2026,0,2),day='2026-01-02';
+    const values=responseCounts({usage:{prompt_tokens:5,completion_tokens:2}});
+    const legacy=path.join(dir,'usage.json');
+    const good={day,model:item.name,source:'chat',values};
+    const text=JSON.stringify([null,good,{...good,values:{}},
+        ...[{input:0.5},{reported:2},{timedTokens:3},{output:-1}].map(bad=>({...good,values:{...values,...bad}}))]);
+    fs.writeFileSync(legacy,text);
+    const seed=open();
+    seed.record(item,'chat',values,when);
+    seed.record(item,'lan',values,when);
+    seed.record(other,'chat',values,when);
+    seed.close();
+    const db=new DatabaseSync(seed.file);
+    const id=require('node:crypto').createHash('sha256').update(item.id).digest('base64');
+    try {db.prepare("UPDATE daily SET totals='broken' WHERE modelID=? AND source='chat'").run(id);}
+    finally {db.close();}
+    for (let n=0;n<3;n++) {
+        const book=open();
+        const report=book.snapshot(item,true,null);
+        assert(report.failed);
+        assert.equal(report.periods[2].local.calls,1+n);
+        assert.equal(report.periods[2].lan.calls,1+n);
+        assert.equal(book.snapshot(other,true,null).periods[2].total.calls,1+n);
+        book.record(item,'chat',values,when);
+        book.record(item,'lan',values,when);
+        book.record(other,'chat',values,when);
+        book.close();
+    }
+    assert.equal(fs.readFileSync(legacy,'utf8'),text);
+    const raw=new DatabaseSync(seed.file,{readOnly:true});
+    try {assert.equal(raw.prepare("SELECT totals FROM daily WHERE modelID=? AND source='chat'").get(id).totals,'broken');}
+    finally {raw.close();}
+});
+
 test('启动时数据库暂不可读，恢复后将未写入的同日计数与存量合并一次',t=>{
     const {open}=profile(t),item={name:'local',id:'a'};
     const seed=open();
@@ -136,6 +172,22 @@ test('分帧接收速度与用量，保留准确计时及缓存命中，不能�
     assert.equal(responseCounts({...timing,usage:{...usage,completion_tokens:16}}).seconds,0);
     assert.equal(responseCounts({usage,timings:{predicted_ms:true}}).seconds,0);
     assert.equal(responseCounts({timings:{prompt_n:7,predicted_n:1,predicted_ms:0.001,predicted_per_second:0}}).seconds,0);
+});
+
+test('Ollama 用量和计时分帧时保留速度，Responses 嵌套元数据不应遮住有效增量',()=>{
+    const counts={prompt_eval_count:12,eval_count:7},timing={eval_duration:350000000};
+    for (const frames of [[counts,timing],[timing,counts],[timing,{timings:{}},counts]]) {
+        const meter=new ReplyUsage();
+        for (const frame of frames) meter.update(frame);
+        assert.equal(meter.result().seconds,0.35);
+        assert.equal(meter.result().timedTokens,7);
+    }
+    const meter=new ReplyUsage();
+    for (const now of [10,210])
+        meter.update({type:'response.output_text.delta',delta:'a',response:{status:'in_progress'}},now);
+    meter.update({type:'response.completed',response:{usage:{input_tokens:2,output_tokens:5}}},400);
+    assert.equal(meter.result().timedTokens,4);
+    assert.equal(meter.result().seconds,0.2);
 });
 
 test('仅多段实际输出可估算生成速度，排除排队、首字等待和尾帧延迟，重启后保留估算标记',t=>{

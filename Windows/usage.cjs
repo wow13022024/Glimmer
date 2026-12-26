@@ -8,11 +8,11 @@ const {Worker,workerData,parentPort,isMainThread}=require('node:worker_threads')
 const modelKey=item=>createHash('sha256').update(item.usageID || item.id).digest('base64');
 const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seconds:0});
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
+const positive=n=>Number.isFinite(n) && n>0;
 function generationSeconds(obj,output) {
     if (!valid(output) || !output) return 0;
     const t=obj.timings;
     if (t?.predicted_n!=null && t.predicted_n!==output) return 0;
-    const positive=n=>Number.isFinite(n) && n>0;
     const rate=t?.predicted_per_second ?? obj.stats?.tokens_per_second;
     // llama.cpp can return a 1 µs placeholder and a zero rate for a single end token.
     if (output===1 && rate===0 && !positive(obj.eval_duration)) return 0;
@@ -41,10 +41,10 @@ class ReplyUsage {
     }
     update(obj,now=performance.now()) {
         const choice=obj?.choices?.[0], delta=choice?.delta ?? obj?.message;
-        const text=delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.thinking ||
-            delta?.tool_calls?.[0]?.function?.arguments || choice?.text || obj?.response ||
-            (/^response\.(?:output_text|reasoning_text|function_call_arguments)\.delta$/.test(obj?.type) && obj.delta);
-        if (typeof text==='string' && text.length) {
+        const text=[delta?.content,delta?.reasoning_content,delta?.reasoning,delta?.thinking,
+            delta?.tool_calls?.[0]?.function?.arguments,choice?.text,obj?.response,
+            /^response\.(?:output_text|reasoning_text|function_call_arguments)\.delta$/.test(obj?.type) && obj.delta];
+        if (text.some(value=>typeof value==='string' && value.length)) {
             this.first??=now;
             this.last=now;
         }
@@ -69,9 +69,11 @@ class ReplyUsage {
             this.counts={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
         }
         const tokens=predicted ?? (explicit ? output:null);
-        if (tokens==null && (obj?.timings || obj?.stats)) {
-            this.extra={timings:{predicted_ms:obj.timings?.predicted_ms,
-                predicted_per_second:obj.timings?.predicted_per_second ?? obj.stats?.tokens_per_second}};
+        if (tokens==null) {
+            const duration=obj?.eval_duration,ms=obj?.timings?.predicted_ms;
+            const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second;
+            if (positive(duration) || positive(ms) || positive(rate))
+                this.extra={eval_duration:duration,timings:{predicted_ms:ms,predicted_per_second:rate}};
         } else if (valid(tokens)) {
             // A late partial timing must not displace a duration for the final token count.
             const final=this.counts?.output;
@@ -161,7 +163,11 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
 
 if (!isMainThread && workerData?.usageQuery) parentPort.postMessage(openCodeRows(workerData));
 
-const validTotals=values=>Object.keys(empty()).every(k=>Number.isFinite(values?.[k]) && values[k]>=0);
+const validTotals=values=>Number.isFinite(values?.seconds) && values.seconds>=0 &&
+    ['calls','reported','input','output','cache','timedTokens'].every(k=>Number.isSafeInteger(values[k]) && values[k]>=0) &&
+    values.calls>=values.reported && values.output>=values.timedTokens;
+const validDay=value=>typeof value==='string' && /^\d{4}-\d\d-\d\d$/.test(value);
+const bucket=(day,modelID,source)=>day+':'+modelID+':'+source;
 
 class UsageBook {
     constructor(dataDir,home,env,notify) {
@@ -175,14 +181,15 @@ class UsageBook {
         // Keep the previous version's records read-only. New totals never include the baseline.
         try {
             const rows=JSON.parse(fs.readFileSync(path.join(dataDir,'usage.json'),'utf8'));
-            if (!Array.isArray(rows) || !rows.every(r=>typeof r.day==='string' && typeof r.model==='string' &&
-                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) && validTotals(r.values))) throw Error();
-            this.rows=rows;
+            if (!Array.isArray(rows)) throw Error();
+            this.rows=rows.filter(r=>validDay(r?.day) && typeof r.model==='string' &&
+                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) && validTotals(r.values));
+            if (this.rows.length!==rows.length) this.corrupt=true;
         } catch(e) {if (e.code!=='ENOENT') this.corrupt=true;}
         if (fs.existsSync(this.file)) this.flush();
     }
     accumulate(day,modelID,source,count) {
-        const key=day+':'+modelID+':'+source;
+        const key=bucket(day,modelID,source);
         let row=this.daily.get(key);
         if (!row) {
             row={day,modelID,source,values:empty()};
@@ -200,18 +207,43 @@ class UsageBook {
         if (!fs.existsSync(this.file)) fs.closeSync(fs.openSync(this.file,'wx',0o600));
         const store=new DatabaseSync(this.file);
         try {
-            store.exec('PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;'+
-                'CREATE TABLE IF NOT EXISTS daily(day TEXT,modelID TEXT,source TEXT,totals TEXT NOT NULL,'+
-                'PRIMARY KEY(day,modelID,source)) WITHOUT ROWID');
-            const save=store.prepare('INSERT OR REPLACE INTO daily(day,modelID,source,totals) VALUES(?,?,?,?)');
-            // Validate the entire read before merging, including when retrying a locked database.
-            const rows=store.prepare('SELECT day,modelID,source,totals FROM daily').all().map(({day,modelID,source,totals})=>{
-                const count=JSON.parse(totals);
-                if (!/^\d{4}-\d\d-\d\d$/.test(day) || typeof modelID!=='string' ||
-                    !['chat','lan'].includes(source) || !validTotals(count)) throw Error();
-                return {day,modelID,source,count};
-            });
-            for (const r of rows) this.accumulate(r.day,r.modelID,r.source,r.count);
+            store.exec('PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+            const recovery=new Set(),blocked=new Set(),rows=[];
+            const read=(table,backup)=>{
+                store.exec('CREATE TABLE IF NOT EXISTS '+table+'(day TEXT,modelID TEXT,source TEXT,totals TEXT NOT NULL,'+
+                    'PRIMARY KEY(day,modelID,source)) WITHOUT ROWID');
+                for (const {day,modelID,source,totals} of store.prepare('SELECT day,modelID,source,totals FROM '+table).all()) {
+                    if (!validDay(day) || typeof modelID!=='string' || !['chat','lan'].includes(source)) {
+                        this.corrupt=true;
+                        continue;
+                    }
+                    const key=bucket(day,modelID,source);
+                    if (backup) recovery.add(key);
+                    let values;
+                    try {values=JSON.parse(totals);} catch {}
+                    if (!validTotals(values)) {
+                        this.corrupt=true;
+                        (backup ? blocked:recovery).add(key);
+                        continue;
+                    }
+                    rows.push({day,modelID,source,values,estimated:values.estimated,backup});
+                }
+                return store.prepare('INSERT OR REPLACE INTO '+table+'(day,modelID,source,totals) VALUES(?,?,?,?)');
+            };
+            const daily=read('daily',false);
+            // Preserve malformed primary records, even when the same model generates more tokens today.
+            const repair=(recovery.size || store.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_recovery'").get())
+                && read('daily_recovery',true);
+            const save=row=>{
+                const {day,modelID,source}=row,key=bucket(day,modelID,source);
+                if (blocked.has(key)) return;
+                (recovery.has(key) ? repair:daily).run(day,modelID,source,JSON.stringify({...row.values,estimated:row.estimated}));
+            };
+            // Merge only after both reads succeed, so retrying a locked database cannot double count.
+            for (const r of rows) {
+                if (!r.backup && recovery.has(bucket(r.day,r.modelID,r.source))) this.rows.push(r);
+                else this.accumulate(r.day,r.modelID,r.source,r.values);
+            }
             this.store=store;
             this.save=save;
         } catch (e) {store.close();throw e;}
@@ -221,7 +253,7 @@ class UsageBook {
             if (!this.store) this.openStore();
             // A failed write keeps its bucket dirty. Retrying the same total is idempotent.
             for (const row of this.pending) {
-                this.save.run(row.day,row.modelID,row.source,JSON.stringify({...row.values,estimated:row.estimated}));
+                this.save(row);
                 this.pending.delete(row);
             }
             this.failed=false;

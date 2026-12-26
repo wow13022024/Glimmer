@@ -29,6 +29,24 @@ struct LANHost: Equatable {
         return Self.isPrivate(a) && Self.isPrivate(b) && (~m) <= 0xffffff && b & ~m != 0 && b & ~m != ~m
     }
 
+    // A client can reach our LAN address through another adapter on this Mac.
+    // Normalize only the device count, after checking the actual peer address.
+    func deviceAddress(_ peer:in_addr_t)->in_addr_t {
+        let own=inet_addr(ip)
+        guard peer != own else{return own}
+        var list:UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list)==0 else{return peer}
+        defer {freeifaddrs(list)}
+        var cursor=list
+        while let entry=cursor?.pointee {
+            cursor=entry.ifa_next
+            guard let addr=entry.ifa_addr,addr.pointee.sa_family==AF_INET else{continue}
+            let ip=addr.withMemoryRebound(to:sockaddr_in.self,capacity:1){$0.pointee.sin_addr.s_addr}
+            if ip==peer {return own}
+        }
+        return peer
+    }
+
     static func current() -> LANHost? {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { return nil }
@@ -59,9 +77,22 @@ struct LANHost: Equatable {
         #endif
         return LANHost.current() == self
     }
+
+    var firstPort:Int {
+        #if DEBUG
+        if interface=="lo0" {return 11500}
+        #endif
+        return 11434
+    }
+
+    func suggestedPort(one:Bool,excluding:Int)->Int {
+        let port=firstPort+(one ? 1:0)
+        return port==excluding ? port+1:port
+    }
 }
 
 struct LANAccess {
+    static let alias = "Glimmer One"
     let url: String
     let verifier: LANVerifier
     let model: String
@@ -100,22 +131,26 @@ struct LANVerifier: Equatable {
 
 actor LANKeyStore {
     private var sessionKey: String?
-    private let label = "Glimmer · 网络共享"
+    private let one:Bool
+    private var label:String {one ? "Glimmer One · 网络共享" : "Glimmer · 网络共享"}
     #if DEBUG
     private var testKey: Data?
     private var testVerifier: Data?
     private(set) var secretReads = 0
     private let failReset: Bool
-    init(legacyKey: Data? = nil, failReset: Bool = false) {
+    init(one:Bool=false, legacyKey: Data? = nil, failReset: Bool = false) {
+        self.one=one
         testKey = legacyKey
         self.failReset = failReset
     }
+    #else
+    init(one:Bool=false) {self.one=one}
     #endif
 
     // The Keychain service identifies the existing credential independently of the app bundle ID.
     private var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "local.weiguang.Halo.network-sharing",
+         kSecAttrService as String: one ? "local.mooebing.glimmer.one.network-sharing" : "local.weiguang.Halo.network-sharing",
          kSecAttrAccount as String: "api-key"]
     }
 
@@ -234,36 +269,44 @@ struct EngineRoute:Sendable {
 }
 typealias EngineProvider = @MainActor (_ mayWake:Bool) async -> EngineRoute?
 
+// Count the host once even if chat, loopback and its own LAN address are all busy.
+struct DeviceActivity:Equatable {
+    var remote=0
+    var local=false
+    func count(includingHost:Bool=false)->Int {remote + (local || includingHost ? 1:0)}
+}
+
 // The UI only starts/stops a session. All sockets, queue mutations and callbacks
 // for that session are serialized on its private queue.
 final class LANServer {
     private var relay: LANRelay?
     var hasRequests:Bool { relay?.hasRequests ?? false }
-    var connectedDevices:Int { relay?.connectedDevices ?? 0 }
+    var activity:DeviceActivity {relay?.activity ?? DeviceActivity()}
     var lastActivity:ContinuousClock.Instant? { relay?.lastActivity }
     func setUnifiedAccess(_ enabled:Bool) { relay?.setUnifiedAccess(enabled) }
-    func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier, upstreamModel:String?=nil,
-               preferredPort:Int=0, upstreamKey:String?=nil, engine:EngineProvider?=nil,
-               onDevices:@escaping (Int)->Void = {_ in},
+    func start(host: LANHost, backendPort: Int, model: String, verifier: LANVerifier, upstreamModel:String?=nil, legacyID:String?=nil,
+               preferredPort:Int=0, excluding:Int=0, one:Bool=false, upstreamKey:String?=nil, engine:EngineProvider?=nil,
+               onDevices:@escaping (DeviceActivity)->Void = {_ in},
                onUsage: @escaping (UsageCount) -> Void = {_ in}, onLoss: @escaping () -> Void) throws -> LANAccess {
         stop()
         guard host.available, host.accepts(host.ip), (1...65535).contains(backendPort), !model.isEmpty else {
             throw ShareError.network
         }
-        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, upstreamModel:upstreamModel,
+        let next = LANRelay(host: host, port: backendPort, model: model, verifier: verifier, upstreamModel:upstreamModel,legacyID:legacyID,
                             upstreamKey:upstreamKey, engine:engine, onDevices:onDevices, onUsage:onUsage)
-        let access = try next.listen(preferredPort,onLoss)
+        let access = try next.listen(preferredPort,onLoss,excluding:excluding,one:one)
         relay = next
         return access
     }
     // This listener is always bound to loopback. LAN access still requires a verifier.
     func startLocal(port:Int,backendPort:Int,name:String,model:String,ollama:Bool,upstreamKey:String?=nil,
-                    unified:Bool=false,engine:EngineProvider?=nil,onUsage:@escaping (UsageCount)->Void) throws {
+                    unified:Bool=false,engine:EngineProvider?=nil,onDevices:@escaping (DeviceActivity)->Void = {_ in},
+                    onUsage:@escaping (UsageCount)->Void) throws {
         stop()
         guard (1024...65535).contains(port),port != backendPort else {throw ShareError.listener}
         let loopback=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
         let next=LANRelay(host:loopback,port:backendPort,model:model,verifier:LANVerifier(UUID().uuidString),
-                          local:LocalAPI(name:name,ollama:ollama,unified:unified),upstreamKey:upstreamKey,engine:engine,onUsage:onUsage)
+                          local:LocalAPI(name:name,ollama:ollama,unified:unified),upstreamKey:upstreamKey,engine:engine,onDevices:onDevices,onUsage:onUsage)
         _=try next.listen(port,{})
         relay=next
     }
@@ -307,7 +350,7 @@ private final class Client {
     let id=UUID()
     let socket: LANSocket
     let peer:in_addr_t
-    var validShare=false
+    var countsAsDevice=false
     let reader: DispatchSourceRead
     var writer: DispatchSourceWrite?
     var input = Data()
@@ -340,15 +383,20 @@ private struct LocalAPI {
     let name:String
     let ollama:Bool
     var unified:Bool
-    static let alias="Glimmer Current"
-    var names:[String] { unified && name != Self.alias ? [name,Self.alias]:[name] }
+    var publicID:String {unified ? LANAccess.alias:name}
 
     func payload(_ input:Data,route:String,model:String,meter:inout ReplyMeter)throws->(Data,Bool) {
         guard var body=try JSONSerialization.jsonObject(with:input) as? [String:Any] else{throw Rejection.bad}
-        let requested=body["model"] ?? body["name"] ?? name
-        guard let id=requested as? String,id==model || names.contains(where:{
-            id==$0 || (ollama && (id+":latest"==$0 || $0+":latest"==id))
-        }) else{throw Rejection.route}
+        if unified {
+            let id=body["model"] ?? (route=="/api/show" ? body["name"]:nil)
+            guard id as? String == LANAccess.alias,
+                  !route.hasPrefix("/api/") || body["name"]==nil || body["name"] as? String == LANAccess.alias
+            else{throw Rejection.route}
+        } else {
+            let requested=body["model"] ?? body["name"] ?? name
+            guard let id=requested as? String,id==model || id==name ||
+                (ollama && (id+":latest"==name || name+":latest"==id)) else{throw Rejection.route}
+        }
         body["model"]=model
         if route=="/api/show" {body["name"]=model}
         if route.hasPrefix("/api/") {
@@ -489,9 +537,9 @@ private struct ChatHeader {
         return result
     }
 
-    static func payload(_ input: Data, model: String, upstreamModel:String, meter: inout ReplyMeter) throws -> Data {
+    static func payload(_ input: Data, model: String, legacyID:String?, upstreamModel:String, meter: inout ReplyMeter) throws -> Data {
         guard let obj = (try? JSONSerialization.jsonObject(with: input)) as? JSON,
-              obj["model"] as? String == model, let messages = obj["messages"] as? [JSON],
+              let id=obj["model"] as? String,id==model || id==legacyID,let messages = obj["messages"] as? [JSON],
               (1...4096).contains(messages.count),
               Set(obj.keys).isDisjoint(with: ["images","files","image_url","audio","input_audio","video_url","attachments","web_search_options"])
         else { throw Rejection.bad }
@@ -547,6 +595,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     let host: LANHost
     private var local:LocalAPI?
     let model: String
+    private let legacyID:String?
     private let initial:EngineRoute
     private let engine:EngineProvider?
     private var preparing:Task<Void,Never>?
@@ -556,17 +605,18 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var listener: DispatchSourceRead?
     private var timer: DispatchSourceTimer?
     private var clients = [Int32: Client]()
-    private var deviceCount=0
-    private let onDevices:(Int)->Void
+    private var devices=DeviceActivity()
+    private let onDevices:(DeviceActivity)->Void
     private var waiting = [Client]()
     private var active: Client?
     private var task: URLSessionDataTask?
     private var session: URLSession?
 
     private let onUsage:(UsageCount)->Void
-    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, upstreamModel:String?=nil,
-         upstreamKey:String?, engine:EngineProvider?, onDevices:@escaping (Int)->Void = {_ in}, onUsage:@escaping (UsageCount)->Void) {
+    init(host: LANHost, port: Int, model: String, verifier: LANVerifier, local:LocalAPI?=nil, upstreamModel:String?=nil,legacyID:String?=nil,
+         upstreamKey:String?, engine:EngineProvider?, onDevices:@escaping (DeviceActivity)->Void = {_ in}, onUsage:@escaping (UsageCount)->Void) {
         self.initial=EngineRoute(port:port,model:upstreamModel ?? model,key:upstreamKey)
+        self.legacyID=legacyID
         self.engine=engine
         self.onDevices=onDevices
         self.onUsage=onUsage
@@ -576,7 +626,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         self.verifier = verifier
     }
 
-    func listen(_ preferredPort:Int,_ onLoss: @escaping () -> Void) throws -> LANAccess {
+    func listen(_ preferredPort:Int,_ onLoss: @escaping () -> Void,excluding:Int=0,one:Bool=false) throws -> LANAccess {
         try queue.sync {
             guard let socket = LANSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0)) else { throw ShareError.listener }
             var reuse: Int32 = 1
@@ -585,13 +635,11 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             address.sin_family = sa_family_t(AF_INET)
             address.sin_addr.s_addr = inet_addr(host.ip)
-            var first = 11434
-            #if DEBUG
-            if host.interface == "lo0" { first = 11500 }
-            #endif
-            let fixed=local != nil || (first...11524).contains(preferredPort)
-            let ports=fixed ? preferredPort...preferredPort : first...11524
+            let first=host.suggestedPort(one:one,excluding:excluding)
+            let fixed=local != nil || (preferredPort != excluding && (host.firstPort...11524).contains(preferredPort))
+            let ports=fixed ? [preferredPort] : Array(first...11524)+Array(host.firstPort..<first)
             let bound = ports.first { port in
+                guard port != excluding else{return false}
                 address.sin_port = UInt16(port).bigEndian
                 return withUnsafePointer(to: &address) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -630,9 +678,15 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     }
 
     var hasRequests:Bool { queue.sync { !clients.isEmpty } }
-    var connectedDevices:Int { queue.sync { deviceCount } }
+    var activity:DeviceActivity {queue.sync {devices}}
     var lastActivity:ContinuousClock.Instant? { queue.sync { lastCompletion } }
-    func setUnifiedAccess(_ enabled:Bool) { queue.sync { local?.unified=enabled } }
+    func setUnifiedAccess(_ enabled:Bool) {
+        queue.sync {
+            guard local != nil,local?.unified != enabled else{return}
+            disconnectClients()
+            local?.unified=enabled
+        }
+    }
     func stop() { queue.sync { shutdownRelay() } }
 
     func replaceKey(_ next: LANVerifier) {
@@ -646,16 +700,18 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     // At most 16 live sockets. Keep no address history or separate peer registry.
     private func updateDevices() {
-        let count=Set(clients.values.compactMap { $0.validShare ? $0.peer:nil }).count
-        guard count != deviceCount else{return}
-        deviceCount=count
-        onDevices(count)
+        var peers=Set(clients.values.compactMap { $0.countsAsDevice ? $0.peer:nil })
+        let local=peers.remove(inet_addr(host.ip)) != nil
+        let next=DeviceActivity(remote:peers.count,local:local)
+        guard next != devices else{return}
+        devices=next
+        onDevices(next)
     }
 
     private func disconnectClients() {
         waiting.removeAll()
-        for c in clients.values { c.validShare=false; drop(c) }
-        if deviceCount>0 {updateDevices()}
+        for c in clients.values { c.countsAsDevice=false; drop(c) }
+        if devices.count()>0 {updateDevices()}
     }
 
     private func shutdownRelay() {
@@ -679,7 +735,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         var address = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         guard clients.count < 16, inet_ntop(AF_INET, &peer.sin_addr, &address, socklen_t(address.count)) != nil,
               local != nil ? String(cString:address)=="127.0.0.1" : (host.accepts(String(cString: address)) && host.available) else { return }
-        let client = Client(socket, peer:peer.sin_addr.s_addr, queue: queue)
+        let client = Client(socket, peer:host.deviceAddress(peer.sin_addr.s_addr), queue: queue)
         clients[descriptor] = client
         socket.watch(client.reader) { [weak self, weak client] in
             if let client { self?.read(client) }
@@ -689,7 +745,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private func drop(_ c: Client) {
         guard clients[c.socket.fd] === c else { return }
         clients.removeValue(forKey: c.socket.fd)
-        if c.validShare {updateDevices()}
+        if c.countsAsDevice {updateDevices()}
         c.reader.cancel()
         c.writer?.cancel()
         shutdown(c.socket.fd, SHUT_RDWR)
@@ -725,14 +781,14 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             guard c.input.count == header.length else { throw Rejection.bad }
             c.received = true
             if let local,header.route=="/api/tags" {
-                sendJSON(c,200,try JSONSerialization.data(withJSONObject:["models":local.names.map{["model":$0,"name":$0]}]))
+                sendJSON(c,200,try JSONSerialization.data(withJSONObject:["models":[["model":local.publicID,"name":local.publicID]]]))
                 return
             }
             if header.route=="/health" {sendJSON(c,200,Data(#"{"status":"ok"}"#.utf8));return}
             if header.list {
-                let items:[[String:Any]]=(local?.names ?? [model]).map{["id":$0,"object":"model","created":0,"owned_by":"glimmer"]}
+                let items:[[String:Any]]=[["id":local?.publicID ?? model,"object":"model","created":0,"owned_by":"glimmer"]]
                 let data = try JSONSerialization.data(withJSONObject: ["object":"list", "data":items])
-                if local==nil {c.validShare=true;updateDevices()}
+                if local==nil {c.countsAsDevice=true;updateDevices()}
                 sendJSON(c, 200, data)
                 return
             }
@@ -740,11 +796,10 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             if let local {
                 if header.length>0 {(c.body,c.mayWake)=try local.payload(c.input,route:header.route,model:model,meter:&c.meter)}
             }else{
-                c.body = try ChatHeader.payload(c.input, model:model, upstreamModel:initial.model, meter:&c.meter)
+                c.body = try ChatHeader.payload(c.input, model:model, legacyID:legacyID, upstreamModel:initial.model, meter:&c.meter)
                 c.mayWake=true
-                c.validShare=true
-                updateDevices()
             }
+            if c.mayWake {c.countsAsDevice=true;updateDevices()}
             c.input = Data()
             c.deadline = .now() + 300
             waiting.append(c)
@@ -778,6 +833,12 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         guard let destination,(1...65535).contains(destination.port),!destination.model.isEmpty else{
             if route=="/api/ps" {sendJSON(c,200,Data(#"{"models":[]}"#.utf8))}
             else {reject(c,c.header!.generation && !c.mayWake ? .bad:.unavailable)}
+            return
+        }
+        if route=="/api/ps",let local,local.unified {
+            let item=["name":local.publicID,"model":local.publicID]
+            guard let data=try? JSONSerialization.data(withJSONObject:["models":[item]]) else{reject(c,.backend);return}
+            sendJSON(c,200,data)
             return
         }
         if destination.model != initial.model,let data=c.body {

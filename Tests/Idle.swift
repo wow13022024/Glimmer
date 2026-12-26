@@ -6,7 +6,8 @@ import Foundation
         let root=URL(fileURLWithPath:CommandLine.arguments[1])
         let domain="local.mooebing.glimmer.idle."+UUID().uuidString
         let defaults=UserDefaults(suiteName:domain)!
-        let model=Model(preferences:defaults)
+        let keys=LANKeyStore(),oneKeys=LANKeyStore(one:true)
+        let model=Model(shareKeys:keys,oneKeys:oneKeys,preferences:defaults)
         let first=root.appendingPathComponent("Tiny.gguf"),second=root.appendingPathComponent("Other.gguf")
         try fm.copyItem(at:first,to:second)
         defer {
@@ -18,9 +19,22 @@ import Foundation
         let b=LocalModel(backend:.gguf,name:"Other",path:second.path)
         model.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
         model.portHome=root
+        let config=root.appendingPathComponent("one-\(UUID().uuidString).json")
+        model.portEnvironment=["OPENCODE_CONFIG":config.path]
+        defer {try? fm.removeItem(at:config)}
         model.models=[a,b]
         model.apply(a)
         precondition(!model.unifiedAccess && model.unifiedPort==nil && !model.idleEnabled && model.idleMinutes==15)
+        defaults.set(true,forKey:"unifiedAccess")
+        defaults.set(11485,forKey:"unifiedPort")
+        let legacy=Model(preferences:defaults)
+        precondition(!legacy.unifiedAccess && !legacy.shareEnabled)
+        precondition(legacy.oneLocalURL=="http://127.0.0.1:11485/v1")
+        legacy.setUnifiedAccess(true)
+        precondition(legacy.unifiedPort==11485 && legacy.unifiedAccess && !legacy.shareEnabled)
+        legacy.setUnifiedAccess(false)
+        precondition(!legacy.unifiedAccess && legacy.unifiedPort==nil)
+        defaults.removeObject(forKey:"unifiedPort")
         precondition(Model.idleChoices==[5,15,30,60])
         for legacy in [0,1,-5,5,15,30,60] {
             defaults.set(legacy,forKey:"idleMinutes")
@@ -34,8 +48,12 @@ import Foundation
         model.setIdleMinutes(30)
         let disabled=Model(preferences:defaults)
         precondition(disabled.idleMinutes==30 && !disabled.idleEnabled)
-        model.setUnifiedAccess(true)
-        precondition(model.unifiedAccess && model.unifiedPort==nil)
+        let alias="Glimmer One"
+        precondition(!model.shareEnabled)
+        guard let firstKey=await model.shareKeyForCopy(),let oneKey=await model.shareKeyForCopy(one:true)
+        else {throw Issue("Offline key copy failed")}
+        precondition(firstKey != oneKey && model.access==nil && model.oneSharing.access==nil)
+        precondition(model.shareURL(one:false) != model.shareURL(one:true) && model.sharedModelID==a.name)
         model.setSharing(true)
         func wait(_ note:String,_ condition:()->Bool) async throws {
             for _ in 0..<800 {
@@ -48,22 +66,92 @@ import Foundation
             let body=try await model.json("/v1/models",at:model.endpoint)
             return (body["data"] as? [Object] ?? []).compactMap{$0["id"] as? String}
         }
+        func listing(_ url:String,_ key:String)async throws->[String] {
+            var req=try model.request("/models",at:url)
+            req.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")
+            let (body,response)=try await model.session.data(for:req)
+            guard (response as? HTTPURLResponse)?.statusCode != 401 else{return []}
+            let result=try JSONSerialization.jsonObject(with:body) as? Object
+            return (result?["data"] as? [Object] ?? []).compactMap{$0["id"] as? String}
+        }
+        func expectClosed(_ url:String,_ key:String) async throws {
+            do {
+                _=try await listing(url,key)
+                throw Issue("Inactive listener still answering")
+            } catch let error as URLError where [.cannotConnectToHost,.networkConnectionLost].contains(error.code) {}
+        }
         model.start()
         try await wait("initial"){model.phase == .ready && model.access != nil}
-        let port=model.port,host=model.endpoint,alias="Glimmer Current"
+        let port=model.port,host=model.endpoint
         guard let access=model.access,let key=await model.shareKeyForCopy(),let original=model.process else{throw Issue("Missing engine")}
+        let normal=try await listing(access.url,key),wrongNormal=try await listing(access.url,oneKey)
+        precondition(normal==[a.name] && key==firstKey && wrongNormal.isEmpty)
+        let before=try await ids()
+        precondition(before==normal && model.oneSharing.access==nil)
+        model.setUnifiedAccess(true)
+        model.setSharing(false) // A stale control cannot overwrite this model's preference.
+        precondition(model.shareEnabled && model.access==nil)
+        try await wait("One only"){model.oneSharing.access != nil}
+        try await expectClosed(access.url,key)
+        let oneURL=model.oneSharing.access!.url
+        let oneList=try await listing(oneURL,oneKey),wrongOne=try await listing(oneURL,key)
+        precondition(oneURL != access.url && oneList==[alias] && wrongOne.isEmpty)
+        model.setSharing(false,one:true)
+        try await expectClosed(oneURL,oneKey)
+        let localOnly=try await ids()
+        precondition(model.unifiedAccess && model.endpoint==host && localOnly==[alias])
+        precondition(!model.shareEnabled && model.access==nil && model.oneSharing.access==nil)
+        let afterRestart=Model(shareKeys:keys,oneKeys:oneKeys,preferences:defaults)
+        afterRestart.apply(b)
+        precondition(afterRestart.unifiedAccess && !afterRestart.shareEnabled)
+        afterRestart.apply(a)
+        precondition(afterRestart.unifiedAccess && !afterRestart.shareEnabled)
+        model.setUnifiedAccess(false)
+        let offSingle=try await ids()
+        precondition(offSingle==[a.name] && !model.shareEnabled && model.access==nil)
+        try await expectClosed(access.url,key)
+        model.setUnifiedAccess(true)
+        let offOne=try await ids()
+        precondition(offOne==[alias] && !model.shareEnabled && model.oneSharing.access==nil)
+        try await expectClosed(oneURL,oneKey)
+        model.setSharing(true,one:true)
+        try await wait("One sharing re-enabled"){model.oneSharing.access?.url==oneURL}
+        let resumed=try await listing(oneURL,oneKey)
+        precondition(resumed==oneList && model.access==nil)
+        for wrongID in [a.name,"Glimmer Current"] {
+            var invalid=try model.request("/chat/completions",["model":wrongID,"messages":[["role":"user","content":"hi"]]],at:oneURL)
+            invalid.setValue("Bearer "+oneKey,forHTTPHeaderField:"Authorization")
+            let (_,result)=try await model.session.data(for:invalid)
+            precondition((result as? HTTPURLResponse)?.statusCode==400)
+            let localRequest=try model.request("/v1/chat/completions",["model":wrongID,"messages":[["role":"user","content":"hi"]]],at:host)
+            let (_,localResult)=try await model.session.data(for:localRequest)
+            precondition((localResult as? HTTPURLResponse)?.statusCode==404)
+        }
+        model.resetShareKey(one:true)
+        try await wait("rotate One"){!model.oneSharing.resetting}
+        guard let replacement=await model.shareKeyForCopy(one:true) else{throw Issue("Missing One key")}
+        let invalidated=try await listing(oneURL,oneKey)
+        precondition(replacement != oneKey && invalidated.isEmpty && model.access==nil)
         precondition(model.unifiedPort==port)
         let list=try await ids()
-        precondition(list==[a.name,alias])
+        precondition(list==[alias])
         model.setUnifiedAccess(false)
+        try await wait("normal restored"){model.access?.url==access.url}
+        try await expectClosed(oneURL,replacement)
+        let recovered=try await listing(access.url,key)
+        precondition(model.shareEnabled && model.oneSharing.access==nil && recovered==normal)
         let single=try await ids()
         precondition(single==[a.name] && model.unifiedPort==nil)
         model.setUnifiedAccess(true)
+        precondition(model.shareEnabled && model.shareURL(one:true)==oneURL)
+        try await wait("One resumed"){model.oneSharing.access?.url==oneURL}
         model.testIdleDelay = .milliseconds(250)
         model.setIdleMinutes(5)
         model.setIdleEnabled(true)
         model.setIdleMinutes(0)
-        let restored=Model(preferences:defaults)
+        let restored=Model(shareKeys:keys,oneKeys:oneKeys,preferences:defaults)
+        let copied=await restored.shareKeyForCopy(one:true)
+        precondition(restored.shareEnabled && restored.oneSharing.access==nil && copied==replacement)
         precondition(restored.unifiedAccess && restored.unifiedPort==port && restored.idleEnabled && restored.idleMinutes==5)
         model.setIdleEnabled(false)
         try await Task.sleep(for:.milliseconds(350))
@@ -71,16 +159,14 @@ import Foundation
         model.setIdleEnabled(true)
         try await wait("idle"){model.sleeping && model.process==nil}
         let asleep=try await ids()
-        precondition(asleep==list && !original.isRunning && model.phase == .ready && model.access?.url==access.url)
+        precondition(asleep==list && !original.isRunning && model.phase == .ready && model.oneSharing.access?.url==oneURL && model.access==nil)
         let payload:Object=["model":alias,"messages":[["role":"user","content":"hi"]],"max_tokens":1,"stream":false]
         let local=try model.request("/v1/chat/completions",payload,at:host)
-        var shared=payload
-        shared["model"]=access.model
-        var remote=try model.request("/chat/completions",shared,at:access.url)
+        var remote=try model.request("/chat/completions",payload,at:oneURL)
         let (_,unauthorized)=try await model.session.data(for:remote)
         precondition((unauthorized as? HTTPURLResponse)?.statusCode==401 && model.sleeping && !model.waking)
         precondition(model.shareStatus=="模型已休眠 请求时唤醒")
-        remote.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")
+        remote.setValue("Bearer "+replacement,forHTTPHeaderField:"Authorization")
         let lan=remote
         // A missing file fails closed. Restoring it allows another request to retry on the same port.
         let moved=root.appendingPathComponent("Moved.gguf")
@@ -92,12 +178,13 @@ import Foundation
         model.testIdleDelay = .seconds(30)
         async let one=model.session.data(for:local)
         async let two=model.session.data(for:lan)
-        try await wait("wake began"){model.waking && model.shareStatus=="当前连接 1 台设备"}
+        try await wait("wake began"){model.waking && model.localInUse && model.oneSharing.activity.local && model.sharing.activity.count()==0}
+        precondition(model.shareStatus=="当前连接 1 台设备")
         model.select(b)
         precondition(model.notice?.text.contains("请求处理中")==true)
         let (l,r)=try await (one,two)
         precondition((l.1 as? HTTPURLResponse)?.statusCode==200 && (r.1 as? HTTPURLResponse)?.statusCode==200)
-        try await wait("usage"){model.usage.rows.count==2 && model.shareStatus=="等待设备接入"}
+        try await wait("usage"){model.usage.rows.count==2 && !model.localInUse && model.oneSharing.activity.count()==0}
         precondition(model.usage.rows.allSatisfy{$0.modelID==a.usageID && $0.values.calls==1})
         precondition(!model.sleeping && !model.waking && model.process?.isRunning==true && model.endpoint==host)
         model.testIdleDelay = .milliseconds(200)
@@ -106,6 +193,7 @@ import Foundation
         model.testIdleDelay = .seconds(30)
         model.draft="hi"
         model.send()
+        precondition(model.shareStatus=="当前连接 1 台设备")
         try await wait("internal wake"){!model.generating && model.process?.isRunning==true}
         // The fixture immediately emits EOS, so the draft is restored.
         precondition(model.phase == .ready && !model.sleeping && model.endpoint==host)
@@ -117,20 +205,60 @@ import Foundation
         try await wait("disable sleep"){!model.sleeping && model.process?.isRunning==true}
         let reopened=Model(preferences:defaults)
         precondition(!reopened.idleEnabled && reopened.idleMinutes==30)
+        let rawPort=port==11731 ? 11732:11731
+        let providers=["provider":[
+            "raw":["options":["baseURL":"http://127.0.0.1:\(rawPort)/v1"],"models":[b.name:Object()]],
+            "one":["options":["baseURL":"http://127.0.0.1:11733/v1"],"models":[alias:Object()]]
+        ]] as Object
+        try JSONSerialization.data(withJSONObject:providers).write(to:config)
         model.select(b)
         try await wait("same port across switch"){model.phase == .ready && model.selected?.id==b.id}
         let switched=try await ids()
-        precondition(switched==[b.name,alias] && model.endpoint==host)
-        precondition(model.shareStatus=="开启后可供局域网设备访问")
+        precondition(switched==[alias] && model.endpoint==host)
+        let configured=OpenCodeEndpoint.read(home:root,env:model.portEnvironment)
+        precondition(configured.first{$0.key=="raw"}?.port==rawPort)
+        precondition(configured.first{$0.key=="one"}?.port==port)
+        precondition(model.shareEnabled)
+        try await wait("One follows model"){model.oneSharing.access?.url==oneURL}
+        precondition(model.access==nil && model.sharedModelID==b.name && model.shareURL(one:false)==access.url)
+        let (_,oneResponse)=try await model.session.data(for:lan)
+        precondition((oneResponse as? HTTPURLResponse)?.statusCode==200)
+        try await wait("second model LAN usage"){model.usage.rows.contains{$0.modelID==b.usageID && $0.source=="lan" && $0.values.calls==1}}
+        precondition(model.shareEnabled && model.unifiedAccess)
         let (_,reply)=try await model.session.data(for:local)
         precondition((reply as? HTTPURLResponse)?.statusCode==200)
-        try await wait("second model usage"){model.usage.rows.contains{$0.modelID==b.usageID && $0.values.calls==1}}
+        try await wait("second model usage"){model.usage.rows.contains{$0.modelID==b.usageID && $0.source != "lan" && $0.values.calls==1}}
+        model.setUnifiedAccess(false)
+        let singleB=try await ids()
+        precondition(singleB==[b.name] && model.oneSharing.access==nil && model.shareEnabled)
+        try await wait("B alone"){model.access != nil}
+        let normalB=try await listing(access.url,key)
+        precondition(normalB==[b.name])
+        model.setSharing(false)
+        model.generating=true
+        precondition(model.shareStatus=="当前连接 1 台设备")
+        model.generating=false
+        precondition(model.shareStatus=="开启后可供局域网设备访问")
+        model.setUnifiedAccess(true)
+        precondition(!model.shareEnabled && model.currentShare.access==nil)
+        try await expectClosed(access.url,key)
+        try await expectClosed(oneURL,replacement)
+        let onlyLocal=try await ids()
+        precondition(onlyLocal==[alias] && model.oneLocalURL==host+"/v1")
+        let (_,localOnlyReply)=try await model.session.data(for:local)
+        precondition((localOnlyReply as? HTTPURLResponse)?.statusCode==200)
+        try await wait("local only usage"){model.usage.rows.contains{$0.modelID==b.usageID && $0.source != "lan" && $0.values.calls==2}}
+        precondition(!model.shareEnabled && model.access==nil && model.oneSharing.access==nil)
+        print("One local chat HTTP 200, both LAN listeners closed, usage attributed to B")
+        model.setSharing(true,one:true)
+        try await wait("One after B"){model.oneSharing.access?.url==oneURL}
         model.setIdleMinutes(60)
         precondition(!model.idleEnabled)
         model.setIdleEnabled(true)
         try await wait("sleep before stop"){model.sleeping && model.process==nil}
         let request=Task {try? await model.session.data(for:local)}
-        try await wait("wake before stop"){model.waking && model.process != nil}
+        try await wait("wake before stop"){model.waking && model.process != nil && model.localInUse}
+        precondition(model.shareStatus=="当前连接 1 台设备")
         model.stop()
         _=await request.value
         try await wait("stop during wake"){model.phase == .off}

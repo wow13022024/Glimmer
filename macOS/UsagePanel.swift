@@ -105,7 +105,6 @@ struct UsagePanel:View {
     @ObservedObject var book:UsageBook
     let selected:LocalModel?
     let models:[LocalModel]
-    let expanded:Bool
     let notify:(String)->Void
     let close:()->Void
     @State private var period=0
@@ -121,7 +120,7 @@ struct UsagePanel:View {
 
     var body:some View {
         let report=UsageReport(book.rows+book.external.rows,period:period,selected:selected,models:models)
-        VStack(spacing:expanded ? 20:12){
+        VStack(spacing:12){
             header
             summary(report.total,estimated:report.openCode.timedTokens>0 || report.total.estimated==true)
             details(report)
@@ -161,9 +160,9 @@ struct UsagePanel:View {
             return value.formatted(.number.locale(Locale(identifier:"zh_CN")).notation(.scientific).precision(.fractionLength(2)))
         }
         let counts=[c.input,c.output,c.cache]
-        return VStack(spacing:expanded ? 20:11){
+        return VStack(spacing:11){
             HStack(spacing:0) {
-                VStack(alignment:.leading,spacing:expanded ? 10:6) {
+                VStack(alignment:.leading,spacing:6) {
                     HStack(alignment:.firstTextBaseline,spacing:6){
                         tokens(c,c.total,showUnit:false).font(.glimmer(29,600)).monospacedDigit()
                             .lineLimit(1)
@@ -189,11 +188,11 @@ struct UsagePanel:View {
                 }
                 Spacer(minLength:8)
                 ring(c,counts:counts)
-            }.padding(.leading,18).padding(.trailing,expanded ? 16:24)
+            }.padding(.leading,18).padding(.trailing,24)
             HStack(spacing:0){
                 ForEach(0..<3,id:\.self){i in
                     if i>0 {Divider().frame(height:26).opacity(0.75)}
-                    VStack(spacing:expanded ? 6:3){
+                    VStack(spacing:3){
                         Text(["输入","输出","命中"][i]).font(.glimmer(11))
                         tokens(c,counts[i]).font(.glimmer(14,500))
                             .monospacedDigit().lineLimit(1).padding(.horizontal,6)
@@ -202,7 +201,7 @@ struct UsagePanel:View {
                 }
             }.padding(.horizontal,6)
         }
-        .frame(height:expanded ? 188:142)
+        .frame(height:142)
         .haloSurface(HaloShape.row)
     }
 
@@ -220,7 +219,7 @@ struct UsagePanel:View {
 
     private func ring(_ c:UsageCount,counts:[Int])->some View {
         Canvas { context,size in
-            let width:CGFloat=expanded ? 8:7
+            let width:CGFloat=7
             let rect=CGRect(origin:.zero,size:size).insetBy(dx:width/2,dy:width/2)
             let center=CGPoint(x:rect.midX,y:rect.midY)
             let radius=rect.width/2
@@ -249,7 +248,7 @@ struct UsagePanel:View {
                 }
                 angle+=arc
             }
-        }.frame(width:expanded ? 90:74,height:expanded ? 90:74)
+        }.frame(width:74,height:74)
         .accessibilityElement(children:.ignore).accessibilityLabel("用量构成")
         .accessibilityValue(amount(c.calls)+" 次调用")
     }
@@ -264,7 +263,7 @@ struct UsagePanel:View {
                     }
                     row("本机",report.local,icon:"monitor")
                     row("网络",report.lan,icon:"globe")
-                    Divider().padding(.vertical,expanded ? 8:5)
+                    Divider().padding(.vertical,5)
                     if let selected {
                         row(selected.title,report.total,icon:"box",modelName:selected.name)
                     }else{
@@ -300,7 +299,7 @@ struct UsagePanel:View {
         .font(.glimmer(c==nil ? 11:13,c==nil ? 500:400))
         .foregroundStyle(.primary.opacity(c==nil ? 0.58:c?.calls==0 ? 0.68:0.95))
         .monospacedDigit().lineLimit(1)
-        .frame(height:c==nil ? (expanded ? 24:20) : (expanded ? 40:28))
+        .frame(height:c==nil ? 20 : 28)
         .accessibilityElement(children:.combine)
     }
 }

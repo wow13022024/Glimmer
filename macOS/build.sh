@@ -17,6 +17,12 @@ ditto "$engine" "$d/Resources/Engine"
 cp "$work/Halo.icns" "$work/Halo.iconset/icon_128x128.png" "${engine%/*}/"*-LICENSE "$d/Resources/"
 cp Resources/ModelRules.json Resources/Lucide/* Resources/{Share,Usage,UserAvatar}.svg Resources/Tea.png Resources/ChironGoRoundTCVF.ttf Resources/ChironGoRoundTC-LICENSE.md "$d/Resources/"
 cp -R macOS/zh-Hans.lproj "$d/Resources/"
+# Finder may expose hidden background folders. Keep the artwork inside the signed bundle.
+mkdir -p "$work/DMG"
+cp macOS/DMG/Dawn.png "$work/DMG/"
+layout="$PWD/macOS/DMG/Layout.swift"
+(cd "$work" && swift "$layout")
+tiffutil -cathidpicheck "$work/DMG/bg1.tiff" "$work/DMG/bg2.tiff" -out "$d/Resources/Installer.tiff"
 python3 - "$d/Info.plist" <<'PY'
 import base64,json,sys,plistlib
 from pathlib import Path

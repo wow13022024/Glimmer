@@ -111,12 +111,12 @@ struct ModelBrowser:View {
                         .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
                     ScrollView{
-                        VStack(spacing:7){
+                        LazyVStack(spacing:7){
                             ForEach(results){item in
                                 ModelRow(item:item,current:m.selected?.id==item.id){choose(item.model)}.scrollEntry()
                             }
                         }.padding(1).coordinateSpace(name:"entryList")
-                    }.scrollBounceBehavior(.basedOnSize)
+                    }.scrollBounceBehavior(.basedOnSize).id(search)
                 }
             }
             Divider()

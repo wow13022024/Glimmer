@@ -11,9 +11,6 @@
     </linearGradient>
   </defs>
   <path fill="url(#sky)" d="M0 0h128v128H0z"/>
-  <path fill="#f6f9ff" d="M25 9l2.5 8.5L36 20l-8.5 2.5L25 31l-2.5-8.5L14 20l8.5-2.5zM108 24l1.7 5.3L115 31l-5.3 1.7L108 38l-1.7-5.3L101 31l5.3-1.7z"/>
-  <circle cx="91" cy="13" r="2" fill="#ffe4a9"/>
-  <circle cx="13" cy="86" r="2.4" fill="#caddff"/>
   <path fill="url(#shell)" d="M13 128c4-23 24-31 51-31s47 8 51 31z"/>
   <path stroke="#657dc2" stroke-width="6" fill="none" d="M37 111l-6 17m60-17 6 17"/>
   <ellipse cx="64" cy="103" rx="31" ry="11" fill="#304371"/>

@@ -75,6 +75,37 @@ import Combine
         m.draft=""
         m.apply(a)
         precondition(m.draft.isEmpty && !m.updateNeedsConfirmation)
+        var disk=a
+        disk.size=12345
+        disk.manifestDigest=String(repeating:"a",count:64)
+        func discover(_ digest:String?)->LocalModel {
+            var entry:Object=["name":disk.name,"size":disk.size,"servicePort":11434]
+            entry["digest"]=digest
+            return Catalog.merge([disk],["models":[entry]],nil).first{$0.backend == .external}!
+        }
+        let linked=discover(disk.manifestDigest),unverified=discover(nil)
+        precondition(linked.repository==disk.path && unverified.repository==nil)
+        m.apply(disk)
+        m.turns=[["role":"user","content":"本地会话"]]
+        m.draft="同一模型"
+        m.apply(linked)
+        precondition(m.draft=="同一模型" && m.turns.first?["content"]=="本地会话")
+        m.draft="服务草稿"
+        m.apply(unverified)
+        precondition(m.draft.isEmpty && m.turns.isEmpty && m.updateNeedsConfirmation)
+        m.apply(b)
+        precondition(m.draft.isEmpty && m.turns.isEmpty)
+        m.apply(disk)
+        precondition(m.draft=="服务草稿" && m.turns.count==1)
+        var replaced=disk
+        replaced.manifestDigest=String(repeating:"b",count:64)
+        m.apply(replaced)
+        precondition(m.draft.isEmpty && m.turns.isEmpty)
+        m.apply(linked)
+        precondition(m.draft=="服务草稿" && m.turns.count==1)
+        m.turns=[];m.draft=""
+        m.apply(disk)
+        precondition(m.turns.isEmpty && m.draft.isEmpty && !m.updateNeedsConfirmation)
         print("Per-model drafts and cancellation before first text OK")
     }
 

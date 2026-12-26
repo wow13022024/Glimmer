@@ -13,40 +13,51 @@ const main=path.resolve(__dirname,'../Windows/main.cjs');
 // Use negative screen coordinates as on a monitor to the left of the primary.
 const workArea={x:-1690,y:-210,width:1640,height:920};
 
-async function fixture({system={},execPath,backend,shell}={}) {
-    let launch,tray,notify,cursor,state={phase:'off',selected:{name:'local'}};
+async function fixture({system={},execPath,backend,shell,dialog}={}) {
+    let launch,tray,notify,cursor,instance,state={phase:'off',selected:{name:'local'},unifiedAccess:false};
     const windows=[],calls=[],trays=[],copies=[],icons=[];
     class Backend {
-        constructor(options){notify=options.notify;}
+        constructor(options){notify=options.notify;instance=this;}
         snapshot(){return state;}
-        async invoke(action){calls.push(action);}
+        shareKeyForCopy(one){return one?'test-one-secret':'test-secret';}
+        shareInfo(){return {localURL:'http://127.0.0.1:'+(state.unifiedPort || 11434)+'/v1',
+            shareURL:state.shareURL,oneShareURL:state.oneShareURL,shareModel:state.selected.name};}
+        async invoke(action){calls.push(action);return state;}
     }
     class BrowserWindow extends EventEmitter {
         constructor(options){
             super();
-            this.bounds={...options};
+            this.bounds={x:-1040,y:-100,...options};
             this.sent=[];
+            this.focuses=0;
             this.webContents=Object.assign(new EventEmitter(),{
                 setWindowOpenHandler(){},session:{setPermissionRequestHandler(){}},
                 send:(...message)=>this.sent.push(message.length===3 && message[2]===undefined ? message.slice(0,2):message)
             });
             windows.push(this);
         }
-        async loadFile(file){this.webContents.mainFrame={url:pathToFileURL(file).href};}
+        async loadFile(file,{hash}={}){this.webContents.mainFrame={url:pathToFileURL(file).href+(hash?'#'+hash:'')};}
         setSkipTaskbar(hidden){
             this.bounds.skipTaskbar=hidden;
             icons.push(hidden?'hide taskbar':'show taskbar');
         }
         isMinimized(){return !!this.minimized;}
-        minimize(){this.minimized=true;}
-        restore(){this.minimized=false;}
+        minimize(){this.minimized=true;this.emit('minimize');}
+        restore(){this.minimized=false;this.emit('restore');}
         isDestroyed(){return !!this.destroyed;}
         isVisible(){return this.visible && !this.destroyed;}
         getBounds(){return this.bounds;}
-        show(){this.visible=true;}
-        showInactive(){this.visible=true;}
-        focus(){}
-        hide(){this.visible=false;}
+        setBounds(b){
+            const {x,y,width,height}=this.bounds;
+            Object.assign(this.bounds,b);
+            if(x!==this.bounds.x || y!==this.bounds.y)this.emit('move');
+            if(width!==this.bounds.width || height!==this.bounds.height)this.emit('resize');
+        }
+        show(){this.visible=true;this.emit('show');}
+        showInactive(){this.visible=true;this.emit('show');}
+        focus(){this.focuses++;}
+        isFocused(){return this.isVisible() && !this.minimized && this.focuses>0;}
+        hide(){this.visible=false;this.emit('hide');}
         destroy(){this.destroyed=true;this.emit('closed');}
     }
     class Tray extends EventEmitter {
@@ -60,9 +71,10 @@ async function fixture({system={},execPath,backend,shell}={}) {
     const app=Object.assign(new EventEmitter(),{setName(){},setAppUserModelId(){},commandLine:{appendSwitch(){}},getPath(){return __dirname;},
         requestSingleInstanceLock:()=>true,quit(){calls.push('quit');},
         whenReady:()=>({then(f){return launch=f();}}),...system});
-    const screen={getCursorScreenPoint:()=>cursor,getDisplayNearestPoint(point){assert.equal(point,cursor);return {workArea};}};
+    const screen=Object.assign(new EventEmitter(),{area:{...workArea},getDisplayMatching(){return {workArea:this.area};},
+        getCursorScreenPoint:()=>cursor,getDisplayNearestPoint(point){assert.equal(point,cursor);return {workArea};}});
     const nativeTheme=Object.assign(new EventEmitter(),{shouldUseDarkColorsForSystemIntegratedUI:false});
-    const electron={app,BrowserWindow,Tray,ipcMain,screen,nativeTheme,shell:shell || {openExternal:url=>calls.push(url)},clipboard:{writeText:t=>copies.push(t)},Menu:{setApplicationMenu(){},buildFromTemplate:rows=>rows},
+    const electron={app,BrowserWindow,Tray,ipcMain,screen,nativeTheme,dialog,shell:shell || {openExternal:url=>calls.push(url)},clipboard:{writeText:t=>copies.push(t)},Menu:{setApplicationMenu(){},buildFromTemplate:rows=>rows},
         nativeImage:{createFromPath:()=>({resize(){}})}};
     vm.runInNewContext(fs.readFileSync(main,'utf8'),{
         require:m=>m==='electron'?electron:m==='./backend.cjs'?{Backend:backend || Backend}:require('node:module').createRequire(main)(m),
@@ -84,11 +96,215 @@ async function fixture({system={},execPath,backend,shell}={}) {
     };
     const action=(win,key,frame=win.webContents.mainFrame)=>ipcMain.emit('tray:action',{sender:win.webContents,senderFrame:frame},key);
     const update=patch=>{state={...state,...patch};notify('state',state);};
-    const invoke=(key,arg,source=windows[0])=>handlers.get('glimmer:action')({senderFrame:source.webContents.mainFrame},key,arg);
+    const invoke=(key,arg,source=windows[0],target)=>handlers.get('glimmer:action')({senderFrame:source.webContents.mainFrame},key,arg,target);
     const command=(key,arg,source=windows[0])=>handlers.get('glimmer:window')({senderFrame:source.webContents.mainFrame},key,arg);
-    return {open,rightClick,action,update,calls,copies,main:windows[0],get tray(){return tray;},trays,icons,nativeTheme,invoke,command,app};
+    return {open,rightClick,action,update,calls,copies,main:windows[0],get tray(){return tray;},trays,icons,nativeTheme,invoke,command,app,
+        windows,screen,instance,notify};
 }
 const latest=menu=>menu.sent.filter(([channel])=>channel==='tray:state').at(-1)[1];
+
+test('主窗口从首次显示起固定为 390 × 366，页面、通知和旧高度请求均不能改变尺寸',async()=>{
+    const {main,command,update,notify,screen}=await fixture();
+    const origin={...main.getBounds()};
+    assert.deepEqual([origin.width,origin.height],[390,366]);
+    assert(!origin.resizable && !origin.maximizable && !origin.fullscreenable);
+    main.emit('ready-to-show');
+    for(const height of [305,370,648]){
+        await command('height',height);
+        assert.deepEqual(main.getBounds(),origin);
+    }
+    for(const panel of ['browse','sharePanel','usagePanel']){
+        notify(panel);
+        update({error:'没有可用的本地端口'});
+        assert.deepEqual(main.getBounds(),origin);
+    }
+    screen.area.height=330;
+    screen.emit('display-metrics-changed');
+    await command('height',330);
+    assert.deepEqual(main.getBounds(),origin);
+});
+
+test('对话窗口独立跟随主窗口，空间不足只缩短或暂时隐藏对话，恢复时不抢焦点',async()=>{
+    const {main,windows,screen,update,command}=await fixture();
+    main.emit('ready-to-show');
+    assert.equal(await command('chat',true),false);
+    update({phase:'ready'});
+    assert.equal(windows.length,1);
+    const origin={...main.getBounds()};
+    assert.equal(await command('chat',true),true);
+    const child=windows[1],b=child.getBounds();
+    assert.equal(b.parent,main);
+    assert(!b.movable && !b.resizable && b.skipTaskbar && b.transparent && !b.frame);
+    assert.equal(b.roundedCorners,origin.roundedCorners);
+    assert(b.webPreferences.sandbox && b.webPreferences.contextIsolation && !b.webPreferences.nodeIntegration);
+    assert(child.webContents.mainFrame.url.endsWith('/index.html#chat'));
+    child.emit('ready-to-show');
+    assert(child.isVisible());
+    assert.deepEqual(main.getBounds(),origin);
+    const below=height=>{
+        const {x,y,width,height:h}=main.getBounds();
+        assert.deepEqual([b.x,b.y,b.width,b.height],[x,y+h+12,width,height]);
+    };
+    below(300);
+    const bottom=screen.area.y+screen.area.height;
+    const move=space=>{
+        const y=bottom-origin.height-12-space;
+        main.setBounds({x:-1530,y});
+        assert.deepEqual(main.getBounds(),{...origin,x:-1530,y});
+    };
+    move(255);below(255);
+    move(160);below(160);
+    move(159);
+    assert(!child.isVisible() && await command('chat'));
+    const focuses=child.focuses;
+    assert.equal(await command('chat',false),false);
+    assert(await command('chat',true));
+    assert(!child.isVisible());
+    assert.deepEqual(main.sent.at(-1),['glimmer:update','chatNoSpace']);
+    move(321);below(300);
+    assert(child.isVisible() && child.focuses===focuses);
+    screen.area.height-=180;
+    screen.emit('display-metrics-changed');
+    assert(!child.isVisible());
+    screen.area.height+=100;
+    screen.emit('display-metrics-changed');
+    below(241);
+    assert(child.isVisible() && child.focuses===focuses);
+    assert.equal(windows.length,2);
+});
+
+test('收起、最小化、托盘和任务栏恢复保留同一对话窗口，隐藏时继续接收回复和切换模型',async()=>{
+    const f=await fixture(),{main,update,command,windows,notify,instance}=f;
+    main.emit('ready-to-show');
+    update({phase:'ready',turns:[]});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    await command('chatDraft',true,child);
+    assert(instance.chatDraft);
+    await command('minimize',undefined,child);
+    assert(main.isMinimized() && !child.isVisible());
+    main.restore();
+    assert(child.isVisible());
+    await command('close');
+    assert(!main.isVisible() && !child.isVisible());
+    f.tray.emit('click');
+    assert(main.isVisible() && child.isVisible());
+    update({hideTrayIcon:true});
+    await command('close');
+    assert(main.isMinimized() && !child.isVisible());
+    f.app.emit('second-instance');
+    assert(child.isVisible());
+    update({hideTrayIcon:false,hideTaskbarIcon:true,generating:true});
+    assert(main.getBounds().skipTaskbar && child.getBounds().skipTaskbar);
+    let prevented=false;
+    child.emit('close',{preventDefault(){prevented=true;}});
+    assert(prevented && !child.isVisible() && !child.isDestroyed() && main.isVisible());
+    assert.equal(await command('chat'),false);
+    const before=main.sent.length;
+    notify('reply',{replyId:1,offset:0,text:'ok'});
+    assert.equal(child.sent.at(-1)[2].text,'ok');
+    assert.equal(main.sent.length,before);
+    update({generating:false,selected:{id:'b',name:'next'},turns:[{role:'user',content:'new'}]});
+    assert.equal(child.sent.at(-1)[2].selected.id,'b');
+    assert.deepEqual(child.sent.at(-1)[2].turns,[{role:'user',content:'new'}]);
+    assert.equal(main.sent.at(-1)[2].turns.length,0);
+    assert(!child.isVisible() && instance.chatDraft);
+    await command('chat',true);
+    assert(child.isVisible() && windows.length===2);
+    await command('chatDraft',false,child);
+    assert(!instance.chatDraft);
+    assert.equal(await command('chat',false,child),false);
+    assert(!child.isVisible() && !child.isDestroyed());
+});
+
+test('子窗口预加载脚本只转发对话请求，主窗口保留管理接口',async()=>{
+    const source=fs.readFileSync(path.join(path.dirname(main),'preload.cjs'),'utf8');
+    const calls=[];
+    function bridge(hash){
+        let api;
+        const electron={
+            contextBridge:{exposeInMainWorld(name,value){assert.equal(name,'glimmer');api=value;}},
+            ipcRenderer:{invoke(...args){calls.push(args);}}
+        };
+        vm.runInNewContext(source,{location:{hash},require:()=>electron});
+        return api;
+    }
+    const child=bridge('#chat');
+    await child.invoke('share',true);
+    await child.invoke('oneShare',true);
+    await child.window('oneShareCopy','key');
+    await child.window('chat',true);
+    assert.deepEqual(calls,[]);
+    const target={modelId:'a',replyId:4};
+    await child.invoke('send','hi',target);
+    await child.window('chatDraft',true);
+    await child.window('chat',false);
+    await bridge('').window('chat',true);
+    assert.deepEqual(calls,[
+        ['glimmer:action','send','hi',target],['glimmer:window','chatDraft',true],
+        ['glimmer:window','chat',false],['glimmer:window','chat',true]
+    ]);
+});
+
+test('主窗切换模型或新一轮回复开始后，子窗的旧发送、取消和清空操作不能误作用于当前会话',async()=>{
+    const {main,windows,update,command,invoke,calls}=await fixture();
+    main.emit('ready-to-show');
+    update({phase:'ready',selected:{id:'a',name:'A'},replyId:1});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    update({selected:{id:'b',name:'B'},replyId:2});
+    for (const action of ['send','clear','cancel']) {
+        for (const target of [undefined,{modelId:'a',replyId:2},{modelId:'b',replyId:1}]) {
+            const state=await invoke(action,'test',child,target);
+            assert.equal(state.chatStale,true);
+            assert.equal(state.selected.id,'b');
+        }
+        assert.equal(await invoke(action,'test',main),undefined);
+    }
+    update({conversationId:'new-digest'});
+    const stale=await invoke('send','old',child,{modelId:'b',conversationId:'old-digest',replyId:2});
+    assert(stale.chatStale && stale.selected.conversationId==='new-digest');
+    assert.deepEqual(calls,[]);
+});
+
+test('独立对话窗口只接收当前模型对话状态，不能触发管理、分享、复制、升级或调整主窗',async()=>{
+    const {main,windows,update,command,invoke,calls,copies,instance}=await fixture();
+    main.emit('ready-to-show');
+    update({phase:'ready',selected:{id:'x',name:'m',path:'private-path'},replyId:2,shareURL:'private-network',folders:['hidden'],turns:[]});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    const snapshot=await invoke('state',null,child);
+    assert.deepEqual(Object.keys(snapshot).sort(),['error','generating','phase','replyId','selected','turns']);
+    assert.equal(snapshot.selected.path,undefined);
+    for(const action of ['initialize','scan','stop','start','select','share','oneShare','resetOneShareKey','unifiedAccess','hideTrayIcon'])
+        assert.equal(await invoke(action,true,child),undefined);
+    for(const cmd of ['shareInfo','localCopy','oneShareCopy','shareCopy','copy','folder','installUpdate','openProject','height'])
+        assert.equal(await command(cmd,cmd==='height'?500:'key',child),undefined);
+    assert.equal(main.getBounds().height,366);
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(copies,[]);
+    await command('chatDraft','true',child);
+    assert(!instance.chatDraft);
+    for(const action of ['send','cancel','clear']){
+        const result=await invoke(action,'abc',child,{modelId:'x',replyId:2});
+        assert.equal(result.shareURL,undefined);
+    }
+    assert.deepEqual(calls,['send','cancel','clear']);
+    child.webContents.mainFrame.url=main.webContents.mainFrame.url;
+    assert.equal(await invoke('state',null,child),undefined);
+    assert.equal(await command('shareInfo',null,child),undefined);
+    child.webContents.emit('render-process-gone');
+    assert(!await command('chat'));
+    assert(child.isDestroyed() && main.isVisible());
+    assert.equal(main.sent.at(-1)[1],'chatFailed');
+    await command('chat',true);
+    await command('chat',false);
+    windows[2].emit('ready-to-show');
+    assert(!windows[2].isVisible());
+});
 
 test('关于软件读取安装版本，只有主窗口可以打开固定项目地址',async()=>{
     const {command,calls,open}=await fixture({system:{isPackaged:true,getVersion:()=>'2.3.4'}});
@@ -120,7 +336,7 @@ test('意见反馈仅允许主窗口打开固定收件人与当前平台和版�
     assert.equal(await unavailable.command('openFeedback'),false);
 });
 
-test('休眠与统一接入只接受有效设置，复制值取自已固定端口',async()=>{
+test('休眠与 Glimmer One 只接受有效设置，复制值取自已固定端口',async()=>{
     const {invoke,command,calls,update,tray,copies,open}=await fixture();
     for(const bad of [null,true,0,2,5.5,'15',90,Infinity])await invoke('idleMinutes',bad);
     await invoke('idleEnabled',1);
@@ -133,7 +349,7 @@ test('休眠与统一接入只接受有效设置，复制值取自已固定端�
     assert.deepEqual(calls,['idleMinutes','idleEnabled','unifiedAccess']);
     assert(!await command('localCopy','localAlias'));
     update({unifiedAccess:true});
-    assert(!await command('localCopy','localURL'));
+    assert(await command('localCopy','localURL'));
     update({phase:'ready',sleeping:true,unifiedPort:11572});
     assert.match(tray.status,/休眠中/);
     update({waking:true});
@@ -141,7 +357,71 @@ test('休眠与统一接入只接受有效设置，复制值取自已固定端�
     assert(await command('localCopy','localURL'));
     assert(await command('localCopy','localAlias'));
     assert(!await command('localCopy','key'));
-    assert.deepEqual(copies,['http://127.0.0.1:11572/v1','Glimmer Current']);
+    assert.deepEqual(copies,['http://127.0.0.1:11434/v1','http://127.0.0.1:11572/v1','Glimmer One']);
+});
+
+test('共享开关仅接受当前模式的主窗口布尔值，拒绝过期操作',async()=>{
+    const {invoke,update,calls,open}=await fixture();
+    await invoke('oneShare',true);
+    await invoke('share',true);
+    update({unifiedAccess:true});
+    await invoke('share',false);
+    await invoke('oneShare','false');
+    await invoke('oneShare',false,open());
+    await invoke('oneShare',false);
+    update({unifiedAccess:false});
+    await invoke('oneShare',true);
+    assert.deepEqual(calls,['share','oneShare']);
+});
+
+test('仅主窗口可操作当前共享模式，重置确认后须复核窗口与共享模式',async()=>{
+    let response=0,confirmations=0;
+    const dialog={async showMessageBox(win,options){
+        confirmations++;
+        assert.equal(options.defaultId,0);
+        assert.equal(options.cancelId,0);
+        return {response};
+    }};
+    const {command,invoke,update,open,main,copies,calls}=await fixture({dialog});
+    const menu=open();
+    assert(!await command('shareInfo',null,menu));
+    assert(!await command('shareCopy','key',menu));
+    assert(!await command('oneShareCopy','key',menu));
+    assert(!await command('localCopy','localAlias',menu));
+    assert(!await command('oneShareCopy','url'));
+    update({shareURL:'http://192.168.1.83:11434/v1',oneShareURL:'http://192.168.1.83:11435/v1'});
+    const info=await command('shareInfo');
+    assert.equal(await command('shareCopy','url'),true);
+    assert.equal(await command('oneShareCopy','url'),false);
+    assert.equal(await command('shareCopy','model'),true);
+    assert.equal(await command('shareCopy','key'),true);
+    assert.equal(await command('oneShareCopy','key'),false);
+    await invoke('resetOneShareKey');
+    update({unifiedAccess:true});
+    assert.equal(await command('oneShareCopy','url'),true);
+    assert.equal(await command('oneShareCopy','model'),true);
+    assert.equal(await command('oneShareCopy','key'),true);
+    assert.equal(await command('shareCopy','key'),false);
+    assert.deepEqual(copies,[info.shareURL,'local','test-secret',info.oneShareURL,'Glimmer One','test-one-secret']);
+    await invoke('share',false);
+    await invoke('resetShareKey');
+    await invoke('resetShareKey',null,menu);
+    await invoke('resetOneShareKey',null,menu);
+    assert.equal(confirmations,0);
+    update({unifiedAccess:false});
+    await invoke('resetShareKey');
+    assert.deepEqual(calls,[]);
+    response=1;
+    await invoke('resetShareKey');
+    const stale=invoke('resetShareKey');
+    update({unifiedAccess:true});
+    await stale;
+    await invoke('resetOneShareKey');
+    const pending=invoke('resetOneShareKey');
+    main.webContents.mainFrame={...main.webContents.mainFrame};
+    await pending;
+    assert.equal(confirmations,5);
+    assert.deepEqual(calls,['resetShareKey','resetOneShareKey']);
 });
 
 test('隐藏托盘后关闭保留任务栏，重启不创建托盘，恢复后沿用托盘关闭行为',async t=>{
@@ -273,6 +553,10 @@ test('菜单按运行状态更新启停项，缺少模型时打开选择器',asy
         assert.equal(state.label,label);
         assert.equal(state.enabled,true);
     }
+    update({borrowed:true});
+    assert.equal(latest(menu).items[1].label,'断开连接');
+    update({borrowed:false});
+    assert.equal(latest(menu).items[1].label,'停止模型');
     action(menu,'toggle');
     update({phase:'stopping'});
     const stopping=open();

@@ -1,12 +1,14 @@
 'use strict';
 const api = window.glimmer;
 const $ = id => document.getElementById(id);
+const chatWindow = location.hash === '#chat';
+let chatOpen = chatWindow;
 const labels = {off:'已停止', loading:'加载中', ready:'运行中', stopping:'正在停止'};
 const displayPhase = phase => phase === 'starting' ? 'loading' : phase;
 const selectable = () => !state.generating && ['off','ready'].includes(state.phase);
 const contextLabel = k => k%1024===0 ? k/1024+'M' : Number.isInteger(k) ? k+'K' : String(k*1024);
 let state = {phase:'off', models:[], folders:[], turns:[], endpoint:'http://127.0.0.1:11434'};
-let folders = false, feedback, lastHeight, revision = 0;
+let folders = false, feedback, revision = 0;
 
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
@@ -22,19 +24,85 @@ function trackInput(field) {
     if (i && /\S/.test(text[i-1])) gaps++;
   }
   field.style.wordSpacing=spaces===gaps ? '' : 'calc(-'+(1+gaps/spaces)+' * var(--tracking))';
+  if (chatWindow && field===$('message')) syncDraft();
 }
 function setInput(field,text) {
   field.value=text;
   trackInput(field);
 }
 function setChatText(el,text) {
-  if (el.textContent===text) return;
-  if (!/^ |  /m.test(text)) return setText(el,text);
-  // Leading spaces and indentation have no previous letter to compensate.
-  const parts=text.split(/(^ +|(?<= ) +)/m);
-  const content=document.createDocumentFragment();
-  parts.forEach((part,i)=>content.append(i%2 ? node('span','indent',part) : part));
-  el.replaceChildren(content);
+  // Append streaming text in place so incoming tokens don't clear a selection being copied.
+  const old=el.textContent;
+  if (old===text) return;
+  let from=text.startsWith(old) ? old.length : 0;
+  if (!from) el.replaceChildren();
+  const append=chunk=>{
+    if (!chunk) return;
+    if (el.lastChild?.nodeType===Node.TEXT_NODE) el.lastChild.appendData(chunk);
+    else el.append(chunk);
+  };
+  // Match from the incoming offset, including spaces continued from a previous token.
+  const spaces=/(?:^|(?<= )) +/gm;
+  spaces.lastIndex=from;
+  let match;
+  while ((match=spaces.exec(text))) {
+    append(text.slice(from,match.index));
+    if (el.lastChild?.classList?.contains('indent')) el.lastChild.firstChild.appendData(match[0]);
+    else el.append(node('span','indent',match[0]));
+    from=spaces.lastIndex;
+  }
+  append(text.slice(from));
+}
+// Only measure words that can be seen. A streaming response can span thousands of lines.
+function visibleOffset(range,node,y) {
+  // DOM ranges use character offsets in text and child indices in elements.
+  let lo=0, hi=node.length ?? node.childNodes.length;
+  while (lo<hi) {
+    const mid=(lo+hi)>>>1;
+    range.setStart(node,mid);
+    range.setEnd(node,mid+1);
+    if (range.getBoundingClientRect().bottom<y) lo=mid+1;
+    else hi=mid;
+  }
+  return lo;
+}
+let wrapFrame;
+function queueWrapCheck() {
+  if (wrapFrame) return;
+  wrapFrame=requestAnimationFrame(()=>{
+    wrapFrame=null;
+    const viewport=$('turns'), range=document.createRange(), wrapped=new Highlight();
+    const top=viewport.scrollTop, bottom=top+viewport.clientHeight;
+    for (const row of $('messages').children) {
+      if (row.offsetTop>=bottom) break;
+      if (row.offsetTop+row.offsetHeight<=top) continue;
+      // Large code blocks have a separate node at every indentation.
+      const el=row.lastElementChild, parts=el.childNodes;
+      const first=parts.length>16 ? visibleOffset(range,el,0) : 0;
+      const lastPart=parts.length>16 ? visibleOffset(range,el,innerHeight) : parts.length-1;
+      for (let i=first;i<=lastPart && i<parts.length;i++) {
+        const text=parts[i];
+        if (text.nodeType!==Node.TEXT_NODE || text.length<2) continue;
+        const start=text.length>1024 ? visibleOffset(range,text,0) : 0;
+        const end=text.length>1024 ? visibleOffset(range,text,innerHeight) : text.length;
+        const data=text.data, tokens=/[\p{Script=Latin}\p{N}_@#~./\\+-][\p{Script=Latin}\p{M}\p{N}_@#~./\\+?&%=:'-]*/gu;
+        let match;
+        while ((match=tokens.exec(data)) && match.index<=end) {
+          if (tokens.lastIndex<=start || !/[\p{Script=Latin}\p{N}_]/u.test(match[0])) continue;
+          // Trim terminal punctuation separately to avoid backtracking on long separators.
+          let last=tokens.lastIndex;
+          while (last>match.index && /[@#.+?&=:'-]/.test(data[last-1])) last--;
+          if (last-match.index<2) continue;
+          range.setStart(text,match.index);
+          range.setEnd(text,last);
+          const rects=range.getClientRects();
+          if (rects.length>1 && rects[0].top!==rects[rects.length-1].top) wrapped.add(range.cloneRange());
+        }
+      }
+    }
+    // Native highlights leave text, selection, clipboard contents and wrapping untouched.
+    CSS.highlights.set('wrapped',wrapped);
+  });
 }
 function setAttr(el,name,value) {
   if (el.getAttribute(name) !== value) el.setAttribute(name,value);
@@ -91,7 +159,10 @@ function failure() {
 async function invoke(name,arg) {
   const current = revision;
   try {
-    const result = await api.invoke(name,arg);
+    const target=chatWindow ? {
+      modelId:state.selected?.id,conversationId:state.selected?.conversationId,replyId:state.replyId
+    } : undefined;
+    const result = await api.invoke(name,arg,target);
     // Notifications delivered while a call is pending supersede its return value.
     if (current === revision && result?.phase) update(result);
     return result;
@@ -106,7 +177,7 @@ function clearFeedback(animate = false) {
   const {button,text,timer} = feedback;
   clearTimeout(timer);
   feedback = null;
-  if (button === $('shareReset')) setText(button,text);
+  if (button.matches('.shareReset')) setText(button,text);
   else if (animate) {
     button.firstElementChild.textContent = text;
     button.lastElementChild.textContent = '';
@@ -117,7 +188,7 @@ function showFeedback(button) {
   else {
     clearFeedback(true);
     feedback = {button,text:button.textContent};
-    if (button === $('shareReset')) setText(button,'已重置');
+    if (button.matches('.shareReset')) setText(button,'已重置');
     else {
       button.firstElementChild.textContent = '';
       button.lastElementChild.textContent = copied;
@@ -143,16 +214,49 @@ for (const button of document.querySelectorAll('#copy, [data-copy]')) {
     const field = button.dataset.copy;
     const original = button.firstElementChild;
     if (!original || button.disabled) return;
-    const local = button.closest('#unifiedFields');
-    const ok = await (field ? command(local ? 'localCopy':'shareCopy',field) : command('copy',state.endpoint));
-    if (!ok || button.disabled || button.firstElementChild !== original || button.closest('[hidden]')) return;
+    const local = field === 'localURL' || field === 'localAlias';
+    const action = local ? 'localCopy' : button.closest('#unifiedFields') ? 'oneShareCopy' : 'shareCopy';
+    const ok = await (field ? command(action,field) : command('copy',state.endpoint));
+    if (button.disabled || button.firstElementChild !== original || button.closest('[hidden]')) return;
+    if (!ok) {
+      const keyError=field==='key' && (action==='oneShareCopy' ? state.oneShareKeyError : state.shareKeyError);
+      showNotice(keyError || '复制失败 请重试');
+      if (field) refreshShareInfo();
+      return;
+    }
     showFeedback(button);
   };
 }
 const drafts = new Map();
+// A verified Ollama digest can identify the same conversation through a service or a disk scan.
+const conversationId=selected=>selected?.conversationId ?? selected?.id;
+let hasDraft = false;
+function syncDraft() {
+  const next = $('message').value.length>0 || drafts.size>0;
+  if (next===hasDraft) return;
+  hasDraft=next;
+  command('chatDraft',next);
+}
+function updateChat(old) {
+  const previous=conversationId(old.selected), current=conversationId(state.selected);
+  if (previous!==current || old.selected?.id!==state.selected?.id || old.replyId!==state.replyId ||
+      old.generating!==state.generating || old.phase!==state.phase) pointerAction=null;
+  if (previous!==current) {
+    const field=$('message');
+    if (previous && field.value) drafts.set(previous,field.value);
+    const draft=drafts.get(current) ?? '';
+    drafts.delete(current);
+    setInput(field,draft);
+    $('messages').replaceChildren();
+    dismissNotice();
+  }
+  renderChat();
+  if (old.phase!=='ready' && state.phase==='ready') focusMessage();
+  if (chatOpen && (old.generating || sending) && !state.generating && state.error && state.error!==old.error) showNotice(state.error);
+}
 function renderChat() {
   const log = $('messages'), viewport = $('turns');
-  if ($('chat').hidden) return;
+  if (!chatOpen) return;
   const {turns} = state;
   const count = log.childElementCount;
   // Completed turns are immutable. Only the last reply can grow during streaming.
@@ -176,6 +280,7 @@ function renderChat() {
       viewport.scrollTop = viewport.scrollHeight;
       trackScrollEntries(viewport);
     }
+    queueWrapCheck();
   }
   $('message').toggleAttribute('disabled',state.phase !== 'ready');
   $('clear').toggleAttribute('disabled',state.generating || !turns.length);
@@ -312,6 +417,7 @@ function fitBadges() {
 function update(next) {
   const old = state;
   state = next;
+  if (chatWindow) return updateChat(old);
   const listChanged=modelDisplay.update(state.models);
   setAttr($('close'),'aria-label',state.hideTrayIcon ? '关闭窗口并最小化到任务栏' : '关闭窗口');
   const {phase, selected, borrowed, actualContext, context, generating} = state;
@@ -345,20 +451,14 @@ function update(next) {
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
   setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) : engineContext ? '引擎管理' : '已有服务');
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
-  if (state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
-  else if (state.error && state.error !== old.error) showNotice(state.error);
+  if (state.unifiedAccess && state.oneShareError && state.oneShareError !== old.oneShareError) showNotice(state.oneShareError);
+  else if (!state.unifiedAccess && state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
+  else if (state.error && state.error !== old.error && !(chatOpen && old.generating)) showNotice(state.error);
   else if (changed && selected && state.memoryHint) showNotice(state.memoryHint);
   else if (changed || (ready && old.phase!==phase) ||
-           (old.shareError && !state.shareError && noticeSource===old.shareError)) dismissNotice();
-  $('chatToggle').toggleAttribute('disabled',!ready && $('chat').hidden);
-  if (changed) {
-    const field=$('message');
-    if (old.selected && field.value) drafts.set(old.selected.id,field.value);
-    setInput(field,drafts.get(selected?.id) ?? '');
-    drafts.delete(selected?.id);
-    $('messages').replaceChildren();
-  }
-  renderChat();
+           (old.shareError && !state.shareError && noticeSource===old.shareError) ||
+           (old.oneShareError && !state.oneShareError && noticeSource===old.oneShareError)) dismissNotice();
+  $('chatToggle').toggleAttribute('disabled',!ready && !chatOpen);
   const usageChanged=changed || old.selected?.usageID!==selected?.usageID || old.selected?.modelName!==selected?.modelName;
   if (usageChanged) {
     usageTicket++;
@@ -370,8 +470,10 @@ function update(next) {
     if (usageChanged) renderUsage();
     loadUsage();
   }
-  if (!$('sharePanel').hidden || (old.sharing && !state.sharing)) renderShare();
+  if (!$('sharePanel').hidden) renderShare();
   if (!$('settingsPanel').hidden) renderSettings();
+  if (changed || ['phase','endpoint','unifiedAccess','unifiedPort','shareURL','oneShareURL','shareModel','shareError','oneShareError']
+      .some(key=>state[key]!==old[key])) refreshShareInfo();
   if (!$('picker').hidden) {
     if (!selectable()) closePicker();
     else if (changed || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB || old.borrowed!==state.borrowed || listChanged || phase!==old.phase || JSON.stringify(state.folders)!==JSON.stringify(old.folders)) renderPicker();
@@ -487,11 +589,10 @@ function closePicker() {
   $('model').focus({preventScroll:true});
 }
 function focusMessage() {
-  if (!$('chat').hidden && !$('message').disabled) $('message').focus({preventScroll:true});
+  if (chatOpen && !$('message').disabled) $('message').focus({preventScroll:true});
 }
 function returnHome() {
-  const target=$('chat').hidden || $('message').disabled ? 'appIcon':'message';
-  $(target).focus({preventScroll:true});
+  $('appIcon').focus({preventScroll:true});
 }
 function setShortcuts(open) {
   if (!open && !$('settingsPanel').hidden) closeSettings(false);
@@ -565,7 +666,7 @@ $('support').onclick=()=>{
   $('dismissAbout').focus({preventScroll:true});
 };
 const shareToggle = $('shareToggle');
-let shareIntent = null, resetPending = false, switchDrag = null, suppressClick = null;
+let shareIntent = null, switchDrag = null, suppressClick = null;
 const preferences = [...$('settingsPanel').querySelectorAll('[role="switch"]')];
 const pendingSettings = new Map();
 const otherIconSetting = {hideTrayIcon:'hideTaskbarIcon',hideTaskbarIcon:'hideTrayIcon'};
@@ -588,7 +689,7 @@ idleOptions.onkeydown=e=>{
 };
 function renderSettings() {
   for (const button of preferences) {
-    const key=button.dataset.setting || button.id;
+    const key=button.id;
     const enabled = Boolean(state[key]);
     if (switchDrag?.button === button && switchDrag.enabled !== enabled) finishSwitchDrag(false);
     setAttr(button,'aria-checked',String(pendingSettings.get(key) ?? enabled));
@@ -596,13 +697,6 @@ function renderSettings() {
   const {idleMinutes=15}=state;
   setText($('idleHint'),'空闲 '+idleMinutes+' 分钟后释放内存');
   for (const button of idleOptions.children) setAttr(button,'aria-pressed',String(+button.value===idleMinutes));
-  if (!$('unifiedPanel').hidden) {
-    const {unifiedAccess,unifiedPort}=state;
-    $('unifiedURL').disabled=!unifiedAccess || !unifiedPort;
-    $('unifiedAlias').disabled=!unifiedAccess;
-    copyLabel($('unifiedURL'),!unifiedAccess ? '—':unifiedPort ? 'http://127.0.0.1:'+unifiedPort+'/v1':'启动模型后可复制');
-    copyLabel($('unifiedAlias'),unifiedAccess ? 'Glimmer Current':'—');
-  }
 }
 async function setPreference(key,enabled) {
   if (pendingSettings.has(key) || Boolean(state[key]) === enabled) return;
@@ -617,22 +711,20 @@ async function setPreference(key,enabled) {
     renderSettings();
   }
 }
-let settingsDetail=null;
-function openSettingsDetail({currentTarget:button}) {
+let settingsTop;
+$('showIdle').onclick=()=>{
   finishSwitchDrag(false);
   clearFeedback();
-  const panel=$(button.getAttribute('aria-controls'));
-  settingsDetail={panel,button,top:$('settingRows').scrollTop};
+  settingsTop=$('settingRows').scrollTop;
   $('settingRows').hidden=$('checkUpdates').hidden=true;
-  panel.hidden=false;
-  setText($('settingsTitle'),button.querySelector('strong').textContent);
+  idleOptions.hidden=false;
+  setText($('settingsTitle'),$('idleTitle').textContent);
   setAttr($('dismissSettings'),'aria-label','返回设置');
   renderSettings();
-  const target=panel===idleOptions ? panel.querySelector('[aria-pressed="true"]') : $('dismissSettings');
+  const target=idleOptions.querySelector('[aria-pressed="true"]') || $('dismissSettings');
   target.focus({preventScroll:true});
   target.scrollIntoView({block:'nearest'});
-}
-$('showIdle').onclick=$('showUnified').onclick=openSettingsDetail;
+};
 $('showSettings').onclick = () => {
   setShortcuts(false);
   $('main').inert = true;
@@ -644,16 +736,14 @@ $('showSettings').onclick = () => {
 function closeSettings(back=true) {
   finishSwitchDrag(false);
   clearFeedback();
-  if (settingsDetail) {
-    const {panel,button,top}=settingsDetail;
-    settingsDetail=null;
-    panel.hidden=true;
+  if (!idleOptions.hidden) {
+    idleOptions.hidden=true;
     $('settingRows').hidden=$('checkUpdates').hidden=false;
     setText($('settingsTitle'),'设置');
     setAttr($('dismissSettings'),'aria-label','返回功能');
     if (back) {
-      showPageEntries($('settingRows'),$('settingRows'),top);
-      button.focus({preventScroll:true});
+      showPageEntries($('settingRows'),$('settingRows'),settingsTop);
+      $('showIdle').focus({preventScroll:true});
       return;
     }
   }
@@ -704,44 +794,74 @@ $('checkUpdates').onclick=event=>{
   spinRefresh(event.currentTarget);
   command('checkUpdates');
 };
-$('installUpdate').onclick=()=>command('installUpdate',$('message').value.length>0 || drafts.size>0);
+$('installUpdate').onclick=()=>command('installUpdate');
 $('dismissUpdate').onclick=()=>command('dismissUpdate');
 updateDialog.oncancel=event=>{
   event.preventDefault();
   $('dismissUpdate').click();
 };
-function shareStatus() {
-  if (!(shareIntent ?? state.shareEnabled)) return '开启后可供局域网设备访问';
+function shareEnabled() {
+  return Boolean(state.unifiedAccess ? state.oneShareEnabled : state.shareEnabled);
+}
+function shareStatus(enabled,active) {
+  const one=state.unifiedAccess;
+  // The active mode's count includes local clients, even without a LAN listener.
+  const devices=one ? state.oneShareDevices : state.shareDevices;
+  if (state.phase==='ready' && devices>0) return '当前连接 '+devices+' 台设备';
+  if (!enabled) return '开启后可供局域网设备访问';
   if (displayPhase(state.phase) === 'loading') return '正在启动模型';
   if (state.phase !== 'ready') return '等待模型启动';
-  if (!state.sharing || state.shareBusy) return state.shareError ? '共享已暂停' : '正在开启共享';
-  if (state.shareDevices > 0) return '当前连接 '+state.shareDevices+' 台设备';
+  if (!active) return (one ? state.oneShareError : state.shareError) ? '共享已暂停' : '正在开启共享';
   if (state.waking) return '正在唤醒模型';
   return state.sleeping ? '模型已休眠 请求时唤醒' : '等待设备接入';
 }
+// Keep connection details available without starting a listener or reading a secret.
+copyLabel($('unifiedAlias'),$('unifiedTitle').textContent);
+for (const key of document.querySelectorAll('[data-copy="key"]')) copyLabel(key,'••••••••••••');
+let shareInfoTimer,shareInfoTicket=0;
+async function refreshShareInfo() {
+  clearTimeout(shareInfoTimer);
+  const ticket=++shareInfoTicket;
+  if (document.hidden || $('sharePanel').hidden) return;
+  const one=state.unifiedAccess;
+  const info=await command('shareInfo');
+  if (ticket!==shareInfoTicket) return;
+  shareInfoTimer=setTimeout(refreshShareInfo,5000);
+  if (!info) return;
+  const address=one ? $('unifiedShareURL') : $('shareURL');
+  const url=one ? info.oneShareURL : info.shareURL;
+  address.toggleAttribute('disabled',!url);
+  copyLabel(address,url || '未连接局域网');
+  setAttr(address,'title',url);
+  if (one) {
+    copyLabel($('unifiedURL'),info.localURL);
+  } else {
+    const model=$('shareModel');
+    model.toggleAttribute('disabled',!info.shareModel);
+    copyLabel(model,fitName(model,info.shareModel) || '未选择模型');
+    setAttr(model,'aria-description',info.shareModel);
+    setAttr(model,'title',info.shareModel);
+  }
+}
 function renderShare() {
-  const enabled = shareIntent ?? Boolean(state.shareEnabled);
-  const active = enabled && state.phase === 'ready' && state.sharing && !state.shareBusy;
-  const loading = enabled && (displayPhase(state.phase) === 'loading' ||
-    (state.phase === 'ready' && !active && !state.shareError && $('shareModel').textContent === '加载中'));
-  shareToggle.toggleAttribute('disabled',!state.selected || (state.shareBusy && shareIntent === null));
+  const one=Boolean(state.unifiedAccess);
+  if ($('shareFields').hidden!==one) {
+    clearFeedback();
+    if (switchDrag?.button===shareToggle) finishSwitchDrag(false);
+    $('shareFields').hidden=one;
+    $('unifiedFields').hidden=!one;
+  }
+  setAttr($('shareReset'),'aria-description',one ? '重置 Glimmer One 的访问密钥' : '重置网络共享的访问密钥');
+  setAttr(shareToggle,'aria-description',one ? '关闭后仍可在本机使用 Glimmer One' : '仅共享选中的模型');
+  const enabled = shareIntent?.one===one ? shareIntent.enabled : shareEnabled();
+  const busy = one ? state.oneShareBusy : state.shareBusy;
+  const active = enabled && state.phase === 'ready' && (one ? state.oneSharing : state.sharing) && !busy;
+  shareToggle.toggleAttribute('disabled',(!one && !state.selected) || (busy && shareIntent === null));
   if (switchDrag?.button === shareToggle && (shareToggle.disabled || switchDrag.model !== state.selected?.id ||
-      switchDrag.enabled !== Boolean(state.shareEnabled))) finishSwitchDrag(false);
+      switchDrag.enabled !== shareEnabled())) finishSwitchDrag(false);
   setAttr(shareToggle,'aria-checked',String(enabled));
   shareToggle.classList.toggle('active',Boolean(active));
-  $('shareReset').toggleAttribute('disabled',resetPending);
-  const url = active ? state.shareURL : '';
-  const model = active ? state.shareModel : '';
-  $('shareURL').toggleAttribute('disabled',!url);
-  $('shareModel').toggleAttribute('disabled',!model);
-  $('shareKeyMask').toggleAttribute('disabled',!active);
-  copyLabel($('shareURL'),url || '—');
-  copyLabel($('shareModel'),loading ? '加载中' : fitName($('shareModel'),model) || '—');
-  setAttr($('shareModel'),'aria-description',model);
-  copyLabel($('shareKeyMask'),active ? '••••••••••••' : '—');
-  setAttr($('shareURL'),'title',url);
-  setAttr($('shareModel'),'title',model);
-  setText($('shareStatus'),shareStatus());
+  setText($('shareStatus'),shareStatus(enabled,active));
 }
 let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted, usageWarning='';
 const usageVisible=()=>!document.hidden && !$('usagePanel').hidden;
@@ -879,7 +999,6 @@ function watchUsage() {
   if (visible) loadUsage();
   usageTimer=setInterval(()=>{if (state.selected) loadUsage();},visible ? 3000:60000);
 }
-document.addEventListener('visibilitychange',watchUsage);
 function openUsage() {
   setShortcuts(false);
   if (!$('contextPicker').hidden) closeContext();
@@ -994,21 +1113,24 @@ function openShare() {
   $('main').inert = true;
   $('sharePanel').hidden = false;
   renderShare();
+  refreshShareInfo();
   $('dismissShare').focus({preventScroll:true});
 }
 function closeShare() {
   finishSwitchDrag(false);
   clearFeedback();
   $('sharePanel').hidden = true;
+  refreshShareInfo();
   $('main').inert = false;
   returnHome();
 }
 $('dismissShare').onclick = closeShare;
 async function setShare(enabled) {
-  if (shareToggle.disabled || shareIntent !== null || state.shareEnabled === enabled) return;
-  shareIntent = enabled;
+  if (shareToggle.disabled || shareIntent !== null || shareEnabled()===enabled) return;
+  const one=Boolean(state.unifiedAccess);
+  shareIntent={one,enabled};
   renderShare();
-  try { await invoke('share',enabled); }
+  try { await invoke(one ? 'oneShare' : 'share',enabled); }
   finally { shareIntent = null; renderShare(); }
 }
 function bindSwitch(button,commit,pending) {
@@ -1040,7 +1162,7 @@ function bindSwitch(button,commit,pending) {
 }
 bindSwitch(shareToggle,setShare,()=>shareIntent !== null);
 for (const button of preferences) {
-  const key=button.dataset.setting || button.id;
+  const key=button.id;
   bindSwitch(button,value=>setPreference(key,value),()=>pendingSettings.has(key));
 }
 function moveSwitchDrag(e) {
@@ -1073,32 +1195,37 @@ function finishSwitchDrag(commit) {
   if (commit && drag.position !== .5) drag.commit(drag.position > .5);
 }
 window.addEventListener('blur',()=>finishSwitchDrag(false));
-$('shareReset').onclick = async () => {
-  if (resetPending) return;
-  resetPending = true;
+$('shareReset').onclick = async ({currentTarget:button}) => {
+  if (button.disabled) return;
+  button.disabled = true;
   clearFeedback();
-  renderShare();
   try {
     // The main process returns no snapshot when the native confirmation is cancelled.
-    const result = await invoke('resetShareKey');
-    if (result?.shareKeyError) showNotice(result.shareKeyError);
-    else if (result?.phase && !$('sharePanel').hidden) showFeedback($('shareReset'));
+    const one=state.unifiedAccess;
+    const result = await invoke(one ? 'resetOneShareKey' : 'resetShareKey');
+    if (one!==state.unifiedAccess) return;
+    const error=one ? result?.oneShareKeyError : result?.shareKeyError;
+    if (error) showNotice(error);
+    else if (result?.phase && !button.closest('[hidden]')) showFeedback(button);
   }
-  finally { resetPending = false; renderShare(); }
+  finally { button.disabled = false; }
 };
 let sending = false;
 async function submit() {
   if (state.phase !== 'ready' || state.generating || sending) return;
   const field = $('message'), draft = field.value, text = draft.trim();
   if (!text) return;
-  const model = state.selected?.id, count = state.turns.length;
+  const model = conversationId(state.selected), count = state.turns.length;
   setInput(field,'');
   sending = true;
   try {
-    await invoke('send',text);
-    // A cancelled request with no visible reply rolls back the pair without an error.
-    if (state.selected?.id === model && state.turns.length === count && !field.value) {
-      setInput(field,draft);
+    const result=await invoke('send',text);
+    // A model switch can arrive before a rejected or cancelled send returns.
+    if (conversationId(state.selected)===model) {
+      if (!field.value && (state.turns.length===count || result?.chatStale || result?.chatRolledBack)) setInput(field,draft);
+    } else if (model && !drafts.has(model) && (result?.chatStale || result?.chatRolledBack)) {
+      drafts.set(model,draft);
+      syncDraft();
     }
   }
   finally { sending = false; }
@@ -1118,6 +1245,10 @@ $('add').onclick = async () => {
 };
 document.addEventListener('keydown',e => {
   if (e.isComposing || e.keyCode === 229 || updateDialog.open) return;
+  if (chatWindow) {
+    if (e.key==='Escape') { e.preventDefault(); command('chat',false); }
+    return;
+  }
   if (!$('usagePanel').hidden) {
     if (e.key==='Escape') {e.preventDefault();closeUsage();}
     return;
@@ -1261,24 +1392,35 @@ for (const button of document.querySelectorAll('.refresh')) {
   };
 }
 $('toggle').onclick = () => invoke(state.phase==='off' ? 'start' : 'stop');
-$('chatToggle').onclick = () => {
-  const visible = $('chat').hidden;
-  $('chat').hidden = !visible;
-  $('chatToggle').setAttribute('aria-expanded',String(visible));
-  $('chatToggle').disabled = !visible && state.phase !== 'ready';
-  setText($('chatToggle').querySelector('span'),visible ? '收起' : '对话');
+function setChatOpen(visible) {
+  chatOpen=visible;
+  if (!chatWindow) {
+    setAttr($('chatToggle'),'aria-expanded',String(visible));
+    $('chatToggle').toggleAttribute('disabled',!visible && state.phase !== 'ready');
+    setText($('chatToggle').querySelector('span'),visible ? '收起' : '对话');
+    return;
+  }
+  $('chat').hidden=!visible;
   if (visible) {
     renderChat();
-    $('message').focus({preventScroll:true});
+    focusMessage();
     showPageEntries($('turns'),$('messages'),$('turns').scrollHeight);
+    queueWrapCheck();
   } else $('turns').onscroll=null;
-};
-$('clear').onclick = () => { focusMessage(); invoke('clear'); };
+}
+$('chatToggle').onclick = () => command('chat',!chatOpen);
+$('dismissChat').onclick = () => command('chat',false);
 $('composer').onclick = e => {
   if (e.target === $('composer')) focusMessage();
 };
 // Capture the intent before a response can change the button under a pressed pointer.
 let pointerAction;
+$('clear').onpointerdown = () => { pointerAction='clear'; };
+$('clear').onclick = e => {
+  if (e.detail && pointerAction!=='clear') return;
+  focusMessage();
+  invoke('clear');
+};
 $('send').onpointerdown = () => { pointerAction = state.generating ? 'cancel' : 'send'; };
 $('send').onclick = e => {
   focusMessage();
@@ -1296,23 +1438,20 @@ $('message').onkeydown = e => {
 function refitNames() {
   fitBadges();
   fitPanelNames();
-  if (!$('sharePanel').hidden) renderShare();
+  if (!$('sharePanel').hidden) refreshShareInfo();
 }
-new ResizeObserver(refitNames).observe($('badges'));
-document.fonts.ready.then(refitNames);
-new ResizeObserver(() => {
-  const height = Math.ceil($('main').getBoundingClientRect().height + $('titlebar').offsetHeight);
-  if (height !== lastHeight) { lastHeight = height; command('height',height); }
-}).observe($('main'));
 function receive(event,data) {
+  if (event === 'chat') setChatOpen(data);
+  if (event === 'chatNoSpace') showNotice('请上移主窗口以显示对话');
+  if (event === 'chatFailed') showNotice('对话窗口未能打开 请重试');
   if (event === 'update') renderUpdate(data);
   if (event === 'state') { revision++; update(data); }
-  if (event === 'shareDevices' && state.sharing) {
+  if (event === (state.unifiedAccess ? 'oneShareDevices' : 'shareDevices')) {
     revision++;
-    state.shareDevices=data;
-    if (!$('sharePanel').hidden) setText($('shareStatus'),shareStatus());
+    state[event]=data;
+    if (!$('sharePanel').hidden) renderShare();
   }
-  if (event === 'reply' && state.generating && data.replyId === state.replyId) {
+  if (chatWindow && event === 'reply' && state.generating && data.replyId === state.replyId) {
     const turn = state.turns.at(-1);
     if (turn?.role !== 'assistant') return;
     // An intervening state snapshot can already contain part of the pending text.
@@ -1328,14 +1467,39 @@ function receive(event,data) {
   if (event === 'usageChanged' && usageVisible()) loadUsage();
 }
 let modelDisplay;
-const rulesReady=api.window('modelRules').then(rules=>{
-  modelDisplay=createModelDisplay(rules);
-});
-api.on((event,data)=>{
-  if (modelDisplay) receive(event,data);
-  else rulesReady.then(()=>receive(event,data)).catch(failure);
-});
-rulesReady.then(()=>{
-  watchUsage();
-  return invoke('initialize');
-}).catch(failure);
+if (chatWindow) {
+  document.title='Glimmer · 本地对话';
+  $('titlebar').hidden=$('homeViewport').hidden=true;
+  const viewport=$('turns');
+  let oldHeight=0;
+  viewport.addEventListener('scroll',queueWrapCheck);
+  new ResizeObserver(()=>{
+    if (chatOpen && oldHeight && viewport.scrollTop+oldHeight>=viewport.scrollHeight-1) {
+      viewport.scrollTop=viewport.scrollHeight;
+      trackScrollEntries(viewport);
+    }
+    oldHeight=viewport.clientHeight;
+    queueWrapCheck();
+  }).observe(viewport);
+  document.fonts.ready.then(queueWrapCheck);
+  setChatOpen(true);
+  api.on(receive);
+  invoke('state');
+} else {
+  new ResizeObserver(refitNames).observe($('badges'));
+  document.fonts.ready.then(refitNames);
+  document.addEventListener('visibilitychange',refreshShareInfo);
+  document.addEventListener('visibilitychange',watchUsage);
+  const rulesReady=api.window('modelRules').then(rules=>{
+    modelDisplay=createModelDisplay(rules);
+  });
+  api.on((event,data)=>{
+    if (modelDisplay) receive(event,data);
+    else rulesReady.then(()=>receive(event,data)).catch(failure);
+  });
+  command('chat').then(open=>{ if (typeof open==='boolean') setChatOpen(open); });
+  rulesReady.then(()=>{
+    watchUsage();
+    return invoke('initialize');
+  }).catch(failure);
+}

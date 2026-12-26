@@ -78,20 +78,19 @@ struct SettingsPanel: View {
     @ObservedObject var m:Model
     private let rowHeight:CGFloat = 56
     private let rowGap:CGFloat = 10
-    private enum Detail:String {case idle="智能休眠",unified="统一接入"}
-    @State private var detail:Detail?
+    @State private var choosingIdle=false
 
     private func back() {
-        if detail != nil {detail=nil}
+        if choosingIdle {choosingIdle=false}
         else {m.page = .navigation}
     }
 
     var body:some View {
-        VStack(spacing:detail == nil ? 14:16) {
+        VStack(spacing:!choosingIdle ? 14:16) {
             HStack {
-                Text(detail?.rawValue ?? "设置").centeredText(.modelTitle)
+                Text(choosingIdle ? "智能休眠":"设置").centeredText(.modelTitle)
                 Spacer()
-                if detail == nil {
+                if !choosingIdle {
                     RefreshButton(title:"检查更新"){m.checkUpdates?()}
                         .font(.system(size:14,weight:.medium)).foregroundStyle(.primary.opacity(0.75))
                 }
@@ -99,7 +98,7 @@ struct SettingsPanel: View {
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
                         .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
                 }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
-                    .accessibilityLabel(detail == nil ? "返回功能":"返回设置")
+                    .accessibilityLabel(!choosingIdle ? "返回功能":"返回设置")
             }
             ScrollView {
                 VStack(spacing:rowGap) {
@@ -118,21 +117,20 @@ struct SettingsPanel: View {
                     row("arrow.clockwise","自动检查更新","发现新版本时提醒我",
                         Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates))
                         .scrollEntry()
-                    row("moon",Detail.idle.rawValue,"空闲 \(m.idleMinutes) 分钟后释放内存",
-                        Binding(get:{m.idleEnabled},set:m.setIdleEnabled)) {detail = .idle}
+                    row("moon","智能休眠","空闲 \(m.idleMinutes) 分钟后释放内存",
+                        Binding(get:{m.idleEnabled},set:m.setIdleEnabled)) {choosingIdle=true}
                         .scrollEntry()
-                    row("link",Detail.unified.rawValue,"切换模型时沿用本机地址和别名",
-                        Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess)) {detail = .unified}
+                    row("link",LANAccess.alias,"切换模型时保持统一的模型 ID",
+                        Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess))
                         .scrollEntry()
                 }.coordinateSpace(name:"entryList")
             }.scrollBounceBehavior(.basedOnSize)
-            .frame(maxHeight:m.chat ? .infinity : 4*rowHeight+3*rowGap)
+            .frame(height:4*rowHeight+3*rowGap)
             // Keep the list mounted so returning restores its exact scroll position.
-            .opacity(detail == nil ? 1:0).disabled(detail != nil)
-            .allowsHitTesting(detail == nil).accessibilityHidden(detail != nil)
+            .opacity(!choosingIdle ? 1:0).disabled(choosingIdle)
+            .allowsHitTesting(!choosingIdle).accessibilityHidden(choosingIdle)
             .overlay(alignment:.top) {
-                if detail == .idle {idleOptions}
-                else if detail == .unified {UnifiedDetails(m:m)}
+                if choosingIdle {idleOptions}
             }
         }
         .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
@@ -152,7 +150,7 @@ struct SettingsPanel: View {
                 if minutes != Model.idleChoices.first {Divider()}
                 Button {
                     m.setIdleMinutes(minutes)
-                    detail=nil
+                    choosingIdle=false
                 } label:{
                     HStack {
                         spacedText("\(minutes) 分钟").centeredText(.glimmer(14,500),lift:0.5)
@@ -213,148 +211,113 @@ struct SettingsPanel: View {
     }
 }
 
-private struct UnifiedDetails: View {
+struct SharingPanel: View {
     @ObservedObject var m:Model
-    @State private var copied:(text:String,id:UUID)?
+    var body:some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack {
+                Text("网络共享").centeredText(.modelTitle)
+                Spacer()
+                Button {m.page=nil} label:{
+                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
+                        .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
+                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
+            }
+            ShareControls(m:m,one:m.unifiedAccess).id(m.unifiedAccess)
+        }
+        .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+        .onExitCommand {m.page=nil}
+    }
+}
+
+private struct ShareControls:View {
+    @ObservedObject var m:Model
+    let one:Bool
+    private var share:Model.ShareSession {one ? m.oneSharing:m.sharing}
+    @State private var copied:String?
+    @State private var feedback:Task<Void,Never>?
+    @State private var copyingKey=false
+    @State private var confirmReset=false
+    @State private var didReset=false
 
     var body:some View {
         VStack(spacing:16) {
             HStack(spacing:10) {
-                Image(systemName:"link").font(.system(size:16))
-                    .foregroundStyle(m.unifiedAccess ? accent:.secondary)
-                Text("启用接入").centeredBody(500)
+                Image(systemName:"globe").font(.system(size:16))
+                    .foregroundStyle(share.access != nil ? accent:.secondary)
+                Text("启用共享").centeredBody(500)
                 Spacer(minLength:0)
-                GlimmerSwitch(label:"启用接入",isOn:Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess))
-            }
-            .padding(.horizontal,16).frame(height:60).haloSurface(HaloShape.row)
+                GlimmerSwitch(label:"启用共享",isOn:Binding(get:{m.shareEnabled},set:{m.setSharing($0,one:one)}))
+                    .id(one ? LANAccess.alias:m.selected?.id).disabled(!one && m.selected == nil)
+                    .accessibilityHint(one ? "控制 Glimmer One 的局域网共享":"仅共享选中的模型")
+                Divider().frame(height:16)
+                Button {confirmReset=true} label:{
+                    Text(share.resetting ? "重置中":didReset ? "已重置":"重置密钥")
+                        .centeredBody(500).foregroundStyle(accent)
+                        .frame(width:56,height:32).contentShape(Rectangle())
+                }.buttonStyle(QuietButton()).disabled(share.resetting)
+                .alert(one ? "重置 Glimmer One 密钥？":"重置访问密钥？",isPresented:$confirmReset) {
+                    Button("取消",role:.cancel) {}
+                    Button("重置密钥",role:.destructive) {m.resetShareKey(one:one)}
+                } message:{
+                    Text(one ? "旧密钥将立即失效，Glimmer One 的网络连接会断开。":"旧密钥将立即失效，共享中的对话会断开。")
+                }
+            }.padding(.horizontal,16).frame(height:60).haloSurface(HaloShape.row)
+
             VStack(spacing:0) {
-                row("本机 API",m.unifiedPort.map{"http://127.0.0.1:\($0)/v1"})
+                if one {
+                    row("本机 API",m.oneLocalURL)
+                    Divider()
+                }
+                TimelineView(.periodic(from:.now,by:5)) { _ in
+                    row(one ? "网络 API":"API 地址",m.shareURL(one:one),placeholder:"未连接局域网")
+                }
                 Divider()
-                row("模型 ID","Glimmer Current")
+                row("模型 ID",one ? LANAccess.alias:m.sharedModelID,modelID:!one,placeholder:"未选择模型")
+                Divider()
+                row("访问密钥",CopyLabel.mask,secret:true)
             }
             .padding(.horizontal,16).haloSurface(HaloShape.row)
-        }
-        .onChange(of:m.unifiedAccess) { _,_ in copied=nil }
-        .task(id:copied?.id) {
-            guard copied != nil else{return}
-            do {try await Task.sleep(for:.milliseconds(1500))} catch {return}
-            copied=nil
-        }
-    }
-
-    private func row(_ title:String,_ value:String?)->some View {
-        ConnectionField(title:title,value:m.unifiedAccess ? value:nil,
-                        placeholder:m.unifiedAccess ? "启动模型后可复制":"—",copied:copied?.text==value,height:75) {
-            guard m.unifiedAccess,let value else{return}
-            NSPasteboard.general.clearContents()
-            if NSPasteboard.general.setString(value,forType:.string) {copied=(value,UUID())}
-        }
-    }
-}
-
-struct SharingPanel: View {
-    @ObservedObject var m: Model
-    @State private var copied: String?
-    @State private var feedback: Task<Void, Never>?
-    @State private var copyingKey = false
-    @State private var confirmReset = false
-    @State private var didReset = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("网络共享").centeredText(.modelTitle)
-                Spacer()
-                Button { m.page = nil } label: {
-                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary).frame(width: 26, height: 26).haloSurface(HaloShape.compact)
-                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
-            }
-            HStack(spacing: 10) {
-                Image(systemName: "globe").font(.system(size: 16))
-                    .foregroundStyle(m.access != nil ? accent : .secondary)
-                Text("启用共享").centeredBody(500)
-                Spacer(minLength: 0)
-                GlimmerSwitch(label:"启用共享",isOn: Binding(get: { m.shareEnabled }, set: m.setSharing))
-                    .id(m.selected?.id).disabled(m.selected == nil)
-                Divider().frame(height: 16)
-                Button { confirmReset = true } label: {
-                    Text(m.resettingKey ? "重置中" : didReset ? "已重置" : "重置密钥")
-                        .centeredBody(500)
-                        .foregroundStyle(accent).frame(width: 56, height: 32).contentShape(Rectangle())
-                }
-                .buttonStyle(QuietButton()).disabled(m.resettingKey)
-                .alert("重置访问密钥？", isPresented: $confirmReset) {
-                    Button("取消", role: .cancel) {}
-                    Button("重置密钥", role: .destructive) { m.resetShareKey() }
-                } message: {
-                    Text("旧密钥将立即失效，共享中的对话会断开。其他设备需要更新密钥。")
-                }
-            }
-            .padding(.horizontal, 16).frame(height: 60)
-            .haloSurface(HaloShape.row)
-
-            VStack(spacing: 0) {
-                row("API 地址", m.access?.url)
-                Divider()
-                row("模型 ID", m.access?.model, modelID:true, placeholder: m.showSharedModelLoading ? "加载中" : "—")
-                Divider()
-                if m.needsShareAuthorization {
-                    Button(action:m.authorizeSharing) {
-                        HStack {
-                            Text("访问密钥").centeredBody(500)
-                            Spacer()
-                            Text("授权恢复共享").centeredBody(500).foregroundStyle(accent)
-                        }.frame(height:50).contentShape(Rectangle())
-                    }.buttonStyle(QuietButton()).disabled(m.resettingKey)
-                } else {
-                    row("访问密钥", m.access == nil ? nil : CopyLabel.mask, secret: true)
-                }
-            }
-            .padding(.horizontal, 16)
-            .haloSurface(HaloShape.row)
             .overlay(alignment:.bottom) {
-                // Use the existing space below the card without changing the panel's size.
-                spacedText(m.shareStatus).centeredText(.glimmer(12),lift:0.5)
-                    .foregroundStyle(.secondary).lineLimit(1)
-                    .frame(maxWidth:.infinity).frame(height:50).offset(y:50)
+                spacedText(share.needsAuthorization ? "点击访问密钥恢复共享":m.shareStatus(share))
+                    .centeredText(.glimmer(12),lift:0.5).foregroundStyle(.secondary).lineLimit(1)
+                    .frame(maxWidth:.infinity).frame(height:one ? 46:50).offset(y:one ? 46:50)
                     .allowsHitTesting(false)
             }
         }
-        .padding(.horizontal, 23).padding(.top, 6).padding(.bottom, 18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onExitCommand { m.page = nil }
-        .onDisappear { feedback?.cancel() }
-        .onChange(of: m.access != nil) { _,_ in copied = nil }
-        .onChange(of: m.keyRevision) { _,_ in showFeedback(reset: true) }
+        .onDisappear {feedback?.cancel()}
+        .onChange(of:share.id) {_,_ in copied=nil}
+        .onChange(of:share.keyRevision) {_,_ in showFeedback(reset:true)}
+        .task(id:copyingKey) {
+            guard copyingKey else{return}
+            defer {copyingKey=false}
+            guard let key=await m.shareKeyForCopy(one:one),!Task.isCancelled else{return}
+            copy(key,"访问密钥")
+        }
     }
 
-    private func showFeedback(_ field: String? = nil, reset: Bool = false) {
+    private func showFeedback(_ field:String?=nil,reset:Bool=false) {
         feedback?.cancel()
-        copied = field
-        didReset = reset
-        feedback = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if !Task.isCancelled { copied = nil; didReset = false }
+        copied=field
+        didReset=reset
+        feedback=Task { @MainActor in
+            try? await Task.sleep(for:.milliseconds(1500))
+            if !Task.isCancelled {copied=nil;didReset=false}
         }
     }
 
     private func copy(_ text:String,_ title:String) {
         NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(text, forType:.string) {showFeedback(title)}
+        if NSPasteboard.general.setString(text,forType:.string) {showFeedback(title)}
     }
 
-    private func row(_ title: String, _ value: String?, secret: Bool = false, modelID:Bool=false, placeholder: String = "—") -> some View {
-        ConnectionField(title:title,value:value,placeholder:placeholder,copied:copied==title,modelID:modelID) {
-            guard let value, m.access != nil, !m.resettingKey, !copyingKey else { return }
-            if !secret {copy(value,title);return}
-            copyingKey = true
-            Task { @MainActor in
-                defer { copyingKey = false }
-                guard let key = await m.shareKeyForCopy(), m.page == .sharing else {return}
-                copy(key,title)
-            }
-        }.disabled(m.resettingKey)
+    private func row(_ title:String,_ value:String?,secret:Bool=false,modelID:Bool=false,placeholder:String="—")->some View {
+        ConnectionField(title:title,value:value,placeholder:placeholder,copied:copied==title,modelID:modelID,height:one ? 38:50) {
+            guard let value,!copyingKey else{return}
+            if secret {copyingKey=true}
+            else {copy(value,title)}
+        }.disabled(secret && share.resetting)
     }
 }
 

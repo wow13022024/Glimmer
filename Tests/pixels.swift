@@ -7,7 +7,31 @@ func pixels(_ name:String)->NSBitmapImageRep {
     let path=URL(fileURLWithPath:folder).appendingPathComponent(name+".png")
     return NSBitmapImageRep(data:try! Data(contentsOf:path))!
 }
-let checkingShare=ProcessInfo.processInfo.environment["CHAT_TEST"]=="share"
+let chatTest=ProcessInfo.processInfo.environment["CHAT_TEST"] ?? ""
+let checkingShare=chatTest=="share"
+if !chatTest.isEmpty && !checkingShare {
+    let main=pixels("ChatMain"),draft=pixels("ChatAgain")
+    let reply=pixels(chatTest=="live" ? "ChatAnswer":"ChatMessages")
+    let scale=main.pixelsWide/390
+    precondition(scale>0 && main.pixelsWide==draft.pixelsWide && reply.pixelsWide==draft.pixelsWide)
+    precondition(draft.pixelsHigh==reply.pixelsHigh && (160*scale...300*scale).contains(reply.pixelsHigh))
+    // Both fixture messages fit at normal height. A live answer may scroll the user offscreen.
+    if chatTest != "live" && reply.pixelsHigh>=240*scale {
+        for (left,mine) in [(23,false),(335,true)] {
+            var ink=0
+            for y in 52*scale..<(reply.pixelsHigh-73*scale) {
+                for x in left*scale..<(left+32)*scale {
+                    let c=reply.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
+                    let tint=c.blueComponent-c.redComponent
+                    if mine ? tint>0.18 : tint < -0.35 {ink+=1}
+                }
+            }
+            precondition(ink>40*scale*scale,mine ? "Missing user avatar":"Missing Glimmer avatar")
+        }
+    }
+    print("Chat width and separate message window OK")
+    exit(0)
+}
 let before=pixels(checkingShare ? "HaloBeforeStart" : "HaloMain")
 let after=pixels(checkingShare ? "HaloStarting" : "HaloRefresh")
 precondition(before.pixelsWide==after.pixelsWide && before.pixelsHigh==after.pixelsHigh)

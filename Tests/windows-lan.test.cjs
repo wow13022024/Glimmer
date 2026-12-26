@@ -48,6 +48,7 @@ async function local(t, answer, autostart=true, owned) {
                 }
             }
             case '/api/chat':
+            case '/v1/completions':
             case '/v1/responses':
             case '/v1/chat/completions':{
                 const payload=JSON.parse(body);
@@ -63,16 +64,19 @@ async function local(t, answer, autostart=true, owned) {
     const port=engine.address().port;
     t.mock.method(os,'networkInterfaces',()=>interfaces);
     const listen=http.Server.prototype.listen;
-    const attempts=[];
+    const attempts=[],addresses=new Map();
     t.mock.method(http.Server.prototype,'listen',function(options) {
         if (options.host==='127.0.0.1') return listen.call(this,options);
         assert.equal(options.host,privateAddress);
         attempts.push(options.port);
-        if (busy && options.port===11434) {
+        if (options.port===busy) {
             queueMicrotask(()=>this.emit('error',Object.assign(new Error('busy'),{code:'EADDRINUSE'})));
             return this;
         }
-        this.prependOnceListener('listening',()=>{base='http://127.0.0.1:'+this.address().port;});
+        this.prependOnceListener('listening',()=>{
+            base='http://127.0.0.1:'+this.address().port;
+            addresses.set(options.port,base);
+        });
         this.prependListener('connection',socket=>Object.defineProperty(socket,'remoteAddress',{value:peer}));
         return listen.call(this,0,'127.0.0.1');
     });
@@ -109,43 +113,59 @@ async function local(t, answer, autostart=true, owned) {
         assert.equal(running.phase,'ready',running.error);
     }
     assert.equal(vault.size,0);
-    const send=(route,{method,body,token=b.shareKey(),headers={},signal}={})=>fetch(base+route,{
+    const send=(route,{method,body,token=b.shareKey(),headers={},signal,url}={})=>fetch((url?addresses.get(Number(new URL(url).port)):base)+route,{
         method:method || (body?'POST':'GET'),
         headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json',...headers},
         signal,body:body?JSON.stringify(body):undefined
     });
     const chat=(body={},opts={})=>send('/v1/chat/completions',{...opts,body:{model:'local-a',messages:[{role:'user',content:'hello'}],...body}});
     return {b,make,safeStorage,vault,send,chat,events,devices,calls,dir,attempts,base:()=>base,
-        peer:p=>peer=p,nic:n=>interfaces=n,conflict:()=>busy=true};
+        peer:p=>peer=p,nic:n=>interfaces=n,conflict:(port=11434)=>busy=port};
 }
 
-test('统一接入固定本机入口，模型别名随选择切换，独立归属用量，端口冲突不顺延',async t=>{
+test('Glimmer One 固定本机入口，仅接受唯一 ID，切换后按真实模型统计，端口冲突不顺延',async t=>{
     const {b,make,send,chat,calls}=await local(t);
-    const alias='Glimmer Current',base=b.s.endpoint;
+    const alias='Glimmer One',legacy='Glimmer Current',base=b.s.endpoint;
     const ids=async()=> (await (await fetch(base+'/v1/models')).json()).data.map(row=>row.id);
     const post=async(model,route='/v1/chat/completions')=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({model,messages:[{role:'user',content:'ok'}]})});
     assert.deepEqual(await ids(),['local-a']);
     assert.equal((await post(alias)).status,404);
+    assert.equal((await post(legacy)).status,404);
     assert.equal((await b.invoke('unifiedAccess',1)).unifiedAccess,false);
     const port=Number(new URL(base).port);
     assert.equal((await b.invoke('unifiedAccess',true)).unifiedPort,port);
-    assert.deepEqual(await ids(),['local-a',alias]);
-    assert.deepEqual((await (await fetch(base+'/api/tags')).json()).models.map(m=>m.name),['local-a',alias]);
-    await b.invoke('share',true);
-    assert.deepEqual((await (await send('/v1/models')).json()).data.map(m=>m.id),['local-a']);
-    assert.equal((await chat({model:alias})).status,400);
-    await (await post(alias+':latest','/api/chat')).text();
-    await (await post('local-a')).text();
+    assert(!b.s.oneShareEnabled && !b.lan);
+    await b.invoke('oneShare',true);
+    assert.deepEqual(await ids(),[alias]);
+    for (const route of ['/api/tags','/api/ps'])
+        assert.deepEqual((await (await fetch(base+route)).json()).models.map(m=>m.name),[alias]);
+    const one={token:b.shareKey(true)};
+    assert.deepEqual((await (await send('/v1/models',one)).json()).data.map(m=>m.id),[alias]);
+    for (const model of ['local-a',legacy,alias+':latest',undefined]) {
+        assert.equal((await chat({model},one)).status,400);
+        for (const route of ['/v1/chat/completions','/v1/completions','/v1/responses','/api/chat','/api/generate','/api/show'])
+            assert.equal((await post(model,route)).status,404);
+    }
+    const request=(path,body)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    assert.equal((await request('/api/show',{name:alias})).status,200);
+    assert.equal((await request('/api/show',{name:alias,model:null})).status,404);
+    assert.equal((await request('/api/chat',{model:alias,name:'local-a'})).status,404);
+    for (const route of ['/api/chat','/api/generate','/v1/chat/completions','/v1/responses'])
+        assert.equal((await request(route,{name:alias})).status,404);
+    assert.deepEqual(calls,[]);
+    for (const route of ['/v1/chat/completions','/api/chat','/v1/responses'])
+        assert.equal((await post(alias,route)).status,200);
     await b.invoke('idleMinutes',5);
     await b.invoke('idleEnabled',true);
     await b.sleep(b.track);
     assert(!b.s.sleeping && b.s.borrowed);
-    assert.equal((await b.usageReport(false)).periods[2].local.calls,2);
+    assert.equal((await b.usageReport(false)).periods[2].local.calls,3);
     assert.equal((await b.invoke('select',b.s.models.find(m=>m.name==='local-b').id)).endpoint,base);
-    assert.deepEqual(await ids(),['local-b',alias]);
+    assert.deepEqual(await ids(),[alias]);
+    assert.equal((await post('local-b')).status,404);
     await (await post(alias)).text();
-    assert.deepEqual(calls.map(c=>c.payload.model),['local-a','local-a','local-b']);
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a','local-a','local-a','local-b']);
     assert.equal((await b.usageReport(false)).periods[2].local.calls,1);
     await b.invoke('quit');
     const other=make();
@@ -162,10 +182,440 @@ test('统一接入固定本机入口，模型别名随选择切换，独立归�
     assert.match(failed.error,new RegExp(port+'.*占用'));
     assert.equal(failed.endpoint,base);
     assert.equal((await other.invoke('unifiedAccess',false)).unifiedPort,null);
-    assert.notEqual((await other.invoke('start')).endpoint,base);
+    const ordinary=await other.invoke('start');
+    assert.notEqual(ordinary.endpoint,base);
+    assert.deepEqual((await (await fetch(ordinary.endpoint+'/v1/models')).json()).data.map(m=>m.id),['local-b']);
 });
 
-test('休眠保留监听与授权，查询和无效请求不唤醒，内置、本机、共享并发请求只触发一次加载',async t=>{
+test('One 只使用专用 OpenCode 提供商，关闭后恢复原模型配置与端口',async t=>{
+    const {b,dir}=await local(t);
+    const original=b.s.endpoint;
+    const reserved=http.createServer();
+    reserved.listen({host:'127.0.0.1',port:0});
+    await once(reserved,'listening');
+    const dedicated='http://127.0.0.1:'+reserved.address().port;
+    await new Promise(resolve=>reserved.close(resolve));
+    await b.invoke('stop');
+    const config=path.join(dir,'.config','opencode','opencode.jsonc');
+    fs.mkdirSync(path.dirname(config),{recursive:true});
+    const before='// preserve this file\n'+JSON.stringify({provider:{
+        ollama:{options:{baseURL:original+'/v1'},models:{'local-a':{}}},
+        launcher:{options:{baseURL:dedicated+'/v1'},models:{'Glimmer One':{}}}
+    }});
+    fs.writeFileSync(config,before);
+    assert.equal((await b.invoke('unifiedAccess',true)).endpoint,dedicated);
+    assert.equal((await b.invoke('start')).endpoint,dedicated);
+    assert.equal(fs.readFileSync(config,'utf8'),before);
+    await b.invoke('unifiedAccess',false);
+    assert.deepEqual((await (await fetch(dedicated+'/v1/models')).json()).data.map(m=>m.id),['local-a']);
+    assert.equal((await b.invoke('stop')).endpoint,original);
+    assert.equal((await b.invoke('start')).endpoint,original);
+    assert.equal(fs.readFileSync(config,'utf8'),before);
+});
+
+test('切换 One 后立即中止本机旧流式连接，复用同一端口接受新身份',async t=>{
+    const {b}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('data: {"choices":[{"delta":{"content":"始"}}]}\n\n');
+    });
+    const base=b.s.endpoint;
+    const post=model=>fetch(base+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model,stream:true,messages:[{role:'user',content:'hello'}]})});
+    for (const enabled of [true,false]) {
+        const old=enabled?'local-a':'Glimmer One';
+        const stream=(await post(old)).body.getReader();
+        await stream.read();
+        const interrupted=assert.rejects(stream.read());
+        const state=await b.invoke('unifiedAccess',enabled);
+        await interrupted;
+        assert.equal(state.endpoint,base);
+        assert.equal(state.shareDevices+state.oneShareDevices,0);
+        assert.equal((await post(old)).status,404);
+        assert.equal((await fetch(base+'/health')).status,200);
+    }
+});
+
+test('切换 One 时取消旧本机唤醒队列，不会在唤醒完成后补发旧身份请求',async t=>{
+    const owned={events:[]};
+    const {b,calls}=await local(t,null,true,owned);
+    await b.invoke('idleEnabled',true);
+    await b.sleep(b.track);
+    const latch=Promise.withResolvers();
+    owned.wait=latch.promise;
+    const waiting=assert.rejects(fetch(b.s.endpoint+'/v1/chat/completions',{method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:'local-a',messages:[{role:'user',content:'hello'}]})}));
+    try {
+        await wait(()=>b.s.waking && owned.events.length===3);
+        await b.invoke('unifiedAccess',true);
+    } finally {latch.resolve();}
+    await waiting;
+    await wait(()=>!b.s.waking && !b.track.closeLocal.busy());
+    assert.deepEqual(calls,[]);
+    assert.equal(b.s.oneShareDevices,0);
+});
+
+test('旧本机偏好不授权网络共享，保留端口直到用户手动开启 Glimmer One',async t=>{
+    const {b,dir,make,attempts,vault}=await local(t,null,false);
+    await b.invoke('quit');
+    const occupied=http.createServer();
+    occupied.listen({port:0,host:'127.0.0.1'});
+    await once(occupied,'listening');
+    t.after(()=>occupied.close());
+    const port=occupied.address().port;
+    const file=path.join(dir,'local-models.json');
+    const prefs=JSON.parse(fs.readFileSync(file,'utf8'));
+    delete prefs.glimmerOneEnabled;
+    fs.writeFileSync(file,JSON.stringify({...prefs,unifiedAccess:true,unifiedPort:port}));
+    const migrated=make();
+    await migrated.invoke('initialize');
+    assert.equal(migrated.shareInfo().localURL,'http://127.0.0.1:'+port+'/v1');
+    const started=await migrated.invoke('start');
+    assert.equal(started.phase,'ready');
+    assert(!started.unifiedAccess && !started.oneSharing && !started.unifiedPort);
+    assert.deepEqual(attempts,[]);
+    assert.equal(vault.size,0);
+    await migrated.invoke('quit');
+    const next=make();
+    await next.invoke('initialize');
+    assert.equal((await next.invoke('unifiedAccess',true)).unifiedPort,port);
+    const blocked=await next.invoke('start');
+    assert.equal(blocked.phase,'off');
+    assert.match(blocked.error,new RegExp(port+'.*占用'));
+    assert.deepEqual(attempts,[]);
+    await next.invoke('unifiedAccess',false);
+    const live=await next.invoke('start');
+    const enabled=await next.invoke('unifiedAccess',true);
+    assert(enabled.unifiedAccess && !enabled.oneShareEnabled && !enabled.oneSharing);
+    assert.deepEqual(attempts,[]);
+    assert.equal(enabled.unifiedPort,Number(new URL(live.endpoint).port));
+    assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).glimmerOneEnabled,true);
+});
+
+test('普通和 One 模式互切只改变模型身份，四种组合保持共享意图，退出 One 仅更新当前模型',async t=>{
+    const {b,attempts,dir,make,vault}=await local(t);
+    const a=b.s.selected.id,bID=b.s.models.find(m=>m.id!==a).id;
+    const check=async(one,enabled)=>{
+        const state=await b.invoke('unifiedAccess',one);
+        assert.equal(state.unifiedAccess,one);
+        assert.equal(one ? state.oneShareEnabled:state.shareEnabled,enabled);
+        assert.equal(state.oneSharing,one && enabled);
+        assert.equal(state.sharing,!one && enabled);
+        const ids=(await (await fetch(state.endpoint+'/v1/models')).json()).data.map(m=>m.id);
+        assert.deepEqual(ids,[one?'Glimmer One':state.selected.name]);
+    };
+    await check(true,false);
+    await check(false,false);
+    assert.deepEqual(attempts,[]);
+    assert.equal(vault.size,0);
+    await b.invoke('share',true);
+    await check(true,true);
+    await b.invoke('select',bID);
+    assert(b.s.oneSharing && !b.s.shareEnabled);
+    await check(false,true);
+    await check(true,true);
+    await b.invoke('oneShare',false);
+    await check(false,false);
+    assert((await b.invoke('select',a)).sharing);
+    assert(!(await b.invoke('select',bID)).sharing);
+    await check(true,false);
+    await b.invoke('quit');
+    const file=path.join(dir,'local-models.json');
+    const prefs=JSON.parse(fs.readFileSync(file,'utf8'));
+    assert.deepEqual(prefs.sharedModels,[a]);
+    delete prefs.oneShareEnabled;
+    fs.writeFileSync(file,JSON.stringify(prefs));
+    const fresh=make();
+    await fresh.invoke('initialize');
+    const result=await fresh.invoke('start');
+    assert(result.unifiedAccess && !result.oneShareEnabled && !result.oneSharing && !result.sharing);
+});
+
+test('Glimmer One 暂停单模型监听，切换与重启后保留各自授权与单模型共享偏好',async t=>{
+    const {b,make,send,chat,calls,events,attempts,dir}=await local(t);
+    const model='Glimmer One';
+    assert.equal((await b.invoke('unifiedAccess','yes')).oneSharing,false);
+    assert.deepEqual(attempts,[]);
+    const {shareURL}=await b.invoke('share',true);
+    const normal={url:shareURL,token:b.shareKey()};
+    const ids=async opts=>(await (await send('/v1/models',opts)).json()).data.map(m=>m.id);
+    assert.deepEqual(await ids(normal),['local-a']);
+    assert.equal((await chat({model},normal)).status,400);
+    const {oneShareURL:url,oneSharing}=await b.invoke('unifiedAccess',true);
+    assert(oneSharing && !b.s.sharing && b.s.shareEnabled);
+    assert.equal(b.shareKey(),'');
+    assert.equal(b.shareKeyForCopy(false),'');
+    assert.equal((await b.invoke('share',false)).shareEnabled,true);
+    assert.notEqual(url,shareURL);
+    assert.deepEqual(attempts,[11434,11435]);
+    const one={url,token:b.shareKey(true)};
+    assert(one.token && normal.token && one.token!==normal.token);
+    assert.deepEqual(await ids(one),[model]);
+    await assert.rejects(send('/v1/models',normal));
+    assert.equal((await chat({model},{url,token:normal.token})).status,401);
+    assert.equal((await chat({},one)).status,400);
+    assert.equal((await chat({model:'Glimmer Current'},one)).status,400);
+    assert.equal((await chat({model},one)).status,200);
+    assert.equal((await b.usageReport(false)).periods[2].lan.calls,1);
+    await b.invoke('resetOneShareKey');
+    assert.equal((await chat({model},one)).status,401);
+    const renewed={url,token:b.shareKey(true)};
+    await b.invoke('resetShareKey');
+    await assert.rejects(send('/v1/models',normal));
+    assert.deepEqual(await ids(renewed),[model]);
+    const second=await b.invoke('select',b.s.models.find(m=>m.name==='local-b').id);
+    assert(!second.sharing && second.oneSharing);
+    assert.equal(second.oneShareURL,url);
+    assert.equal((await chat({model},renewed)).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a','local-b']);
+    assert.equal((await b.usageReport(false)).periods[2].lan.calls,1);
+    await b.invoke('quit');
+    assert.equal(b.shareKey(true),'');
+    const restarted=make();
+    await restarted.invoke('initialize');
+    const ready=await restarted.invoke('start');
+    assert(ready.oneSharing && !ready.sharing);
+    assert.equal(ready.oneShareURL,url);
+    assert.equal(restarted.shareKey(true),renewed.token);
+    assert.equal((await restarted.invoke('share',true)).shareEnabled,false);
+    const disabled=await restarted.invoke('unifiedAccess',false);
+    assert(!disabled.oneSharing && !disabled.unifiedAccess && disabled.sharing && disabled.shareEnabled);
+    assert.deepEqual(await ids(normal),['local-b']);
+    await assert.rejects(send('/v1/models',renewed));
+    const restored=await restarted.invoke('select',restarted.s.models.find(m=>m.name==='local-a').id);
+    assert(restored.sharing && restored.shareEnabled && !restored.oneSharing);
+    assert.equal(restored.shareURL,shareURL);
+    assert.equal(restarted.shareKey(),normal.token);
+    assert.deepEqual(await ids(normal),['local-a']);
+    assert.equal((await chat({},{url:shareURL,token:one.token})).status,401);
+    assert.equal((await restarted.invoke('unifiedAccess',true)).oneSharing,true);
+    assert(!events.some(s=>s?.oneSharing && s?.sharing));
+    for (const token of [normal.token,one.token,renewed.token]) {
+        assert(!JSON.stringify(events).includes(token));
+        for (const name of fs.readdirSync(dir)) assert(!fs.readFileSync(path.join(dir,name)).includes(token));
+    }
+});
+
+test('One 关闭共享后仅保留本机，切换模型、重启与反复切换模式均保持关闭',async t=>{
+    const {b,make,dir,send,attempts}=await local(t);
+    const first=b.s.selected.id,second=b.s.models.find(m=>m.id!==first).id;
+    await b.invoke('share',true);
+    const original=b.shareKey();
+    assert.equal((await b.invoke('oneShare',true)).oneShareEnabled,false);
+    const state=await b.invoke('unifiedAccess',true);
+    const token=b.shareKey(true),url=state.oneShareURL;
+    assert(state.oneShareEnabled && state.oneSharing && !state.sharing);
+    assert((await b.invoke('oneShare','false')).oneSharing);
+    const off=await b.invoke('oneShare',false);
+    assert(off.unifiedAccess && !off.oneShareEnabled && !off.oneSharing && !off.sharing);
+    assert.equal(off.endpoint,state.endpoint);
+    assert.equal(b.shareKeyForCopy(true),token);
+    assert.equal(b.shareInfo().oneShareURL,url);
+    await assert.rejects(send('/v1/models',{url,token}));
+    const models=async()=> (await (await fetch(state.endpoint+'/v1/models')).json()).data.map(m=>m.id);
+    assert.deepEqual(await models(),['Glimmer One']);
+    assert((await b.invoke('share',false)).shareEnabled);
+    assert(!(await b.invoke('unifiedAccess',true)).oneShareEnabled);
+    assert(!(await b.invoke('select',second)).oneSharing);
+    assert.deepEqual(await models(),['Glimmer One']);
+    assert(!JSON.parse(fs.readFileSync(path.join(dir,'local-models.json'),'utf8')).oneShareEnabled);
+    await b.invoke('quit');
+    const next=make();
+    await next.invoke('initialize');
+    const restored=await next.invoke('start');
+    assert(restored.unifiedAccess && !restored.oneShareEnabled && !restored.oneSharing);
+    assert.deepEqual(await models(),['Glimmer One']);
+    assert.equal(next.shareKeyForCopy(true),token);
+    await next.invoke('resetOneShareKey');
+    const renewed=next.shareKeyForCopy(true);
+    assert(renewed && renewed!==token && !next.lan);
+    assert.deepEqual(attempts,[11434,11435]);
+    assert((await next.invoke('oneShare',true)).oneSharing);
+    assert.equal(next.shareKey(true),renewed);
+    await next.invoke('oneShare',false);
+    await next.invoke('select',first);
+    const ordinary=await next.invoke('unifiedAccess',false);
+    assert(!ordinary.sharing && !ordinary.shareEnabled && !ordinary.oneShareEnabled);
+    assert.equal(next.shareKeyForCopy(false),original);
+    const reentered=await next.invoke('unifiedAccess',true);
+    assert(!reentered.oneShareEnabled && !reentered.oneSharing && !reentered.sharing);
+    assert.equal(next.shareKeyForCopy(true),renewed);
+    assert.deepEqual(attempts,[11434,11435,11435]);
+});
+
+test('关闭 One 共享不打断进行中的本机对话，仍按一台设备统计',async t=>{
+    const {b,chat}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('data: {"choices":[{"delta":{"content":"始"}}]}\n\n');
+    });
+    const model='Glimmer One';
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const stream=await fetch(b.s.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model,stream:true,messages:[{role:'user',content:'hi'}]})});
+    const remote=(await chat({model,stream:true},{token:b.shareKey(true)})).body.getReader();
+    await remote.read();
+    assert.equal(b.s.oneShareDevices,2);
+    const closed=assert.rejects(remote.read());
+    const off=await b.invoke('oneShare',false);
+    await closed;
+    assert(off.unifiedAccess && !off.oneSharing && off.oneShareDevices===1);
+    assert(b.track.closeLocal.busy());
+    await stream.body.cancel();
+    await wait(()=>b.s.oneShareDevices===0);
+});
+
+test('未选模型或正在开启监听时关闭 One 共享，不遗留监听也不覆盖单模型偏好',async t=>{
+    const {b,make,attempts,send}=await local(t,null,false);
+    await b.invoke('quit');
+    const next=make();
+    assert(!(await next.invoke('unifiedAccess',true)).oneShareEnabled);
+    assert((await next.invoke('oneShare',true)).oneShareEnabled);
+    assert(!(await next.invoke('oneShare',false)).oneShareEnabled);
+    await next.invoke('initialize');
+    await next.invoke('start');
+    assert.deepEqual(attempts,[]);
+    const opening=next.invoke('oneShare',true);
+    assert(next.s.oneShareBusy);
+    await Promise.all([opening,next.invoke('oneShare',false)]);
+    assert(next.s.unifiedAccess && !next.s.oneShareBusy && !next.s.oneSharing && !next.s.shareEnabled);
+    assert.equal(next.lan,null);
+    await assert.rejects(send('/v1/models',{url:next.shareInfo().oneShareURL,token:next.shareKeyForCopy(true)}));
+});
+
+test('关闭时查看信息不绑定端口和读取密钥，点击复制才创建密钥，重启后分开沿用',async t=>{
+    const {b,make,attempts,nic,vault,events}=await local(t,null,false);
+    const info=b.shareInfo();
+    assert.deepEqual(info,{localURL:b.s.endpoint+'/v1',shareModel:'local-a',
+        shareURL:'http://'+privateAddress+':11434/v1',oneShareURL:'http://'+privateAddress+':11435/v1'});
+    nic({});
+    assert.equal(b.shareInfo().shareURL,'');
+    assert.equal(b.shareInfo().oneShareURL,'');
+    nic(wifi('192.168.46.55'));
+    assert.equal(b.shareInfo().oneShareURL,'http://192.168.46.55:11435/v1');
+    nic(wifi());
+    assert.equal(vault.size,0);
+    const ordinary=b.shareKeyForCopy(false);
+    assert.equal(b.shareKeyForCopy(true),'');
+    await b.invoke('unifiedAccess',true);
+    const one=b.shareKeyForCopy(true);
+    assert(ordinary && one && ordinary!==one);
+    assert(b.s.unifiedAccess && !b.s.shareEnabled);
+    assert.deepEqual(attempts,[]);
+    await b.invoke('quit');
+    const fresh=make();
+    assert.equal(fresh.shareInfo().shareModel,'');
+    assert.equal(fresh.shareKeyForCopy(true),one);
+    await fresh.invoke('initialize');
+    await fresh.invoke('unifiedAccess',false);
+    await fresh.invoke('share',true);
+    await fresh.invoke('unifiedAccess',true);
+    assert.deepEqual(attempts,[]);
+    const started=await fresh.invoke('start');
+    assert.equal(started.shareURL,'');
+    assert.equal(started.oneShareURL,info.oneShareURL);
+    assert.equal(fresh.shareKey(),'');
+    assert.equal(fresh.shareKey(true),one);
+    assert.equal((await fresh.invoke('unifiedAccess',false)).shareURL,info.shareURL);
+    assert.equal(fresh.shareKey(),ordinary);
+    assert.equal(vault.size,2);
+    for (const token of [one,ordinary]) assert(!JSON.stringify(events).includes(token));
+});
+
+test('Glimmer One 可预设共享，密钥丢失和端口冲突不会擅自回退到普通共享',async t=>{
+    const {b,make,attempts,conflict,vault}=await local(t,null,false);
+    await b.invoke('quit');
+    const fresh=make();
+    assert.equal(fresh.s.selected,null);
+    assert((await fresh.invoke('unifiedAccess',true)).unifiedAccess);
+    assert((await fresh.invoke('oneShare',true)).oneShareEnabled);
+    assert.deepEqual(attempts,[]);
+    await fresh.invoke('initialize');
+    const first=await fresh.invoke('start');
+    assert(first.oneSharing && !first.sharing);
+    await fresh.invoke('unifiedAccess',false);
+    assert(!fresh.s.unifiedAccess && !fresh.s.oneSharing);
+    const standard=await fresh.invoke('share',true);
+    const token=fresh.shareKey();
+    assert(standard.sharing && standard.shareURL!==first.oneShareURL);
+    assert.deepEqual(attempts,[11435,11434]);
+    fs.unlinkSync(fresh.oneKeyPath);
+    assert.equal(fresh.shareKeyForCopy(true),'');
+    assert.equal(vault.size,2);
+    const missing=await fresh.invoke('unifiedAccess',true);
+    assert(missing.oneShareKeyError && !missing.oneSharing && !missing.sharing);
+    assert.equal(fresh.shareKey(),'');
+    assert((await fresh.invoke('resetOneShareKey')).oneSharing);
+    await fresh.invoke('unifiedAccess',false);
+    assert.equal(fresh.shareKey(),token);
+    conflict(11435);
+    const blocked=await fresh.invoke('unifiedAccess',true);
+    assert.match(blocked.oneShareError,/11435/);
+    assert(!blocked.oneSharing && !blocked.sharing && !blocked.shareError);
+    await fresh.invoke('unifiedAccess',false);
+    assert.equal(fresh.shareKey(),token);
+    assert.deepEqual(attempts,[11435,11434,11435,11434,11435,11434]);
+});
+
+test('首次端口冲突避开另一预览端口，保留历史地址，变更时提示重新复制',async t=>{
+    const {b,conflict,attempts,dir,make}=await local(t);
+    const info=b.shareInfo();
+    conflict();
+    const shared=await b.invoke('share',true);
+    assert.match(shared.shareURL,/:11436\/v1$/);
+    assert.equal(shared.shareError,'共享端口已变更 请重新复制地址');
+    assert.equal(b.shareInfo().oneShareURL,info.oneShareURL);
+    await b.invoke('share',false);
+    conflict(11435);
+    await b.invoke('unifiedAccess',true);
+    const one=await b.invoke('oneShare',true);
+    assert.equal(one.oneShareError,'Glimmer One 端口已变更 请重新复制地址');
+    assert.match(one.oneShareURL,/:11437\/v1$/);
+    assert.deepEqual(attempts,[11434,11436,11435,11437]);
+    await b.invoke('quit');
+    const file=path.join(dir,'local-models.json');
+    const prefs=JSON.parse(fs.readFileSync(file,'utf8'));
+    prefs.sharePort=11435;
+    delete prefs.oneSharePort;
+    fs.writeFileSync(file,JSON.stringify(prefs));
+    const next=make();
+    await next.invoke('initialize');
+    assert.match(next.shareInfo().shareURL,/:11435\/v1$/);
+    assert.match(next.shareInfo().oneShareURL,/:11436\/v1$/);
+    const started=await next.invoke('start');
+    assert.equal(started.oneShareURL,next.shareInfo().oneShareURL);
+    assert(!started.oneShareError);
+});
+
+test('切换模式立即撤销原共享的流式请求，重置 Glimmer One 时保留本机服务与原密钥',async t=>{
+    const {b,chat,send}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('data: {"choices":[{"delta":{"content":"始"}}]}\n\n');
+    });
+    const {shareURL}=await b.invoke('share',true);
+    const key=b.shareKey();
+    const ordinary=(await chat({stream:true},{url:shareURL})).body.getReader();
+    await ordinary.read();
+    const stopped=assert.rejects(ordinary.read());
+    const {oneShareURL:url}=await b.invoke('unifiedAccess',true);
+    await stopped;
+    assert.equal(b.s.shareDevices,0);
+    await assert.rejects(send('/v1/models',{url:shareURL,token:key}));
+    const one=(await chat({model:'Glimmer One',stream:true},{url,token:b.shareKey(true)})).body.getReader();
+    await one.read();
+    assert.equal(b.s.oneShareDevices,1);
+    const closed=assert.rejects(one.read());
+    await b.invoke('resetOneShareKey');
+    await closed;
+    assert.equal(b.s.oneShareDevices,0);
+    assert.equal(b.s.shareDevices,0);
+    assert.equal((await fetch(b.s.endpoint+'/v1/models')).status,200);
+    assert((await b.invoke('unifiedAccess',false)).sharing);
+    assert.equal(b.shareKey(),key);
+    assert.equal((await send('/v1/models',{url:shareURL})).status,200);
+});
+
+test('休眠保留监听与授权，查询和无效请求不唤醒，内置、本机和 One 共享并发只触发一次加载',async t=>{
     const owned={events:[]};
     let finish;
     const {b,send,chat}=await local(t,({messages},res)=>{
@@ -174,11 +624,12 @@ test('休眠保留监听与授权，查询和无效请求不唤醒，内置、�
     },true,owned);
     const base=b.s.endpoint;
     const post=(body,route='/v1/chat/completions')=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    const model='Glimmer Current',messages=[{role:'user',content:'ok'}];
+    const model='Glimmer One',messages=[{role:'user',content:'ok'}];
     assert.equal((await b.invoke('idleMinutes',1)).idleMinutes,15);
-    await b.invoke('unifiedAccess',true);
-    const share=await b.invoke('share',true);
+    await b.invoke('share',true);
     const key=b.shareKey();
+    const {oneShareURL:url}=await b.invoke('unifiedAccess',true);
+    const access={url,token:b.shareKey(true)};
     assert(!b.track.idle);
     const timer=globalThis.setTimeout;
     let elapsed;
@@ -200,37 +651,42 @@ test('休眠保留监听与授权，查询和无效请求不唤醒，内置、�
     await b.invoke('idleEnabled',true);
     assert(elapsed);
     await elapsed();
-    assert(b.s.sleeping && b.s.sharing);
+    assert(b.s.sleeping && b.s.oneSharing && !b.s.sharing);
     assert.deepEqual(owned.events,['load','unload']);
-    assert.equal((await send('/v1/models')).status,200);
+    assert.equal((await send('/v1/models',access)).status,200);
     assert.equal((await chat({},{token:'wrong'})).status,401);
-    assert.equal((await chat({messages:[]})).status,400);
+    assert.equal((await chat({model,messages:[]},access)).status,400);
     assert.equal((await post({model:'foreign',messages})).status,404);
     assert.equal((await post({model,messages:[]})).status,400);
     assert.equal((await post({model},'/api/show')).status,503);
     assert.deepEqual(await (await fetch(base+'/api/ps')).json(),{models:[]});
+    assert.equal((await chat({model},{url,token:key})).status,401);
     assert(b.s.sleeping);
     const latch=Promise.withResolvers();
     owned.wait=latch.promise;
-    const calls=[post({model,messages}),chat(),b.invoke('send','hello')];
+    const calls=[post({model,messages}),chat({model},access),b.invoke('send','hello'),chat({model},access)];
     await wait(()=>b.s.waking && b.lan.busy && b.track.closeLocal.busy() && owned.events.length===3);
-    assert.equal(b.snapshot().shareDevices,1);
+    const duringWake=b.snapshot();
     latch.resolve();
-    const [one,two,state]=await Promise.all(calls);
-    await Promise.all([one.text(),two.text()]);
+    assert.equal(duringWake.shareDevices,0);
+    assert.equal(duringWake.oneShareDevices,2);
+    const [one,two,state,three]=await Promise.all(calls);
+    await Promise.all([one.text(),two.text(),three.text()]);
     assert.equal(one.status,200);
     assert.equal(two.status,200);
+    assert.equal(three.status,200);
     assert.equal(state.turns.at(-1).content,'ok');
     assert.deepEqual(owned.events,['load','unload','load']);
     assert.equal(b.s.endpoint,base);
-    assert.equal(b.shareKey(),key);
-    assert.equal(b.s.shareURL,share.shareURL);
+    assert.equal(b.shareKey(true),access.token);
+    assert.equal(b.s.oneShareURL,url);
     assert(!b.s.sleeping && !b.s.waking);
     const usage=(await b.usageReport(false)).periods[2];
     assert.equal(usage.local.calls,2);
-    assert.equal(usage.lan.calls,1);
-    const active=chat({messages:[{role:'user',content:'hold'}]});
+    assert.equal(usage.lan.calls,2);
+    const active=chat({model,messages:[{role:'user',content:'hold'}]},access);
     await wait(()=>finish);
+    assert(b.updateBusy() && b.s.oneShareDevices===1 && b.s.shareDevices===0);
     const blocked=await b.invoke('select',b.s.models.find(m=>m.name==='local-b').id);
     assert.equal(blocked.selected.name,'local-a');
     assert.match(blocked.error,/请求处理中/);
@@ -263,6 +719,30 @@ test('复用磁盘模型时共享列表和客户端用磁盘 ID，只有本机�
     await b.invoke('share',false);
 });
 
+test('LM Studio 只公布稳定 ID，原实例 ID 仅兼容普通共享并始终转发给当前实例',async t=>{
+    const {b,chat,send,calls}=await local(t);
+    b.track.item.backend='LM Studio';
+    b.track.instance='original-instance';
+    assert.equal(b.shareInfo().shareModel,'local-a');
+    const {shareURL,shareModel}=await b.invoke('share',true);
+    assert.equal(shareModel,'local-a');
+    assert.deepEqual((await (await send('/v1/models')).json()).data.map(m=>m.id),['local-a']);
+    const ordinary={url:shareURL};
+    assert.equal((await chat({model:'other-instance'},ordinary)).status,400);
+    assert.equal((await chat({model:undefined},ordinary)).status,400);
+    assert.equal((await chat({model:'original-instance'},ordinary)).status,200);
+    b.track.instance='after-wake';
+    assert.equal((await chat({model:'after-wake'},ordinary)).status,400);
+    assert.equal((await chat({model:'original-instance'},ordinary)).status,200);
+    assert.equal((await chat({},ordinary)).status,200);
+    const {oneShareURL:url}=await b.invoke('unifiedAccess',true);
+    const one={url,token:b.shareKey(true)};
+    assert.equal((await chat({model:'original-instance'},one)).status,400);
+    assert.equal((await chat({model:'after-wake'},one)).status,400);
+    assert.equal((await chat({model:'Glimmer One'},one)).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),['original-instance','after-wake','after-wake','after-wake']);
+});
+
 test('只选择物理私网 IPv4 并按实际掩码限制网段',t=>{
     t.mock.method(os,'networkInterfaces',()=>({
         ...wifi('169.254.1.1'),
@@ -283,8 +763,8 @@ test('共享默认关闭，认证、网段与路由隔离，冲突端口回退�
     const {b,events,dir,send,calls,attempts,conflict,peer}=await local(t);
     conflict();
     const state=await b.invoke('share',true);
-    assert.deepEqual(attempts,[11434,11435]);
-    assert.equal(state.shareURL,'http://'+privateAddress+':11435/v1');
+    assert.deepEqual(attempts,[11434,11436]);
+    assert.equal(state.shareURL,'http://'+privateAddress+':11436/v1');
     assert.equal(state.shareModel,'local-a');
     const token=b.shareKey();
     assert.equal(Buffer.from(token,'base64url').length,32);
@@ -356,6 +836,73 @@ test('仅向本机固定模型转发已验证的文本、函数调用和生成�
     assert.equal(oversized,413);
     assert.equal(calls.length,1);
     assert.deepEqual(b.snapshot().turns,[]);
+});
+
+test('未共享也统计本机，多个客户端和内置对话去重，切换共享时本机仍计入当前入口',async t=>{
+    const {b,devices}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.flushHeaders();
+    });
+    const generate=agent=>fetch(b.s.endpoint+'/v1/chat/completions',{method:'POST',
+        headers:{'Content-Type':'application/json','User-Agent':agent},
+        body:JSON.stringify({model:'local-a',messages:[{role:'user',content:'hello'}],stream:true})});
+    const first=await generate('OpenCode');
+    const second=await generate('Another client');
+    assert(!b.s.sharing && !b.s.shareEnabled);
+    assert.equal(b.snapshot().shareDevices,1);
+    assert.deepEqual(devices,[1]);
+    await first.body.cancel();
+    assert.equal(b.snapshot().shareDevices,1);
+    const reply=b.invoke('send','hello');
+    await second.body.cancel();
+    await wait(()=>!b.track.closeLocal.busy());
+    assert(b.s.generating && b.s.shareDevices===1);
+    const one=await b.invoke('unifiedAccess',true);
+    assert(one.oneShareDevices===1 && one.shareDevices===0);
+    const normal=await b.invoke('unifiedAccess',false);
+    assert(normal.shareDevices===1 && normal.oneShareDevices===0 && !normal.sharing);
+    await b.invoke('cancel');
+    await reply;
+    assert(!b.s.generating && !b.s.shareDevices);
+});
+
+test('普通与 One 模式均合并本机各网卡、回环和内置对话，仅额外计入外部设备',async t=>{
+    const {b,chat,nic,peer}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.flushHeaders();
+    });
+    const secondary='192.168.45.14';
+    nic({...wifi(),secondary:wifi(secondary)['Wi-Fi']});
+    await b.invoke('share',true);
+    for (const one of [false,true]) {
+        if (one) await b.invoke('unifiedAccess',true);
+        const field=one?'oneShareDevices':'shareDevices';
+        const model=one?'Glimmer One':'local-a',token=b.shareKey(one);
+        const local=await fetch(b.s.endpoint+'/v1/chat/completions',{method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model,messages:[{role:'user',content:'hello'}],stream:true})});
+        const reply=b.invoke('send','hello');
+        peer(privateAddress);
+        const self=await chat({model,stream:true},{token});
+        peer(secondary);
+        const another=chat({model,stream:true},{token});
+        await wait(()=>b.lan.waiting.length===1);
+        assert.equal(b.snapshot()[field],1);
+        peer('192.168.45.100');
+        const remote=chat({model,stream:true},{token,headers:{'X-Forwarded-For':privateAddress}});
+        await wait(()=>b.lan.waiting.length===2);
+        assert.equal(b.snapshot()[field],2);
+        await local.body.cancel();
+        await b.invoke('cancel');
+        await reply;
+        assert.equal(b.snapshot()[field],2);
+        await self.body.cancel();
+        await (await another).body.cancel();
+        const last=await remote;
+        assert.equal(b.snapshot()[field],1);
+        await last.body.cancel();
+        await wait(()=>b.snapshot()[field]===0);
+    }
 });
 
 test('共享设备按校验后的活跃请求去重，排队计入，取消或结束立即移除，不保存地址',async t=>{
@@ -712,6 +1259,23 @@ test('同名不同来源模型不继承共享偏好，加载中关停可阻止�
     assert.deepEqual(attempts,[]);
 });
 
+test('共享监听进行中切换 One，迟到的回调不能恢复旧端口或覆盖当前模式',async t=>{
+    const {b,send,events}=await local(t);
+    const {shareURL,oneShareURL}=b.shareInfo();
+    const start=b.invoke('share',true);
+    assert(b.s.shareBusy);
+    await Promise.all([start,b.invoke('unifiedAccess',true)]);
+    assert(b.s.oneSharing && !b.s.sharing && !b.s.shareBusy);
+    await assert.rejects(send('/v1/models',{url:shareURL}));
+    const swap=b.invoke('unifiedAccess',false);
+    assert(b.s.shareBusy);
+    await Promise.all([swap,b.invoke('unifiedAccess',true)]);
+    assert(b.s.oneSharing && !b.s.sharing && !b.s.shareBusy);
+    assert.equal((await send('/v1/models',{url:oneShareURL,token:b.shareKey(true)})).status,200);
+    await assert.rejects(send('/v1/models',{url:shareURL}));
+    assert(!events.some(s=>s && (s.unifiedAccess ? s.sharing || s.shareBusy:s.oneSharing || s.oneShareBusy)));
+});
+
 test('正在开启监听时重置或停止，不会恢复旧密钥或遗留端口',async t=>{
     const {b,send,vault,base}=await local(t);
     const opening=b.invoke('share',true);
@@ -880,12 +1444,12 @@ test('首次成功共享后独立保存端口，重启复用，已固定的端�
     const {b,make,attempts,conflict,dir}=await local(t);
     conflict();
     const first=await b.invoke('share',true);
-    assert.match(first.shareURL,/:11435\/v1$/);
+    assert.match(first.shareURL,/:11436\/v1$/);
     await b.invoke('quit');
     const next=make();
     await next.invoke('initialize');
     assert.equal((await next.invoke('start')).shareURL,first.shareURL);
-    assert.deepEqual(attempts,[11434,11435,11435]);
+    assert.deepEqual(attempts,[11434,11436,11436]);
     await next.invoke('quit');
     const file=path.join(dir,'local-models.json');
     const prefs=JSON.parse(fs.readFileSync(file,'utf8'));
@@ -897,7 +1461,7 @@ test('首次成功共享后独立保存端口，重启复用，已固定的端�
     assert.equal(run.phase,'ready');
     assert.equal(run.sharing,false);
     assert.match(run.shareError,/11434/);
-    assert.deepEqual(attempts,[11434,11435,11435,11434]);
+    assert.deepEqual(attempts,[11434,11436,11436,11434]);
 });
 
 test('Responses API 普通和流式按实际终态计量，保留截断时返回的用量',async t=>{

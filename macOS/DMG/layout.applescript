@@ -13,7 +13,7 @@ tell application "Finder"
         set icon size of opt to 80
         set text size of opt to 12
         set shows item info of opt to false
-        set background picture of opt to file ".background:Light.tiff"
+        set background picture of opt to file "Glimmer.app:Contents:Resources:Installer.tiff"
         set position of item "Glimmer.app" to {123, 155}
         set position of item "应用程序" to {357, 155}
         update without registering applications

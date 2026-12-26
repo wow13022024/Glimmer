@@ -118,8 +118,8 @@ function textMessage(m) {
     return msg;
 }
 
-function payload(raw,model) {
-    requireValid(object(raw) && raw.model===model && Array.isArray(raw.messages) &&
+function payload(raw,model,legacyID) {
+    requireValid(object(raw) && (raw.model===model || (legacyID && raw.model===legacyID)) && Array.isArray(raw.messages) &&
         raw.messages.length>0 && raw.messages.length<=4096);
     requireValid(!['image_url','images','audio','files','attachments','web_search_options','input_audio','video_url'].some(k=>k in raw));
     if (raw.modalities!=null) requireValid(Array.isArray(raw.modalities) && raw.modalities.every(m=>m==='text'));
@@ -264,22 +264,25 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey) {
 }
 
 // Only the launcher-selected model is reachable. The LAN listener below remains authenticated.
-const alias='Glimmer Current';
+const alias='Glimmer One';
 function mayWake(route,body) {
     if (route==='/api/chat' || route==='/v1/chat/completions')
         return Array.isArray(body.messages) && body.messages.length>0 && body.messages.every(object);
     if (route==='/v1/responses') return typeof body.input==='string' || Array.isArray(body.input) || object(body.prompt);
     return typeof body.prompt==='string' || Array.isArray(body.prompt);
 }
-async function openLocal({port,name,ollama,onUsage,gateway,unified}) {
-    let active=0;
-    const names=()=>unified() && name!==alias ? [name,alias]:[name];
+async function openLocal({port,name,ollama,onUsage,gateway,unified,onActivity}) {
+    const active=new Set(),generating=new Set();
+    const publicID=()=>unified() ? alias:name;
     const calls=['/v1/chat/completions','/v1/completions','/v1/responses'];
     if (ollama) calls.push('/api/chat','/api/generate','/api/show');
     const server=http.createServer(async (req,res)=>{
         const abort=new AbortController();
-        ++active;
-        res.once('close',()=>abort.abort());
+        active.add(abort);
+        res.once('close',()=>{
+            abort.abort();
+            if (generating.delete(abort) && !generating.size) onActivity(false);
+        });
         try {
             if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.origin!==undefined ||
                 !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '')) return fail(res,403,'仅限本机访问。');
@@ -287,8 +290,11 @@ async function openLocal({port,name,ollama,onUsage,gateway,unified}) {
             let body;
             if (req.method==='GET') {
                 if (route==='/health') return json(res,200,{status:'ok'});
-                if (route==='/v1/models') return json(res,200,{object:'list',data:names().map(id=>({id,object:'model',created:0,owned_by:'glimmer'}))});
-                if (ollama && route==='/api/tags') return json(res,200,{models:names().map(id=>({name:id,model:id}))});
+                if (route==='/v1/models') return json(res,200,{object:'list',data:[{id:publicID(),object:'model',created:0,owned_by:'glimmer'}]});
+                if (ollama && (route==='/api/tags' || (route==='/api/ps' && unified()))) {
+                    const id=publicID();
+                    return json(res,200,{models:route==='/api/ps' && gateway.sleeping() ? []:[{name:id,model:id}]});
+                }
                 if (!ollama || !['/api/ps','/api/version'].includes(route)) return fail(res,404,'接口不可用。');
             } else {
                 if (req.method!=='POST' || !calls.includes(route)) return fail(res,404,'接口不可用。');
@@ -300,12 +306,18 @@ async function openLocal({port,name,ollama,onUsage,gateway,unified}) {
                     if ((size+=part.length)>32*maxBody) return fail(res,413,'请求过大。');
                     parts.push(part);
                 }
+                abort.signal.throwIfAborted();
                 body=JSON.parse(Buffer.concat(parts));
                 requireValid(object(body));
-                const id=body.model ?? body.name ?? name;
-                if (id!==name && id!==gateway.model() && !(ollama && (id+':latest'===name || name+':latest'===id)) &&
-                    !(unified() && (id===alias || (ollama && id===alias+':latest'))))
-                    return fail(res,404,'请使用当前模型。');
+                if (unified()) {
+                    const id=route==='/api/show' && !Object.hasOwn(body,'model') ? body.name:body.model;
+                    if (id!==alias || (route.startsWith('/api/') && body.name!==undefined && body.name!==alias))
+                        return fail(res,404,'请使用 Glimmer One。');
+                } else {
+                    const id=body.model ?? body.name ?? name;
+                    if (id!==name && id!==gateway.model() && !(ollama && (id+':latest'===name || name+':latest'===id)))
+                        return fail(res,404,'请使用当前模型。');
+                }
                 if (route.startsWith('/api/')) delete body.keep_alive;
             }
             if (gateway.sleeping()) {
@@ -313,11 +325,16 @@ async function openLocal({port,name,ollama,onUsage,gateway,unified}) {
                 if (!body || route==='/api/show') return fail(res,503,'模型休眠中。');
                 requireValid(mayWake(route,body));
             }
+            // Model lists, health checks and denied requests are not active clients.
+            if (body && route!=='/api/show' && !res.destroyed) {
+                generating.add(abort);
+                if (generating.size===1) onActivity(true);
+            }
             await forward(gateway,body,res,abort.signal,onUsage,route);
         } catch(e) {
             if (res.headersSent) res.destroy();
             else if (!res.destroyed) fail(res,e instanceof SyntaxError || e instanceof Invalid ? 400:502,'本机请求失败。');
-        } finally {--active;}
+        } finally {active.delete(abort);}
     });
     server.maxConnections=16;
     server.requestTimeout=15000;
@@ -326,20 +343,37 @@ async function openLocal({port,name,ollama,onUsage,gateway,unified}) {
         server.once('listening',resolve);
         server.listen({port,host:'127.0.0.1',exclusive:true});
     });
-    const close=()=>{server.close();server.closeAllConnections();};
-    close.busy=()=>active>0;
+    // Changing the public ID revokes accepted requests, including uploads and
+    // requests awaiting wake-up, without releasing the listening port.
+    const close=()=>{server.close();close.disconnect();};
+    close.disconnect=()=>{
+        for (const abort of active) abort.abort();
+        generating.clear();
+        server.closeAllConnections();
+    };
+    close.busy=()=>active.size>0;
     return close;
 }
 
 class NoticeError extends Error {}
+const firstPort=11434,lastPort=11524;
+const fixedPort=(port,reserved)=>Number.isInteger(port) && port>=firstPort && port<=lastPort && port!==reserved;
+// Displaying a stopped endpoint must not bind it. Use the same candidate when it starts.
+function sharePort(saved,reserved,one) {
+    if (fixedPort(saved,reserved)) return saved;
+    const first=one ? firstPort+1:firstPort;
+    return reserved===first ? first+1:first;
+}
+
 class LANShare {
     #secret='';
     #gateway;
-    constructor({model,onLost,secret,onUsage,onDevices,gateway}) {
+    constructor({model,legacyID,onLost,secret,onUsage,onDevices,gateway}) {
         this.#gateway=gateway;
         this.onUsage=onUsage;
         this.onDevices=onDevices;
         this.model=model;
+        this.legacyID=legacyID;
         this.onLost=onLost;
         this.waiting=[];
         this.jobs=new Set();
@@ -363,7 +397,7 @@ class LANShare {
         this.close();
         this.onLost();
     }
-    async open(preferredPort) {
+    async open(preferredPort,reservedPort,one) {
         this.nic=network();
         if (!this.nic) throw new NoticeError('未找到 IPv4 地址，请连接可信的局域网。');
         const server=this.server=http.createServer({headersTimeout:8000,requestTimeout:20000,
@@ -380,8 +414,12 @@ class LANShare {
                 this.sockets.delete(socket);
             });
         });
-        const fixed=Number.isInteger(preferredPort) && preferredPort>=11434 && preferredPort<=11524;
-        for (let port=fixed?preferredPort:11434;port<=(fixed?preferredPort:11524) && !this.closed;port++) {
+        const fixed=fixedPort(preferredPort,reservedPort);
+        const first=sharePort(preferredPort,reservedPort,one),count=lastPort-firstPort+1;
+        for (let offset=0;offset<(fixed ? 1:count) && !this.closed;offset++) {
+            const port=firstPort+(first-firstPort+offset)%count;
+            // The other endpoint may already be configured on a client before first use.
+            if (port===reservedPort) continue;
             try {
                 await new Promise((resolve,reject)=>{
                     const failed=e=>{server.off('listening',started);reject(e);};
@@ -423,14 +461,25 @@ class LANShare {
         this.jobs.clear();
         this.sockets.clear();
         this.waiting.length=0;
-        this.onDevices?.(0);
+        this.onDevices?.();
     }
     setPeer(socket,address) {
         if (!this.sockets.has(socket) || this.sockets.get(socket)===address) return;
+        // Calling our own LAN address from this machine is still a single local device.
+        if (address) {
+            if (address===this.nic.address) address='local';
+            else try {
+                if (Object.values(os.networkInterfaces()).some(rows=>rows?.some(row=>row.address===address))) address='local';
+            } catch {} // A disappearing secondary interface cannot invalidate another peer's request.
+        }
         this.sockets.set(socket,address);
+        this.onDevices?.();
+    }
+    deviceCount(local) {
         const peers=new Set(this.sockets.values());
         peers.delete(null);
-        this.onDevices?.(peers.size);
+        if (local) peers.add('local');
+        return peers.size;
     }
     async receive(req,res) {
         if (this.closed || !this.#secret || !this.validNetwork() || !onSubnet(this.nic,req.socket.remoteAddress))
@@ -472,7 +521,7 @@ class LANShare {
         if (job.signal.aborted || this.closed) return;
         let body;
         try {
-            body=payload(JSON.parse(Buffer.concat(chunks).toString('utf8')),this.model);
+            body=payload(JSON.parse(Buffer.concat(chunks).toString('utf8')),this.model,this.legacyID);
         } catch {return fail(res,400,'仅支持当前模型的文本对话及函数工具。');}
         active();
         this.waiting.push({body,res,job});
@@ -491,4 +540,4 @@ class LANShare {
         } finally {this.busy=false;}
     }
 }
-module.exports={LANShare,openLocal,network,onSubnet,NoticeError,generationIdleMs};
+module.exports={LANShare,openLocal,network,onSubnet,NoticeError,generationIdleMs,alias,sharePort};

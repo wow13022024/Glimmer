@@ -88,13 +88,19 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var modelFormat:String?
     // Keep the original disk identity when discovery replaces a model with its live service.
     var usageID:String {diskUsageID ?? legacyAPIUsageID ?? Data(SHA256.hash(data:Data(id.utf8))).base64EncodedString()}
-    // Only a matching local manifest can link the service to a specific model directory.
-    var contextKey:String {
-        if backend == .external,let repository,let diskUsageID {
+    // Only a manifest match can transfer context and chat between disk and a live service.
+    // A size-only match can share usage counters, never a conversation.
+    var localIdentity:String {
+        if backend == .external,manifestDigest != nil,let repository,let diskUsageID {
             let disk=LocalModel(backend:.ollama,name:name,path:repository)
-            if disk.usageID==diskUsageID {return "ctx."+disk.id}
+            if disk.usageID==diskUsageID {return disk.id}
         }
-        return "ctx."+id
+        return id
+    }
+    var contextKey:String {"ctx."+localIdentity}
+    var conversationID:String {
+        guard let manifestDigest else{return id}
+        return localIdentity+"|"+manifestDigest
     }
     // Preferences use K units. Division by 1024 also preserves a non-round token limit exactly.
     var contexts:[Double] {

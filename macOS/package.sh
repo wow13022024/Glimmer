@@ -6,9 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 volume="/Volumes/Glimmer"
 if [[ -e "$volume" ]]; then echo "请先推出已挂载的 Glimmer 磁盘映像" >&2; exit 1; fi
 cd "$work"
-mkdir -p DMG
-cp "$root/macOS/DMG/Dawn.png" DMG/
-swift "$root/macOS/DMG/Layout.swift"
+test -s Glimmer.app/Contents/Resources/Installer.tiff
 # Include file-system overhead and the background without fixing the runtime size.
 app_kib=$(du -sk Glimmer.app | cut -f1)
 hdiutil create -size "$((app_kib / 1024 + 160))m" -fs HFS+ -volname Glimmer DMG/work.dmg
@@ -16,10 +14,8 @@ hdiutil attach -nobrowse -noautoopen DMG/work.dmg
 trap 'if [[ -d "$volume" ]]; then hdiutil detach "$volume"; fi' EXIT
 ditto Glimmer.app "$volume/Glimmer.app"
 ln -s /Applications "$volume/应用程序"
-mkdir "$volume/.background"
 cp Halo.icns "$volume/.VolumeIcon.icns"
 SetFile -a C "$volume"
-tiffutil -cathidpicheck DMG/bg1.tiff DMG/bg2.tiff -out "$volume/.background/Light.tiff"
 for attempt in 1 2 3; do
     osascript "$root/macOS/DMG/layout.applescript"
     sleep 4
@@ -51,6 +47,7 @@ swift "$root/Tests/Language.swift" "$volume/Glimmer.app"
 open "$volume"
 sleep 2
 win=$(osascript -e 'tell application "Finder" to tell disk "Glimmer" to return id of container window')
+test "$(osascript -e 'tell application "Finder" to tell disk "Glimmer" to return count of items')" = 2
 screencapture -x -o -l "$win" DMG/window.png
 sips -Z 480 DMG/window.png --out DMG/preview.png
 test "$(sips -g pixelHeight DMG/preview.png | awk '/pixelHeight/ {print $2}')" = 360

@@ -43,9 +43,15 @@ import ServiceManagement
         first.draft="未发送"
         precondition(first.updateNeedsConfirmation)
         first.draft=""
-        first.histories=["previous":[["role":"user","content":"临时对话"]]]
-        precondition(first.updateNeedsConfirmation)
-        first.histories=[:]
+        let previous=LocalModel(backend:.ollama,name:"previous",path:root.path)
+        first.apply(previous)
+        first.turns=[["role":"user","content":"临时对话"]]
+        first.apply(nil)
+        precondition(first.turns.isEmpty && first.updateNeedsConfirmation)
+        first.apply(previous)
+        first.turns=[]
+        first.apply(nil)
+        precondition(!first.updateNeedsConfirmation)
         first.generating=true
         precondition(first.updateBusy)
         first.generating=false

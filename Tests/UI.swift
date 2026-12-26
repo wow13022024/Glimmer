@@ -50,30 +50,47 @@ extension Delegate {
             }
             precondition(widths[1]>widths[0])
             func pause() async {try? await Task.sleep(nanoseconds:350_000_000)}
-            @MainActor func mouse(_ type:NSEvent.EventType, _ x:CGFloat,_ y:CGFloat){
-                let point=NSPoint(x:x,y:w.frame.height-y)
-                let event=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
-                w.sendEvent(event)
+            @MainActor func mouse(_ type:NSEvent.EventType, _ x:CGFloat,_ y:CGFloat,in target:NSWindow?=nil){
+                let window=target ?? w
+                let point=NSPoint(x:x,y:window.frame.height-y)
+                let event=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+                window.sendEvent(event)
             }
-            @MainActor func click(_ x:CGFloat,_ y:CGFloat){
-                mouse(.leftMouseDown,x,y)
-                mouse(.leftMouseUp,x,y)
+            @MainActor func click(_ x:CGFloat,_ y:CGFloat,in target:NSWindow?=nil){
+                mouse(.leftMouseDown,x,y,in:target)
+                mouse(.leftMouseUp,x,y,in:target)
             }
             @MainActor func escape(){
                 let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53)!
                 NSApp.sendEvent(event)
             }
-            @MainActor func scrollView(in view:NSView,height:CGFloat)->NSScrollView? {
-                if let scroll=view as? NSScrollView,scroll.contentSize.height==height {return scroll}
+            @MainActor func scrollView(in view:NSView,height:CGFloat?=nil)->NSScrollView? {
+                if let scroll=view as? NSScrollView,height==nil || scroll.contentSize.height==height {return scroll}
                 for child in view.subviews {
                     if let scroll=scrollView(in:child,height:height){return scroll}
                 }
                 return nil
             }
-            @MainActor func snapshot(_ name:String){
+            @MainActor func messageView(in view:NSView,text:String)->NSTextView? {
+                if let label=view as? NSTextView,!label.isEditable,label.string==text {return label}
+                for child in view.subviews {
+                    if let label=messageView(in:child,text:text){return label}
+                }
+                return nil
+            }
+            @MainActor func checkTint(in view:NSView,text:String,token:String?=nil) {
+                guard let label=messageView(in:view,text:text),let layout=label.layoutManager else{fatalError("缺少对话正文")}
+                if token==nil {precondition(label.frame.width<100,"短消息不应占满整行")}
+                let marked=token.map{(text as NSString).range(of:$0)} ?? NSRange(location:0,length:0)
+                for index in 0..<text.utf16.count {
+                    let color=layout.temporaryAttribute(.foregroundColor,atCharacterIndex:index,effectiveRange:nil)
+                    precondition((color != nil)==NSLocationInRange(index,marked),"跨行词着色范围错误")
+                }
+            }
+            @MainActor func snapshot(_ name:String,in target:NSWindow?=nil){
                 let shot=Process()
                 shot.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
-                shot.arguments=["-x","-o","-l",String(w.windowNumber),NSTemporaryDirectory()+name+".png"]
+                shot.arguments=["-x","-o","-a","-l",String((target ?? w).windowNumber),NSTemporaryDirectory()+name+".png"]
                 try! shot.run();shot.waitUntilExit()
                 precondition(shot.terminationStatus==0)
             }
@@ -197,6 +214,7 @@ extension Delegate {
                     m.phase = .ready
                     await pause()
                     precondition(m.readySince==nil)
+                    expectMenu("断开连接")
                     snapshot("HaloDisconnect")
                     m.phase = .off
                     m.borrowed=false
@@ -216,26 +234,33 @@ extension Delegate {
                     guard m.phase == .ready else{fatalError(m.error)}
                 }else{m.phase = .ready}
                 await pause()
-                expectMenu("停止模型")
+                expectMenu(m.borrowed ? "断开连接":"停止模型")
                 let showingActiveRing=button.image?.tiffRepresentation==running.tiffRepresentation
                 show();await pause()
-                print("active window",w.isKeyWindow)
-                let height=w.frame.height
+                let screen=w.screen!.visibleFrame
+                let size=w.frame.size
+                precondition(size==NSSize(width:390,height:367))
+                let origin=NSPoint(x:w.frame.minX,y:floor(min(screen.maxY-size.height,screen.minY+330)))
+                w.setFrameOrigin(origin);await pause()
+                let mainFrame=w.frame
+                @MainActor func attachedChat()->NSWindow {
+                    guard m.chat,let child=chatWindow,child.isVisible,child.parent===w else {fatalError("聊天子窗口未绑定主窗口")}
+                    precondition(w.frame.size==size && child.frame.width==size.width)
+                    precondition(child.frame.minX==w.frame.minX && abs(child.frame.maxY+12-w.frame.minY)<=1)
+                    let expected=min(300,w.frame.minY-screen.minY-12)
+                    precondition(abs(child.frame.height-expected)<=1 && child.frame.height>=160)
+                    return child
+                }
                 click(328,323);await pause()
                 precondition(m.page == .navigation && !m.chat)
                 click(46,53);await pause()
-                precondition(m.page==nil && w.frame.height==height)
+                precondition(m.page==nil && w.frame==mainFrame)
                 click(240,323);await pause()
-                precondition(m.chat && w.frame.height>height && w.firstResponder is NSTextView)
-                print("chat opens with input focus")
-                w.makeFirstResponder(nil);await pause()
-                // Sending events directly to NSWindow bypasses normal click activation.
-                if !w.isKeyWindow {show();await pause()}
-                click(90,w.frame.height-29);await pause()
-                let padded=w.firstResponder is NSTextView
-                print("input edge click",padded,w.isKeyWindow)
-                if !padded && !w.isKeyWindow {show();await pause();click(90,w.frame.height-29);await pause()}
-                guard let field=w.firstResponder as? NSTextView else {
+                let first=attachedChat()
+                precondition(w.frame==mainFrame && first.isKeyWindow && first.firstResponder is NSTextView)
+                first.makeFirstResponder(nil);await pause()
+                click(90,first.frame.height-29,in:first);await pause()
+                guard let field=first.firstResponder as? NSTextView else {
                     if live {m.stop();while m.phase != .off {await pause()}}
                     fatalError("input did not focus")
                 }
@@ -244,26 +269,32 @@ extension Delegate {
                 await pause()
                 precondition(m.draft==question)
                 click(214,323);await pause()
-                precondition(!m.chat && w.frame.height==height)
-                click(266,323);await pause();snapshot("ChatAgain")
-                guard m.chat,m.draft==question,let editor=w.firstResponder as? NSTextView else {fatalError("failed to reopen with draft")}
+                precondition(!m.chat && !first.isVisible && w.frame==mainFrame)
+                click(266,323);await pause()
+                let chat=attachedChat()
+                precondition(chat.isKeyWindow && m.draft==question)
+                guard let editor=chat.firstResponder as? NSTextView else {fatalError("failed to reopen with draft")}
+                snapshot("ChatMain")
+                snapshot("ChatAgain",in:chat)
                 print("reopen selection",editor.selectedRange())
                 editor.insertText("？",replacementRange:NSRange(location:NSNotFound,length:0))
                 await pause()
                 precondition(m.draft==question+"？")
                 print("resumed draft",m.draft)
                 if live {
-                    let enter=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
+                    let enter=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:chat.windowNumber,context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
                     NSApp.sendEvent(enter);await pause()
                     print("enter",m.draft,m.turns.count,m.error)
                     click(240,323);await pause()
                     for _ in 0..<240 {if !m.generating{break};await pause()}
                     print("received",m.turns.last?["content"] ?? "-",m.error)
-                    click(240,323);await pause();snapshot("ChatAnswer")
-                    if let f=w.firstResponder as? NSTextView {
+                    click(240,323);await pause()
+                    let answer=attachedChat()
+                    snapshot("ChatAnswer",in:answer)
+                    if let f=answer.firstResponder as? NSTextView {
                         f.insertText("请只回答 2+3 的答案",replacementRange:NSRange(location:NSNotFound,length:0))
                         await pause()
-                        click(348,w.frame.height-43);await pause()
+                        click(348,answer.frame.height-43,in:answer);await pause()
                         for _ in 0..<240 {if !m.generating{break};await pause()}
                     }
                     print("by click",m.turns.count,m.turns.last?["content"] ?? "-",m.error)
@@ -272,18 +303,96 @@ extension Delegate {
                     while m.phase != .off {await pause()}
                     precondition(m.turns.count==4 && m.turns.allSatisfy{!($0["content"] ?? "").isEmpty})
                 }else{
-                    let size=w.frame.size
-                    guard let chat=scrollView(in:w.contentView!,height:170) else{fatalError("缺少对话列表")}
-                    m.turns=[["role":"user","content":"你好"],["role":"assistant","content":""]]
+                    let inputWidth=editor.visibleRect.width
+                    let longDraft=String(repeating:"a",count:1200)
+                    editor.selectAll(nil)
+                    editor.insertText(longDraft,replacementRange:NSRange(location:NSNotFound,length:0))
                     await pause()
-                    let initial=chat.documentView!.frame.size
-                    m.turns[1]["content"]=String(repeating:"Glimmer",count:100)
+                    precondition(m.draft==longDraft && abs(editor.visibleRect.width-inputWidth)<=1,"长输入不应挤占发送按钮")
+                    editor.selectAll(nil)
+                    editor.insertText(question+"？",replacementRange:NSRange(location:NSNotFound,length:0))
                     await pause()
-                    let expanded=chat.documentView!.frame.size
-                    precondition(expanded.height>initial.height && expanded.width<=chat.contentSize.width)
-                    precondition(w.frame.size==size && m.draft==question+"？")
+                    for hidden in [true,false] {
+                        m.setHideDockIcon(hidden);await pause()
+                        precondition(NSApp.isActive && chat.isKeyWindow && chat.firstResponder is NSTextView)
+                    }
+                    let linkedFrame=chat.frame
+                    for page:Model.Page in [.navigation,.settings,.sharing,.usage] {
+                        m.page=page;await pause()
+                        precondition(w.frame==mainFrame && attachedChat().frame==linkedFrame)
+                    }
+                    m.page=nil
+                    m.showNotice("端口已被占用 请稍后重试");await pause()
+                    precondition(w.frame==mainFrame && attachedChat().frame==linkedFrame)
+                    m.notice=nil
+                    guard let messages=scrollView(in:chat.contentView!) else{fatalError("缺少对话列表")}
+                    m.turns=[["role":"user","content":"你好"],["role":"assistant","content":"Glimmer"]]
+                    await pause()
+                    snapshot("ChatMessages",in:chat)
+                    checkTint(in:messages,text:"你好")
+                    checkTint(in:messages,text:"Glimmer")
+                    let initial=messages.documentView!.frame.size
+                    let token=String(repeating:"Glimmer",count:100)
+                    let answer="示例 "+token+" 结束"
+                    m.turns[1]["content"]=answer
+                    await pause()
+                    checkTint(in:messages,text:answer,token:token)
+                    let expanded=messages.documentView!.frame.size
+                    precondition(expanded.height>initial.height && expanded.width<=messages.contentSize.width)
+                    guard let reply=messageView(in:messages,text:answer) else{fatalError("缺少回复")}
+                    let selection=NSRange(location:4,length:5)
+                    precondition(chat.makeFirstResponder(reply))
+                    reply.setSelectedRange(selection)
+                    m.turns[1]["content"]! += String(repeating:"续写",count:60)
+                    await pause()
+                    precondition(chat.firstResponder===reply && reply.selectedRange()==selection,"续写时应保留复制焦点和选区")
+                    @MainActor func checkBottom(){
+                        precondition(abs(messages.documentView!.frame.maxY-messages.contentView.bounds.maxY)<=1,"最新消息超出可见区域")
+                    }
+                    checkBottom()
+                    precondition(w.frame==mainFrame && m.draft==question+"？")
+                    // Follow the parent horizontally, shrink below it, then hide without lifting it.
+                    w.setFrameOrigin(NSPoint(x:origin.x+28,y:screen.minY+222));await pause()
+                    precondition(attachedChat().frame.height==210)
+                    checkBottom()
+                    messages.contentView.scroll(to:NSPoint(x:0,y:100))
+                    messages.reflectScrolledClipView(messages.contentView)
+                    await pause()
+                    w.setFrameOrigin(NSPoint(x:origin.x,y:screen.minY+172));await pause()
+                    precondition(attachedChat().frame.height==160)
+                    m.turns[1]["content"]! += String(repeating:"后续",count:30)
+                    await pause()
+                    precondition(abs(messages.contentView.bounds.minY-100)<=1,"回看历史时不应被拉回末尾")
+                    let low=NSPoint(x:origin.x,y:screen.minY+110)
+                    w.setFrameOrigin(low);await pause()
+                    precondition(w.frame.origin==low && m.chat && chatWindow?.isVisible != true)
+                    w.setFrameOrigin(mainFrame.origin);await pause()
+                    _=attachedChat()
+                    w.performClose(nil);await pause()
+                    precondition(!w.isVisible && chatWindow?.isVisible != true)
+                    status.menu!.performActionForItem(at:0);await pause()
+                    let restored=attachedChat()
+                    click(354,31,in:restored);await pause()
+                    precondition(!m.chat && !restored.isVisible && w.isVisible && w.frame==mainFrame)
+                    precondition(m.draft==question+"？" && m.turns.count==2)
+                    print("Child focus, linked movement, compact layout, hide, reopen and close OK")
                     m.turns=[]
                     m.phase = .off
+                    m.models=(0..<48).map {LocalModel(backend:.ollama,name:"test-\($0)",maxContext:8192)}
+                    m.browsing=true;await pause()
+                    guard let list=scrollView(in:w.contentView!) else{fatalError("缺少模型列表")}
+                    list.contentView.scroll(to:NSPoint(x:0,y:640))
+                    list.reflectScrolledClipView(list.contentView)
+                    await pause()
+                    precondition(list.contentView.bounds.minY>500)
+                    click(120,100);await pause()
+                    guard let search=w.firstResponder as? NSTextView else {fatalError("模型搜索框未聚焦")}
+                    search.insertText("2",replacementRange:NSRange(location:NSNotFound,length:0))
+                    await pause()
+                    precondition(scrollView(in:w.contentView!)?.contentView.bounds.minY==0,"搜索新模型时应从首个结果开始")
+                    search.insertText("3",replacementRange:NSRange(location:NSNotFound,length:0))
+                    await pause()
+                    precondition(search.string=="23" && w.firstResponder===search)
                 }
                 expectMenu("启动模型")
                 precondition(showingActiveRing && button.image?.tiffRepresentation==idle.tiffRepresentation)
@@ -369,6 +478,7 @@ extension Delegate {
                 precondition(m.hideMenuBarIcon==menuHidden && m.hideDockIcon==dockHidden)
                 precondition(status.isVisible == !menuHidden && NSApp.activationPolicy() == (dockHidden ? .accessory:.regular))
                 precondition(w.isVisible && w.frame==initialWindow && m.page == .settings)
+                precondition(NSApp.isActive && w.isKeyWindow,"Changing icon visibility lost keyboard focus")
             }
             expectIcons(menuHidden:false,dockHidden:false)
             click(130,rowY(2));await pause()
@@ -425,33 +535,16 @@ extension Delegate {
             click(332,idleY);await pause()
             precondition(!m.idleEnabled && m.idleMinutes==15 && settings.contentView.bounds.minY==offset)
             let unifiedY=rowY(6)
-            click(130,unifiedY);await pause()
-            precondition(!m.unifiedAccess && m.page == .settings && w.frame==initialWindow)
             snapshot("GlimmerUnifiedOff")
-            click(324,110);await pause()
-            precondition(m.unifiedAccess && m.unifiedPort==nil && w.frame==initialWindow)
+            click(130,unifiedY);await pause()
+            precondition(m.unifiedAccess && m.unifiedPort==nil && m.page == .settings && w.frame==initialWindow)
+            precondition(m.oneSharing.access==nil && m.shareEnabled==initialSharing)
             snapshot("GlimmerUnifiedPending")
-            click(354,52);await pause()
-            precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
-            // The disclosure chevron beside the switch opens details without changing the preference.
-            click(292,unifiedY);await pause()
-            precondition(m.unifiedAccess && w.frame==initialWindow)
-            click(354,52);await pause()
-            precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
             click(332,unifiedY);await pause()
             precondition(!m.unifiedAccess && settings.contentView.bounds.minY==offset)
             m.phase = .ready
-            click(332,unifiedY);await pause()
-            precondition(m.unifiedAccess && m.unifiedPort==m.port && settings.contentView.bounds.minY==offset)
             click(58,unifiedY);await pause()
-            precondition(m.unifiedAccess && w.frame==initialWindow)
-            snapshot("GlimmerUnified")
-            escape();await pause()
-            precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
-            click(332,unifiedY);await pause()
-            precondition(!m.unifiedAccess && w.frame==initialWindow)
-            m.phase = .off
-            expectMenu("启动模型")
+            precondition(m.unifiedAccess && m.unifiedPort==m.port && settings.contentView.bounds.minY==offset)
             click(354,52);await pause()
             precondition(m.page == .navigation && w.frame==initialWindow)
             click(46,60);await pause()
@@ -459,6 +552,30 @@ extension Delegate {
             click(46,60);await pause()
             click(290,155);await pause()
             precondition(m.page == .sharing && m.shareEnabled==initialSharing && w.frame==initialWindow)
+            @MainActor func hasSwitch(_ view:NSView)->Bool {
+                view is PressTracking.Surface || view.subviews.contains(where:hasSwitch)
+            }
+            if !initialSharing {
+                precondition(m.oneSharing.access==nil && hasSwitch(w.contentView!))
+                click(245,110);await pause()
+            }
+            guard let one=m.oneSharing.access else{fatalError("Glimmer One 未启动")}
+            precondition(one.model=="Glimmer One" && hasSwitch(w.contentView!))
+            snapshot("GlimmerUnified")
+            click(245,110);await pause()
+            precondition(m.unifiedAccess && !m.shareEnabled && m.oneSharing.access==nil)
+            precondition(m.page == .sharing && !m.shareEnabled && w.frame==initialWindow)
+            click(245,110);await pause()
+            precondition(m.oneSharing.access?.url==one.url && m.oneSharing.access?.verifier==one.verifier)
+            let revision=m.sharing.keyRevision
+            m.resetShareKey(one:true);await pause()
+            precondition(m.oneSharing.access?.url==one.url && m.oneSharing.access?.verifier != one.verifier)
+            precondition(m.sharing.keyRevision==revision)
+            if !initialSharing {click(245,110);await pause()}
+            m.setUnifiedAccess(false);await pause()
+            precondition(m.oneSharing.access==nil && hasSwitch(w.contentView!) && m.shareEnabled==initialSharing)
+            m.phase = .off
+            expectMenu("启动模型")
             click(354,52);await pause()
             click(46,60);await pause()
             click(84,270);await pause()
@@ -531,11 +648,26 @@ extension Delegate {
             let top=w.frame.height-grid.convert(grid.bounds,to:nil).maxY
             precondition(!w.isMovableByWindowBackground && grid.contentView.bounds.minY==120)
             // The last cell, both gaps, the margin and the cut-off corner are all empty.
-            for (x,y) in [(313,top+170),(135,top+52),(195,top+116),(12,top+45),(24,top+1)] {
-                click(CGFloat(x),y)
+            for (x,y) in [(313,top+170),(135,top+52),(195,top+116),(135,top+116),(12,top+45),(24,top+1)] {
+                // sendEvent alone bypasses the system's choice of which window gets the click.
+                let point=NSPoint(x:CGFloat(x),y:w.frame.height-y)
+                precondition(NSWindow.windowNumber(at:w.convertPoint(toScreen:point),belowWindowWithWindowNumber:0)==w.windowNumber,
+                             "Context click would pass through the window at \(point)")
+                click(point.x,y)
                 precondition(m.choosingContext && m.context==1024 && w.isVisible && !w.isMiniaturized)
             }
             precondition(w.frame==initialWindow)
+            // Start the wheel in the empty last cell, then reverse in a column gap.
+            for (x,y,delta) in [(313,top+170,48),(135,top+52,-48)] {
+                let wheel=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:Int32(delta),wheel2:0,wheel3:0)!
+                // Windowless CGEvents use a top-left origin. sendEvent expects local coordinates.
+                wheel.location=CGPoint(x:CGFloat(x),y:NSScreen.screens[0].frame.maxY-(w.frame.height-y))
+                let before=grid.contentView.bounds.minY
+                w.sendEvent(NSEvent(cgEvent:wheel)!)
+                await pause()
+                let movement=before-grid.contentView.bounds.minY
+                precondition(movement*CGFloat(delta)>0 && m.choosingContext && m.context==1024)
+            }
             // Reverse direction and click the newly visible edge before a timed animation could settle.
             for offset:CGFloat in [0,24,120,96] {
                 grid.contentView.scroll(to:NSPoint(x:0,y:offset))

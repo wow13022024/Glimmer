@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>适用于 macOS 和 Windows 的本地模型启动器</strong><br>
-  发现并启动本机模型，在窗口里对话，或让编辑器和局域网设备调用。<br>切换模型时，本机客户端可以沿用同一地址和模型 ID。
+  发现并启动本机模型，在窗口里对话，或让编辑器和局域网设备调用。<br>Glimmer One 让本机客户端跟随你切换模型。打开网络共享后，局域网设备也能使用。
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.8/Glimmer-v1.0.8-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.8/Glimmer-v1.0.8-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.8">v1.0.8 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.9/Glimmer-v1.0.9-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.9/Glimmer-v1.0.9-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.9">v1.0.9 发布说明</a>
 </p>
 
 <p align="center">
@@ -74,7 +74,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 
 ### 本地对话与用量统计
 
-内置对话支持文字输入。左侧是模型回复，右侧是你的消息。收起对话后，回答会继续生成。切换模型再切回来，当前会话中的对话和草稿仍在。退出软件前请保存需要的内容。
+对话在主窗口下方独立显示，宽度相同，移动时跟随主窗口。你可以在上方查看用量，在下方继续对话。收起对话后，回答会继续生成。切换模型再切回来，当前会话中的对话和草稿仍在。退出软件前请保存需要的内容。
 
 <p align="center">
   <img src="docs/screenshots/chat.png" width="40%" alt="本地对话，左侧显示 Glimmer 图标和模型回复，右侧显示用户头像和提问">
@@ -93,16 +93,25 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 
 ### 本机接入与网络共享
 
-**在本机切换模型，编辑器无需反复改配置。** 启动模型后，进入「功能 → 设置 → 统一接入」，打开「启用接入」。将「本机 API」复制到兼容客户端的 Base URL，模型 ID 填写 `Glimmer Current`，保留中间的空格。今后在 Glimmer 中切换模型即可，用量按实际模型分别统计。
+点击「本地服务」可复制本机地址。客户端使用 OpenAI 兼容接口时，请在这个地址末尾加上 `/v1`。「功能 → 网络共享」中的 API 地址已包含 `/v1`，点击地址、模型 ID 或密钥圆点即可复制。
 
-**让其他设备调用当前模型。** 打开「功能 → 网络共享」，启用共享后，点击 API 地址、模型 ID 和密钥圆点，分别复制到另一台设备的客户端。底部显示当前请求涉及的设备数。统一 ID 仅供本机使用。
+| 模式 | 开启方式 | 客户端使用的模型 ID |
+| --- | --- | --- |
+| 单独使用某个模型 | 关闭 Glimmer One，按需在「网络共享」中开启共享 | 当前模型的原始 ID |
+| 跟随启动器切换模型 | 打开「功能 → 设置 → Glimmer One」 | `Glimmer One` |
+
+**切换 Glimmer One 不会改变「启用共享」的开关状态。** 共享关闭时，只有本机能使用当前模式。共享开启时，局域网客户端也使用该模式的模型 ID。两种模式的网络地址和密钥各自独立，请在同一个「网络共享」页面查看和复制。
+
+从 1.0.8 的「统一接入」升级后，请在设置中开启 Glimmer One，并把客户端的模型 ID 从 `Glimmer Current` 改为 `Glimmer One`。如果只供本机使用，请先关闭「启用共享」。
+
+共享页底部显示正在使用的设备数。本机的多个客户端和内置对话合计为一台，其他设备按来源 IP 去重。
 
 <p align="center">
-  <img src="docs/screenshots/unified.png" width="45%" alt="统一接入，复制固定的本机 API 地址与 Glimmer Current 模型 ID">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="网络共享，复制局域网连接信息并查看当前连接的设备数">
+  <img src="docs/screenshots/unified.png" width="45%" alt="Glimmer One 的本机与网络 API、模型 ID 和独立密钥">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="网络共享，复制局域网连接信息并查看当前连接的设备数">
 </p>
 
 > [!IMPORTANT]
-> 本机使用无需开启共享。共享默认关闭，开启后会按模型记住选择。同一子网内持有密钥的设备可通过明文 HTTP 调用当前模型，请仅在可信局域网中开启。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
+> 网络共享默认关闭。Glimmer One 模式下，已开启的共享会跟随你切换模型。切换到私人模型前请先关闭「启用共享」。共享使用明文 HTTP，请仅在可信局域网中开启。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
 
 [使用原始模型 ID](使用说明.md#本机软件) · [端口与 OpenCode 同步](使用说明.md#端口与-opencode-同步) · [局域网连接及限制](使用说明.md#局域网设备)
 
@@ -114,7 +123,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 - **智能休眠**　选择空闲 5、15、30 或 60 分钟后卸载由 Glimmer 加载的模型。对话和接入地址保留，下次生成请求会自动唤醒模型。只连接到其他软件已加载的模型时，不会将它卸载。
 
 <p align="center">
-  <img src="docs/screenshots/mac-settings.png" width="29%" alt="设置中的开机自启、自动连接及图标显隐">&emsp;<img src="docs/screenshots/mac-settings-more.png" width="29%" alt="向下滚动查看自动检查更新、智能休眠和统一接入">&emsp;<img src="docs/screenshots/idle.png" width="29%" alt="智能休眠的四档空闲时长">
+  <img src="docs/screenshots/mac-settings.png" width="29%" alt="设置中的开机自启、自动连接及图标显隐">&emsp;<img src="docs/screenshots/mac-settings-more.png" width="29%" alt="向下滚动查看自动检查更新、智能休眠和 Glimmer One">&emsp;<img src="docs/screenshots/idle.png" width="29%" alt="智能休眠的四档空闲时长">
 </p>
 
 [查看启动和图标设置](使用说明.md#启动和图标设置) · [了解休眠与唤醒](使用说明.md#智能休眠) · [停止、断开与退出](使用说明.md#停止断开与退出)

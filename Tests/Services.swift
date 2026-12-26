@@ -648,6 +648,21 @@ import SQLite3
         precondition(m.error=="服务繁忙，请稍后重试。" && m.draft=="new" && m.turns.isEmpty)
         m.draft="cancel";m.send();m.reply?.cancel();try await wait{!m.generating}
         precondition(m.error.isEmpty && m.turns.isEmpty)
+        m.draft="pause-reply";m.send()
+        try await wait{m.turns.last?["content"]=="initial"}
+        m.draft="unsent"
+        m.stop()
+        for _ in 0..<200 where m.phase != .off {try await Task.sleep(for:.milliseconds(10))}
+        let stopped=m.phase == .off && !m.generating
+        try Data().write(to:signals.appendingPathComponent("reply-continue"))
+        precondition(stopped && m.turns.last?["content"]=="initial" && m.draft=="unsent")
+        m.select(lm)
+        precondition(m.turns.isEmpty && m.draft.isEmpty)
+        m.select(old)
+        precondition(m.turns.last?["content"]=="initial" && m.draft=="unsent")
+        m.turns=[]
+        m.start();try await wait{m.phase == .ready}
+        print("Stopping a stalled stream preserves partial text and draft without leaking to another model OK")
         var updates=0
         let observation=m.$turns.sink{_ in updates+=1}
         m.draft="hello";m.send()

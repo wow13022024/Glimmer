@@ -52,6 +52,11 @@ class Echo(BaseHTTPRequestHandler):
    if prompt=='empty':self.answer('{"message":{"thinking":"test"},"done":true}\n')
    elif prompt=='bad':self.answer('{"error":{"message":"服务繁忙"}}',503)
    elif prompt=='incomplete':self.answer('{"message":{"content":"partial"}}\n')
+   elif prompt=='pause-reply':
+    self.answer('{"message":{"content":"initial"}}\n')
+    pause('reply')
+    try:self.wfile.write(b'{"message":{"content":"late"},"done":true}\n')
+    except (BrokenPipeError,ConnectionResetError):pass
    else:
     assert prompt=='hello' and len(body['messages'])==1
     if body.get('stream'):pause('chat')

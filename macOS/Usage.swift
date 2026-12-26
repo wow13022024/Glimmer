@@ -7,13 +7,25 @@ struct UsageCount: Codable, Equatable {
     var calls=0, reported=0, input=0, output=0, cache=0
     var timedTokens=0, seconds=0.0
     var estimated:Bool?
-    var total:Int { input+output+cache }
-    var speed:Double? { seconds>0 ? Double(timedTokens)/seconds : nil }
+    fileprivate var valid:Bool {
+        calls>=reported && reported>=0 && input>=0 && output>=timedTokens && timedTokens>=0 &&
+            cache>=0 && seconds>=0 && seconds.isFinite
+    }
+    private static func sum(_ a:Int,_ b:Int)->Int {
+        let (value,overflow)=a.addingReportingOverflow(b)
+        return overflow ? Int.max:value
+    }
+    var total:Int { Self.sum(Self.sum(input,output),cache) }
+    var speed:Double? {
+        guard seconds>0 else{return nil}
+        let rate=Double(timedTokens)/seconds
+        return rate.isFinite ? rate:nil
+    }
 
     mutating func add(_ other:Self) {
-        calls+=other.calls; reported+=other.reported
-        input+=other.input; output+=other.output; cache+=other.cache
-        timedTokens+=other.timedTokens; seconds+=other.seconds
+        calls=Self.sum(calls,other.calls); reported=Self.sum(reported,other.reported)
+        input=Self.sum(input,other.input); output=Self.sum(output,other.output); cache=Self.sum(cache,other.cache)
+        timedTokens=Self.sum(timedTokens,other.timedTokens); seconds=min(seconds+other.seconds,.greatestFiniteMagnitude)
         if other.estimated==true {estimated=true}
     }
 
@@ -295,16 +307,18 @@ struct UsageSchedule:Equatable {
         self.reader=reader ?? OpenCodeUsage(before:before)
         let decoder=JSONDecoder()
         if let value=defaults.object(forKey:"usage.v1") {
-            if let data=value as? Data,let baseline=try? decoder.decode([UsageRow].self,from:data) {
-                rows=baseline
-                for (i,row) in baseline.enumerated() {
-                    if let key=row.storageKey {slots[key]=(i,UsageCount())}
+            if let data=value as? Data,let baseline=try? decoder.decode([LegacyRow].self,from:data) {
+                for entry in baseline {
+                    guard let row=entry.row,row.values.valid else{failed=true;continue}
+                    if let key=row.storageKey {slots[key]=(rows.count,UsageCount())}
+                    rows.append(row)
                 }
             }else{failed=true}
         }
         for (key,value) in defaults.dictionaryRepresentation() where key.hasPrefix("usage.v2.") {
             guard let data=value as? Data,let row=try? decoder.decode(UsageRow.self,from:data),
-                  row.storageKey==key,row.source=="chat" || row.source=="lan" else{
+                  let base=row.storageKey,key==base || key==base+".recovered",
+                  row.values.valid,row.source=="chat" || row.source=="lan" else{
                 damaged.insert(key)
                 failed=true
                 continue
@@ -313,6 +327,11 @@ struct UsageSchedule:Equatable {
         }
     }
     deinit {polling?.cancel()}
+
+    private struct LegacyRow:Decodable {
+        let row:UsageRow?
+        init(from decoder:Decoder) {row=try? UsageRow(from:decoder)}
+    }
 
     func refresh() {watch(schedule,manual:true)}
 
@@ -355,10 +374,13 @@ struct UsageSchedule:Equatable {
 
     func record(_ count:UsageCount,model:LocalModel,lan:Bool=false,now:Date=Date()) {
         var row=UsageRow(day:UsageRow.day(now),model:model.name,source:lan ? "lan":"chat",values:count,modelID:model.usageID)
-        guard let key=row.storageKey,!damaged.contains(key) else{return}
+        guard let base=row.storageKey,count.valid else{failed=true;return}
+        // Leave unreadable data untouched. A separate delta keeps the rest of the day usable.
+        let key=damaged.contains(base) ? base+".recovered":base
         // Notify once per request without making @Published copy the whole array on each mutation.
         objectWillChange.send()
         row.values=merge(row,key:key)
+        guard !damaged.contains(key) else{return}
         do {defaults.set(try JSONEncoder().encode(row),forKey:key)}
         catch {failed=true}
     }

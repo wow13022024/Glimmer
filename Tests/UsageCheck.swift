@@ -3,6 +3,12 @@ func checkTimingCounts() {
     let timing:Object=["prompt_n":1,"cache_n":6,"predicted_n":2,"predicted_ms":250.0]
     let reported=UsageCount.response(["timings":timing])
     precondition(reported==UsageCount(calls:1,reported:1,input:1,output:2,cache:6,timedTokens:2,seconds:0.25))
+    let ollama:Object=["prompt_eval_count":12,"eval_count":7],duration:Object=["eval_duration":350000000]
+    for frames in [[ollama,duration],[duration,ollama],[duration,["timings":Object()],ollama]] {
+        var meter=ReplyUsage()
+        for frame in frames {meter.update(frame)}
+        precondition(meter.result?.speed==20 && meter.result?.timedTokens==7)
+    }
     let usage:Object=["prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":["cached_tokens":2]]
     let actual=UsageCount.response(["timings":timing,"usage":usage])
     precondition(actual?.input==8 && actual?.output==3 && actual?.cache==2 && actual?.speed==nil)
@@ -151,10 +157,30 @@ do {try checkHistoricalUsage()} catch {print("历史用量读取失败",error);e
     damaged.record(sample,model:a,now:day)
     damaged.record(sample,model:b,now:day)
     precondition(prefs.data(forKey:key)==bad)
+    precondition(UsageReport(damaged.rows,period:0,selected:a,models:[a,b],now:day).local.calls==2)
+    let recovered=UsageBook(prefs)
+    recovered.record(sample,model:a,now:day)
+    precondition(prefs.data(forKey:key)==bad)
+    precondition(UsageReport(UsageBook(prefs).rows,period:0,selected:a,models:[a,b],now:day).local.calls==3)
     prefs.set(bad,forKey:"usage.v1")
     let partial=UsageBook(prefs)
     precondition(partial.failed && prefs.data(forKey:"usage.v1")==bad)
     precondition(UsageReport(partial.rows,period:2,selected:b,models:[a,b]).total.calls==2)
+    precondition(UsageReport(partial.rows,period:0,selected:a,models:[a,b],now:day).local.calls==2)
+    var invalid=legacy
+    invalid.values.input = -1
+    prefs.set(try JSONEncoder().encode([old,invalid]),forKey:"usage.v1")
+    let mixed=UsageBook(prefs)
+    precondition(mixed.failed && UsageReport(mixed.rows,period:0,selected:a,models:[a],now:day).local.calls==3)
+    let valid=try JSONSerialization.jsonObject(with:JSONEncoder().encode(old))
+    let malformed=try JSONSerialization.data(withJSONObject:[["day":old.day],valid,NSNull()])
+    prefs.set(malformed,forKey:"usage.v1")
+    let isolated=UsageBook(prefs)
+    precondition(isolated.failed && isolated.rows.count==mixed.rows.count && prefs.data(forKey:"usage.v1")==malformed)
+    precondition(UsageReport(isolated.rows,period:0,selected:a,models:[a],now:day).local.calls==3)
+    var extreme=UsageCount(calls:1,reported:1,input:Int.max,output:1)
+    extreme.add(sample)
+    precondition(extreme.total==Int.max && extreme.input==Int.max)
     print("Incremental usage, legacy totals, restarts, isolated damage and model separation OK")
 }
 try MainActor.assumeIsolated {try checkIncrementalUsage()}

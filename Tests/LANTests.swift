@@ -67,7 +67,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         // Cancelling it must free the slot so the next stream can start.
         let (pending, headers) = try await session.bytes(for: chat(access, "cancel", stream: true))
         try check((headers as? HTTPURLResponse)?.statusCode == 200, "pending stream rejected")
-        try check(server.connectedDevices==1,"stream missing from live devices")
+        try check(server.activity.count()==1,"stream missing from live devices")
         pending.task.cancel()
         let (stream, response) = try await session.bytes(for: chat(access, "stream", stream: true))
         try check((response as? HTTPURLResponse)?.statusCode == 200, "stream rejected")
@@ -84,7 +84,7 @@ private func check(_ condition: Bool, _ description: String) throws {
                 group.addTask { [req] in try await fetch(req).0 }
             }
             let refused = try await group.next() ?? 0
-            try check(server.connectedDevices==1,"same source counted more than once")
+            try check(server.activity.count()==1,"same source counted more than once")
             _ = try await fetch(request("http://127.0.0.1:\(backend)/release"))
             try check(refused == 429, "expected queue limit")
             for try await result in group { try check(result == 200, "waiting client failed") }
@@ -95,7 +95,7 @@ private func check(_ condition: Bool, _ description: String) throws {
             if line.contains("[DONE]") { done = true }
         }
         try check(done, "missing end of stream")
-        try check(server.connectedDevices==0,"finished request still counted")
+        try check(server.activity.count()==0,"finished request still counted")
     }
 
     static func checkEngineRelay(_ client:Client, engineKey:String) async throws {
@@ -112,7 +112,11 @@ private func check(_ condition: Bool, _ description: String) throws {
     }
 
     @MainActor static func run() async throws {
+        try check(DeviceActivity(remote:2,local:true).count(includingHost:true)==3,"duplicate self connection")
+        try check(DeviceActivity(remote:2).count(includingHost:true)==3,"local API omitted")
+        try check(DeviceActivity(remote:2).count()==2,"idle host included")
         let local = LANHost(ip: "192.168.5.8", mask: "255.255.255.0", interface: "en0")
+        try check(local.deviceAddress(inet_addr("127.0.0.1"))==inet_addr(local.ip),"secondary host address counted separately")
         try check(local.accepts("192.168.5.12") && !local.accepts("192.168.6.12") &&
                   !local.accepts("invalid"), "wrong LAN subnet checks")
         let nonlocal = LANHost(ip: "203.0.113.1", mask: "255.255.255.0", interface: "en0")
@@ -126,7 +130,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         var devices=[Int]()
         guard let verifier=try await keys.verifier(allowCreation:true) else {throw Failure("missing verifier")}
         let access = try server.start(host:host,backendPort:backend,model:"fixture-a",verifier:verifier,
-                                      onDevices:{devices.append($0)},onUsage:{measured.add($0)},onLoss:{})
+                                      onDevices:{devices.append($0.count())},onUsage:{measured.add($0)},onLoss:{})
         let taken=URL(string:access.url)!.port!
         let second=LANServer()
         do {
@@ -155,7 +159,7 @@ private func check(_ condition: Bool, _ description: String) throws {
             "model": a.model, "messages": [["role": "user", "content": [media]]]
         ])
         try check((400..<500).contains(try await fetch(badInput).0), "non-text input accepted")
-        try check(server.connectedDevices==0 && devices==[1,0],"only the authorized model list should have counted")
+        try check(server.activity.count()==0 && devices==[1,0],"only the authorized model list should have counted")
         let call = try request(endpoint, key: a.key, body: [
             "model": a.model, "messages": [text], "reasoning_effort": "off",
             "tools": [["type": "function", "function": ["name": "get_time"]]]
@@ -169,11 +173,11 @@ private func check(_ condition: Bool, _ description: String) throws {
         let (early,_) = try await session.bytes(for: chat(a,"early-close",stream:true))
         var final=early.lines.makeAsyncIterator()
         try check(try await final.next()=="data: [DONE]", "missing terminal frame")
-        try check(server.connectedDevices==1,"open stream not tracked")
+        try check(server.activity.count()==1,"open stream not tracked")
         early.task.cancel()
         server.stop()
         try check(!server.hasRequests, "stopped relay blocks updates")
-        try check(server.connectedDevices==0 && devices.last==0 && devices.allSatisfy{(0...1).contains($0)},
+        try check(server.activity.count()==0 && devices.last==0 && devices.allSatisfy{(0...1).contains($0)},
                   "duplicate or stale device count after shutdown")
         try check(measured==UsageCount(calls:6,reported:6,input:75,output:20,cache:12),"missing terminal usage or cancellation counted")
         var probe=ReplyMeter()
@@ -251,7 +255,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         var localUsage=UsageCount(), sharedUsage=UsageCount()
         try localServer.startLocal(port:taken,backendPort:previous,name:a.model,model:"old-instance",ollama:true,
                                    engine:engine) {localUsage.add($0)}
-        let shared=try server.start(host:host,backendPort:previous,model:"disk-model",verifier:replacement,upstreamModel:"old-instance",
+        let shared=try server.start(host:host,backendPort:previous,model:"disk-model",verifier:replacement,upstreamModel:"old-instance",legacyID:"old-instance",
                                     engine:engine,onUsage:{sharedUsage.add($0)},onLoss:{})
         try check(shared.model=="disk-model","engine alias published instead of disk name")
         try await list(Client(access:shared,key:saved))
@@ -260,7 +264,8 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(try await fetch(request(shared.url+"/models",key:engineKey)).0==401,"upstream token accepted by public gateway")
 
         let original=Client(access:access,key:"client-only")
-        let current=Client(access:LANAccess(url:a.url,verifier:replacement,model:"Glimmer Current"),key:"client-only")
+        let current=Client(access:LANAccess(url:a.url,verifier:replacement,model:"Glimmer One"),key:"client-only")
+        let legacy=Client(access:LANAccess(url:a.url,verifier:replacement,model:"Glimmer Current"),key:"client-only")
         let remote=Client(access:shared,key:saved)
         try await list(original)
         try check(try await fetch(chat(current,"strata")).0==404,"alias accepted while off")
@@ -269,37 +274,47 @@ private func check(_ condition: Bool, _ description: String) throws {
             let (status,bytes)=try await fetch(request(url))
             let listing=try JSONSerialization.jsonObject(with:bytes) as? [String:Any]
             let ids=(listing?[rows] as? [[String:Any]])?.compactMap{$0[key] as? String}
-            try check(status==200 && ids==[a.model,current.model],"raw ID or unified alias missing")
+            try check(status==200 && ids==[current.model],"unified listing leaked a raw ID")
         }
         try check(try await fetch(request(root+"api/ps")).0==200,"sleeping status unavailable")
         try check(try await fetch(request(root+"api/show",body:["model":current.model])).0==503,"metadata woke engine")
+        for raw in [legacy.model,original.model,"old-instance",current.model+":latest",""] {
+            for route in ["api/show","api/chat","api/generate","v1/responses","v1/chat/completions","v1/completions"] {
+                try check(try await fetch(request(root+route,body:["model":raw])).0==404,"unexpected model allowed in One mode")
+            }
+        }
+        try check(try await fetch(request(endpoint,body:["messages":[text]])).0==404,"missing ID accepted")
+        try check(try await fetch(request(root+"api/show",body:["name":original.model])).0==404,"raw name accepted")
+        try check(try await fetch(request(root+"api/show",body:["name":current.model])).0==503,"valid metadata request rejected")
         try check(try await fetch(request(endpoint,body:["model":current.model,"messages":[]])).0==400,"invalid chat woke engine")
         try check(try await fetch(request(shared.url+"/chat/completions",key:saved,
                                          body:["model":current.model,"messages":[text]])).0==400,"LAN alias accepted")
         try check(try await fetch(chat(Client(access:shared,key:"invalid"),"strata")).0==401,"unauthorized chat")
         try check(localServer.lastActivity==nil && server.lastActivity==nil && wakes==0,"probe counted as activity")
-        try check(try await fetch(chat(original,"strata")).0==503 && wakes==1,"wake failure missing")
+        try check(try await fetch(chat(current,"strata")).0==503 && wakes==1,"wake failure missing")
         available=true
         try await checkEngineRelay(current,engineKey:engineKey)
         try check(localServer.lastActivity != nil && wakes==3,"missing local activity")
         localServer.setUnifiedAccess(false)
         try await list(original)
         try check(try await fetch(chat(current,"strata")).0==404,"disabled alias accepted")
+        try check(try await fetch(chat(legacy,"strata")).0==404,"legacy alias accepted while disabled")
 
         // Let an authorized request start waking, then revoke access before it can forward.
         pause=true
         let pending=Task {try? await fetch(chat(remote,"revoked"))}
         for _ in 0..<100 where hold==nil {try await Task.sleep(for:.milliseconds(10))}
-        try check(hold != nil && server.hasRequests && server.connectedDevices==1,"pending wake not tracked")
-        try check(localServer.connectedDevices==0,"local listener counted as a shared device")
+        try check(hold != nil && server.hasRequests && server.activity.count()==1,"pending wake not tracked")
+        try check(localServer.activity.count()==0,"local listener counted as a shared device")
         let rotated=try await keys.reset()
         server.replaceKey(rotated)
-        try check(server.connectedDevices==0,"revoked device remained connected")
+        try check(server.activity.count()==0,"revoked device remained connected")
         pause=false
         hold?.resume()
         try check(await pending.value==nil,"revoked generation resumed")
         try check(!server.hasRequests && server.lastActivity != nil,"cancelled wake not released")
-        let next=Client(access:shared,key:try await keys.keyForCopy(rotated))
+        let oldClient=LANAccess(url:shared.url,verifier:rotated,model:"old-instance")
+        let next=Client(access:oldClient,key:try await keys.keyForCopy(rotated))
         try await checkEngineRelay(next,engineKey:engineKey)
         try check(wakes==6,"unauthorized or metadata request woke engine")
         localServer.stop()

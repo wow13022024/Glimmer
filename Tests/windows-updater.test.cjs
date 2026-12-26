@@ -189,6 +189,9 @@ test('点击更新后空闲时直接安装，模型、草稿、跨模型会话�
     const attempt=async draft=>{await updater.check();await updater.install(draft);};
     await attempt(undefined);
     await attempt(true);
+    backend.chatDraft=true;
+    await attempt(false);
+    backend.chatDraft=false;
     backend.s.phase='ready';
     await attempt(false);
     backend.s.phase='off';
@@ -197,11 +200,11 @@ test('点击更新后空闲时直接安装，模型、草稿、跨模型会话�
     backend.histories.set('other',backend.s.turns);
     backend.s.turns=[];
     await attempt(false);
-    assert.equal(prompts,5);
+    assert.equal(prompts,6);
     assert.deepEqual(runs,[]);
     backend.histories.clear();
     await attempt(false);
-    assert.equal(prompts,5);
+    assert.equal(prompts,6);
     assert.deepEqual(runs,[bytes,'quit']);
 });
 

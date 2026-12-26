@@ -453,7 +453,7 @@ test('LM Studio 休眠后重新核对引擎并转发到新实例，唤醒失败�
     await b.invoke('unifiedAccess',true);
     const state=await b.invoke('start');
     const generate=()=>fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({model:'Glimmer Current',messages:[{role:'user',content:'hi'}]})});
+        body:JSON.stringify({model:'Glimmer One',messages:[{role:'user',content:'hi'}]})});
     await b.sleep(b.track);
     assert.deepEqual(unloaded,['session-1']);
     available=false;
@@ -578,6 +578,7 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
         for (const prompt of ['缺结束标记','截断']) {
             const interrupted=await b.invoke('send',prompt);
             assert.equal(interrupted.turns.at(-1).content,'半截');
+            assert(!interrupted.chatRolledBack);
             assert.match(interrupted.error,/回复中断/);
             assert.equal(interrupted.generating,false);
         }
@@ -585,9 +586,12 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
         assert.equal(completed.error,'');
         assert.equal(completed.turns.at(-1).content,'完整');
         const empty=await b.invoke('send','空');
+        assert.equal(empty.chatRolledBack,true);
         assert.match(empty.error,/未收到文本回复/);
         assert.deepEqual(empty.turns,completed.turns);
         const failed=await b.invoke('send','服务异常');
+        assert.equal(failed.chatRolledBack,true);
+        assert(!b.snapshot().chatRolledBack);
         assert.match(failed.error,/^[^\r\n]{1,25}。$/);
         assert.doesNotMatch(failed.error,/私密内容|文件路径/);
         assert.deepEqual(failed.turns,completed.turns);
@@ -599,6 +603,7 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
         await b.invoke('cancel');
         const cancelled=await sending;
         assert.equal(cancelled.error,'');
+        assert(!cancelled.chatRolledBack);
         assert.equal(cancelled.turns.at(-1).content,'半截');
         await b.invoke('stop');
     }
@@ -923,6 +928,42 @@ test('刷新等候旧模型详情时切到磁盘模型，保留选择并补齐�
     assert.equal(refreshed.selected.usageID,disk.id);
     assert.equal(refreshed.contextOptions.at(-1),128);
     assert.deepEqual(refreshed.selected.capabilities,['文本']);
+});
+
+test('Ollama 切换磁盘和服务仅对已验证同一清单保留对话，不继承共享或泄露给同名模型',async t=>{
+    const content=JSON.stringify({layers:[layer(42)]});
+    const digest=require('node:crypto').createHash('sha256').update(content).digest('hex');
+    let models=[];
+    const {b,home}=await fixture(t,(url,data,json)=>{
+        if (url==='/api/tags') return json({models});
+        json({capabilities:['completion']});
+    });
+    engineFile(home,'ollama.exe');
+    blob(path.join(home,'.ollama/models'),42);
+    const filePath=file(home,'.ollama/models/manifests/registry.ollama.ai/library/local/latest',content);
+    const disk=await b.invoke('initialize');
+    b.s.turns.push({role:'user',content:'disk'});
+    await b.invoke('share',true);
+    models=[{name:disk.selected.name,size:42,digest}];
+    const service=await b.invoke('scan');
+    assert.notEqual(service.selected.id,disk.selected.id);
+    assert.equal(service.conversationId,disk.conversationId);
+    assert.equal(service.turns[0]?.content,'disk');
+    assert(!service.shareEnabled);
+    b.s.turns.push({role:'assistant',content:'live'});
+    models=[{name:disk.selected.name,size:42}];
+    const unverified=await b.invoke('scan');
+    assert.equal(unverified.selected.id,service.selected.id);
+    assert.equal(unverified.turns.length,0);
+    models=[];
+    const back=await b.invoke('scan');
+    assert.equal(back.turns[1]?.content,'live');
+    assert(back.shareEnabled);
+    fs.writeFileSync(filePath,content+'\n');
+    const replacement=await b.invoke('scan');
+    assert.equal(replacement.selected.id,disk.selected.id);
+    assert.notEqual(replacement.conversationId,disk.conversationId);
+    assert.equal(replacement.turns.length,0);
 });
 
 test('Ollama 仅为同端口同名同大小同摘要服务复用缺少的详情，保留新值且不复用路径',async t=>{

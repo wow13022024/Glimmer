@@ -35,13 +35,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             if phase != .starting && phase != .loading {autoConnecting=false}
             updateDisplayPhase()
             if phase == .ready {
-                restoringShare = shareEnabled && (oldValue == .loading || oldValue == .starting)
-                startSharingIfNeeded()
+                let share=currentShare
+                share.restoring = shareEnabled && (oldValue == .loading || oldValue == .starting)
+                startSharingIfNeeded(share)
                 scheduleIdle()
             }
             else {
                 idleTimer?.cancel()
-                closeShare()
+                closeShares()
             }
             changed?()
         }
@@ -73,41 +74,55 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     enum Page {case navigation, about, tea, settings, sharing, usage}
     @Published var page:Page?
     lazy var usage=UsageBook(preferences)
-    @Published private(set) var shareEnabled=false
-    @Published private(set) var access:LANAccess?
-    @Published private var shareDevices=0
-    private(set) var shareError="" {
-        didSet {
-            if !shareError.isEmpty {showNotice(shareError)}
-            else if notice?.message==oldValue {notice=nil}
-        }
+    // Only the active mode can listen. Its key and port never replace the other mode's.
+    @MainActor final class ShareSession:ObservableObject {
+        let one:Bool
+        let keys:LANKeyStore
+        let server=LANServer()
+        var portKey:String {one ? "oneSharePort":"sharePort"}
+        var keyFlag:String {one ? "hasOneShareKey":"hasShareKey"}
+        var id=UUID()
+        @Published fileprivate(set) var access:LANAccess?
+        @Published fileprivate(set) var activity=DeviceActivity()
+        @Published fileprivate(set) var error=""
+        @Published fileprivate(set) var needsAuthorization=false
+        @Published fileprivate(set) var resetting=false
+        @Published fileprivate(set) var keyRevision=0
+        @Published fileprivate(set) var requested=false
+        var restoring=false
+        init(one:Bool,keys:LANKeyStore) {self.one=one;self.keys=keys}
     }
-    @Published private(set) var needsShareAuthorization=false
-    @Published private(set) var resettingKey=false
-    @Published private(set) var keyRevision=0
-    private let server=LANServer()
+    let sharing:ShareSession
+    let oneSharing:ShareSession
+    var currentShare:ShareSession {unifiedAccess ? oneSharing:sharing}
+    private var shareUpdates:AnyCancellable?
     private let localAPI=LANServer()
+    @Published private(set) var localInUse=false
     private var upstream=11434
-    private let shareKeys:LANKeyStore
     let preferences:UserDefaults
-    private var shareID=UUID()
-    private var shareRequested=false
-    private var restoringShare=false
+    @Published private(set) var shareEnabled=false
+    var access:LANAccess? {sharing.access}
+    var shareError:String {currentShare.error}
+    var needsShareAuthorization:Bool {currentShare.needsAuthorization}
+    var resettingKey:Bool {currentShare.resetting}
     var showSharedModelLoading:Bool {
-        shareEnabled && (phase == .starting || phase == .loading || (restoringShare && shareRequested))
+        shareEnabled && (phase == .starting || phase == .loading || (currentShare.restoring && currentShare.requested))
     }
-    var shareStatus:String {
+    var shareStatus:String {shareStatus(currentShare)}
+    func shareStatus(_ share:ShareSession)->String {
+        let devices=share.activity.count(includingHost:phase == .ready && (generating || localInUse))
+        if devices>0 {return "当前连接 \(devices) 台设备"}
         guard shareEnabled else{return "开启后可供局域网设备访问"}
-        guard access != nil else {
+        guard share.access != nil else {
             if phase == .starting || phase == .loading {return "正在启动模型"}
             guard phase == .ready else{return "等待模型启动"}
-            if needsShareAuthorization {return "等待授权"}
-            return shareError.isEmpty ? "正在开启共享":"共享已暂停"
+            if share.needsAuthorization {return "等待授权"}
+            return share.error.isEmpty ? "正在开启共享":"共享已暂停"
         }
-        if shareDevices>0 {return "当前连接 \(shareDevices) 台设备"}
         if waking {return "正在唤醒模型"}
         return sleeping ? "模型已休眠 请求时唤醒":"等待设备接入"
     }
+    private var servingAPI:Bool {localAPI.hasRequests || sharing.server.hasRequests || oneSharing.server.hasRequests}
     #if DEBUG
     var testingHost=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
     #endif
@@ -165,20 +180,20 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
 
     var updateBusy:Bool {
         generating || waking || idleRelease != nil || phase == .starting || phase == .loading || phase == .stopping ||
-            loginBusy || resettingKey || shareRequested || localAPI.hasRequests || server.hasRequests
+            loginBusy || servingAPI || [sharing,oneSharing].contains {$0.resetting || $0.requested}
     }
     var updateNeedsConfirmation:Bool {
-        phase != .off || !draft.isEmpty || !drafts.isEmpty || !turns.isEmpty ||
-            histories.contains { $0.key != selected?.id && !$0.value.isEmpty }
+        phase != .off || !draft.isEmpty || !drafts.isEmpty || !turns.isEmpty || !histories.isEmpty
     }
     private var didLaunch=false
     private var launchTask:Task<Void,Never>?
     private var autoConnecting=false
     private let approvalHint="请在系统设置的登录项中允许 Glimmer"
 
-    init(shareKeys:LANKeyStore=LANKeyStore(),preferences:UserDefaults?=nil,loginItem:LoginItem = .current) {
+    init(shareKeys:LANKeyStore=LANKeyStore(),oneKeys:LANKeyStore=LANKeyStore(one:true),preferences:UserDefaults?=nil,loginItem:LoginItem = .current) {
         self.loginItem=loginItem
-        self.shareKeys=shareKeys
+        sharing=ShareSession(one:false,keys:shareKeys)
+        oneSharing=ShareSession(one:true,keys:oneKeys)
         #if DEBUG
         self.preferences=preferences ?? UserDefaults(suiteName:"local.mooebing.glimmer.test."+UUID().uuidString)!
         #else
@@ -201,7 +216,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             let enabled=self.preferences.object(forKey:"idleEnabled")
             idleEnabled=enabled == nil || enabled as? Bool == true
         }
-        unifiedAccess=self.preferences.bool(forKey:"unifiedAccess")
+        // The old loopback-only preference was never permission to share on the LAN.
+        unifiedAccess=self.preferences.bool(forKey:"glimmerOneEnabled")
+        shareEnabled=unifiedAccess && self.preferences.bool(forKey:"oneShareEnabled")
+        shareUpdates=sharing.objectWillChange.merge(with:oneSharing.objectWillChange).sink { [weak self] in
+            self?.objectWillChange.send()
+        }
         let fixed=self.preferences.integer(forKey:"unifiedPort")
         if unifiedAccess && OpenCodeEndpoint.valid(fixed) {unifiedPort=fixed}
         refreshLoginState()
@@ -291,13 +311,26 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         unifiedPort=value
         preferences.set(value,forKey:"unifiedPort")
     }
+    private var previousOnePort:Int? {
+        let saved=preferences.integer(forKey:"unifiedPort")
+        return OpenCodeEndpoint.valid(saved) ? saved:nil
+    }
+    var oneLocalURL:String {
+        let target=phase == .off ? (previousOnePort ?? port):port
+        return "http://127.0.0.1:\(target)/v1"
+    }
     func setUnifiedAccess(_ enabled:Bool) {
         guard enabled != unifiedAccess else{return}
+        closeShare(currentShare)
+        // A mode change switches the public identity, never the user's LAN opt-in.
         unifiedAccess=enabled
-        preferences.set(enabled,forKey:"unifiedAccess")
-        pin(enabled && phase == .ready ? port:nil)
+        saveSharing()
+        preferences.set(enabled,forKey:"glimmerOneEnabled")
+        pin(enabled ? (phase == .ready || phase == .loading ? port:previousOnePort):nil)
         localAPI.setUnifiedAccess(enabled)
+        startSharingIfNeeded(currentShare)
         if phase == .off {port=portFor(selected)}
+        changed?()
     }
 
     private func rememberConnection(_ model:LocalModel){
@@ -347,123 +380,180 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         defaults.set(true,forKey:marker)
     }
 
-    // Ending a session must not erase the user's choice for this model.
-    private func closeShare(){
-        shareID=UUID()
-        restoringShare=false
-        needsShareAuthorization=false
-        shareRequested=false
-        // Once closed, this relay can no longer supply the last completed call's time.
+    private func shareProblem(_ share:ShareSession,_ message:String) {
+        let old=share.error
+        if old != message {share.error=message}
+        if !message.isEmpty {showNotice(message)}
+        else if !old.isEmpty && notice?.message==old {notice=nil}
+    }
+
+    // Stopping a model closes both sockets but preserves each opt-in.
+    private func closeShares(){
+        closeShare(sharing)
+        closeShare(oneSharing)
+    }
+
+    private func closeShare(_ share:ShareSession){
+        share.id=UUID()
+        share.restoring=false
+        share.needsAuthorization=false
+        share.requested=false
+        let server=share.server
         if phase == .ready && (server.lastActivity != nil || server.hasRequests) {scheduleIdle()}
         server.stop()
-        if shareDevices != 0 {shareDevices=0}
-        if access != nil {access=nil;changed?()}
-        if !shareError.isEmpty {shareError=""}
+        if share.activity.count()>0 {share.activity=DeviceActivity()}
+        if share.access != nil {share.access=nil;changed?()}
+        shareProblem(share,"")
     }
 
-    func setSharing(_ enabled:Bool){
-        guard let model=selected else{return}
-        preferences.set(enabled,forKey:"share."+model.id)
+    private func saveSharing(){
+        if unifiedAccess {preferences.set(shareEnabled,forKey:"oneShareEnabled")}
+        else if let model=selected {preferences.set(shareEnabled,forKey:"share."+model.id)}
+    }
+
+    func setSharing(_ enabled:Bool,one:Bool=false){
+        guard one==unifiedAccess,one || selected != nil else{return}
         shareEnabled=enabled
-        if enabled {startSharingIfNeeded()} else {closeShare()}
+        saveSharing()
+        if enabled {startSharingIfNeeded(currentShare)} else {closeShare(currentShare)}
     }
 
-    func authorizeSharing() {
-        guard needsShareAuthorization, !shareRequested else {return}
-        startSharingIfNeeded(authorize:true)
+    func authorizeSharing(one:Bool=false) {
+        let share=one ? oneSharing:sharing
+        guard share.needsAuthorization, !share.requested else {return}
+        startSharingIfNeeded(share,authorize:true)
     }
 
-    private func startSharingIfNeeded(authorize:Bool=false){
-        guard phase == .ready, shareEnabled, access == nil, !chatName.isEmpty else {return}
-        shareRequested=true
-        guard !resettingKey else{return}
-        shareError=""
+    private var shareHost:LANHost? {
         #if DEBUG
-        let network:LANHost?=testingHost
+        return testingHost
         #else
-        let network=LANHost.current()
+        return LANHost.current()
         #endif
-        guard let host=network else {
-            shareRequested=false
-            shareError="未找到局域网地址，请先连接 Wi-Fi 或以太网。"
+    }
+
+    func shareURL(one:Bool)->String? {
+        let share=one ? oneSharing:sharing
+        if let active=share.access {return active.url}
+        guard let host=shareHost else{return nil}
+        let saved=preferences.integer(forKey:share.portKey)
+        let other=preferences.integer(forKey:(one ? sharing:oneSharing).portKey)
+        let port=(host.firstPort...11524).contains(saved) && saved != other ? saved:host.suggestedPort(one:one,excluding:other)
+        return "http://\(host.ip):\(port)/v1"
+    }
+
+    var sharedModelID:String? {access?.model ?? selected?.name}
+
+    private func startSharingIfNeeded(_ share:ShareSession,authorize:Bool=false){
+        guard share===currentShare,phase == .ready,shareEnabled,share.access == nil,!chatName.isEmpty else{return}
+        share.requested=true
+        guard !share.resetting else{return}
+        shareProblem(share,"")
+        guard let host=shareHost else {
+            share.requested=false
+            shareProblem(share,"未找到局域网地址，请先连接 Wi-Fi 或以太网。")
             return
         }
         let id=UUID()
-        shareID=id
-        Task { [self] in
+        share.id=id
+        Task { [self,share] in
             do {
-                guard id==shareID else{return}
-                let verifier=try await shareKeys.verifier(allowCreation:!preferences.bool(forKey:"hasShareKey"),authorize:authorize)
-                guard id==shareID, phase == .ready, shareEnabled, !resettingKey else{return}
-                shareRequested=false
-                needsShareAuthorization = verifier == nil
-                guard let verifier, let model=selected else{return}
-                preferences.set(true,forKey:"hasShareKey")
-                // Borrowing a file must not replace its public ID with a server alias or directory path.
-                let sharedName=model.appleCLI || (borrowed && (model.backend == .gguf || model.backend == .mlx)) ? model.name:chatName
-                access=try server.start(host:host,backendPort:upstream,model:sharedName,verifier:verifier,upstreamModel:chatName,
-                                        preferredPort:preferences.integer(forKey:"sharePort"),upstreamKey:upstreamKey,engine:engineProvider(share:id),
-                                        onDevices:{ [weak self] count in
-                    DispatchQueue.main.async {
-                        // A key reset can disconnect clients without replacing this listener.
-                        guard let self,self.shareID==id,self.shareDevices != count,self.server.connectedDevices==count else{return}
-                        self.shareDevices=count
+                guard id==share.id else{return}
+                let verifier=try await share.keys.verifier(allowCreation:!preferences.bool(forKey:share.keyFlag),authorize:authorize)
+                guard id==share.id,share===currentShare,phase == .ready,shareEnabled,!share.resetting else{return}
+                share.requested=false
+                share.needsAuthorization = verifier == nil
+                guard let verifier,let model=selected else{return}
+                preferences.set(true,forKey:share.keyFlag)
+                let name=share.one ? LANAccess.alias:model.name
+                // Older Studio and MLX clients may still send the former public ID.
+                let legacy = !share.one && (model.backend == .studio || (model.backend == .mlx && !borrowed))
+                let other=share.one ? sharing:oneSharing
+                let saved=preferences.integer(forKey:share.portKey)
+                let reserved=preferences.integer(forKey:other.portKey)
+                let skip=reserved != 0 ? reserved:host.suggestedPort(one:other.one,excluding:saved)
+                let active=try share.server.start(host:host,backendPort:upstream,model:name,verifier:verifier,
+                    upstreamModel:chatName,legacyID:legacy ? chatName:nil,preferredPort:saved,excluding:skip,one:share.one,
+                    upstreamKey:upstreamKey,engine:engineProvider(share:id),
+                    onDevices:{ [weak share] activity in
+                        DispatchQueue.main.async {
+                            guard let share,share.id==id,share.activity != activity,share.server.activity==activity else{return}
+                            share.activity=activity
+                        }
+                    },onUsage:{ [weak self] count in
+                        Task { @MainActor in self?.usage.record(count,model:model,lan:true) }
+                    }){ [weak self,weak share] in
+                        Task { @MainActor in
+                            guard let self,let share,share.id==id else{return}
+                            self.closeShare(share)
+                            self.shareProblem(share,"网络地址已改变，请确认网络后关闭再打开共享。")
+                        }
                     }
-                },onUsage:{ [weak self] count in
-                    Task { @MainActor in self?.usage.record(count,model:model,lan:true) }
-                }){ [weak self] in
-                    Task { @MainActor in
-                        guard let self,self.shareID==id else{return}
-                        self.closeShare()
-                        self.shareError="网络地址已改变，请确认网络后关闭再打开共享。"
+                share.access=active
+                if let bound=URL(string:active.url)?.port {
+                    preferences.set(bound,forKey:share.portKey)
+                    if saved==0 && bound != host.suggestedPort(one:share.one,excluding:skip) {
+                        showNotice(share.one ? "Glimmer One 端口已变更 请重新复制地址":"共享端口已变更 请重新复制地址")
                     }
                 }
-                if let access,let bound=URL(string:access.url)?.port {preferences.set(bound,forKey:"sharePort")}
                 changed?()
             }catch{
-                if id==shareID {shareRequested=false;shareError=error.localizedDescription}
+                if id==share.id {share.requested=false;shareProblem(share,error.localizedDescription)}
             }
         }
     }
 
-    func shareKeyForCopy() async -> String? {
-        guard let active=access, !resettingKey else{return nil}
-        let id=shareID
+    func shareKeyForCopy(one:Bool=false) async -> String? {
+        let share=one ? oneSharing:sharing
+        guard !share.resetting else{return nil}
+        let id=share.id,revision=share.keyRevision
         do {
-            let key=try await shareKeys.keyForCopy(active.verifier)
-            guard id==shareID, !resettingKey, access?.verifier==active.verifier else{return nil}
-            shareError=""
+            let verifier:LANVerifier
+            if let active=share.access {verifier=active.verifier}
+            else {
+                // A copy before the first launch may create a key, never a listener.
+                guard let stored=try await share.keys.verifier(allowCreation:!preferences.bool(forKey:share.keyFlag),authorize:true)
+                else{return nil}
+                preferences.set(true,forKey:share.keyFlag)
+                verifier=stored
+            }
+            let key=try await share.keys.keyForCopy(verifier)
+            guard !Task.isCancelled,id==share.id,revision==share.keyRevision,!share.resetting,
+                  share.access==nil || share.access?.verifier==verifier else{return nil}
+            if share.needsAuthorization {authorizeSharing(one:one)}
+            else if share.access != nil || !shareEnabled {shareProblem(share,"")}
             return key
         } catch {
-            if id==shareID {shareError=error.localizedDescription}
+            if id==share.id {shareProblem(share,error.localizedDescription)}
             return nil
         }
     }
 
-    func resetShareKey(){
-        guard !resettingKey else{return}
-        resettingKey=true
-        if access == nil {shareID=UUID()}
+    func resetShareKey(one:Bool=false){
+        let share=one ? oneSharing:sharing
+        guard share===currentShare,!share.resetting else{return}
+        share.resetting=true
+        if share.access == nil {share.id=UUID()}
         Task {
             do {
-                let verifier=try await shareKeys.reset()
-                preferences.set(true,forKey:"hasShareKey")
-                if let active=access {
-                    server.replaceKey(verifier)
-                    if shareDevices != 0 {shareDevices=0}
-                    access=LANAccess(url:active.url,verifier:verifier,model:active.model)
+                let verifier=try await share.keys.reset()
+                preferences.set(true,forKey:share.keyFlag)
+                if let active=share.access {
+                    share.server.replaceKey(verifier)
+                    if share.activity.count()>0 {share.activity=DeviceActivity()}
+                    share.access=LANAccess(url:active.url,verifier:verifier,model:active.model)
                 }
-                keyRevision+=1
-                resettingKey=false
-                if shareRequested || needsShareAuthorization {needsShareAuthorization=false;startSharingIfNeeded()}
-                else if access != nil || !shareEnabled {shareError=""}
-                else if phase == .ready {shareError="密钥已重置，请确认网络后关闭再打开共享。"}
+                share.keyRevision+=1
+                share.resetting=false
+                guard share===currentShare else{return}
+                if share.requested || share.needsAuthorization {share.needsAuthorization=false;startSharingIfNeeded(share)}
+                else if share.access != nil || !shareEnabled {shareProblem(share,"")}
+                else if phase == .ready {shareProblem(share,"密钥已重置，请确认网络后关闭再打开共享。")}
             }catch{
-                // A pending start was held back by this reset. Leave any active relay intact.
-                shareRequested=false
-                restoringShare=false
-                resettingKey=false
-                shareError=error.localizedDescription
+                share.requested=false
+                share.restoring=false
+                share.resetting=false
+                if share===currentShare {shareProblem(share,error.localizedDescription)}
             }
         }
     }
@@ -581,8 +671,13 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if model.backend == .ollama,let hint=OpenCodeEndpoint.localPort(portEnvironment["OLLAMA_HOST"]) {return hint}
         return enginePort
     }
+    private func oneClient(_ entries:[OpenCodeEndpoint])->OpenCodeEndpoint? {
+        let matches=entries.filter{$0.models==[LANAccess.alias]}
+        return matches.count==1 ? matches[0]:nil
+    }
     private func portFor(_ model:LocalModel?,entries:[OpenCodeEndpoint]?=nil)->Int {
         if let unifiedPort {return unifiedPort}
+        if unifiedAccess {return oneClient(entries ?? clientEntries())?.port ?? enginePort ?? 11434}
         guard let model else{return enginePort ?? 11434}
         let client=OpenCodeEndpoint.match(entries ?? clientEntries(),model)
         if client?.port==model.servicePort,model.servicePort != nil {return enginePort ?? 11434}
@@ -841,7 +936,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     var tag:String {selected?.name ?? ""}
     var ollama:Bool {selected?.backend == .ollama || selected?.backend == .external}
     var chatName:String {instance.isEmpty ? (selected?.backend == .mlx ? "default_model":tag) : instance}
-    var histories=[String:[[String:String]]]()
+    private var histories=[String:[[String:String]]]()
     private var drafts=[String:String]()
     var selectable:Bool { !generating && (phase == .ready || phase == .off) }
     let session:URLSession = {
@@ -1084,14 +1179,17 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if switching {
             notice=nil
             choosingContext=false
-            closeShare()
-            shareEnabled=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false
-            if let old=selected {
-                histories[old.id]=turns
-                if !draft.isEmpty {drafts[old.id]=draft}
+            closeShares()
+            if !unifiedAccess {shareEnabled=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false}
+        }
+        let previousChat=selected?.conversationID,nextChat=next?.conversationID
+        if previousChat != nextChat {
+            if let previousChat {
+                if !turns.isEmpty {histories[previousChat]=turns}
+                if !draft.isEmpty {drafts[previousChat]=draft}
             }
-            draft=next.flatMap{drafts.removeValue(forKey:$0.id)} ?? ""
-            turns=next.flatMap{histories[$0.id]} ?? []
+            draft=nextChat.flatMap{drafts.removeValue(forKey:$0)} ?? ""
+            turns=nextChat.flatMap{histories.removeValue(forKey:$0)} ?? []
         }
         selected=next;error="";actualContext=nil;borrowed=false;instance=""
         port=portFor(next,entries:entries)
@@ -1114,7 +1212,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if phase == .ready {
             error=""
             func servingRequest()->Bool {
-                guard unifiedAccess && (localAPI.hasRequests || server.hasRequests || waking) else{return false}
+                guard unifiedAccess && (servingAPI || waking) else{return false}
                 showNotice("请求处理中 请稍后切换模型")
                 return true
             }
@@ -1197,32 +1295,39 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         scanID=UUID();scanning=false;browsing=false;choosingContext=false
         sessionID=UUID()
         phase = .starting;error=""
-        work=Task{
+        work=Task{ [self] in
             do{
                 guard phase == .starting else{return}
                 if let unifiedPort {_=try freePort(unifiedPort,locked:true)}
                 let entries=entries ?? clientEntries()
                 let unique=models.filter{$0.name==model.name}.count==1 && model.separateService != true
-                let client=unique ? OpenCodeEndpoint.match(entries,model):nil
+                let original=unique ? OpenCodeEndpoint.match(entries,model):nil
                 // Recheck files, engines and listeners after shutdown, including moved services.
                 let target=try await resolve(model,entries,headers:headers)
                 try Task.checkCancellation()
                 guard phase == .starting else{return}
-                try await activate(target,model:model,client:client)
+                try await activate(target,model:model,client:unifiedAccess ? oneClient(entries):original)
                 try Task.checkCancellation()
                 guard phase != .stopping else{return}
                 let book=usage
                 do {
                     try localAPI.startLocal(port:port,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,
-                                            upstreamKey:upstreamKey,unified:unifiedAccess,engine:engineProvider()) { count in
+                                            upstreamKey:upstreamKey,unified:unifiedAccess,engine:engineProvider(),
+                                            onDevices:{ [weak self] activity in
+                        DispatchQueue.main.async {
+                            guard let self,self.localInUse != activity.local,self.localAPI.activity==activity else{return}
+                            self.localInUse=activity.local
+                        }
+                    }) { count in
                         Task { @MainActor in book.record(count,model:model) }
                     }
                 }catch {throw Issue("本地端口 \(port) 不可用 请释放后重试")}
-                if unifiedAccess && unifiedPort==nil {pin(port)}
-                preferences.set(port,forKey:"enginePort")
+                if unifiedAccess && unifiedPort != port {pin(port)}
+                if !unifiedAccess {preferences.set(port,forKey:"enginePort")}
                 notice=nil
+                let client=unifiedAccess ? oneClient(entries):original
                 if let client,!client.sync(to:port) {error="模型已启动，OpenCode 地址未同步。"}
-                else if let client,client.port != port,model.backend == .compatible,model.apiEngine==nil,
+                else if !unifiedAccess,let client,client.port != port,model.backend == .compatible,model.apiEngine==nil,
                         !(preferences.array(forKey:"apiPorts") as? [Int] ?? []).contains(upstream),
                         client.port==upstream || client.originalAPI(apiRoutes)?.upstream==upstream {
                     var routes=apiRoutes.filter{$0.provider != client.providerID}
@@ -1347,8 +1452,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 self.error=self.strataDirectory != nil ? "Strata 已退出 请检查组件和可用内存":"引擎已退出，请检查模型格式和可用内存。"
             }
             if self.waking {self.wakeTask?.cancel();return}
-            self.work?.cancel();self.reply?.cancel()
-            self.finish()
+            self.stop()
         }}
         try p.run();process=p
         let pid=p.processIdentifier
@@ -1466,11 +1570,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             while !Task.isCancelled {
                 do {try await Task.sleep(for:delay)} catch {return}
                 guard let self,!Task.isCancelled,phase == .ready,!sleeping,!borrowed else{return}
-                if generating || localAPI.hasRequests || server.hasRequests {
+                if generating || servingAPI {
                     delay=min(.seconds(1),interval)
                     continue
                 }
-                let last=max(since,localAPI.lastActivity ?? since,server.lastActivity ?? since)
+                let last=max(since,localAPI.lastActivity ?? since,sharing.server.lastActivity ?? since,oneSharing.server.lastActivity ?? since)
                 delay=ContinuousClock.now.duration(to:last+interval)
                 if delay > .zero {continue}
                 let previousStart=readySince
@@ -1497,12 +1601,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let id=sessionID
         return { [weak self] mayWake in
             guard let self,!Task.isCancelled,phase == .ready,sessionID==id,
-                  share==nil || share==shareID else{return nil}
+                  share==nil || share==sharing.id || share==oneSharing.id else{return nil}
             if sleeping {
                 guard mayWake,await beginWake().value else{return nil}
             }
             guard !Task.isCancelled,phase == .ready,sessionID==id,!sleeping,
-                  share==nil || share==shareID else{return nil}
+                  share==nil || share==sharing.id || share==oneSharing.id else{return nil}
             return EngineRoute(port:upstream,model:chatName,key:upstreamKey)
         }
     }
@@ -1588,7 +1692,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         guard phase != .off,phase != .stopping else{return}
         checking?.cancel();checking=nil
         phase = .stopping;localAPI.stop();reply?.cancel()
-        let opening=work,resuming=wakeTask,releasing=idleRelease
+        let opening=work,resuming=wakeTask,releasing=idleRelease,answering=reply
         // Keep an external load's reply so its new instance can be unloaded.
         if process != nil || !awaitingLoad {opening?.cancel();resuming?.cancel()}
         Task {
@@ -1596,10 +1700,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             _=await resuming?.value
             await releasing?.value
             _=await releaseEngine()
+            // Let the old reply restore its draft or commit partial text before moving on.
+            await answering?.value
             finish()
         }
     }
-    func finish(){
+    private func finish(){
         checking?.cancel();checking=nil
         localAPI.stop()
         cleanupEngine()

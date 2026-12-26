@@ -71,18 +71,22 @@
     </section>
     <div class="actions">
       <button id="toggle" disabled><img class="play" src="Lucide/play.svg" alt=""><img class="stop" src="Lucide/square.svg" alt=""><svg class="progress" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity=".22"/><circle cx="8" cy="8" r="6" stroke-dasharray="14 24"/></svg><span>启动模型</span><time id="runtime" hidden></time></button>
-      <button id="chatToggle" class="glass" aria-expanded="false" aria-controls="chat" disabled><img class="openChat" src="Lucide/message-square.svg" alt=""><img class="collapse" src="Lucide/chevron-up.svg" alt=""><span>对话</span></button>
+      <button id="chatToggle" class="glass" aria-expanded="false" aria-haspopup="dialog" disabled><img class="openChat" src="Lucide/message-square.svg" alt=""><img class="collapse" src="Lucide/chevron-up.svg" alt=""><span>对话</span></button>
       <button id="settings" class="glass" aria-controls="shortcuts"><img src="Lucide/layout-grid.svg" alt="">功能</button>
     </div>
-    <section id="chat" hidden>
-      <div class="row"><h2>本地对话</h2><button id="clear">清空</button></div>
-      <div id="turns" role="log" aria-label="对话内容"><div id="messages"></div></div>
-      <div id="composer" class="glass">
-        <textarea id="message" rows="1" placeholder="输入消息" aria-label="输入消息" spellcheck="false"></textarea>
-        <button id="send" aria-label="发送"><svg><use href="#i-send"/></svg></button>
-      </div>
-    </section>
   </main></div>
+  <section id="chat" role="dialog" aria-labelledby="chatTitle" hidden>
+    <div class="row">
+      <h2 id="chatTitle">本地对话</h2>
+      <button id="clear" disabled>清空</button>
+      <button id="dismissChat" class="glass" aria-label="收起对话"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div id="turns" role="log" aria-label="对话内容"><div id="messages"></div></div>
+    <div id="composer" class="glass">
+      <textarea id="message" rows="1" placeholder="输入消息" aria-label="输入消息" spellcheck="false" disabled></textarea>
+      <button id="send" aria-label="发送" disabled><svg><use href="#i-send"/></svg></button>
+    </div>
+  </section>
   <div id="notice" role="alert" hidden></div>
   <section id="aboutPanel" role="dialog" aria-labelledby="aboutTitle" hidden>
     <div class="row">
@@ -182,29 +186,13 @@
           <span class="switchTrack" aria-hidden="true"><span></span></span>
         </button>
       </div>
-      <div class="glass preference withDetail">
-        <button id="showUnified" aria-controls="unifiedPanel" aria-label="查看统一接入" aria-describedby="unifiedHint">
-          <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-link"/></svg></span>
-          <span class="preferenceText"><strong id="unifiedTitle">统一接入</strong><span id="unifiedHint">切换模型时沿用本机地址和别名</span></span>
-          <svg aria-hidden="true"><use href="#i-next"/></svg>
-        </button>
-        <button id="unifiedAccess" role="switch" aria-checked="false" aria-labelledby="unifiedTitle" aria-describedby="unifiedHint">
-          <span class="switchTrack" aria-hidden="true"><span></span></span>
-        </button>
-      </div>
-    </div>
-    <div id="idleOptions" class="glass" role="group" aria-label="空闲时长" hidden></div>
-    <div id="unifiedPanel" hidden>
-      <button id="unifiedToggle" class="glass" role="switch" aria-checked="false" data-setting="unifiedAccess">
-        <svg aria-hidden="true"><use href="#i-link"/></svg>
-        <span class="title">启用接入</span>
+      <button id="unifiedAccess" class="glass preference" role="switch" aria-checked="false" aria-labelledby="unifiedTitle" aria-describedby="unifiedHint">
+        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-link"/></svg></span>
+        <span class="preferenceText"><strong id="unifiedTitle">Glimmer One</strong><span id="unifiedHint">切换模型时保持统一的模型 ID</span></span>
         <span class="switchTrack" aria-hidden="true"><span></span></span>
       </button>
-      <div id="unifiedFields" class="glass">
-        <div class="row">本机 API<button id="unifiedURL" data-copy="localURL" aria-label="复制本机 API 地址" disabled></button></div>
-        <div class="row">模型 ID<button id="unifiedAlias" data-copy="localAlias" aria-label="复制模型 ID"></button></div>
-      </div>
     </div>
+    <div id="idleOptions" class="glass" role="group" aria-label="空闲时长" hidden></div>
   </section>
   <dialog id="updateDialog" aria-labelledby="updateHeading updateVersion">
     <div class="row">
@@ -223,17 +211,23 @@
       <button id="dismissShare" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="shareControls" class="glass row">
-      <button id="shareToggle" role="switch" aria-checked="false" disabled>
+      <button id="shareToggle" class="shareToggle" role="switch" aria-checked="false" aria-description="仅共享选中的模型" disabled>
         <svg><use href="#i-network"/></svg>
         <span class="title">启用共享</span>
         <span id="shareTrack" class="switchTrack" aria-hidden="true"><span id="shareThumb"></span></span>
       </button>
-      <button id="shareReset" disabled>重置密钥</button>
+      <button id="shareReset" class="shareReset">重置密钥</button>
     </div>
     <div id="shareFields" class="glass">
       <div class="row">API 地址<button id="shareURL" data-copy="url" aria-label="复制 API 地址" disabled></button></div>
       <div class="row">模型 ID<button id="shareModel" data-copy="model" aria-label="复制模型 ID" disabled></button></div>
-      <div class="row">访问密钥<button id="shareKeyMask" data-copy="key" aria-label="复制访问密钥" disabled></button></div>
+      <div class="row">访问密钥<button id="shareKeyMask" data-copy="key" aria-label="复制访问密钥"></button></div>
+    </div>
+    <div id="unifiedFields" class="glass" hidden>
+      <div class="row">本机 API<button id="unifiedURL" data-copy="localURL" aria-label="复制本机 API 地址"></button></div>
+      <div class="row">网络 API<button id="unifiedShareURL" data-copy="url" aria-label="复制网络 API 地址" disabled></button></div>
+      <div class="row">模型 ID<button id="unifiedAlias" data-copy="localAlias" aria-label="复制模型 ID"></button></div>
+      <div class="row">访问密钥<button id="unifiedKeyMask" data-copy="key" aria-label="复制访问密钥"></button></div>
     </div>
     <div id="shareStatus" role="status"></div>
   </section>
