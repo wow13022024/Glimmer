@@ -13,26 +13,20 @@ const {spawn,execFile} = require('node:child_process');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
 const strata=require('./strata.cjs');
+const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,entry,cleanName,key,validLimit,contextLimit,rules:{ggufTypes}}=require('./model-metadata.cjs');
+const {ggufHeader,readGGUF,inspectGGUF,ggufTitle,nonChatName,auxiliary}=require('./gguf.cjs');
 const direct=require('./engines.cjs');
-const managed=new Set(['Basalt','Seppia','OpenVINO']);
 const {locations,localPath}=require('./discovery.cjs');
 const {LANShare,openLocal,NoticeError,generationIdleMs}=require('./lan.cjs');
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
 const HOST = '127.0.0.1';
 const catalogVersion=4;
-const OL = 'Ollama', LIVE = 'Ollama 服务', LM = 'LM Studio', GG = 'GGUF', API = '本机 API';
-const ST='Strata';
+const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
-const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['vllm','vLLM'],['sglang','SGLang'],
-    ['strata',ST],['llamafile','llamafile'],['mistralrs','mistral.rs'],
-    ['basalt','Basalt'],['seppia','Seppia'],['ovms','OpenVINO']]);
 const saveError = '未能保存模型偏好，请检查应用数据目录权限。';
 const interruptedReply = '模型回复中断，请重试。';
 const memory = os.totalmem();
 const modelOrder = new Intl.Collator('zh-CN',{numeric:true});
-const cleanName = name => typeof name === 'string' && !!name.trim() &&
-    !/([:-]cloud|:cloud-.+)$/i.test(name) && !/[\p{Cc}\p{Bidi_Control}]/u.test(name);
-const key = value => process.platform === 'win32' ? value.toLowerCase() : value;
 // Only display our own short messages, never file paths or raw service errors.
 const errorText = e => {
     if (e instanceof NoticeError) return e.message;
@@ -54,65 +48,6 @@ function processorModel() {
         .replace(/\s+/g,' ').trim();
 }
 
-function features(info) {
-    const caps=info.capabilities;
-    const flags=new Set();
-    if (Array.isArray(caps) && caps.length) {
-        for (const f of caps) if (typeof f==='string') flags.add(f.toLowerCase());
-    } else {
-        if (info.type==='llm' || info.model_type) flags.add('completion');
-        if (info.vision_config && !info.language_model_only) flags.add('vision');
-        if (info.audio_config) flags.add('audio');
-        const template=info.chat_template;
-        if (typeof template==='string' && template) {
-            flags.add('completion');
-            if (template.includes('tools') && template.includes('tool_calls')) flags.add('tools');
-            if (template.includes('enable_thinking')) flags.add('thinking');
-        }
-        if (caps?.trained_for_tool_use) flags.add('tools');
-        if (caps?.reasoning) flags.add('thinking');
-        for (const [key,value] of Object.entries(caps || {}))
-            if (value===true && key!=='trained_for_tool_use') flags.add(key);
-    }
-    const inputs=info.modalities ?? info.input_modalities ?? info.architecture?.input_modalities;
-    if (Array.isArray(inputs)) {
-        for (const type of inputs) if (typeof type==='string') flags.add(type.toLowerCase());
-    }
-    const labels=new Set();
-    for (const [flag,label] of Object.entries({completion:'文本',text:'文本',image:'视觉',vision:'视觉',tools:'工具',thinking:'思考',
-        reasoning:'思考',audio:'音频',video:'视频',insert:'补全',embedding:'嵌入'})) {
-        if (flags.delete(flag)) labels.add(label);
-    }
-    for (const flag of [...flags].sort()) if (/^[a-z][a-z0-9_-]{0,31}$/.test(flag)) labels.add(flag);
-    return [...labels];
-}
-function readMetadata(m, info={}) {
-    const caps=features(info);
-    if (caps.length) m.capabilities=caps;
-    const variant=typeof info.selected_variant==='string' && info.selected_variant.match(/@([a-z0-9_.-]{1,24})$/i);
-    const quant=[info.details?.quantization_level,info.file_type,info.quantization?.name,variant?.[1]]
-        .find(value=>typeof value==='string' && value && value.length<=24 && !/^unknown$/i.test(value));
-    if (quant) m.quant=quant.toUpperCase();
-    if (info.draft?.architecture==='DFlash2DraftModel') m.dflash=true;
-    const labels=new Set([m.backend]);
-    if (m.backend===API && apiLabels.has(m.apiEngine)) labels.add(apiLabels.get(m.apiEngine));
-    if (typeof info.format==='string' && /^(gguf|mlx)$/i.test(info.format)) m.format=info.format.toUpperCase();
-    if (m.format) labels.add(m.format);
-    const leaf=path.win32.basename(m.backend===API && m.modelName || m.name);
-    if (m.backend!==GG && /(?:^|[-_: ])mlx(?=$|[-_: ])/i.test(leaf)) labels.add('MLX');
-    const format=leaf.match(/(?<![a-z0-9])(?:(?:ud[-_])?i?q[1-8](?:_(?:k(?:_x{0,3}[sml])?|[01](?:_[48]_[48])?|x{0,3}[sl]|nl|m))?|[2-8][- _]?bit|mxfp[48]|bf16|fp16|fp8|int[248]|awq|gptq|exl2|tq[12]_0)(?![a-z0-9])/i)?.[0];
-    const precision=m.quant || format || m.ggufQuant;
-    if (/nvfp4/i.test(leaf)) labels.add('NVFP4');
-    else if (precision) labels.add(precision.toUpperCase().replace(/^([2-8])[-_ ]?BIT$/,'$1bit'));
-    if (m.dflash || /dflash2/i.test(leaf)) labels.add('DFlash2');
-    m.badges=[...labels];
-    return m;
-}
-function entry(backend, name, file = '', size = 0) {
-    const id = [backend, key(file), name].join('|');
-    return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
-}
-
 async function readObject(file,manifest=false) {
     try {
         const stat = await fsp.stat(file);
@@ -123,175 +58,11 @@ async function readObject(file,manifest=false) {
     } catch {return null;}
 }
 
-const validLimit = n => Number.isInteger(n) && n>0 && n<=0x7fffffff;
-function contextLimit(info) {
-    if (!info) return null;
-    const text=info.text_config;
-    const arch=info['general.architecture'];
-    const key=arch ? arch+'.context_length' : Object.keys(info).find(k=>/^[^.]+\.context_length$/.test(k));
-    return [info[key], text?.max_position_embeddings, text?.max_seq_len,
-        info.max_position_embeddings, info.max_seq_len, info.max_context_length, info.meta?.n_ctx_train,
-        info.context_length, info.max_model_len].find(validLimit) ?? null;
-}
 function contextOptions(limit) {
     // Preferences are in K, including a fractional K for an exact non-round maximum.
     const max=(limit ?? 65536)/1024, sizes=[];
     for (let k=8; k<max; k*=2) sizes.push(k);
     return [...sizes,max];
-}
-
-// Only inspect a bounded GGUF header. Skip strings and arrays, including tokenizer data.
-async function ggufHeader(file,limit=1024*1024,metadataOnly=false) {
-    const fd=await fsp.open(file,'r');
-    try {
-        const stat=await fd.stat();
-        if (!stat.isFile() || stat.size<24) return;
-        const buf=Buffer.allocUnsafe(Math.min(limit,stat.size));
-        const {bytesRead}=await fd.read(buf,0,buf.length,0);
-        if (bytesRead<24 || buf.toString('utf8',0,4)!=='GGUF' || ![2,3].includes(buf.readUInt32LE(4))) return;
-        const tensors=Number(buf.readBigUInt64LE(8)), fields=Number(buf.readBigUInt64LE(16));
-        if ((!tensors && !metadataOnly) || !fields || 24+tensors*24+fields*13>stat.size) return;
-        // Only a metadata-only first volume needs its split markers beyond the normal header budget.
-        if (!tensors && stat.size>bytesRead) {
-            if (stat.size>32*1024*1024) return;
-            const all=Buffer.allocUnsafe(stat.size);
-            buf.copy(all,0,0,bytesRead);
-            const rest=await fd.read(all,bytesRead,stat.size-bytesRead,bytesRead);
-            return bytesRead+rest.bytesRead===stat.size ? all:undefined;
-        }
-        return buf.subarray(0,bytesRead);
-    } finally {await fd.close();}
-}
-// general.file_type uses llama_ftype, not the per-tensor ggml_type.
-const ggufTypes=['F32','F16','Q4_0','Q4_1',null,null,null,'Q8_0','Q5_0','Q5_1','Q2_K','Q3_K_S','Q3_K_M','Q3_K_L',
-    'Q4_K_S','Q4_K_M','Q5_K_S','Q5_K_M','Q6_K','IQ2_XXS','IQ2_XS','Q2_K_S','IQ3_XS','IQ3_XXS','IQ1_S',
-    'IQ4_NL','IQ3_S','IQ3_M','IQ2_S','IQ2_M','IQ4_XS','IQ1_M','BF16',null,null,null,'TQ1_0','TQ2_0','MXFP4','NVFP4','Q1_0','Q2_0','F8_E4M3'];
-const extraHeaderBytes=64*1024;
-// ggml_type -> [elements, bytes] per block, including quantization scales and zero points.
-const ggmlBlocks={
-    0:[1,4],1:[1,2],2:[32,18],3:[32,20],6:[32,22],7:[32,24],8:[32,34],9:[32,36],
-    10:[256,84],11:[256,110],12:[256,144],13:[256,176],14:[256,210],15:[256,292],
-    24:[1,1],25:[1,2],26:[1,4],27:[1,8],28:[1,8],30:[1,2]
-};
-function readGGUF(buf,size,m,part=0,parts=1) {
-    let offset=4, alignment=32,arch,splitNo,splitCount;
-    const u32=()=>{const n=buf.readUInt32LE(offset);offset+=4;return n;};
-    const u64=()=>{const n=Number(buf.readBigUInt64LE(offset));offset+=8;return n;};
-    const str=()=>{const n=u64();if(n>buf.length-offset)throw new RangeError();offset+=n;return buf.toString('utf8',offset-n,offset);};
-    const widths=[1,1,2,2,4,4,4,1,0,0,8,8,8];
-    try {
-        if (![2,3].includes(u32())) return false;
-        const tensors=u64(),count=u64();
-        for (let i=0;i<count;i++) {
-            const key=str();
-            let type=u32(), length=1;
-            if (key==='split.no' || key==='split.count') {
-                if (![0,1,2,3,4,5,10,11].includes(type)) return false;
-                const value=widths[type]===8 ? Number(buf.readBigUInt64LE(offset)):buf.readUIntLE(offset,widths[type]);
-                offset+=widths[type];
-                // Merged GGUF files can retain a zero split.count.
-                if (key==='split.no' ? splitNo!==undefined || value!==part : splitCount!==undefined || (value || 1)!==parts) return false;
-                if (key==='split.no') splitNo=value;
-                else splitCount=value;
-                continue;
-            }
-            if (key==='general.alignment' && type===4) {
-                alignment=u32();
-                if (!alignment) return false;
-                continue;
-            }
-            if (key==='general.file_type' && type===4) {
-                m.ggufQuant=ggufTypes[u32()];
-                continue;
-            }
-            if (key==='general.type' && type===8) {
-                if (['adapter','imatrix'].includes(str())) return false;
-                continue;
-            }
-            if (key==='general.architecture' && type===8) {
-                arch=str();
-                if (!arch || /^(?:clip|bert|nomic-bert(?:-moe)?|modernbert|jina-bert|roberta|t5encoder|wavtokenizer-dec)$/i.test(arch)) return false;
-                continue;
-            }
-            if (key==='general.name' && type===8 && m.backend===GG) {
-                // Keep the launch alias and usage ID stable when the file has a different name.
-                const title=str().trim();
-                const size=/(?:^|[\s_:-])\d+(?:\.\d+)?[bm](?=$|[\s_:-])/i;
-                if (title.length<=256 && cleanName(title) && !/[\p{Cc}\p{Bidi_Control}\uFFFD]/u.test(title) &&
-                    !/^(?:trunk\d*|model|unknown|gguf)$/i.test(title) && (!size.test(m.name) || size.test(title)))
-                    m.modelName=title;
-                continue;
-            }
-            if (/^[^.]+\.context_length$/.test(key) && (!arch || key===arch+'.context_length') && [4,5,10,11].includes(type)) {
-                const n=type<10 ? u32():u64();
-                if (validLimit(n)) m.maxContext=n;
-                continue;
-            }
-            if (key==='tokenizer.chat_template' && type===8) {
-                const template=str();
-                if (!m.capabilities.length) readMetadata(m,{chat_template:template});
-                continue;
-            }
-            if (type===9) {type=u32();length=u64();}
-            if (type===8) {
-                for (let j=0;j<length;j++) {const n=u64();offset+=n;}
-            } else if (widths[type]) offset+=widths[type]*length;
-            else return false;
-            if (offset>buf.length) throw new RangeError();
-        }
-        // Only the first shard contains the full model metadata.
-        if (!arch && !(part>0 && splitNo===part && splitCount===parts)) return false;
-        if (!tensors) return parts>1 && part===0 && splitNo===0 && splitCount===parts;
-        // Relative to this shard's aligned data section. Gaps and out-of-order tensors are valid.
-        let end=0;
-        for (let i=0;i<tensors;i++) {
-            const nameSize=u64();
-            offset+=nameSize;
-            const rank=u32();
-            let elements=1;
-            for (let j=0;j<rank;j++) {
-                elements*=u64();
-                if (!Number.isSafeInteger(elements)) return false;
-            }
-            const block=ggmlBlocks[u32()], start=u64();
-            // Unknown encodings still need an in-file start, but their block size is engine-specific.
-            const length=block && elements%block[0]===0 ? elements/block[0]*block[1]:Math.min(elements,1);
-            end=Math.max(end,start+length);
-            if (end>size) return false;
-        }
-        return end<=size-Math.ceil(offset/alignment)*alignment;
-    } catch (e) {
-        if (!(e instanceof RangeError)) throw e;
-        return buf.readBigUInt64LE(8)!==0n && size>buf.length && buf.length===(part ? extraHeaderBytes:1024*1024);
-    }
-}
-
-const ggufTitle=file=>path.win32.basename(file).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,'');
-const nonChatName=/^(?:text[-_]embedding|nomic[-_]embed[-_]text|bge[-_](?:m3|reranker|large|small|base)|qwen3[-_](?:embedding|reranker)|jina[-_](?:embeddings|reranker)|all[-_]minilm|mxbai[-_]embed)(?:$|[-_.: ])/i;
-const auxiliary=/mmproj|dflash2-draft|(?:^|[-_. ])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$/i;
-async function inspectGGUF(file,active=()=>true) {
-    const name=path.basename(file);
-    if (!cleanName(name.slice(0,-5)) || nonChatName.test(name) || auxiliary.test(name) || strata.prepared.test(file)) return;
-    const split=name.match(/-(\d{5})-of-(\d{5})\.gguf$/i);
-    const count=split ? Number(split[2]):1;
-    if (!count || count>512 || (split && split[1]!=='00001')) return;
-    const model=entry(GG,name.slice(0,-5),file);
-    if (split) model.modelName=ggufTitle(name);
-    const shards=new Set();
-    for (let n=1;n<=count;n++) {
-        if (!active()) return;
-        const part=n===1 ? file:file.replace(/-00001-of-(?=\d{5}\.gguf$)/i,'-'+String(n).padStart(5,'0')+'-of-');
-        const real=await fsp.realpath(part);
-        if (!localPath(real) || strata.prepared.test(real) || nonChatName.test(path.basename(real)) ||
-            auxiliary.test(path.basename(real)) || shards.has(key(real))) return;
-        shards.add(key(real));
-        const stat=await fsp.stat(real);
-        if (!stat.isFile()) return;
-        const header=await ggufHeader(real,n===1 ? undefined:extraHeaderBytes,n===1 && count>1);
-        if (!header || !readGGUF(header,stat.size,n===1 ? model:{capabilities:[]},n-1,count)) return;
-        model.size+=stat.size;
-    }
-    return readMetadata(model);
 }
 
 function ollamaWeights(layers) {
@@ -301,6 +72,7 @@ function ollamaWeights(layers) {
 
 function directModel(plan,gguf) {
     const m=entry(plan.backend,plan.name,plan.file,plan.size);
+    if (plan.modelName) m.modelName=plan.modelName;
     m.maxContext=plan.maxContext;
     m.quant=plan.quant;
     m.capabilities=plan.capabilities?.length ? plan.capabilities:['文本'];
@@ -634,6 +406,7 @@ function request(port, route, body, {signal, timeout=240000, stream, upstreamKey
 }
 
 async function freePort(start,preferred,locked,excluding) {
+    if (locked && preferred===excluding) throw new NoticeError('本地端口 '+preferred+' 被占用 请释放后重试');
     const candidates=new Set([preferred,...Array.from({length:91},(_,i)=>start+i)]);
     for (const port of candidates) {
         if (port===excluding || !portsAPI.valid(port)) continue;
@@ -701,6 +474,8 @@ class Backend {
         this.ports=ports;
         let saved;
         try {saved=JSON.parse(fs.readFileSync(this.path,'utf8'));} catch {}
+        // Older preferences used zero for off and a positive duration for on.
+        const hasIdleMinutes=idleOptions.includes(saved?.idleMinutes);
         this.contexts=new Map(Array.isArray(saved?.contexts) ? saved.contexts.filter(Array.isArray) : []);
         this.sharedModels=new Set(Array.isArray(saved?.sharedModels) ? saved.sharedModels.filter(id=>typeof id==='string') : []);
         // Read historical OpenCode totals only up to the first version with direct metering.
@@ -715,7 +490,7 @@ class Backend {
         this.histories=new Map();
         this.revision=0;
         const catalog=Array.isArray(saved?.catalog) && saved.catalog.every(m=>m && cleanName(m.name) &&
-            (m.modelName===undefined || ([GG,API,'Seppia'].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
+            (m.modelName===undefined || ([GG,API,'Seppia','OpenVINO'].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
             (m.ggufQuant===undefined || ggufTypes.includes(m.ggufQuant)) &&
             [LIVE,OL,GG,ST,LM,API,...managed].includes(m.backend) && (m.backend!==API || portsAPI.valid(m.servicePort)) &&
             ([GG,OL,ST,...managed].includes(m.backend) ? localPath(m.path):m.path==='') &&
@@ -735,10 +510,16 @@ class Backend {
             borrowed:false, folders:Array.isArray(saved?.folders) ? saved.folders.filter(localPath):[],
             endpoint:'http://'+HOST+':'+ports.ollama, error:'', turns:[], replyId:0,
             launchAtLogin:false, autoConnect:saved?.autoConnect===true, hideTrayIcon:saved?.hideTrayIcon===true,
+            hideTaskbarIcon:saved?.hideTaskbarIcon===true && saved.hideTrayIcon!==true,
+            idleEnabled:hasIdleMinutes && (saved.idleEnabled===undefined || saved.idleEnabled===true),
+            idleMinutes:hasIdleMinutes ? saved.idleMinutes:15,sleeping:false,waking:false,
+            unifiedAccess:saved?.unifiedAccess===true,
+            unifiedPort:saved?.unifiedAccess===true && portsAPI.valid(saved.unifiedPort) ? saved.unifiedPort:null,
             autoCheckUpdates:saved?.autoCheckUpdates!==false,
-            shareEnabled:false, sharing:false, shareBusy:false, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
+            shareEnabled:false, sharing:false, shareBusy:false, shareDevices:0, shareURL:'', shareModel:'', shareError:'', shareKeyError:'',
             hardware:processorModel(), memoryGB:Math.round(memory/2**30), memoryHint:''
         };
+        if (this.s.unifiedPort) this.s.endpoint='http://'+HOST+':'+this.s.unifiedPort;
         try {this.s.launchAtLogin=this.loginItem?.()===true;} catch {}
     }
     syncLoginItem(enabled) {
@@ -756,7 +537,7 @@ class Backend {
         return structuredClone(this.s.catalogReady ? this.s:{...this.s,models:[]});
     }
     updateBusy() {
-        return this.s.generating || this.s.shareBusy || !['off','ready'].includes(this.s.phase) ||
+        return this.s.generating || this.s.shareBusy || this.s.waking || !!this.track?.parking || !['off','ready'].includes(this.s.phase) ||
             !!(this.lan?.jobs.size || this.track?.closeLocal?.busy?.());
     }
     updateNeedsConfirmation(hasDraft) {
@@ -826,7 +607,7 @@ class Backend {
         this.lan=null;
         share?.close();
         this.networkError=shareError;
-        this.push({sharing:false,shareBusy:false,shareURL:'',shareModel:'',shareError,shareKeyError:''});
+        this.push({sharing:false,shareBusy:false,shareDevices:0,shareURL:'',shareModel:'',shareError,shareKeyError:''});
     }
     share(enabled) {
         const id=this.s.selected?.id;
@@ -851,12 +632,18 @@ class Backend {
         let secret;
         try {secret=this.#storedKey();}
         catch (e) {return this.push({shareError:e.message,shareKeyError:e.message});}
-        const upstreamModel=track.instance || track.item.name;
-        const model=track.item.backend===GG || managed.has(track.item.backend) ? track.item.name:upstreamModel;
-        const share=this.lan=new LANShare({model,upstreamModel,secret,port:track.port,upstreamKey:track.upstreamKey,
-            onUsage:count=>this.usage.record(track.item,'lan',count),onLost:()=>{
-            if (this.lan===share) this.closeShare('网络变化导致共享暂停，请检查网络后重新开启。');
-        }});
+        const model=track.item.backend===GG || managed.has(track.item.backend) ? track.item.name:track.instance || track.item.name;
+        const share=this.lan=new LANShare({model,secret,gateway:this.gateway(track),
+            onUsage:count=>this.usage.record(track.item,'lan',count),
+            onDevices:count=>{
+                if (this.lan!==share || this.s.shareDevices===count) return;
+                this.s.shareDevices=count;
+                this.notify('shareDevices',count);
+            },
+            onLost:()=>{
+                if (this.lan===share) this.closeShare('网络变化导致共享暂停，请检查网络后重新开启。');
+            }
+        });
         this.push({shareBusy:true,shareError:'',shareKeyError:''});
         try {
             const shareURL=await share.open(this.sharePort);
@@ -875,7 +662,10 @@ class Backend {
     save() {
         const prefs={catalogVersion,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,
             autoCheckUpdates:this.s.autoCheckUpdates,
-            autoConnect:this.s.autoConnect,hideTrayIcon:this.s.hideTrayIcon,contexts:[...this.contexts],folders:this.s.folders,
+            idleEnabled:this.s.idleEnabled,idleMinutes:this.s.idleMinutes,
+            unifiedAccess:this.s.unifiedAccess,unifiedPort:this.s.unifiedPort,
+            hideTrayIcon:this.s.hideTrayIcon,hideTaskbarIcon:this.s.hideTaskbarIcon,
+            autoConnect:this.s.autoConnect,contexts:[...this.contexts],folders:this.s.folders,
             apiPorts:[...this.apiPorts],apiRoutes:this.apiRoutes,legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
         try {
             fs.mkdirSync(path.dirname(this.path),{recursive:true});
@@ -890,6 +680,7 @@ class Backend {
         return portsAPI.binding(portsAPI.configs(this.home,this.env),item,this.s.models);
     }
     portFor(item,client) {
+        if (this.s.unifiedPort) return this.s.unifiedPort;
         if (item?.scoped) return this.enginePort || this.ports.ollama;
         if (client && client.port===item?.servicePort) return this.enginePort || this.ports.ollama;
         return client?.port || this.enginePort || (item?.backend===OL && portsAPI.localPort(this.env.OLLAMA_HOST)) || this.ports.ollama;
@@ -1100,8 +891,10 @@ class Backend {
     }
     async launch(track,plan) {
         const {item,signal,exe,ctx}=track;
-        const pinned=track.client?.models.length>1;
-        track.clientPort=await freePort(this.ports.ollama,track.clientPort,pinned);
+        if (!track.closeLocal) {
+            const pinned=!!this.s.unifiedPort || track.client?.models.length>1;
+            track.clientPort=await freePort(this.ports.ollama,track.clientPort,pinned);
+        }
         const internal=this.ports.internal || 11525;
         track.port=await freePort(internal,internal,false,track.clientPort);
         signal.throwIfAborted();
@@ -1130,7 +923,7 @@ class Backend {
         track.closed=new Promise(resolve=>{
             const ended=(code)=>{
                 resolve();
-                if (this.track === track && !signal.aborted) {
+                if (this.track===track && track.child===child && !track.unloading && !signal.aborted) {
                     this.s.error=(code>>>0)===0xc0000135 ?
                         '缺少运行依赖，请检查 Visual C++ x64 运行库。' : item.backend===ST ?
                         'Strata 启动失败 请检查组件和可用内存' :
@@ -1300,7 +1093,8 @@ class Backend {
     }
     async load(track,prepared) {
         const {item,signal}=track;
-        if (item.backend!==GG) this.push({phase:'loading'});
+        const waking=!!track.closeLocal;
+        if (!waking && item.backend!==GG) this.push({phase:'loading'});
         const plan=prepared || await this.resolveEngine(item,signal);
         signal.throwIfAborted();
         if (plan.fresh || item.backend===ST && plan.exe) {
@@ -1320,11 +1114,12 @@ class Backend {
             await this.launch(track,plan);
         } else {
             track.port=plan.port;
+            if (!waking && this.s.unifiedPort) await freePort(this.ports.ollama,track.clientPort,true,track.port);
             if (item.backend===GG) track.instance=plan.instance;
             else if (item.backend!==OL && item.backend!==ST) item.servicePort=track.port;
         }
         signal.throwIfAborted();
-        if (this.s.phase!=='loading') this.push({phase:'loading'});
+        if (!waking && this.s.phase!=='loading') this.push({phase:'loading'});
         const query=(route,body)=>request(track.port,route,body,{signal,upstreamKey:track.upstreamKey});
         const updateLimit=limit=>{
             if (!limit || item.maxContext===limit) return;
@@ -1338,15 +1133,21 @@ class Backend {
             return track.child?query(route,body):request(track.port,route,body);
         };
         const name=item.name;
-        if (item.backend===API || managed.has(item.backend) || (item.backend===GG && !track.child) || (item.backend===ST && (!track.child || track.lazy))) {
+        if (item.backend===API || managed.has(item.backend) || item.backend===GG || (item.backend===ST && (!track.child || track.lazy))) {
             track.borrowed=!track.child;
-            if (plan.meta) {
+            if (item.backend===GG && track.child) {
+                const meta=await request(track.port,'/props',null,{signal,timeout:1500}).catch(()=>null);
+                signal.throwIfAborted();
+                const actual=meta?.default_generation_settings?.n_ctx;
+                track.actual=validLimit(actual) ? actual:track.ctx;
+            } else if (plan.meta) {
                 track.actual=[plan.context,plan.meta.context_length,plan.meta.meta?.n_ctx,plan.meta.max_model_len].find(validLimit) ||
                     (item.backend===ST ? contextLimit(plan.meta):null);
                 if (item.backend!==GG) readMetadata(item,plan.meta);
             }
             const result=await query('/v1/chat/completions',{model:track.instance || name,messages:[{role:'user',content:'Hi'}],max_tokens:1,stream:false});
-            if (!Array.isArray(result.choices) || !result.choices.length) throw new NoticeError('本机 API 不支持聊天补全。');
+            if (!Array.isArray(result.choices) || !result.choices[0] || ReplyUsage.failed(result))
+                throw new NoticeError('模型未能通过聊天测试 请检查引擎');
         } else if (item.backend===LM) {
             const {meta}=plan;
             readMetadata(item,meta);
@@ -1363,9 +1164,6 @@ class Backend {
                 track.loaded=true;
                 track.actual=result.load_config?.context_length || track.ctx;
             }
-        } else if (item.backend===GG) {
-            const meta=await query('/props').catch(()=>null);
-            track.actual=meta?.default_generation_settings?.n_ctx || track.ctx;
         } else if (item.backend===OL || item.backend===LIVE) {
             const show=await query('/api/show',{model:name});
             if (show.remote_host || show.remote_model) throw new NoticeError('仅支持本机模型。');
@@ -1389,12 +1187,14 @@ class Backend {
             track.actual=model.context_length || null;
         }
         signal.throwIfAborted();
-        if (!track.exe) track.clientPort=await freePort(this.ports.ollama,track.clientPort,false,track.port);
+        if (waking) return;
+        if (!track.exe && !this.s.unifiedPort) track.clientPort=await freePort(this.ports.ollama,track.clientPort,false,track.port);
         signal.throwIfAborted();
-        track.closeLocal=await openLocal({port:track.clientPort,backendPort:track.port,upstreamKey:track.upstreamKey,name,model:track.instance || name,
+        track.closeLocal=await openLocal({port:track.clientPort,name,gateway:this.gateway(track),unified:()=>this.s.unifiedAccess,
             ollama:item.backend===LIVE || item.backend===OL,onUsage:count=>this.usage.record(item,'chat',count)});
         signal.throwIfAborted();
         this.enginePort=track.clientPort;
+        if (this.s.unifiedAccess) this.s.unifiedPort=track.clientPort;
         if (!portsAPI.sync(track.client,track.clientPort)) this.s.error='模型已启动，但未能同步 OpenCode 地址。';
         else if (track.client && track.client.port!==track.clientPort && item.backend===API && !item.apiEngine &&
             !this.apiPorts.has(track.port) && (track.client.port===track.port ||
@@ -1407,9 +1207,10 @@ class Backend {
         this.save();
         this.push({phase:'ready',endpoint:'http://'+HOST+':'+track.clientPort,borrowed:track.borrowed,actualContext:track.actual,
             readySince:track.borrowed ? null : Date.now()});
+        this.armIdle(track);
         await this.openShare();
     }
-    start(prepared) {
+    start(prepared,automatic=false) {
         const item=this.s.selected;
         if (this.closed || this.s.phase!=='off' || !item) return;
         if (this.s.autoConnect && item.id!==this.lastId) this.remember(item);
@@ -1417,7 +1218,7 @@ class Backend {
         this.pendingScan=null;
         const abort=new AbortController();
         const client=this.clientFor(item);
-        const track={item,abort,client,signal:abort.signal,ctx:this.s.context*1024,borrowed:false,loaded:false,
+        const track={item,abort,client,automatic,signal:abort.signal,ctx:this.s.context*1024,borrowed:false,loaded:false,
             clientPort:this.portFor(item,client)};
         this.track=track;
         this.push({phase:'starting',error:'',scanning:false,endpoint:'http://'+HOST+':'+track.clientPort});
@@ -1428,20 +1229,92 @@ class Backend {
             await this.stop();
         });
     }
+    // The listeners outlive each engine instance. Read credentials only after the
+    // shared wake has finished, since the port, key and Studio ID can all change.
+    gateway(track) {
+        return {
+            model:()=>track.instance || track.item.name,
+            sleeping:()=>this.s.sleeping,
+            upstream:async()=>{
+                await this.wake(track);
+                track.signal.throwIfAborted();
+                return {port:track.port,model:track.instance || track.item.name,key:track.upstreamKey};
+            },
+            idle:()=>this.armIdle(track)
+        };
+    }
+    armIdle(track,retry=false) {
+        if (!track) return;
+        clearTimeout(track.idle);
+        track.idle=null;
+        if (this.closed || this.track!==track || !this.s.idleEnabled || this.s.phase!=='ready' ||
+            this.s.sleeping || track.borrowed || !(track.child || track.loaded)) return;
+        track.idle=setTimeout(()=>this.sleep(track),retry ? 1000:this.s.idleMinutes*60000).unref();
+    }
+    sleep(track) {
+        if (this.track!==track || this.closed || !this.s.idleEnabled || this.s.phase!=='ready' ||
+            this.s.sleeping || track.borrowed || !(track.child || track.loaded)) return;
+        if (this.preflight || this.updateBusy()) return this.armIdle(track,true);
+        clearTimeout(track.idle);
+        const readySince=this.s.readySince;
+        track.parking=this.unload(track).then(released=>{
+            if (!released && !track.signal.aborted) {
+                this.push({sleeping:false,readySince});
+                this.armIdle(track);
+            }
+        }).finally(()=>{track.parking=null;});
+        this.push({sleeping:true,readySince:null});
+        return track.parking;
+    }
+    wake(track) {
+        track.signal.throwIfAborted();
+        if (!this.s.sleeping) return;
+        if (!track.wake) {
+            track.wake=this.resume(track).finally(()=>{track.wake=null;});
+            this.push({waking:true,error:''});
+        }
+        return track.wake;
+    }
+    async resume(track) {
+        try {
+            await track.parking;
+            track.signal.throwIfAborted();
+            if (!this.s.sleeping) return this.push({waking:false});
+            await this.load(track);
+            track.signal.throwIfAborted();
+            this.push({sleeping:false,waking:false,borrowed:track.borrowed,actualContext:track.actual,
+                readySince:track.borrowed ? null:Date.now()});
+            this.armIdle(track);
+        } catch (error) {
+            if (!track.signal.aborted) {
+                await this.unload(track);
+                if (!track.signal.aborted) this.push({waking:false,error:errorText(error)});
+            }
+            throw error;
+        }
+    }
     stop() {
         const track=this.track;
         if (!track) return;
         if (track.closing) return track.closing;
         if (this.lan || this.s.shareError) this.closeShare();
+        clearTimeout(track.idle);
         track.abort.abort();
         track.chat?.abort();
-        this.push({phase:'stopping'});
+        this.push({phase:'stopping',sleeping:false,waking:false});
         track.closing=this.release(track);
         return track.closing;
     }
     async release(track) {
-        await Promise.allSettled([track.loading,track.reply]);
+        await Promise.allSettled([track.loading,track.reply,track.parking,track.wake]);
         track.closeLocal?.();
+        await this.unload(track);
+        this.track=null;
+        this.push({phase:'off',readySince:null,generating:false,borrowed:false,actualContext:null,
+            endpoint:'http://'+HOST+':'+this.portFor(track.item,this.clientFor(track.item))});
+    }
+    async unload(track) {
+        track.unloading=true;
         if (track.loaded && !track.borrowed) {
             try {
                 const opts={timeout:track.child ? 3000:15000};
@@ -1451,7 +1324,11 @@ class Backend {
                     await request(track.port,'/api/generate',{model:track.item.name,keep_alive:0},opts);
                 }
             } catch {
-                if (!track.child) this.s.error='未确认卸载，请检查本机服务。';
+                if (!track.child) {
+                    this.s.error='未确认卸载，请检查本机服务。';
+                    track.unloading=false;
+                    return false;
+                }
             }
         }
         if (track.child?.stdin && track.child.exitCode===null) {
@@ -1480,9 +1357,10 @@ class Backend {
         if (track.sessionDir) await fsp.rm(track.sessionDir,{recursive:true,force:true,maxRetries:3}).catch(()=>{
             this.s.error='未能清理引擎临时配置';
         });
-        this.track=null;
-        this.push({phase:'off',readySince:null,generating:false,borrowed:false,actualContext:null,
-            endpoint:'http://'+HOST+':'+this.portFor(track.item,this.clientFor(track.item))});
+        for (const field of ['child','closed','port','instance','upstreamKey','sessionDir','actual','exe','repo','lazy'])
+            delete track[field];
+        track.unloading=track.loaded=track.borrowed=false;
+        return true;
     }
     async select(id) {
         if (this.s.generating || !['off','ready'].includes(this.s.phase)) return;
@@ -1495,6 +1373,11 @@ class Backend {
         }
         const prior=this.track;
         if (this.s.phase==='ready') {
+            const checkRequests=()=>{
+                if (this.s.unifiedAccess && (this.s.waking || this.lan?.jobs.size || prior.closeLocal?.busy?.()))
+                    throw new NoticeError('请求处理中 请稍后切换模型');
+            };
+            checkRequests();
             const probe=this.preflight=new AbortController();
             const current=()=>!this.closed && !probe.signal.aborted && !this.s.generating &&
                 this.s.phase==='ready' && this.track===prior && this.s.selected===prior.item;
@@ -1503,6 +1386,7 @@ class Backend {
             catch (error) {if (current()) throw error;return;}
             finally {if (this.preflight===probe) this.preflight=null;}
             if (!current()) return;
+            checkRequests();
             this.s.error='';
             await this.stop();
             if (this.closed || this.s.error || this.s.phase!=='off' || this.track || this.s.selected!==prior.item) return;
@@ -1526,15 +1410,8 @@ class Backend {
         track.chat=chat;
         const turns=this.s.turns;
         turns.push({role:'user',content:input.trim()});
-        const payload={model:track.instance || track.item.name, messages:turns.slice(),stream:true};
+        const payload={messages:turns.slice(),stream:true};
         const ollama=[OL,LIVE].includes(track.item.backend);
-        if (ollama) {
-            if (!track.borrowed) {
-                payload.options={num_ctx:track.ctx};
-                payload.keep_alive=track.child?-1:300;
-            }
-            if (/qwen4/i.test(payload.model)) payload.think='high';
-        } else payload.stream_options={include_usage:true};
         const answer={role:'assistant',content:''};
         turns.push(answer);
         const replyId=this.s.replyId+1;
@@ -1568,7 +1445,18 @@ class Backend {
             return obj.done===true;
         };
         const route=ollama?'/api/chat':'/v1/chat/completions';
-        track.reply=request(track.port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs,upstreamKey:track.upstreamKey}).then(()=>{
+        track.reply=this.gateway(track).upstream().then(({port,model,key})=>{
+            chat.signal.throwIfAborted();
+            payload.model=model;
+            if (ollama) {
+                if (!track.borrowed) {
+                    payload.options={num_ctx:track.ctx};
+                    payload.keep_alive=track.child?-1:300;
+                }
+                if (/qwen4/i.test(model)) payload.think='high';
+            } else payload.stream_options={include_usage:true};
+            return request(port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs,upstreamKey:key});
+        }).then(()=>{
             const counts=usage.result();
             // A reasoning-only response can consume the entire output budget without visible text.
             if (!chat.signal.aborted && (answer.content || (limit && counts?.output>0)))
@@ -1584,6 +1472,7 @@ class Backend {
             }
             track.chat=null;
             this.push({generating:false});
+            this.armIdle(track);
         });
         return track.reply;
     }
@@ -1604,15 +1493,55 @@ class Backend {
                     }
                     // Do not hold the renderer's initialization IPC open during model loading.
                     if (this.connectOnInit && !this.closed && this.s.phase==='off' && !this.s.scanning) {
-                        if (this.s.selected?.id===this.connectOnInit) void this.invoke('start');
+                        if (this.s.selected?.id===this.connectOnInit) {
+                            this.connectOnInit=null;
+                            void this.start(null,true);
+                        }
                         else if (!this.s.error) this.push({error:'上次选择的模型不可用 请重新选择'});
                     }
                     break;
                 case 'launchAtLogin':
                     if (typeof arg==='boolean') this.syncLoginItem(arg);
                     break;
-                case 'autoCheckUpdates':
+                case 'idleEnabled':
+                case 'idleMinutes':{
+                    const previous=this.s[action];
+                    if (arg===previous || (action==='idleEnabled' ? typeof arg!=='boolean' : !idleOptions.includes(arg))) break;
+                    this.s[action]=arg;
+                    if (!this.save()) {
+                        this.push({[action]:previous});
+                        break;
+                    }
+                    this.push();
+                    this.armIdle(this.track);
+                    if (action==='idleEnabled' && !arg && this.s.sleeping) await this.wake(this.track);
+                    break;
+                }
+                case 'unifiedAccess':{
+                    if (typeof arg!=='boolean' || arg===this.s.unifiedAccess) break;
+                    const previous=this.s.unifiedPort;
+                    this.s.unifiedAccess=arg;
+                    this.s.unifiedPort=arg && this.s.phase==='ready' ? this.track.clientPort:null;
+                    if (!this.save()) {
+                        this.s.unifiedAccess=!arg;
+                        this.s.unifiedPort=previous;
+                    }
+                    if (this.s.phase==='off')
+                        this.s.endpoint='http://'+HOST+':'+this.portFor(this.s.selected,this.clientFor(this.s.selected));
+                    this.push();
+                    break;
+                }
                 case 'hideTrayIcon':
+                case 'hideTaskbarIcon':{
+                    if (typeof arg!=='boolean' || arg===this.s[action]) break;
+                    const {hideTrayIcon,hideTaskbarIcon}=this.s;
+                    this.s.hideTrayIcon=arg && action==='hideTrayIcon';
+                    this.s.hideTaskbarIcon=arg && action==='hideTaskbarIcon';
+                    if (!this.save()) Object.assign(this.s,{hideTrayIcon,hideTaskbarIcon});
+                    this.push();
+                    break;
+                }
+                case 'autoCheckUpdates':
                     if (typeof arg!=='boolean' || arg===this.s[action]) break;
                     this.s[action]=arg;
                     if (!this.save()) this.s[action]=!arg;
@@ -1627,6 +1556,8 @@ class Backend {
                     if (!this.save()) {
                         this.lastId=lastId;this.lastName=lastName;
                         this.s.autoConnect=!arg;
+                    } else if (!arg && this.track?.automatic && ['starting','loading'].includes(this.s.phase)) {
+                        await this.stop();
                     }
                     this.push();
                     break;
@@ -1668,7 +1599,8 @@ class Backend {
                     this.usage.cancelQueries(true);
                     ++this.revision;
                     if (this.savePending) this.save();
-                    await this.stop();break;
+                    try {await this.stop();} finally {this.usage.close();}
+                    break;
                 default:throw new NoticeError('未知操作。');
             }
         } catch (error) {

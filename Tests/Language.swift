@@ -9,6 +9,9 @@ for setting in ["SUEnableAutomaticChecks","SURequireSignedFeed","SURequireFeedBu
     precondition(info[setting] as? Bool==true)
 }
 let root=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+let rules=try Data(contentsOf:root.appendingPathComponent("Resources/ModelRules.json"))
+let installed=try Data(contentsOf:app.url(forResource:"ModelRules",withExtension:"json")!)
+precondition(installed==rules)
 let key=try String(contentsOf:root.appendingPathComponent("Resources/UpdateKey.txt"),encoding:.utf8)
 precondition(info["SUPublicEDKey"] as? String==key.trimmingCharacters(in:.whitespacesAndNewlines))
 precondition(FileManager.default.fileExists(atPath:app.privateFrameworksURL!.appendingPathComponent("Sparkle.framework/Sparkle").path))

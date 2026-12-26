@@ -1,17 +1,20 @@
 'use strict';
-const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, dialog, nativeImage, safeStorage}=require('electron');
+const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, dialog, nativeImage, safeStorage, shell}=require('electron');
 const path=require('node:path');
 const {existsSync,readFileSync}=require('node:fs');
 const {pathToFileURL}=require('node:url');
 const {Backend}=require('./backend.cjs');
 
 const name='Glimmer';
+const project='https://github.com/wow13022024/Glimmer';
+const feedback='mooebing@gmail.com';
+const appVersion=()=>app.isPackaged ? app.getVersion():require('../version.json').version;
 const appId='local.mooebing.glimmer';
 const file=path.join(__dirname,'index.html');
 const trayFile=path.join(__dirname,'tray.html');
-const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','autoCheckUpdates']);
+const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','send','clear','cancel','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess']);
 let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
-let trayIcon, trayPhase='', trayStatus='', trayStopTimer, popup;
+let trayIcon, trayPhase='', trayStatus='', trayStopTimer, popup, taskbarHidden=false;
 const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
 function loginItem(enabled){
     if(!app.isPackaged)return false;
@@ -39,26 +42,32 @@ function emit(event,data){
 }
 function syncTray(state,showStopping=false){
     if(shuttingDown)return;
-    if(state.hideTrayIcon){
-        if(!tray)return;
-        clearTimeout(trayStopTimer);
-        trayStopTimer=null;
-        closePopup();
-        tray.destroy();
-        tray=null;
-        // A close event may have hidden the window just before the preference arrived.
-        if(!win.isVisible() && !win.isMinimized()){
-            win.showInactive();
-            win.minimize();
-        }
-        return;
-    }
-    if(!tray){
+    // Restore the other entry point before removing either icon.
+    if(!state.hideTrayIcon && !tray){
         tray=new Tray(trayIcon);
         tray.on('click',show);
         tray.on('right-click',openPopup);
         trayPhase=trayStatus='';
         showStopping=true;
+    }
+    const skipTaskbar=!state.hideTrayIcon && state.hideTaskbarIcon===true;
+    if(taskbarHidden!==skipTaskbar){
+        win.setSkipTaskbar(skipTaskbar);
+        taskbarHidden=skipTaskbar;
+    }
+    if(state.hideTrayIcon){
+        if(!tray)return;
+        // A close event may have hidden the window just before the preference arrived.
+        if(!win.isVisible() && !win.isMinimized()){
+            win.showInactive();
+            win.minimize();
+        }
+        clearTimeout(trayStopTimer);
+        trayStopTimer=null;
+        closePopup();
+        tray.destroy();
+        tray=null;
+        return;
     }
     const phase=state.phase==='starting'?'loading':state.phase;
     if(phase==='stopping' && !showStopping && trayPhase!=='stopping'){
@@ -67,7 +76,8 @@ function syncTray(state,showStopping=false){
     }
     clearTimeout(trayStopTimer);
     trayStopTimer=null;
-    const status=name+' · '+phases[phase]+(state.sharing?' · 网络共享中':'');
+    const rest=phase==='ready' && (state.waking?'正在唤醒':state.sleeping?'休眠中':'');
+    const status=name+' · '+(rest || phases[phase])+(state.sharing?' · 网络共享中':'');
     if(status!==trayStatus){tray.setToolTip(status);trayStatus=status;}
     if(phase===trayPhase)return;
     trayPhase=phase;
@@ -151,7 +161,8 @@ function bind(){
     });
     ipcMain.handle('glimmer:action', async(e,action,arg)=>{
         if(!trusted(e) || !actions.has(action) || shuttingDown)return;
-        if(['share','launchAtLogin','autoConnect','hideTrayIcon','autoCheckUpdates'].includes(action) && typeof arg!=='boolean')return;
+        if(['share','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','unifiedAccess'].includes(action) && typeof arg!=='boolean')return;
+        if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
         if(action==='autoCheckUpdates'){
             const state=await backend.invoke(action,arg);
             updater?.schedule();
@@ -174,6 +185,17 @@ function bind(){
     ipcMain.handle('glimmer:window',async(e,cmd,value)=>{
         if(!trusted(e))return;
         switch(cmd){
+            case 'modelRules':return require('./model-metadata.cjs').rules;
+            case 'about':return {version:appVersion(),project,feedback};
+            case 'openProject':return shell.openExternal(project);
+            case 'openFeedback':{
+                const version=appVersion();
+                const subject='【'+name+'】意见反馈 · Windows · '+(version ? 'v'+version:'开发版');
+                try {
+                    await shell.openExternal('mailto:'+feedback+'?subject='+encodeURIComponent(subject));
+                    return true;
+                } catch {return false;}
+            }
             case 'checkUpdates':
                 if(!updater)emit('update',{phase:'error',message:'请先安装正式版 Glimmer'});
                 else void updater.check();
@@ -192,6 +214,14 @@ function bind(){
             case 'close':closeWindow();break;
             case 'height':resize(value);break;
             case 'copy':clipboard.writeText(backend.snapshot().endpoint);return true;
+            case 'localCopy':{
+                const {unifiedAccess,unifiedPort}=backend.snapshot();
+                if(shuttingDown || !unifiedAccess)return false;
+                if(value==='localAlias')clipboard.writeText('Glimmer Current');
+                else if(value==='localURL' && unifiedPort)clipboard.writeText('http://127.0.0.1:'+unifiedPort+'/v1');
+                else return false;
+                return true;
+            }
             case 'shareCopy':{
                 const state=backend.snapshot();
                 if(shuttingDown || state.phase!=='ready' || !state.sharing || state.shareBusy)return false;
@@ -260,7 +290,7 @@ app.setAppUserModelId(appId);
 app.commandLine.appendSwitch('lang','zh-CN');
 // Keep upgrades on the same profile and single-instance lock as the old product.
 const previous=path.join(app.getPath('appData'),'微光智能');
-if (['local-models.json','share-key.bin','usage.json','Local State'].some(file=>existsSync(path.join(previous,file)))) {
+if (['local-models.json','share-key.bin','usage.json','usage.sqlite','Local State'].some(file=>existsSync(path.join(previous,file)))) {
     app.setPath('userData',previous);
     app.setPath('sessionData',previous);
 }

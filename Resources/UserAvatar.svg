@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="sky" x2=".85" y2="1">
+      <stop stop-color="#172348"/><stop offset=".58" stop-color="#42589d"/><stop offset="1" stop-color="#9199eb"/>
+    </linearGradient>
+    <linearGradient id="shell" x1=".2" x2=".78" y2=".95">
+      <stop stop-color="#fff"/><stop offset=".55" stop-color="#e3eeff"/><stop offset="1" stop-color="#92afed"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1=".25" x2=".61" y2="1">
+      <stop stop-color="#5378b6"/><stop offset=".38" stop-color="#202e54"/><stop offset=".8" stop-color="#131c37"/><stop offset="1" stop-color="#364682"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h128v128H0z"/>
+  <path fill="#f6f9ff" d="M25 9l2.5 8.5L36 20l-8.5 2.5L25 31l-2.5-8.5L14 20l8.5-2.5zM108 24l1.7 5.3L115 31l-5.3 1.7L108 38l-1.7-5.3L101 31l5.3-1.7z"/>
+  <circle cx="91" cy="13" r="2" fill="#ffe4a9"/>
+  <circle cx="13" cy="86" r="2.4" fill="#caddff"/>
+  <path fill="url(#shell)" d="M13 128c4-23 24-31 51-31s47 8 51 31z"/>
+  <path stroke="#657dc2" stroke-width="6" fill="none" d="M37 111l-6 17m60-17 6 17"/>
+  <ellipse cx="64" cy="103" rx="31" ry="11" fill="#304371"/>
+  <rect x="12" y="53" width="104" height="31" rx="10" fill="#a6c4ff"/>
+  <path fill="url(#shell)" d="M18 64a46 46 0 0 1 92 0c0 28-18 42-46 42S18 92 18 64z"/>
+  <path fill="#233158" d="M25 67c0-18 13-28 37-28 25 0 38 10 38 28 0 17-13 27-38 27-24 0-37-10-37-27z"/>
+  <path fill="url(#glass)" d="M28 67c0-16 11-25 34-25 24 0 35 9 35 25 0 15-11 24-35 24-23 0-34-9-34-24z"/>
+  <path stroke="#c3ebff" stroke-width="4" stroke-linecap="round" fill="none" d="M36 59q4-10 18-11" opacity=".8"/>
+  <g fill="#d2f6ff"><rect x="46" y="61" width="7" height="13" rx="3.5"/><rect x="71" y="61" width="7" height="13" rx="3.5"/></g>
+  <rect x="53" y="116" width="22" height="8" rx="3" fill="#ffb951"/>
+</svg>

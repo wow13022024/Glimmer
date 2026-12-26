@@ -539,15 +539,13 @@ struct ContextBrowser:View {
                         .foregroundStyle(accent).padding(7).accessibilityHidden(true)
                 }
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(QuietButton()).id(i)
+        .buttonStyle(QuietButton()).contentShape(HaloShape.row).id(i)
         .accessibilityLabel(contextLabel(n)+"，"+label)
         .accessibilityAddTraits(current ? .isSelected:[])
     }
     private func grid(_ options:[Double])->some View {
-        let firstRow=max(0,(options.firstIndex(of:value) ?? 0)/columns-1)
-        return VStack(spacing:rowGap){
+        VStack(spacing:rowGap){
             ForEach(0..<((options.count+columns-1)/columns),id:\.self){row in
                 HStack(spacing:12) {
                     ForEach(0..<min(columns,options.count),id:\.self) { col in
@@ -557,7 +555,10 @@ struct ContextBrowser:View {
                     }
                 }
                 .frame(maxWidth:options.count<columns ? CGFloat(options.count)*118-12:.infinity)
-                .scrollEntry(start:CGFloat(firstRow)*(cardHeight+rowGap))
+                // Keep the hit area and the glass on the same scroll position, even on reversal.
+                .scrollTransition(.interactive(timingCurve:.linear).threshold(.visible(0.2)),axis:.vertical) { view,phase in
+                    view.opacity(1 - 0.3 * abs(phase.value))
+                }
             }
         }
     }
@@ -581,7 +582,7 @@ struct ContextBrowser:View {
             if options.count>columns*2 {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
-                        grid(options).coordinateSpace(name:"entryList")
+                        grid(options)
                     }
                     .onAppear {
                         if let i=options.firstIndex(of:value),i>=columns*2 {proxy.scrollTo(i,anchor:.bottom)}
@@ -593,6 +594,10 @@ struct ContextBrowser:View {
         }
         .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
         .frame(maxWidth:.infinity,maxHeight:.infinity)
+        .background {
+            // Give gaps a hit target behind the controls without taking over scroll gestures.
+            Color.clear.contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true)
+        }
         .onExitCommand(perform:close)
     }
 }

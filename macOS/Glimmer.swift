@@ -1,10 +1,8 @@
-import SwiftUI
 import AppKit
 import Combine
 import Metal
 import ServiceManagement
 
-let accent = Color(red:1,green:0.73,blue:0.35)
 enum Phase:String {
     case off = "已停止", starting = "正在启动", loading = "加载中", ready = "运行中", stopping = "正在停止"
 }
@@ -39,8 +37,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             if phase == .ready {
                 restoringShare = shareEnabled && (oldValue == .loading || oldValue == .starting)
                 startSharingIfNeeded()
+                scheduleIdle()
             }
-            else { closeShare() }
+            else {
+                idleTimer?.cancel()
+                closeShare()
+            }
             changed?()
         }
     }
@@ -68,11 +70,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             self.changed?()
         }
     }
-    enum Page {case navigation, settings, sharing, usage}
+    enum Page {case navigation, about, tea, settings, sharing, usage}
     @Published var page:Page?
     lazy var usage=UsageBook(preferences)
     @Published private(set) var shareEnabled=false
     @Published private(set) var access:LANAccess?
+    @Published private var shareDevices=0
     private(set) var shareError="" {
         didSet {
             if !shareError.isEmpty {showNotice(shareError)}
@@ -92,6 +95,18 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     private var restoringShare=false
     var showSharedModelLoading:Bool {
         shareEnabled && (phase == .starting || phase == .loading || (restoringShare && shareRequested))
+    }
+    var shareStatus:String {
+        guard shareEnabled else{return "开启后可供局域网设备访问"}
+        guard access != nil else {
+            if phase == .starting || phase == .loading {return "正在启动模型"}
+            guard phase == .ready else{return "等待模型启动"}
+            if needsShareAuthorization {return "等待授权"}
+            return shareError.isEmpty ? "正在开启共享":"共享已暂停"
+        }
+        if shareDevices>0 {return "当前连接 \(shareDevices) 台设备"}
+        if waking {return "正在唤醒模型"}
+        return sleeping ? "模型已休眠 请求时唤醒":"等待设备接入"
     }
     #if DEBUG
     var testingHost=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
@@ -119,8 +134,25 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     @Published private(set) var launchAtLogin=false
     @Published private(set) var loginBusy=false
     @Published private(set) var autoConnect=false
-    @Published private(set) var hideMenuBarIcon=false
+    private enum HiddenIcon {case menuBar,dock}
+    @Published private var hiddenIcon:HiddenIcon?
+    var hideMenuBarIcon:Bool {hiddenIcon == .menuBar}
+    var hideDockIcon:Bool {hiddenIcon == .dock}
     @Published private(set) var autoCheckUpdates=true
+    @Published private(set) var idleEnabled=false
+    @Published private(set) var idleMinutes=15
+    @Published private(set) var unifiedAccess=false
+    @Published private(set) var unifiedPort:Int?
+    @Published private(set) var sleeping=false
+    @Published private(set) var waking=false
+    private var idleTimer:Task<Void,Never>?
+    private var idleRelease:Task<Void,Never>?
+    private var wakeTask:Task<Bool,Never>?
+    private var engineExit:CheckedContinuation<Void,Never>?
+    private var sessionID=UUID()
+    #if DEBUG
+    var testIdleDelay:Duration?
+    #endif
     var checkUpdates:(()->Void)?
     var configureUpdateChecks:((Bool)->Void)?
 
@@ -132,11 +164,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
 
     var updateBusy:Bool {
-        generating || phase == .starting || phase == .loading || phase == .stopping ||
+        generating || waking || idleRelease != nil || phase == .starting || phase == .loading || phase == .stopping ||
             loginBusy || resettingKey || shareRequested || localAPI.hasRequests || server.hasRequests
     }
     var updateNeedsConfirmation:Bool {
-        phase != .off || !draft.isEmpty || !turns.isEmpty ||
+        phase != .off || !draft.isEmpty || !drafts.isEmpty || !turns.isEmpty ||
             histories.contains { $0.key != selected?.id && !$0.value.isEmpty }
     }
     private var didLaunch=false
@@ -156,8 +188,22 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         folders=self.preferences.stringArray(forKey:"folders") ?? []
         mlxEnvironment=self.preferences.string(forKey:"mlxEnvironment")
         autoConnect=self.preferences.bool(forKey:"autoConnect")
-        hideMenuBarIcon=self.preferences.bool(forKey:"hideMenuBarIcon")
+        if self.preferences.bool(forKey:"hideMenuBarIcon") {
+            hiddenIcon = .menuBar
+            if self.preferences.bool(forKey:"hideDockIcon") {self.preferences.removeObject(forKey:"hideDockIcon")}
+        } else if self.preferences.bool(forKey:"hideDockIcon") {
+            hiddenIcon = .dock
+        }
         autoCheckUpdates=self.preferences.object(forKey:"autoCheckUpdates") as? Bool ?? true
+        if let minutes=self.preferences.object(forKey:"idleMinutes") as? Int,Self.idleChoices.contains(minutes) {
+            idleMinutes=minutes
+            // Older preferences used a positive duration as the on switch.
+            let enabled=self.preferences.object(forKey:"idleEnabled")
+            idleEnabled=enabled == nil || enabled as? Bool == true
+        }
+        unifiedAccess=self.preferences.bool(forKey:"unifiedAccess")
+        let fixed=self.preferences.integer(forKey:"unifiedPort")
+        if unifiedAccess && OpenCodeEndpoint.valid(fixed) {unifiedPort=fixed}
         refreshLoginState()
     }
 
@@ -209,10 +255,49 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
 
     func setHideMenuBarIcon(_ hidden:Bool) {
-        guard hidden != hideMenuBarIcon else{return}
-        hideMenuBarIcon=hidden
-        preferences.set(hidden,forKey:"hideMenuBarIcon")
+        if hidden != hideMenuBarIcon {setHiddenIcon(hidden ? .menuBar:nil)}
+    }
+
+    func setHideDockIcon(_ hidden:Bool) {
+        if hidden != hideDockIcon {setHiddenIcon(hidden ? .dock:nil)}
+    }
+
+    private func setHiddenIcon(_ icon:HiddenIcon?) {
+        hiddenIcon=icon
+        preferences.set(hideMenuBarIcon,forKey:"hideMenuBarIcon")
+        preferences.set(hideDockIcon,forKey:"hideDockIcon")
         changed?()
+    }
+
+    static let idleChoices=[5,15,30,60]
+    private func saveIdleSettings() {
+        preferences.set(idleEnabled,forKey:"idleEnabled")
+        preferences.set(idleMinutes,forKey:"idleMinutes")
+        scheduleIdle()
+    }
+    func setIdleEnabled(_ enabled:Bool) {
+        guard enabled != idleEnabled else{return}
+        idleEnabled=enabled
+        saveIdleSettings()
+        if !enabled && sleeping && phase == .ready {_=beginWake()}
+    }
+    func setIdleMinutes(_ minutes:Int) {
+        guard Self.idleChoices.contains(minutes),minutes != idleMinutes else{return}
+        idleMinutes=minutes
+        saveIdleSettings()
+    }
+
+    private func pin(_ value:Int?) {
+        unifiedPort=value
+        preferences.set(value,forKey:"unifiedPort")
+    }
+    func setUnifiedAccess(_ enabled:Bool) {
+        guard enabled != unifiedAccess else{return}
+        unifiedAccess=enabled
+        preferences.set(enabled,forKey:"unifiedAccess")
+        pin(enabled && phase == .ready ? port:nil)
+        localAPI.setUnifiedAccess(enabled)
+        if phase == .off {port=portFor(selected)}
     }
 
     private func rememberConnection(_ model:LocalModel){
@@ -268,7 +353,10 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         restoringShare=false
         needsShareAuthorization=false
         shareRequested=false
+        // Once closed, this relay can no longer supply the last completed call's time.
+        if phase == .ready && (server.lastActivity != nil || server.hasRequests) {scheduleIdle()}
         server.stop()
+        if shareDevices != 0 {shareDevices=0}
         if access != nil {access=nil;changed?()}
         if !shareError.isEmpty {shareError=""}
     }
@@ -314,7 +402,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 // Borrowing a file must not replace its public ID with a server alias or directory path.
                 let sharedName=model.appleCLI || (borrowed && (model.backend == .gguf || model.backend == .mlx)) ? model.name:chatName
                 access=try server.start(host:host,backendPort:upstream,model:sharedName,verifier:verifier,upstreamModel:chatName,
-                                        preferredPort:preferences.integer(forKey:"sharePort"),upstreamKey:upstreamKey,onUsage:{ [weak self] count in
+                                        preferredPort:preferences.integer(forKey:"sharePort"),upstreamKey:upstreamKey,engine:engineProvider(share:id),
+                                        onDevices:{ [weak self] count in
+                    DispatchQueue.main.async {
+                        // A key reset can disconnect clients without replacing this listener.
+                        guard let self,self.shareID==id,self.shareDevices != count,self.server.connectedDevices==count else{return}
+                        self.shareDevices=count
+                    }
+                },onUsage:{ [weak self] count in
                     Task { @MainActor in self?.usage.record(count,model:model,lan:true) }
                 }){ [weak self] in
                     Task { @MainActor in
@@ -355,6 +450,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 preferences.set(true,forKey:"hasShareKey")
                 if let active=access {
                     server.replaceKey(verifier)
+                    if shareDevices != 0 {shareDevices=0}
                     access=LANAccess(url:active.url,verifier:verifier,model:active.model)
                 }
                 keyRevision+=1
@@ -394,7 +490,39 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     @Published var generating = false
     @Published var context = 32.0
     var contextTokens:Int {Int(context*1024)}
-    @Published var models=[LocalModel]()
+    @Published var models=[LocalModel]() {
+        didSet {prepareModelList()}
+    }
+    private var listings:[ModelListItem]?
+    private var listPreparation:Task<Void,Never>?
+    private func prepareModelList() {
+        listPreparation?.cancel()
+        let previous=listings ?? []
+        listings=nil
+        // Warming is optional. Never present a stale snapshot while a refresh is completing.
+        listPreparation=Task.detached(priority:.utility) { [weak self,models] in
+            var rows=[ModelListItem]()
+            for (i,model) in models.enumerated() {
+                if Task.isCancelled {return}
+                if i<previous.count,previous[i].model==model {rows.append(previous[i])}
+                else {rows.append(ModelListItem(model))}
+            }
+            await self?.acceptModelList(rows)
+        }
+    }
+    private func acceptModelList(_ rows:[ModelListItem]) {
+        guard !Task.isCancelled else{return}
+        listings=rows
+        listPreparation=nil
+    }
+    func modelList(_ query:String)->[ModelListItem] {
+        if listings==nil {
+            listPreparation?.cancel()
+            listPreparation=nil
+            listings=models.map(ModelListItem.init)
+        }
+        return ModelListItem.results(listings ?? [],query:query,selectedID:selected?.id)
+    }
     @Published var selected:LocalModel?
     @Published var browsing=false
     @Published var choosingContext=false
@@ -454,6 +582,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return enginePort
     }
     private func portFor(_ model:LocalModel?,entries:[OpenCodeEndpoint]?=nil)->Int {
+        if let unifiedPort {return unifiedPort}
         guard let model else{return enginePort ?? 11434}
         let client=OpenCodeEndpoint.match(entries ?? clientEntries(),model)
         if client?.port==model.servicePort,model.servicePort != nil {return enginePort ?? 11434}
@@ -506,7 +635,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return (studio.listing,api.listing)
     }
     private enum Target {
-        case service(Int,context:Int?=nil,instance:String?=nil)
+        case service(Int,context:Int?=nil,instance:String?=nil,studio:Object?=nil)
         case local(LocalModel,URL?=nil,StrataProfile?=nil)
     }
     private var checking:Task<Void,Never>?
@@ -595,7 +724,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
 
     // A switch must not stop the current model just to discover the destination is missing.
-    private func resolve(_ model:LocalModel,_ entries:[OpenCodeEndpoint])async throws->Target {
+    private func resolve(_ model:LocalModel,_ entries:[OpenCodeEndpoint]?=nil,headers:Catalog.SwitchHeaders?=nil)async throws->Target {
         let kind=model.backend
         if kind == .strata {return try await resolveStrata(model)}
         if model.appleCLI {
@@ -608,19 +737,19 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             if let existing=try await runningFile(model) {return existing}
             let runtime=try await Task.detached { [mlxEnvironment,portEnvironment,portHome] in
                 try MLXRuntime.resolve(model,preferredEnvironment:mlxEnvironment,
-                                       environment:portEnvironment,userHome:portHome)
+                                       environment:portEnvironment,userHome:portHome,headers:headers)
             }.value
             return .local(model,runtime)
         }
         if kind == .gguf {
-            let fresh=await Task.detached{Catalog.inspectedGGUF(model)}.value
+            let fresh=await Task.detached{Catalog.inspectedGGUF(model,headers:headers)}.value
             guard let fresh else {throw Issue("GGUF 文件异常，请刷新模型列表。")}
             if let existing=try await runningFile(fresh) {return existing}
-            _=try engine(.gguf)
-            return .local(fresh)
+            return .local(fresh,try engine(.gguf))
         }
         let disk=kind == .ollama
         let backend:Backend=disk ? .external:kind
+        var studioItem:Object?
         func matches(_ ports:[Int])async throws->[LocalModel] {
             // Never borrow the public entry point or a process we are about to stop.
             let candidates=ports.filter { phase != .ready || ($0 != port && (process==nil || $0 != upstream)) }
@@ -631,6 +760,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 $0.name==model.name && (model.size==0 || model.size==$0.size) &&
                     (model.apiOwner==nil || model.apiOwner==$0.apiOwner) &&
                     (model.manifestDigest==nil || model.manifestDigest==$0.manifestDigest)
+            }
+            if kind == .studio,let port=live.first?.servicePort {
+                studioItem=list.rows.first{($0["servicePort"] as? Int)==port && ($0["key"] as? String)==model.name && ($0["type"] as? String)=="llm"}
             }
             if model.apiEngine == .llama || model.apiEngine == .llamafile,
                live.count==1,let p=live[0].servicePort,live[0].serviceContext==nil,
@@ -655,7 +787,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 }
                 throw Issue("未找到原模型服务 请刷新模型列表")
             }
-            if let active=try await matches([saved]).first {return .service(saved,context:active.serviceContext)}
+            if let active=try await matches([saved]).first {return .service(saved,context:active.serviceContext,studio:studioItem)}
             if kind == .compatible {throw Issue("未找到此模型，请检查本机 API 服务并刷新。")}
         }
         // Only read the local weights when starting a disk entry or considering fallback.
@@ -666,16 +798,16 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         if model.separateService != true && (!disk || root != nil) {
             let found=await Task.detached{LocalPorts.listeners()}.value
-            let ports=LocalPorts.candidates(backend,env:portEnvironment,entries:entries,found:found.byKind)
+            let ports=LocalPorts.candidates(backend,env:portEnvironment,entries:entries ?? clientEntries(),found:found.byKind)
                 .filter{disk || $0 != servicePort(model)}
             let live=try await matches(ports)
-            if live.count==1,let next=live.first?.servicePort {return .service(next)}
+            if live.count==1,let next=live.first?.servicePort {return .service(next,studio:studioItem)}
             if live.count>1 && !disk && root==nil {throw Issue("有多个同名服务，请刷新后按端口选择模型。")}
         }
         if disk || root != nil {
-            _=try engine(.ollama)
-            if disk {return .local(model)}
-            if let root {return .local(LocalModel(backend:.ollama,name:model.name,path:root))}
+            let runtime=try engine(.ollama)
+            if disk {return .local(model,runtime)}
+            if let root {return .local(LocalModel(backend:.ollama,name:model.name,path:root),runtime)}
         }
         throw Issue("未找到模型服务，请启动后刷新列表。")
     }
@@ -702,7 +834,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     private var engineGroup:pid_t?
     var work:Task<Void,Never>?
     var reply:Task<Void,Never>?
-    var pending:LocalModel?
+    var pending:(model:LocalModel,headers:Catalog.SwitchHeaders?)?
     var instance=""
     var loadedHere=false
     private var awaitingLoad=false
@@ -710,6 +842,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     var ollama:Bool {selected?.backend == .ollama || selected?.backend == .external}
     var chatName:String {instance.isEmpty ? (selected?.backend == .mlx ? "default_model":tag) : instance}
     var histories=[String:[[String:String]]]()
+    private var drafts=[String:String]()
     var selectable:Bool { !generating && (phase == .ready || phase == .off) }
     let session:URLSession = {
         let cfg=URLSessionConfiguration.ephemeral
@@ -931,7 +1064,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     private func restoreContext(_ model:LocalModel){
         let options=model.contexts
-        let saved=preferences.double(forKey:"ctx."+model.id)
+        let saved=preferences.object(forKey:model.contextKey) as? Double ?? preferences.double(forKey:"ctx."+model.id)
         let prior=model.name=="qwen4:35b-a3b-dflash2-nvfp4" ? preferences.double(forKey:"context") : 0
         let fallback:Double=memoryHint != nil || ProcessInfo.processInfo.physicalMemory < 32*1024*1024*1024 ? 8:32
         let preferred=saved>0 ? saved:prior
@@ -953,9 +1086,13 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             choosingContext=false
             closeShare()
             shareEnabled=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false
+            if let old=selected {
+                histories[old.id]=turns
+                if !draft.isEmpty {drafts[old.id]=draft}
+            }
+            draft=next.flatMap{drafts.removeValue(forKey:$0.id)} ?? ""
+            turns=next.flatMap{histories[$0.id]} ?? []
         }
-        if let old=selected { histories[old.id]=turns }
-        if switching {draft="";turns=next.flatMap{histories[$0.id]} ?? []}
         selected=next;error="";actualContext=nil;borrowed=false;instance=""
         port=portFor(next,entries:entries)
         if let next{
@@ -976,11 +1113,18 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         guard model.id != selected?.id else{return}
         if phase == .ready {
             error=""
+            func servingRequest()->Bool {
+                guard unifiedAccess && (localAPI.hasRequests || server.hasRequests || waking) else{return false}
+                showNotice("请求处理中 请稍后切换模型")
+                return true
+            }
+            guard !servingRequest() else{return}
             checking=Task {
                 do {
-                    _=try await resolve(model,clientEntries())
-                    guard !Task.isCancelled,phase == .ready,!generating else{return}
-                    pending=model
+                    let headers=model.backend == .gguf || model.backend == .mlx ? Catalog.SwitchHeaders():nil
+                    _=try await resolve(model,headers:headers)
+                    guard !Task.isCancelled,phase == .ready,!generating,!servingRequest() else{return}
+                    pending=(model,headers)
                     stop()
                 }catch{
                     if !Task.isCancelled,phase == .ready {
@@ -999,60 +1143,82 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }
         }
     }
-    func start(){
+    // Waking replaces only the engine. Both public listeners stay bound to their original ports.
+    private func activate(_ target:Target,model:LocalModel,client:OpenCodeEndpoint?)async throws {
+        switch target {
+        case .service(let next,let actual,let alias,let studio):
+            upstream=next
+            if let alias {instance=alias}
+            else if model.backend != .ollama && model.backend != .strata && model.servicePort != next {
+                var updated=model
+                updated.servicePort=next
+                updateDetails(updated)
+            }
+            if !waking {
+                phase = .loading
+                let preferred=client?.port ?? enginePort ?? 11434
+                let legacy=preferred==upstream ? (enginePort ?? 11434):preferred
+                port=try freePort(unifiedPort ?? legacy,locked:unifiedPort != nil,excluding:upstream)
+            }
+            if model.backend == .studio {try await loadStudio(studio)}
+            else if model.backend == .compatible || model.backend == .strata || alias != nil {
+                borrowed=true
+                actualContext=actual
+                try await warmup()
+            }else {try await loadOllama(external:true)}
+        case .local(let local,let runtime,let profile):
+            if local.backend == .gguf || local.backend == .strata || local.appleCLI {updateDetails(local)}
+            if !waking {
+                let preferred=unifiedPort ?? client?.port ?? managedPort(model) ?? 11434
+                port=try freePort(preferred,locked:unifiedPort != nil || (client.map{$0.models.count != 1} ?? false))
+            }
+            upstream=try freePort(11525,excluding:port)
+            try launch(local,runtime:runtime,profile:profile)
+            try await waitForService()
+            try Task.checkCancellation()
+            if ollama {try await loadOllama(external:false)}
+            else{
+                if !waking {phase = .loading}
+                try await warmup()
+                if local.backend == .gguf {
+                    let effective=await llamaProperties(upstream).context
+                    try Task.checkCancellation()
+                    actualContext=effective
+                }
+            }
+        }
+    }
+
+    func start(entries:[OpenCodeEndpoint]?=nil,headers:Catalog.SwitchHeaders?=nil){
         guard phase == .off,!generating,let model=selected else{return}
         cancelLaunchTask()
         if !autoConnecting {rememberConnection(model)}
         scanTask?.cancel();scanTask=nil
         scanID=UUID();scanning=false;browsing=false;choosingContext=false
+        sessionID=UUID()
         phase = .starting;error=""
         work=Task{
             do{
                 guard phase == .starting else{return}
-                let entries=clientEntries()
+                if let unifiedPort {_=try freePort(unifiedPort,locked:true)}
+                let entries=entries ?? clientEntries()
                 let unique=models.filter{$0.name==model.name}.count==1 && model.separateService != true
                 let client=unique ? OpenCodeEndpoint.match(entries,model):nil
-                let target=try await resolve(model,entries)
+                // Recheck files, engines and listeners after shutdown, including moved services.
+                let target=try await resolve(model,entries,headers:headers)
                 try Task.checkCancellation()
                 guard phase == .starting else{return}
-                switch target {
-                case .service(let next,let actual,let alias):
-                    upstream=next
-                    if let alias {instance=alias}
-                    else if model.backend != .ollama && model.backend != .strata && model.servicePort != next {
-                        var updated=model
-                        updated.servicePort=next
-                        updateDetails(updated)
-                    }
-                    phase = .loading
-                    let preferred=client?.port ?? enginePort ?? 11434
-                    port=try freePort(preferred==upstream ? (enginePort ?? 11434):preferred,excluding:upstream)
-                    if model.backend == .studio {try await loadStudio()}
-                    else if model.backend == .compatible || model.backend == .strata || alias != nil {
-                        borrowed=true
-                        actualContext=actual
-                        try await warmup()
-                    }else {try await loadOllama(external:true)}
-                case .local(let local,let runtime,let profile):
-                    if local.backend == .gguf || local.backend == .strata || local.appleCLI {updateDetails(local)}
-                    let preferred=client?.port ?? managedPort(model) ?? 11434
-                    port=try freePort(preferred,locked:client.map{$0.models.count != 1} ?? false)
-                    upstream=try freePort(11525,excluding:port)
-                    try launch(local,runtime:runtime,profile:profile)
-                    try await waitForService()
-                    try Task.checkCancellation()
-                    if ollama {try await loadOllama(external:false)}
-                    else{
-                        phase = .loading
-                        try await warmup()
-                    }
-                }
+                try await activate(target,model:model,client:client)
                 try Task.checkCancellation()
                 guard phase != .stopping else{return}
                 let book=usage
-                try localAPI.startLocal(port:port,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,upstreamKey:upstreamKey) { count in
-                    Task { @MainActor in book.record(count,model:model) }
-                }
+                do {
+                    try localAPI.startLocal(port:port,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,
+                                            upstreamKey:upstreamKey,unified:unifiedAccess,engine:engineProvider()) { count in
+                        Task { @MainActor in book.record(count,model:model) }
+                    }
+                }catch {throw Issue("本地端口 \(port) 不可用 请释放后重试")}
+                if unifiedAccess && unifiedPort==nil {pin(port)}
                 preferences.set(port,forKey:"enginePort")
                 notice=nil
                 if let client,!client.sync(to:port) {error="模型已启动，OpenCode 地址未同步。"}
@@ -1106,11 +1272,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let local=["--host","127.0.0.1","--port",String(upstream)]
         switch model.backend{
         case .ollama:
-            p.executableURL=try engine(.ollama)
+            p.executableURL=runtime
             p.arguments=["serve"]
             env.merge(["OLLAMA_MODELS":model.path,"OLLAMA_HOST":"127.0.0.1:\(upstream)","OLLAMA_NO_CLOUD":"1","OLLAMA_NOPRUNE":"1","OLLAMA_CONTEXT_LENGTH":"\(contextTokens)","OLLAMA_KEEP_ALIVE":"-1","OLLAMA_MAX_LOADED_MODELS":"1","OLLAMA_NUM_PARALLEL":"1"]){_,v in v}
         case .gguf:
-            p.executableURL=try engine(.gguf)
+            p.executableURL=runtime
             p.arguments=local+["--offline","-m",model.path,"--alias",model.name,"-c",String(contextTokens),"-np","1"]
         case .strata:
             guard let profile else{throw Issue("请刷新 Strata 模型列表")}
@@ -1169,10 +1335,19 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             // Only a private group we observed at launch. An interrupted Splash launcher
             // can leave its preparation or inference worker running after the parent exits.
             if let group=self.engineGroup {kill(-group,SIGKILL);self.engineGroup=nil}
-            if self.phase != .stopping && self.error.isEmpty {
+            self.process=nil
+            self.loadedHere=false
+            if let exit=self.engineExit {
+                self.engineExit=nil
+                exit.resume()
+                return
+            }
+            if self.phase == .stopping {return}
+            if self.error.isEmpty {
                 self.error=self.strataDirectory != nil ? "Strata 已退出 请检查组件和可用内存":"引擎已退出，请检查模型格式和可用内存。"
             }
-            self.work?.cancel();self.reply?.cancel();self.process=nil
+            if self.waking {self.wakeTask?.cancel();return}
+            self.work?.cancel();self.reply?.cancel()
             self.finish()
         }}
         try p.run();process=p
@@ -1181,7 +1356,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
     private func warmup()async throws{
         let result=try await json("/v1/chat/completions",["model":chatName,"messages":[["role":"user","content":"Hi"]],"max_tokens":1,"stream":false])
-        if (borrowed || selected?.backend == .strata || selected?.appleCLI==true) && (result["choices"] as? [Object])?.isEmpty != false {throw Issue("本机 API 不支持聊天补全。")}
+        guard (result["choices"] as? [Object])?.isEmpty==false,!ReplyUsage.failed(result) else {
+            throw Issue("模型未能通过聊天测试 请检查引擎")
+        }
     }
     func waitForService()async throws{
         for _ in 0..<500{
@@ -1239,7 +1416,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return result
     }
     func loadOllama(external:Bool)async throws{
-        phase = .loading
+        if !waking {phase = .loading}
         let info=try await json("/api/show",["model":tag])
         if info["remote_host"] != nil || info["remote_model"] != nil {throw Issue("仅可启动本地模型")}
         if let caps=info["capabilities"] as? [String],!caps.contains("completion"){throw Issue("该模型不支持文字对话")}
@@ -1253,14 +1430,13 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         _=try await requestLoad("/api/generate",["model":tag,"stream":false,"keep_alive":external ? 300 : -1,"options":["num_ctx":contextTokens]])
         loadedHere=true
-        guard phase == .loading else{return}
+        guard phase == .loading || (phase == .ready && waking) else{return}
         guard let live=try await running() else{throw Issue("模型未驻留，请检查可用内存。")}
         actualContext=live["context_length"] as? Int
     }
-    func loadStudio()async throws{
-        phase = .loading
-        let list=try await json("/api/v1/models")
-        guard let item=(list["models"] as? [Object])?.first(where:{$0["key"] as? String==tag}) else{throw Issue("模型已变更，请刷新列表。")}
+    private func loadStudio(_ listing:Object?)async throws{
+        if !waking {phase = .loading}
+        guard let item=listing,item["key"] as? String==tag else{throw Issue("模型已变更，请刷新列表。")}
         if var model=selected {
             model.readMetadata(item)
             model.maxContext=Catalog.contextLimit(item) ?? model.maxContext
@@ -1274,15 +1450,110 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         instance=key;loadedHere=true
         actualContext=(res["load_config"] as? Object)?["context_length"] as? Int
     }
-    func stop(){
-        cancelLaunchTask()
-        guard phase != .off,phase != .stopping else{return}
-        checking?.cancel();checking=nil
-        phase = .stopping;localAPI.stop();reply?.cancel()
+    // Use the end of a generation as the idle baseline. Listing models and health probes
+    // do not reset the timer. Never sleep while a request is active or waiting in either relay.
+    private func scheduleIdle() {
+        idleTimer?.cancel()
+        idleTimer=nil
+        guard idleEnabled,phase == .ready,!sleeping,!borrowed,process != nil || loadedHere else{return}
+        var interval=Duration.seconds(idleMinutes*60)
+        #if DEBUG
+        if let testIdleDelay {interval=testIdleDelay}
+        #endif
+        let since=ContinuousClock.now
+        idleTimer=Task { [weak self] in
+            var delay=interval
+            while !Task.isCancelled {
+                do {try await Task.sleep(for:delay)} catch {return}
+                guard let self,!Task.isCancelled,phase == .ready,!sleeping,!borrowed else{return}
+                if generating || localAPI.hasRequests || server.hasRequests {
+                    delay=min(.seconds(1),interval)
+                    continue
+                }
+                let last=max(since,localAPI.lastActivity ?? since,server.lastActivity ?? since)
+                delay=ContinuousClock.now.duration(to:last+interval)
+                if delay > .zero {continue}
+                let previousStart=readySince
+                sleeping=true
+                readySince=nil
+                changed?()
+                idleRelease=Task {
+                    let released=await self.releaseEngine()
+                    self.idleRelease=nil
+                    if !released && self.phase == .ready {
+                        self.sleeping=false
+                        self.readySince=previousStart
+                        self.scheduleIdle()
+                        self.changed?()
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    // A request already accepted by an old listener must never wake a newly selected model.
+    private func engineProvider(share:UUID?=nil)->EngineProvider {
+        let id=sessionID
+        return { [weak self] mayWake in
+            guard let self,!Task.isCancelled,phase == .ready,sessionID==id,
+                  share==nil || share==shareID else{return nil}
+            if sleeping {
+                guard mayWake,await beginWake().value else{return nil}
+            }
+            guard !Task.isCancelled,phase == .ready,sessionID==id,!sleeping,
+                  share==nil || share==shareID else{return nil}
+            return EngineRoute(port:upstream,model:chatName,key:upstreamKey)
+        }
+    }
+
+    private func beginWake()->Task<Bool,Never> {
+        if let wakeTask {return wakeTask}
+        waking=true
+        changed?()
+        let task=Task { ()->Bool in
+            defer {
+                wakeTask=nil
+                waking=false
+                changed?()
+            }
+            await idleRelease?.value
+            guard phase == .ready,!Task.isCancelled,let model=selected else{return false}
+            if !sleeping {return true}
+            error=""
+            do {
+                let target=try await resolve(model)
+                try Task.checkCancellation()
+                guard phase == .ready else{return false}
+                instance=""
+                actualContext=nil
+                try await activate(target,model:model,client:nil)
+                try Task.checkCancellation()
+                guard phase == .ready else{return false}
+                sleeping=false
+                readySince=borrowed ? nil:.now
+                scheduleIdle()
+                return true
+            }catch{
+                if phase == .ready {
+                    if self.error.isEmpty {self.error=(error as? Issue)?.message ?? "唤醒失败 请检查模型后重试"}
+                    _=await releaseEngine()
+                    borrowed=false
+                }
+                return false
+            }
+        }
+        wakeTask=task
+        return task
+    }
+
+    // Release only a child we launched or a model instance we loaded. A borrowed service
+    // belongs to its original application. Relay and conversation lifetime are separate.
+    private func releaseEngine() async -> Bool {
         if let p=process {
-            work?.cancel()
-            if p.isRunning {
-                // EOF lets Strata shut down the inference workers it owns.
+            await withCheckedContinuation { continuation in
+                engineExit=continuation
+                guard p.isRunning else{return} // terminationHandler is already queued on the main actor
                 if let owner=strataOwner {try? owner.close();strataOwner=nil}
                 else {p.terminate()}
                 Task { [weak self] in
@@ -1291,25 +1562,17 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     kill(p.processIdentifier,SIGKILL)
                 }
             }
-            return
+        }else if loadedHere {
+            do {
+                if ollama {_=try await json("/api/generate",["model":tag,"keep_alive":0],timeout:20)}
+                else {_=try await json("/api/v1/models/unload",["instance_id":instance],timeout:20)}
+            }catch{self.error="未确认卸载，请检查本机服务。";pending=nil;return false}
         }
-        let opening=work
-        // Cancel probes immediately, but keep an external load's reply so we can unload our instance.
-        if !awaitingLoad {opening?.cancel()}
-        Task {
-            await opening?.value
-            if loadedHere {
-                do {
-                    if ollama {_=try await json("/api/generate",["model":tag,"keep_alive":0],timeout:20)}
-                    else {_=try await json("/api/v1/models/unload",["instance_id":instance],timeout:20)}
-                }catch{self.error="未确认卸载，请检查本机服务。";pending=nil}
-            }
-            finish()
-        }
+        cleanupEngine()
+        return true
     }
-    func finish(){
-        checking?.cancel();checking=nil
-        localAPI.stop()
+
+    private func cleanupEngine() {
         try? strataOwner?.close()
         strataOwner=nil;upstreamKey=nil
         if let dir=strataDirectory {
@@ -1317,10 +1580,39 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             catch {self.error="未能清理 Strata 临时配置"}
             strataDirectory=nil
         }
-        loadedHere=false;borrowed=false;actualContext=nil;instance=""
-        port=portFor(selected)
+        loadedHere=false
+    }
+
+    func stop(){
+        cancelLaunchTask()
+        guard phase != .off,phase != .stopping else{return}
+        checking?.cancel();checking=nil
+        phase = .stopping;localAPI.stop();reply?.cancel()
+        let opening=work,resuming=wakeTask,releasing=idleRelease
+        // Keep an external load's reply so its new instance can be unloaded.
+        if process != nil || !awaitingLoad {opening?.cancel();resuming?.cancel()}
+        Task {
+            await opening?.value
+            _=await resuming?.value
+            await releasing?.value
+            _=await releaseEngine()
+            finish()
+        }
+    }
+    func finish(){
+        checking?.cancel();checking=nil
+        localAPI.stop()
+        cleanupEngine()
+        sleeping=false;waking=false
+        borrowed=false;actualContext=nil;instance=""
+        let entries=clientEntries()
+        port=portFor(selected,entries:entries)
         phase = .off
-        if let next=pending {pending=nil;apply(next);start()}
+        if let next=pending {
+            pending=nil
+            apply(next.model,entries:entries)
+            start(entries:entries,headers:next.headers)
+        }
     }
     func send(){
         let original=draft
@@ -1337,14 +1629,20 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             defer {
                 if answer.isEmpty {
                     turns.removeLast(2)
-                    if !Task.isCancelled && draft.isEmpty {draft=original}
+                    if draft.isEmpty {draft=original}
                 } else if turns.last?["content"] != answer {
                     turns[turns.count-1]["content"]=answer
                 }
                 generating=false
+                scheduleIdle()
             }
             do {
                 try Task.checkCancellation()
+                if sleeping {
+                    guard await beginWake().value else{return}
+                    try Task.checkCancellation()
+                }
+                guard phase == .ready else{return}
                 var body:Object=["model":chatName,"messages":messages,"stream":true]
                 if ollama {
                     if !borrowed {body["keep_alive"]=process == nil ? 300 : -1;body["options"]=["num_ctx":contextTokens]}
@@ -1421,626 +1719,3 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
     }
 }
-
-struct Panel:View {
-    private struct ChatBubble:View,Equatable {
-        let text:String
-        let mine:Bool
-        var body:some View {
-            spacedText(text.isEmpty ? "正在生成…":text)
-                .textSelection(.enabled).centeredBody().padding(10)
-                .haloSurface(HaloShape.control,tint:mine ? accent.opacity(0.15):nil)
-                .frame(maxWidth:.infinity,alignment:mine ? .trailing:.leading)
-        }
-    }
-
-    @Environment(\.displayScale) private var displayScale
-    private static let icon:NSImage = NSImage(contentsOf:Bundle.main.resourceURL!.appendingPathComponent("icon_128x128.png")) ?? NSApp.applicationIconImage
-    @ObservedObject var m:Model
-    @State private var copyEvent: (port: Int, id: UUID)?
-    @State private var writing=false
-    @State private var followingReply=true
-    private var choosing:Bool {m.browsing || m.choosingContext || m.page != nil}
-    private var canWrite:Bool {m.chat && !choosing && m.phase == .ready}
-    private var actionTint:Color? {
-        switch m.displayPhase {
-        case .ready, .stopping:
-            return m.borrowed ? nil : Color(red:1,green:135.0/255,blue:120.0/255)
-        case .off, .starting, .loading: return accent
-        }
-    }
-    private var actionTitle:String {
-        switch m.displayPhase {
-        case .off: return "启动模型"
-        case .ready: return m.borrowed ? "断开连接" : "停止模型"
-        case .starting, .loading: return "加载中"
-        case .stopping: return "正在停止"
-        }
-    }
-    private func submit(){
-        guard canWrite,!m.generating else{return}
-        m.send()
-        writing=true
-    }
-    private func header(navigating:Bool)->some View {
-        HStack(spacing:10){
-            Button {m.page=navigating ? nil:.navigation} label:{
-                Image(nsImage:Self.icon).resizable().frame(width:46,height:46).clipShape(HaloShape.control)
-            }.buttonStyle(QuietButton())
-            .accessibilityLabel(navigating ? "返回主界面":"选择界面")
-            .help(navigating ? "返回主界面":"功能")
-            VStack(alignment:.leading,spacing:3){
-                Text("GLIMMER").tracking(0.6).centeredText(.modelTitle).frame(height:27)
-                Text("智能助手启动器").tracking(3.8).centeredText(.glimmer(11,500)).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if navigating {
-                Button {m.page = .settings} label:{
-                    lucideIcon("settings",size:15).foregroundStyle(.secondary)
-                        .frame(width:26,height:26).haloSurface(HaloShape.compact)
-                }.buttonStyle(QuietButton()).accessibilityLabel("设置").help("设置")
-                Button {m.page=nil} label:{
-                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
-                        .frame(width:26,height:26).haloSurface(HaloShape.compact)
-                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("返回主界面")
-            } else {
-                if m.needsShareAuthorization {
-                    Button {m.page = .sharing} label:{
-                        Text("共享待授权").centeredText(.glimmer(11,500)).foregroundStyle(accent)
-                            .frame(height:26).contentShape(Rectangle())
-                    }.buttonStyle(QuietButton()).accessibilityLabel("授权恢复网络共享")
-                }
-                HStack(spacing:6){
-                    Circle().fill(m.displayPhase == .ready ? Color.green : (m.displayPhase == .off ? .gray : .orange)).frame(width:7,height:7)
-                    Text(m.displayPhase.rawValue).centeredText(.glimmer(12,500))
-                }.padding(.horizontal,11).frame(height:26).haloSurface(HaloShape.compact)
-            }
-        }
-    }
-    private var navigation:some View {
-        VStack(spacing:18){
-            header(navigating:true)
-            GeometryReader { bounds in
-                let height = m.chat ? max(114,(bounds.size.height-14)/2) : 114
-                ScrollView {
-                    VStack(spacing:14){
-                        PageCard(title:"网络共享",subtitle:"API 地址与访问密钥",artwork:"Share",expanded:m.chat){m.page = .sharing}
-                            .frame(height:height).scrollEntry()
-                        PageCard(title:"用量统计",subtitle:"调用次数与 Token 用量",artwork:"Usage",expanded:m.chat){m.page = .usage}
-                            .frame(height:height).scrollEntry()
-                    }.coordinateSpace(name:"entryList")
-                }.scrollBounceBehavior(.basedOnSize)
-            }
-        }
-        .padding(.horizontal,23).padding(.top,5).padding(.bottom,23)
-        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
-        .onExitCommand {m.page=nil}
-    }
-    var body:some View{
-        VStack(spacing:18){
-            header(navigating:false)
-            VStack(alignment:.leading,spacing:13){
-                GeometryReader { proxy in
-                    let badges=ModelBadges(labels:m.selected?.badges.map{$0.uppercased()} ?? ["点击刷新查找本机模型"],width:proxy.size.width,scale:displayScale)
-                    VStack(alignment:.leading,spacing:13) {
-                        HStack {
-                            Button{m.browsing=true}label:{
-                                ModelName(m.selected?.displayTitle(badges.visibleLabels) ?? "选择本机模型")
-                                    .centeredText(.modelTitle)
-                                    .foregroundStyle(Color.primary)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .frame(maxWidth:.infinity,alignment:.leading)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!m.selectable)
-                            .help(m.selected?.title ?? "选择本机模型").accessibilityHint("打开本机模型列表")
-                            RefreshIcon(m:m)
-                        }.frame(height:26)
-                        badges
-                    }
-                }.frame(height:26+13+24)
-                Divider()
-                HStack {
-                    Label {Text("上下文").centeredBody()} icon:{Image(systemName:"text.alignleft")}.foregroundStyle(.secondary)
-                    Spacer()
-                    if m.actualContext == nil && (m.selected?.backend == .mlx || m.selected?.backend == .basalt || m.selected?.backend == .compatible) {
-                        Group {
-                            if let max=m.selected?.maxContext {contextValue(Double(max)/1024,prefix:"引擎管理 · 最高 ")}
-                            else {Text("引擎管理")}
-                        }.centeredBody().foregroundStyle(.secondary)
-                    } else if m.borrowed || (m.actualContext != nil && m.actualContext != m.contextTokens) {
-                        Group {
-                            if let actual=m.actualContext {contextValue(Double(actual)/1024)}
-                            else {Text("已有服务")}
-                        }.centeredBody().frame(minWidth:80)
-                    } else {
-                        ContextButton(value:m.context){m.choosingContext=true}.disabled(m.phase != .off || m.selected == nil)
-                    }
-                }.font(.contextText)
-                HStack {
-                    Label("本地服务",systemImage:"network").foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        if NSPasteboard.general.setString(m.endpoint,forType:.string) {copyEvent=(m.port,UUID())}
-                    } label: {
-                        CopyLabel(text:"127.0.0.1:\(String(m.port))",copied:copyEvent?.port == m.port)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(QuietButton()).help("复制本地服务地址")
-                    .onChange(of:m.port) { _,_ in copyEvent=nil }
-                    .task(id:copyEvent?.id) {
-                        guard copyEvent != nil else{return}
-                        try? await Task.sleep(for:.milliseconds(1500))
-                        if !Task.isCancelled {copyEvent=nil}
-                    }
-                }.frame(height:16)
-            }.padding(18).haloSurface(HaloShape.panel)
-            HStack(spacing:10){
-                Button{if m.phase == .off { m.start() } else {m.stop()}}label:{
-                    HStack {
-                        Group {
-                            if m.displayPhase == .loading || m.displayPhase == .stopping {ModelProgressRing()}
-                            else if m.displayPhase == .off {lucideIcon("play")}
-                            else {lucideIcon("square",size:14)}
-                        }.frame(width:16,height:16)
-                        Text(actionTitle).centeredBody(600)
-                        if m.displayPhase == .ready,let start=m.readySince {
-                            ModelRuntime(start:start)
-                        }
-                    }.frame(maxWidth:.infinity).frame(height:44)
-                        .foregroundStyle(actionTint == nil ? Color.white : Color.black)
-                        .background(actionTint?.opacity(0.88) ?? Color.clear,in:HaloShape.control)
-                        .contentShape(HaloShape.control)
-                        .haloSurface(HaloShape.control,tint:actionTint ?? Color.gray.opacity(0.3))
-                }.buttonStyle(QuietButton(dimWhenDisabled:m.phase == .off)).disabled(m.phase == .stopping || m.selected == nil || (m.phase == .off && m.generating))
-                .accessibilityHint(m.displayPhase == .loading ? "点击取消加载" : "")
-                .help(m.displayPhase == .loading ? "点击取消加载" : "")
-                Button{
-                    if m.chat {writing=false}
-                    m.chat.toggle()
-                }label:{
-                    Label {Text(m.chat ? "收起":"对话").centeredBody()} icon:{
-                        lucideIcon(m.chat ? "chevron-up":"message-square").offset(y:m.chat ? -0.5:-1)
-                    }.frame(width:78,height:44).contentShape(Rectangle()).haloSurface(HaloShape.control)
-                }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(m.phase != .ready && !m.chat).acceptChatClick()
-                Button {m.page = .navigation} label:{
-                    Label {Text("功能").centeredBody()} icon:{
-                        lucideIcon("layout-grid").offset(y:-0.5)
-                    }.frame(width:78,height:44).contentShape(Rectangle()).haloSurface(HaloShape.control)
-                }.buttonStyle(QuietButton()).help("功能")
-            }
-            if m.chat {
-                HStack{Text("本地对话").font(.glimmer(13,500));Spacer();Button("清空"){m.turns=[];writing=canWrite}.disabled(m.generating).buttonStyle(QuietButton()).foregroundStyle(.secondary)}
-                ScrollViewReader{reader in
-                    ScrollView{
-                        VStack(alignment:.leading,spacing:10){
-                            if m.turns.isEmpty{Text("对话仅保留在本次应用会话中").foregroundStyle(.secondary).frame(maxWidth:.infinity).padding(.top,55)}
-                            ForEach(m.turns.indices,id:\.self){i in
-                                let turn=m.turns[i]
-                                ChatBubble(text:turn["content"] ?? "",mine:turn["role"] == "user")
-                                    .equatable().scrollEntry(start:nil)
-                            }
-                            Color.clear.frame(height:1).id("end")
-                                .onGeometryChange(for:Bool.self){proxy in
-                                    guard let viewport=proxy.bounds(of:.scrollView) else{return true}
-                                    return viewport.maxY >= proxy.size.height-24
-                                } action:{followingReply=$0}
-                        }.coordinateSpace(name:"entryList")
-                    }.frame(height:170)
-                    .onAppear{reader.scrollTo("end",anchor:.bottom)}
-                    .onChange(of:m.turns){old,new in
-                        if followingReply || new.count>old.count {reader.scrollTo("end",anchor:.bottom)}
-                    }
-                }
-                HStack(spacing:0){
-                    SpacedField(query:$m.draft,prompt:m.phase == .ready ? "输入消息":"模型就绪后可输入",focus:$writing) {submit()}
-                        .offset(y:-0.5)
-                        .padding(.leading,12).frame(maxWidth:.infinity,minHeight:40)
-                        .contentShape(Rectangle())
-                        .onTapGesture{writing=true}.acceptChatClick()
-                    Button{
-                        if let event=NSApp.currentEvent,event.type == .leftMouseUp,event.clickCount>1 {return}
-                        if m.generating {m.reply?.cancel();writing=true}
-                        else {submit()}
-                    }label:{
-                        Image(systemName:m.generating ? "stop.circle.fill":"arrow.up.circle.fill")
-                            .font(.system(size:20)).foregroundStyle(accent)
-                            .frame(width:40,height:40).contentShape(Rectangle())
-                    }.buttonStyle(QuietButton())
-                    .accessibilityLabel(m.generating ? "停止生成":"发送")
-                }.haloSurface(HaloShape.control).disabled(!canWrite)
-                .task(id:canWrite){
-                    guard canWrite else{writing=false;return}
-                    await Task.yield()
-                    guard !Task.isCancelled else{return}
-                    writing=true
-                }
-            }
-        }.padding(.horizontal,23).padding(.bottom,23).padding(.top,5).frame(width:390)
-        .opacity(choosing ? 0:1).allowsHitTesting(!choosing).accessibilityHidden(choosing)
-        .overlay {
-            if m.page == .navigation {navigation}
-            else if m.page == .settings {SettingsPanel(m:m)}
-            else if m.page == .usage {UsagePanel(book:m.usage,selected:m.selected,models:m.models,expanded:m.chat,notify:m.showNotice){m.page=nil}}
-            else if m.page == .sharing {SharingPanel(m:m)}
-            else if m.browsing {ModelBrowser(m:m)}
-            else if m.choosingContext,let model=m.selected {
-                ContextBrowser(value:m.context,model:model,choose:{n in
-                    guard m.phase == .off,model==m.selected,model.contexts.contains(n) else{return}
-                    m.context=n
-                    m.preferences.set(n,forKey:"ctx."+model.id)
-                    m.choosingContext=false
-                },close:{m.choosingContext=false})
-            }
-        }
-        .overlay(alignment:.top) {
-            // Align with the 46 pt icon row, independent of the page or chat height.
-            NoticeBanner(m:m).frame(height:46).padding(.top,5)
-        }
-        .background(WindowSurface(uniform:m.choosingContext))
-        .scrollIndicators(.never)
-        .font(.glimmer(13))
-        .tracking(dataTracking)
-    }
-}
-
-private struct NoticeBanner:View {
-    @ObservedObject var m:Model
-    @State private var hovering=false
-    var body:some View {
-        ZStack {
-            if let item=m.notice {
-                Button {m.notice=nil} label:{
-                    spacedText(item.text).centeredBody(500).lineLimit(1).fixedSize()
-                        .foregroundStyle(.white).padding(.horizontal,16).frame(height:34)
-                        .background(Color(red:0.215,green:0.212,blue:0.22),in:HaloShape.control)
-                        .overlay(HaloShape.control.strokeBorder(.white.opacity(0.16),lineWidth:0.5))
-                        .shadow(color:.black.opacity(0.22),radius:8,y:3)
-                }.buttonStyle(QuietButton()).accessibilityHint("点击收起提示")
-                .onHover {hovering=$0}
-                .task(id:hovering ? nil:item.id){
-                    guard !hovering else{return}
-                    do {try await Task.sleep(for:.seconds(4))} catch {return}
-                    if m.notice?.id==item.id {m.notice=nil}
-                }
-                .onDisappear {hovering=false}
-                .transition(.opacity)
-            }
-        }
-        .animation(.easeInOut(duration:0.18),value:m.notice != nil)
-    }
-}
-
-private struct ModelProgressRing:View {
-    @State private var spinning=false
-
-    var body:some View {
-        ZStack {
-            Circle().stroke(lineWidth:1.8).opacity(0.22)
-            Circle().trim(from:0,to:0.37)
-                .stroke(style:StrokeStyle(lineWidth:1.8,lineCap:.round))
-                .rotationEffect(.degrees(spinning ? 360 : 0))
-                .onAppear {
-                    withAnimation(.linear(duration:0.9).repeatForever(autoreverses:false)) {spinning=true}
-                }
-        }.frame(width:12,height:12).accessibilityHidden(true)
-    }
-}
-
-// Keep one clock per run. Only the small readout redraws each second.
-struct ModelRuntime:View {
-    let start:ContinuousClock.Instant
-    @State private var seconds:Int64=0
-
-    static func label(_ seconds:Int64)->String {
-        String(format:"%02lld:%02lld:%02lld",seconds/3600,seconds/60%60,seconds%60)
-    }
-
-    var body:some View {
-        Text(Self.label(seconds)).monospacedDigit().tracking(dataTracking).centeredText(.glimmer(12,500))
-            .frame(minWidth:56)
-            .opacity(0.76).lineLimit(1)
-            .accessibilityLabel("已运行 "+Self.label(seconds))
-            .task(id:start){
-                while !Task.isCancelled {
-                    seconds=start.duration(to:.now).components.seconds
-                    do {try await Task.sleep(until:start + .seconds(seconds+1),clock:.continuous)}
-                    catch {return}
-                }
-            }
-    }
-}
-
-private struct RefreshIcon:View {
-    @ObservedObject var m:Model
-    var body:some View {
-        RefreshButton(title:"刷新本机模型",busy:{m.scanning || (m.displayPhase == .off && m.phase != .off)}) {m.scan()}
-            .font(.system(size:16,weight:.medium)).foregroundStyle(accent)
-            .disabled(m.phase != .off || m.generating)
-    }
-}
-
-private struct ModelRow:View {
-    let item:LocalModel
-    let current:Bool
-    let choose:()->Void
-    var body:some View {
-        Button(action:choose) {
-            HStack(spacing:12){
-                Image(systemName:"cube").font(.system(size:17,weight:.medium))
-                    .foregroundStyle(current ? accent : .secondary)
-                    .frame(width:34,height:34).background(.white.opacity(0.055),in:HaloShape.compact)
-                VStack(alignment:.leading,spacing:2){
-                    ModelName(item.title).centeredText(.pickerOption)
-                    spacedText(item.techniques.joined(separator:" · ")).centeredText(.glimmer(11)).foregroundStyle(.secondary)
-                    let supported=item.capabilityLabels
-                    spacedText(supported.isEmpty ? "能力未标明":supported.joined(separator:" · "))
-                        .centeredText(.glimmer(11)).foregroundStyle(.secondary)
-                }.lineLimit(1)
-                Spacer(minLength:2)
-                if current {Image(systemName:"checkmark.circle.fill").font(.system(size:17)).foregroundStyle(accent)}
-            }.padding(.horizontal,12).padding(.vertical,7).frame(minHeight:74)
-            .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15) : nil)
-            .contentShape(Rectangle())
-        }.buttonStyle(QuietButton())
-            .help(item.path.isEmpty ? item.menuTitle : item.path)
-            .accessibilityValue(current ? "已选择" : "")
-    }
-
-}
-
-private struct ModelBrowser:View {
-    @ObservedObject var m:Model
-    @State private var search=""
-    @State private var connecting=false
-    var pastedPort:Int? {
-        let address=search.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
-        guard m.phase == .off,address.range(of:#"^(?:http://)?(?:127\.0\.0\.1|localhost):[0-9]{1,5}(?:/v1)?/?$"#,options:.regularExpression) != nil else{return nil}
-        return OpenCodeEndpoint.localPort(address)
-    }
-    func connect(_ port:Int) {
-        guard !connecting else{return}
-        connecting=true
-        Task {
-            let ok=await m.addService(port)
-            connecting=false
-            guard m.browsing,pastedPort==port else{return}
-            if ok {search=""}else{m.showNotice("未找到模型，请检查本机 API 地址。")}
-        }
-    }
-    @State private var folders=false
-    var results:[LocalModel]{
-        let q=search.trimmingCharacters(in:.whitespacesAndNewlines)
-        var items=m.models.filter{q.isEmpty || ([$0.title,$0.menuTitle]+$0.techniques+$0.capabilityLabels).joined(separator:" ").localizedCaseInsensitiveContains(q)}
-        if let i=items.firstIndex(where:{$0.id==m.selected?.id}),i>0{
-            let current=items.remove(at:i)
-            items.insert(current,at:0)
-        }
-        return items
-    }
-    var body:some View {
-        VStack(alignment:.leading,spacing:15){
-            HStack(spacing:10){
-                Text(folders ? "模型目录":"选择模型").centeredText(.modelTitle)
-                if !folders{
-                    Text(String(m.models.count)).monospacedDigit().centeredText(.glimmer(12,500))
-                        .foregroundStyle(accent).padding(.horizontal,8).frame(minWidth:24).frame(height:24).background(accent.opacity(0.10),in:HaloShape.badge)
-                }
-                Spacer()
-                Button{close()}label:{
-                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
-                        .frame(width:26,height:26).haloSurface(HaloShape.compact)
-                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
-            }
-            if folders{
-                Text("移除目录不会删除模型文件").font(.glimmer(11)).foregroundStyle(.secondary)
-                ScrollView{
-                    VStack(spacing:8){
-                        ForEach(m.folders,id:\.self){p in
-                            HStack{
-                                Image(systemName:"folder").foregroundStyle(accent)
-                                spacedText(p).centeredBody().lineLimit(1).truncationMode(.middle).help(p)
-                                Spacer()
-                                Button{m.manageFolder(p);if m.folders.isEmpty{folders=false}}label:{
-                                    Image(systemName:"minus.circle")
-                                }.buttonStyle(QuietButton()).help("从列表移除")
-                            }.padding(12).haloSurface(HaloShape.row).scrollEntry()
-                        }
-                    }.coordinateSpace(name:"entryList")
-                }
-            }else{
-                HStack(spacing:9){
-                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                    SpacedField(query:$search) {
-                        if let port=pastedPort {connect(port)}
-                        else if results.count==1,let first=results.first {choose(first)}
-                    }.offset(y:-0.5).help("搜索模型，或粘贴本机 API 地址")
-                    if !search.isEmpty {Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(QuietButton())}
-                }.padding(.horizontal,12).frame(height:36).haloSurface(HaloShape.control)
-                if let port=pastedPort {
-                    Button{connect(port)}label:{
-                        Label(connecting ? "正在连接":"接入本机",systemImage:"network")
-                            .frame(maxWidth:.infinity).padding(14).haloSurface(HaloShape.row)
-                    }.buttonStyle(QuietButton()).foregroundStyle(accent).disabled(connecting)
-                    Spacer()
-                }else if results.isEmpty {
-                    Text(m.models.isEmpty ? "未发现可启动的本机模型":"没有匹配的模型")
-                        .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
-                } else {
-                    ScrollView{
-                        VStack(spacing:7){
-                            ForEach(results){item in
-                                ModelRow(item:item,current:m.selected?.id==item.id){choose(item)}.scrollEntry()
-                            }
-                        }.padding(1).coordinateSpace(name:"entryList")
-                    }.scrollBounceBehavior(.basedOnSize)
-                }
-            }
-            Divider()
-            HStack(spacing:12){
-                if m.phase == .off{
-                    Button{m.manageFolder();search=""}label:{Label {Text("添加目录").centeredBody()} icon:{Image(systemName:"folder.badge.plus")}}.buttonStyle(QuietButton()).foregroundStyle(accent)
-                        .help("点击添加模型目录，右键指定 MLX 环境")
-                        .contextMenu {
-                            Button("指定 MLX 环境"){m.chooseMLXEnvironment()}
-                            if let path=m.mlxEnvironment {
-                                Text(path)
-                                Button("恢复自动选择"){m.chooseMLXEnvironment(automatic:true)}
-                            }
-                        }
-                    if m.folders.isEmpty { Spacer();spacedText(m.hardware).centeredText(.glimmer(11)).foregroundStyle(.secondary).lineLimit(1) }
-                    else {
-                        Button(folders ? "返回列表":"管理目录"){folders.toggle()}.buttonStyle(QuietButton()).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    RefreshIcon(m:m)
-                }else{
-                    Text(m.borrowed ? "切换时会断开连接，原模型继续运行":"选择其他模型将停止当前模型并切换").font(.glimmer(11)).foregroundStyle(.secondary)
-                }
-            }.frame(height:26)
-        }.padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
-        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-        .onExitCommand {close()}
-    }
-    func close(){m.browsing=false}
-    func choose(_ model:LocalModel){
-        guard m.selectable else{return}
-        m.select(model);close()
-    }
-}
-
-@MainActor final class Delegate:NSObject,NSApplicationDelegate {
-    let m=Model()
-    #if !DEBUG
-    private lazy var updates=AppUpdates(model:m)
-    #endif
-    var window:NSWindow!
-    var status:NSStatusItem!
-    private var modelItems=[NSMenuItem]()
-    private var sharingItems=[NSMenuItem]()
-
-    private var usageUpdates:AnyCancellable?
-    private func watchUsage() {
-        // Closing the window keeps the application alive. Check visibility even
-        // when another app has keyboard focus.
-        let visible=NotificationCenter.default.publisher(for:NSWindow.didChangeOcclusionStateNotification,object:window)
-            .map { [weak window] _ in window?.occlusionState.contains(.visible)==true }
-            .prepend(window.occlusionState.contains(.visible))
-        usageUpdates=m.$page.combineLatest(m.$selected,m.$models,visible)
-            .map {page,selected,models,shown in
-                let name=selected.flatMap {$0.readsOpenCode(in:models) ? $0.name:nil}
-                return UsageSchedule(name:name,visible:shown && page == .usage)
-            }
-            .removeDuplicates()
-            .sink { [weak self] plan in self?.m.usage.watch(plan) }
-    }
-
-    private func actionsMenu(application:Bool)->NSMenu {
-        let menu=NSMenu(title:application ? "Glimmer":"")
-        menu.autoenablesItems=false
-        func add(_ title:String,_ action:Selector,_ key:String="")->NSMenuItem {
-            let item=menu.addItem(withTitle:title,action:action,keyEquivalent:key)
-            item.target=self
-            return item
-        }
-        _=add("显示窗口",#selector(show))
-        modelItems.append(add("启动模型",#selector(toggle)))
-        sharingItems.append(add("网络共享",#selector(openSharing)))
-        _=add("用量统计",#selector(openUsage))
-        _=add("退出软件",#selector(quit),application ? "q":"")
-        return menu
-    }
-    var quitting=false
-    func applicationDidBecomeActive(_ notification:Notification) {m.refreshLoginState()}
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let main=NSMenu()
-        main.addItem(withTitle:"Glimmer",action:nil,keyEquivalent:"").submenu=actionsMenu(application:true)
-        let edit=NSMenu(title:"编辑")
-        for (s,a,k) in [("撤销","undo:","z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
-            edit.addItem(withTitle:s,action:NSSelectorFromString(a),keyEquivalent:k)
-        }
-        main.addItem(withTitle:"编辑",action:nil,keyEquivalent:"").submenu=edit
-        NSApp.mainMenu=main
-        #if DEBUG
-        if CommandLine.arguments.contains("--ui-test"),let path=ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"] {
-            m.base=URL(fileURLWithPath:path)
-            m.portHome=home
-            m.portEnvironment=["OPENCODE_CONFIG":"/dev/null"]
-        }
-        #endif
-        m.beginLaunch(startNow:CommandLine.arguments.contains("--start"))
-        let host=NSHostingController(rootView:Panel(m:m))
-        host.sizingOptions=[.preferredContentSize,.intrinsicContentSize]
-        window=NSWindow(contentViewController:host)
-        window.styleMask=[.titled,.closable,.miniaturizable,.fullSizeContentView]
-        window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=true
-        window.appearance=NSAppearance(named:.darkAqua);window.title="Glimmer";window.titleVisibility = .hidden;window.titlebarAppearsTransparent=true
-        window.isReleasedWhenClosed=false;window.isMovableByWindowBackground=true
-        watchUsage()
-        window.contentView?.superview?.layoutSubtreeIfNeeded()
-        window.center()
-        m.changed={ [weak self] in self?.refresh() }
-        refresh()
-        if CommandLine.arguments.contains("--background") {window.orderFront(nil)}
-        else {show()}
-        #if DEBUG
-        if CommandLine.arguments.contains("--ui-test"){runUITest()}
-        #else
-        updates.start()
-        #endif
-    }
-    func refresh(){
-        if quitting && m.phase == .off {NSApp.reply(toApplicationShouldTerminate:true);return}
-        // Don't create a transient icon on a hidden cold start. Reuse its menu on later toggles.
-        let showIcon = !m.hideMenuBarIcon
-        if status == nil && showIcon {
-            status=NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
-            status.menu=actionsMenu(application:false)
-        }
-        if let status {
-            if status.isVisible != showIcon {status.isVisible=showIcon}
-            let image=m.displayPhase == .ready ? MenuBarIcon.running : MenuBarIcon.idle
-            if status.button?.image !== image {status.button?.image=image}
-            let tooltip=m.access == nil ? "Glimmer":"Glimmer · 网络共享中"
-            if status.button?.toolTip != tooltip {status.button?.toolTip=tooltip}
-        }
-        let title:String
-        switch m.displayPhase {
-        case .off: title="启动模型"
-        case .starting, .loading: title="正在加载"
-        case .ready: title="停止模型"
-        case .stopping: title="正在停止"
-        }
-        let tip=m.displayPhase == .loading ? "取消加载" : nil
-        for item in modelItems where item.title != title || item.toolTip != tip {
-            item.title=title
-            item.toolTip=tip
-            item.isEnabled=m.displayPhase != .stopping
-        }
-        let checked:NSControl.StateValue=m.access == nil ? .off : .on
-        for item in sharingItems where item.state != checked {item.state=checked}
-    }
-    @objc func openSharing(){
-        m.browsing=false;m.choosingContext=false;m.page = .sharing
-        show()
-    }
-    @objc func openUsage(){
-        m.browsing=false;m.choosingContext=false;m.page = .usage
-        show()
-    }
-    @objc func quit(){NSApp.terminate(nil)}
-    @objc func toggle(){if m.phase == .off{if m.selected != nil{m.start()};show()}else{m.stop()}}
-    @objc func show(){NSApp.activate(ignoringOtherApps:true);window.makeKeyAndOrderFront(nil)}
-    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
-    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
-        if m.phase != .off {quitting=true;m.pending=nil;m.stop();return .terminateLater}
-        return .terminateNow
-    }
-}
-@main struct Entry { @MainActor static func main() {
-let app=NSApplication.shared
-let delegate=Delegate()
-app.delegate=delegate
-app.setActivationPolicy(.regular)
-app.run()
-withExtendedLifetime(delegate){} }}

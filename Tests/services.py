@@ -95,5 +95,5 @@ with tempfile.TemporaryDirectory() as tmp:
  subprocess.run([d+'/Services',d,tmp,*ports],check=True,timeout=90,env={**os.environ,'HOME':str(test_home)})
 assert set(compat_probes)=={404,405,501},compat_probes
 assert not any(path=='/api/generate' for path,_ in posts)
-assert [b['context_length'] for path,b in posts if path=='/api/v1/models/load']==[4096,4096]
-assert [b['instance_id'] for path,b in posts if path=='/api/v1/models/unload']==['cancelled-instance','test-instance']
+assert [b['context_length'] for path,b in posts if path=='/api/v1/models/load']==[4096,4096,4096]
+assert [b['instance_id'] for path,b in posts if path=='/api/v1/models/unload']==['cancelled-instance','test-instance','test-instance']

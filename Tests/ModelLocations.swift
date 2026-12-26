@@ -3,10 +3,11 @@
 private let mlxWeightFixture="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
 // GGUF v3 fixture with short text fields and optional uint16 split metadata.
 private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)?=nil,tensors:Int=1,format:Int?=nil,
-                         type:Int=0,elements:Int=1,alignment:Int=32,start:Int=0,payload:Int=4)->String {
+                         type:Int=0,elements:Int=1,alignment:Int=32,start:Int=0,payload:Int=4,contexts:[(String,Int)]=[])->String {
     func number(_ n:Int,_ width:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:width-1)}
     func string(_ value:String)->String {number(value.utf8.count)+value}
     var fields=[String]()
+    for (key,n) in contexts {fields.append(string(key+".context_length")+number(4,4)+number(n,4))}
     if !arch.isEmpty {fields.append(string("general.architecture")+number(8,4)+string(arch))}
     if let title {fields.append(string("general.name")+number(8,4)+string(title))}
     if let format {fields.append(string("general.file_type")+number(4,4)+number(format,4))}
@@ -42,6 +43,11 @@ func checkModelLocations() throws {
     let unknown=try accepted(ggufFixture(type:77,elements:64))
     let pastEnd=try accepted(ggufFixture(type:77,start:32))
     precondition(unknown && !pastEnd)
+    try write(probe,ggufFixture(contexts:[("llama",96),("vision",64)]))
+    let lateArch=LocalModel(backend:.gguf,name:"probe",path:probe.path)
+    precondition(Catalog.inspectedGGUF(lateArch)?.maxContext==96)
+    try write(probe,ggufFixture(contexts:[("vision",64)]))
+    precondition(Catalog.inspectedGGUF(lateArch)?.maxContext==nil)
     let studio=base.appendingPathComponent("custom path/organization/llama")
     try write(studio.appendingPathComponent("studio.gguf"))
     let first=studio.appendingPathComponent("draft-00001-of-00002.gguf")

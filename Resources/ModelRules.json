@@ -1,0 +1,44 @@
+{
+  "spellings": [
+    "Qwen", "DeepSeek", "Llama", "Gemma", "Mistral", "Mixtral", "Phi", "GLM",
+    "MiniMax", "Yi", "GPT", "OSS", "QwQ", "Instruct", "Chat", "Coder",
+    "Thinking", "Base", "Distill", "VL", "MoE", "IT", "MLX", "GGUF",
+    "DFlash2", "NVFP4", "HY", "Flash", "Inkling", "Ling", "NemoChonk", "Hunyuan",
+    "Kimi", "InternVL", "InternLM", "Baichuan", "ERNIE", "MistralSmall", "Magistral", "NVIDIA",
+    "Nemotron", "Granite", "SmolLM", "LFM", "OLMo", "MiniCPM", "Command", "Codestral",
+    "Devstral", "Nano", "Mini", "Small", "Medium", "Large", "Next", "Pro",
+    "Caveling", "Flint", "Ornith", "ChatGLM", "CodeLlama", "StarCoder", "OpenChat", "BGE",
+    "Falcon", "Air", "Lite", "Ultra", "Plus", "Compact", "Balanced", "VLM",
+    "LLM", "OCR", "AI", "SFT", "Vision", "Reasoning"
+  ],
+  "prefixes": [
+    ["^muse[-_ ]*glimmer(?=\\d|[-_: ]|$)", "Muse Glimmer"],
+    ["^Muse Glimmer[-_: ]*(?=\\d)", "Muse Glimmer "],
+    ["^deep[-_ ]+seek(?=\\d|[-_: ]|$)", "DeepSeek"],
+    ["^mini[-_ ]+max(?=\\d|[-_: ]|$)", "MiniMax"],
+    ["^qwen[-_ ]+(?=\\d+(?:\\.\\d+)*(?:$|[-_: ]))", "Qwen"],
+    ["^(llama|gemma|phi|glm)[_ -]*(?=\\d)", "$1-"]
+  ],
+  "capabilities": [
+    ["completion", "文本"], ["text", "文本"], ["image", "视觉"],
+    ["vision", "视觉"], ["tools", "工具"], ["thinking", "思考"],
+    ["reasoning", "思考"], ["audio", "音频"], ["video", "视频"],
+    ["insert", "补全"], ["embedding", "嵌入"]
+  ],
+  "capabilityOrder": [
+    "文本", "视觉", "音频", "视频", "工具", "思考"
+  ],
+  "quantization": "(?<![a-z0-9])(?:(?:ud[-_])?i?q[1-8](?:_(?:k(?:_x{0,3}[sml])?|[01](?:_[48]_[48])?|x{0,3}[sl]|nl|m))?|[2-8][- _]?bit|mxfp[48]|bf16|fp16|fp8|int[248]|awq|gptq|exl2|tq[12]_0)(?![a-z0-9])",
+  "ggufTypes": [
+    "F32", "F16", "Q4_0", "Q4_1", null, null, null, "Q8_0",
+    "Q5_0", "Q5_1", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M",
+    "Q5_K_S", "Q5_K_M", "Q6_K", "IQ2_XXS", "IQ2_XS", "Q2_K_S", "IQ3_XS", "IQ3_XXS",
+    "IQ1_S", "IQ4_NL", "IQ3_S", "IQ3_M", "IQ2_S", "IQ2_M", "IQ4_XS", "IQ1_M",
+    "BF16", null, null, null, "TQ1_0", "TQ2_0", "MXFP4", "NVFP4",
+    "Q1_0", "Q2_0", "F8_E4M3"
+  ],
+  "contextFields": [
+    "max_position_embeddings", "max_seq_len", "max_sequence_length", "max_context_length",
+    "n_positions", "meta.n_ctx_train", "context_length", "max_model_len"
+  ]
+}

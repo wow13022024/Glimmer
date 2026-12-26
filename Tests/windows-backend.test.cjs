@@ -16,6 +16,12 @@ function file(root,rel,bytes) {
     return p;
 }
 
+function checkUsagePrivacy(book,text) {
+    assert.ok(!fs.readFileSync(book.file,'utf8').includes(text));
+    const wal=book.file+'-wal';
+    if (fs.existsSync(wal)) assert.ok(!fs.readFileSync(wal,'utf8').includes(text));
+}
+
 function engineFile(home,exe='llama-server.exe') {
     const engine=file(home,'Engine/'+exe,'MZ');
     fs.chmodSync(engine,0o755);
@@ -274,6 +280,20 @@ test('Ollama 总大小含配置层，同名同大小只出现一次，同名不�
     }
 });
 
+test('优先读取文本配置中的上下文上限，不猜测多架构的未知上限',async t=>{
+    const fields=['max_seq_len','max_context_length','max_model_len','max_sequence_length','n_positions'];
+    const {b}=await fixture(t,null,(_url,_,json)=>json({models:[
+        ...fields.map(key=>({key,type:'llm',max_position_embeddings:4096,text_config:{[key]:98000}})),
+        {key:'fallback',type:'llm',text_config:{max_context_length:true},max_seq_len:8192},
+        {key:'train',type:'llm','llama.context_length':8192,context_length:2048},
+        {key:'nested',type:'llm','vision.context_length':512,text_config:{max_seq_len:8192}},
+        {key:'mixed',type:'llm','vision.context_length':512,'llama.context_length':16384,max_seq_len:8192}
+    ]}));
+    const {models}=await b.invoke('scan');
+    assert.equal(models.length,fields.length+4);
+    for (const model of models) assert.equal(model.maxContext,fields.includes(model.name)?98000:8192,model.name);
+});
+
 test('GGUF 读取上下文时跳过字符串数组，截断时排除，未知上限回退原四档',async t=>{
     const {b,home}=await fixture(t);
     const u32=n=>{const buf=Buffer.alloc(4);buf.writeUInt32LE(n);return buf;};
@@ -395,7 +415,7 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
     await restored.invoke('scan');
     assert.deepEqual((await restored.usageReport(false)).periods[2],usage);
     await restored.invoke('quit');
-    assert.ok(!fs.readFileSync(path.join(opts.dataDir,'usage.json'),'utf8').includes('私密消息'));
+    checkUsagePrivacy(b.usage,'私密消息');
     await b.invoke('select',ol.id);
     assert.deepEqual((await b.usageReport(false)).periods[2].total,
         {calls:1,reported:1,input:30,output:20,cache:70,seconds:0.5,timedTokens:20});
@@ -405,6 +425,54 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
     assert.equal(calls.filter(p=>p==='/api/v1/models/unload').length,1);
     assert.ok(!calls.includes('/api/generate'));
     assert.equal(fs.existsSync(path.join(opts.dataDir,'Glimmer.log')),false);
+});
+
+test('LM Studio 休眠后重新核对引擎并转发到新实例，唤醒失败可重试，停止回收迟到的实例',async t=>{
+    let available=true,loads=0;
+    const pending=Promise.withResolvers(),sent=[],unloaded=[];
+    const {b}=await fixture(t,null,(url,data,json)=>{
+        if (url==='/api/v1/models') return json({models:available ? [{key:'fixture',type:'llm',loaded_instances:[]}]:[]});
+        if (url==='/api/v1/models/load') {
+            const id='session-'+ ++loads;
+            if (loads===3) return pending.resolve(()=>json({instance_id:id}));
+            return json({instance_id:id});
+        }
+        if (url==='/api/v1/models/unload') {
+            unloaded.push(data.instance_id);
+            return json({});
+        }
+        if (url==='/v1/chat/completions') {
+            sent.push(data.model);
+            return json({choices:[{message:{content:'ok'}}]});
+        }
+        assert.fail(url);
+    });
+    await b.invoke('initialize');
+    await b.invoke('idleMinutes',5);
+    await b.invoke('idleEnabled',true);
+    await b.invoke('unifiedAccess',true);
+    const state=await b.invoke('start');
+    const generate=()=>fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:'Glimmer Current',messages:[{role:'user',content:'hi'}]})});
+    await b.sleep(b.track);
+    assert.deepEqual(unloaded,['session-1']);
+    available=false;
+    assert.equal((await generate()).status,502);
+    assert(b.s.sleeping && !b.s.waking);
+    available=true;
+    assert.equal((await (await generate()).json()).choices[0].message.content,'ok');
+    assert.deepEqual(sent,['session-2']);
+    assert.equal(b.s.endpoint,state.endpoint);
+    await b.sleep(b.track);
+    const sending=b.invoke('send','cancel');
+    const complete=await pending.promise;
+    const closing=b.invoke('stop');
+    complete();
+    await sending;
+    assert.equal((await closing).phase,'off');
+    assert.deepEqual(sent,['session-2']);
+    assert.deepEqual(unloaded,['session-1','session-2','session-3']);
+    await assert.rejects(generate());
 });
 
 test('Ollama 本地服务加载、取消对话和停止实例',async t=>{
@@ -581,7 +649,11 @@ test('用真实本机子进程模拟 GGUF 服务，验证端口回退、启动�
 const http = require('node:http')
 const port = Number(process.argv[process.argv.indexOf('--port')+1])
 if (!process.argv.includes('--offline') || process.env.HF_HUB_OFFLINE !== '1') process.exit(2)
-http.createServer((req,res)=>res.end(JSON.stringify({default_generation_settings:{n_ctx:8192}}))).listen(port,'127.0.0.1')`);
+http.createServer((req,res)=>{
+    const chat=req.url==='/v1/chat/completions';
+    const failed=require('node:fs').existsSync(__filename+'.failed');
+    res.end(JSON.stringify(chat?{choices:[{finish_reason:failed?'error':'length'}]}:{default_generation_settings:{n_ctx:8192}}));
+}).listen(port,'127.0.0.1')`);
     fs.chmodSync(engine,0o755);
     opts.env.PATH=path.dirname(process.execPath);
     file(home,'Models/test.gguf',gguf());
@@ -595,6 +667,12 @@ http.createServer((req,res)=>res.end(JSON.stringify({default_generation_settings
     await b.invoke('stop');
     assert.equal((await starting).phase,'off');
     assert.equal(clientURL(),'http://127.0.0.1:'+opts.ports.ollama+'/v1');
+    fs.writeFileSync(engine+'.failed','');
+    const failed=await b.invoke('start');
+    assert.equal(failed.phase,'off');
+    assert.match(failed.error,/聊天/);
+    assert.equal(clientURL(),'http://127.0.0.1:'+opts.ports.ollama+'/v1');
+    fs.unlinkSync(engine+'.failed');
     file(home,'Models/test.gguf',gguf('llama','Llama-3.2-3B-Instruct'));
     const run=await b.invoke('start');
     assert.equal(run.phase,'ready',run.error);
@@ -654,7 +732,7 @@ test('今日、本月、累计按本机日期分组，OpenCode 只读同名 Olla
     assert.deepEqual(periods.map(s=>s.calls),[1,2,3]);
     assert.deepEqual(periods.map(s=>s.reported),[0,1,2]);
     assert.equal(periods[2].timedTokens/periods[2].seconds,5);
-    assert.equal(fs.readFileSync(b.usage.file,'utf8').includes('do not store'),false);
+    checkUsagePrivacy(b.usage,'do not store');
 });
 
 test('自动统计复用快照，跟踪 OpenCode 数据库和 WAL，跨月及本机写入不重复计数',async t=>{
@@ -763,7 +841,7 @@ test('同名文件独立计量，旧记录仅在同名唯一时合并，切回�
     await app.invoke('select',first.id);
     assert.equal((await read()).total.input,500);
     assert.equal(app.usage.rows.length,3);
-    assert.ok(!fs.readFileSync(app.usage.file,'utf8').includes('local.gguf'));
+    checkUsagePrivacy(app.usage,'local.gguf');
 });
 
 test('首次扫描后缓存空列表，仅手动刷新重新发现，单独添加目录不查询服务',async t=>{

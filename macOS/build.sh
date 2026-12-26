@@ -15,7 +15,7 @@ swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 \
     macOS/*.swift -o "$d/MacOS/Glimmer"
 ditto "$engine" "$d/Resources/Engine"
 cp "$work/Halo.icns" "$work/Halo.iconset/icon_128x128.png" "${engine%/*}/"*-LICENSE "$d/Resources/"
-cp Resources/Lucide/* Resources/{Share,Usage}.svg Resources/ChironGoRoundTCVF.ttf Resources/ChironGoRoundTC-LICENSE.md "$d/Resources/"
+cp Resources/ModelRules.json Resources/Lucide/* Resources/{Share,Usage,UserAvatar}.svg Resources/Tea.png Resources/ChironGoRoundTCVF.ttf Resources/ChironGoRoundTC-LICENSE.md "$d/Resources/"
 cp -R macOS/zh-Hans.lproj "$d/Resources/"
 python3 - "$d/Info.plist" <<'PY'
 import base64,json,sys,plistlib

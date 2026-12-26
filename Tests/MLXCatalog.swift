@@ -16,6 +16,20 @@ func checkMLXCatalog() throws {
     precondition(card.capabilityLabels==["文本","视觉","音频","视频","工具","思考","CUSTOM"])
     let gguf=LocalModel(backend:.gguf,name:"Llama-3.2-3B-Q4_K_M_Instruct")
     precondition(gguf.badges==["GGUF","Q4_K_M"] && gguf.title=="Llama-3.2 3B-Instruct")
+    var abbreviated=LocalModel(backend:.gguf,name:"qwen4-35b-a3b-Q4_K_M",modelName:"Qwen4 35B")
+    precondition(abbreviated.title=="Qwen4 35B-A3B")
+    abbreviated.modelName="Qwen4 32B"
+    precondition(abbreviated.title=="Qwen4 32B")
+    precondition(LocalModel.searchKey("QWEN4 35B A3B")==LocalModel.searchKey(quantized.title))
+    precondition(LocalModel.searchKey("version2.5") != LocalModel.searchKey("version25"))
+    let list=[quantized,service,abbreviated].map(ModelListItem.init)
+    let filtered=ModelListItem.results(list,query:"QWEN4 35B A3B",selectedID:service.id)
+    // The GGUF's original filename stays searchable even when its metadata overrides the title.
+    precondition(filtered.map(\.id)==[service.id,quantized.id,abbreviated.id])
+    precondition(ModelListItem.results(list,query:"4bit",selectedID:nil).map(\.id)==[quantized.id])
+    precondition(ModelListItem.results(list,query:"Qwen4 32B",selectedID:nil).map(\.id)==[abbreviated.id])
+    precondition(ModelListItem.results(list,query:"   ",selectedID:nil).map(\.id)==list.map(\.id))
+    precondition(quantized.displayTitle(["MLX"])=="Qwen4 35B-A3B-4bit" && quantized.title=="Qwen4 35B-A3B")
     let root=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let folder=root.appendingPathComponent("中文 模型")
     try fm.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -40,6 +54,26 @@ func checkMLXCatalog() throws {
     let firstSize=try weights("model.safetensors",["a"])
     let models=Catalog.files([folder.path],defaults:false)
     precondition(models.count==1 && models[0].backend == .mlx && models[0].maxContext==8192)
+    let generic=root.appendingPathComponent("model")
+    try put("config.json",#"{"model_type":"qwen4","_name_or_path":"team/qwen4-35b-a3b-4bit"}"#)
+    precondition(Catalog.inspectedMLX(folder)?.modelName==nil)
+    try fm.copyItem(at:folder,to:generic)
+    let hint=Catalog.inspectedMLX(generic)!
+    precondition(hint.name=="model" && hint.title=="Qwen4 35B-A3B" && hint.badges==["MLX","4bit"])
+    precondition(AppleCLI.family(hint)==nil)
+    try Data(#"{"model_type":"llama","_name_or_path":"/tmp/private/file2"}"#.utf8).write(to:generic.appendingPathComponent("config.json"))
+    precondition(Catalog.inspectedMLX(generic)?.modelName==nil)
+    try fm.removeItem(at:generic)
+    for key in ["max_seq_len","max_context_length","max_model_len","max_sequence_length","n_positions"] {
+        try put("config.json",#"{"model_type":"llama","max_position_embeddings":4096,"text_config":{"\#(key)":98000}}"#)
+        precondition(Catalog.inspectedMLX(folder)?.contexts.last==98000.0/1024,key)
+    }
+    precondition(Catalog.contextLimit(["text_config":["max_context_length":true],"max_position_embeddings":8192])==8192)
+    precondition(Catalog.contextLimit(["vision.context_length":512,"llama.context_length":16384,"max_seq_len":8192])==8192)
+    precondition(Catalog.contextLimit(["vision.context_length":512,"llama.context_length":16384])==nil)
+    precondition(Catalog.contextLimit(["llama.context_length":16384,"context_length":2048])==16384)
+    precondition(Catalog.contextLimit(["vision.context_length":512,"text_config":["max_seq_len":8192]])==8192)
+    try put("config.json",#"{"model_type":"llama","max_position_embeddings":8192}"#)
     func resolve(_ preferred:String?=nil)throws->URL {try MLXRuntime.resolve(models[0],preferredEnvironment:preferred,environment:[:],userHome:root)}
     func rejects(_ part:String) throws {
         do {_ = try resolve();preconditionFailure("unexpected successful resolution")}

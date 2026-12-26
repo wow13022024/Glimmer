@@ -6,15 +6,16 @@ const fs = require('node:fs');
 const os = require('node:os');
 const {pathToFileURL} = require('node:url');
 const {chromium} = require(process.env.PLAYWRIGHT_PACKAGE || path.join(os.homedir(),'.agents/runtime/playwright/node_modules/playwright'));
-function preload(){
+const modelRules=require('../Resources/ModelRules.json');
+function preload(rules){
   const models = [
     {id:'q',name:'qwen4:35b-a3b-dflash2-nvfp4',title:'Qwen4 35B-A3B',backend:'Ollama',badges:['Ollama','NVFP4','DFlash2'],capabilities:['文本','视觉','工具','思考'],size:36682000000},
     {id:'g',name:'Gemma-4-Q4_K_M',title:'Gemma-4-Q4_K_M',backend:'GGUF',badges:['GGUF','Q4_K_M'],size:12e9},
     {id:'l',name:'Lab/DeepSeek-Long-Name-Model-Example',title:'Lab/DeepSeek-Long-Name-Model-Example',backend:'LM Studio',badges:['LM Studio'],size:7e9}
   ];
   const state={models,selected:models[0],context:32,contextOptions:[8,16,32,64],phase:'off',endpoint:'http://127.0.0.1:11434',turns:[],folders:[],hardware:'AMD Ryzen 7 9700X',memoryGB:32,generating:false,error:'',
-    launchAtLogin:false,autoConnect:false,hideTrayIcon:false,autoCheckUpdates:true};
-  const shareOff={sharing:false,shareBusy:false,shareURL:'',shareModel:'',shareError:''};
+    launchAtLogin:false,autoConnect:false,hideTrayIcon:false,hideTaskbarIcon:false,autoCheckUpdates:true,idleEnabled:false,idleMinutes:15,unifiedAccess:false,unifiedPort:null};
+  const shareOff={sharing:false,shareBusy:false,shareDevices:0,shareURL:'',shareModel:'',shareError:''};
   const sharedModels=new Set();
   const refreshSharing=()=>{
     const shareEnabled=sharedModels.has(state.selected?.id);
@@ -26,6 +27,7 @@ function preload(){
   refreshSharing();
   window.calls=[];
   window.setState = obj => { Object.assign(state,obj); window.notify('state',structuredClone(state)); };
+  window.setShareDevices=count=>{state.shareDevices=count;window.notify('shareDevices',count);};
   window.glimmer={
     on:cb=>{window.notify=cb;},
     async invoke(action,arg) {
@@ -39,9 +41,17 @@ function preload(){
           return {...structuredClone(state),addedService:window.connected};
         case 'context':state.context=arg;break;
         case 'launchAtLogin':
+        case 'idleEnabled':
+        case 'idleMinutes':
+        case 'unifiedAccess':
         case 'autoConnect':
-        case 'autoCheckUpdates':
-        case 'hideTrayIcon':state[action]=arg;break;
+        case 'autoCheckUpdates':state[action]=arg;break;
+        case 'hideTrayIcon':
+        case 'hideTaskbarIcon':
+          if (window.delayIconChange && !await new Promise(resolve=>window.saveIcons=resolve)) break;
+          state[action]=arg;
+          if (arg) state[action==='hideTrayIcon'?'hideTaskbarIcon':'hideTrayIcon']=false;
+          break;
         case 'start':state.phase='ready';state.readySince=Date.now();refreshSharing();break;
         case 'stop':state.phase='off';state.readySince=null;refreshSharing();break;
         case 'share':
@@ -52,30 +62,39 @@ function preload(){
           if(window.cancelReset)return;
           state.shareKeyError=window.resetError || '';
           state.shareError=state.shareKeyError;
+          if (!state.shareKeyError) state.shareDevices=0;
           break;
         case 'select':state.selected=models.find(m=>m.id===arg);refreshSharing();break;
         case 'addFolder':state.folders.push(arg);break;
         case 'removeFolder':state.folders=[];break;
         case 'send':
           if (window.failSend) {state.error='未收到文本回复，请重试。';break;}
+          if (window.waitForCancel) {
+            window.setState({error:'',generating:true});
+            await new Promise(resolve=>window.endReply=resolve);
+            break;
+          }
           state.turns.push({role:'user',content:arg},{role:'assistant',content:'已收到。'});
           state.generating=true;
           break;
-        case 'cancel':state.generating=false;break;
+        case 'cancel':state.generating=false;window.endReply?.();break;
         case 'clear':state.turns=[];break;
       }
       window.setState({});
       return structuredClone(state);
     },
     async window(action,arg){
+      if(action==='modelRules')return rules;
       window.calls.push([action,arg]);
+      if(action==='about')return {version:window.previewVersion,project:'https://github.com/wow13022024/Glimmer',feedback:'mooebing@gmail.com'};
+      if(action==='openFeedback')return window.delayMail ? new Promise(resolve=>window.finishMail=resolve):!window.mailUnavailable;
       if (action==='checkUpdates') window.notify('update',{phase:'checking'});
       if (action==='dismissUpdate') window.notify('update',{phase:'idle'});
       if (action==='installUpdate') window.notify('update',{phase:'downloading',progress:0});
       if (action==='height') window.resizeTarget=arg;
       if (action==='usage') return window.delayUsage ? new Promise(resolve=>window.releaseUsage=resolve):structuredClone(window.totals);
       if (action==='folder') return 'C:\\Models';
-      if (action==='copy') return true;
+      if (action==='copy' || action==='localCopy') return true;
       if (action==='shareCopy') return state.sharing && !state.shareBusy;
     }
   };
@@ -86,6 +105,19 @@ async function checkPageEntries(page,selector,count){
     return !row.getAnimations().length && style.opacity==='1' && style.transform==='none';
   })),selector+' 进入页面时应直接显示全部可见卡片');
   const result=await page.locator(selector).evaluate((el,count)=>{
+    const original=Array.from(el.children).filter(row=>!row.hidden);
+    if (original.length>count) {
+      const bounds=el.getBoundingClientRect();
+      const last=original[count], top=last.getBoundingClientRect().top;
+      const fits=original[count-1].getBoundingClientRect().bottom<=bounds.bottom && top>=bounds.bottom;
+      el.scrollTop=top-bounds.bottom+10;
+      el.dispatchEvent(new Event('scroll'));
+      const animated=original.filter(row=>row.getAnimations().length);
+      el.scrollTop=0;
+      el.dispatchEvent(new Event('scroll'));
+      for (const motion of el.getAnimations({subtree:true}))motion.finish();
+      return [fits,animated.length===1 && animated[0]===last];
+    }
     const rows=Array.from({length:count+1-el.children.length},()=>{
       const row=el.firstElementChild.cloneNode(true);
       for(const node of [row,...row.querySelectorAll('[id]')])node.removeAttribute('id');
@@ -179,6 +211,76 @@ async function checkUpdates(page,view){
   await page.click('#notice');
   assert.equal(await auto.getAttribute('aria-checked'),'true');
 }
+async function checkAbout(page,view,homeHeight){
+  const version=require('../version.json').version;
+  await page.evaluate(v=>{window.previewVersion=v;},version);
+  const about=page.getByRole('button',{name:'关于软件',exact:true});
+  const [info,gear,back]=await Promise.all([about,page.locator('#showSettings'),page.locator('#dismissShortcuts')].map(el=>el.boundingBox()));
+  assert.deepEqual(info,{...gear,x:gear.x-36});
+  assert.equal(back.x-gear.x,36);
+  assert.equal(await about.locator('img').getAttribute('src'),'Lucide/book-open.svg');
+  assert(await about.locator('img').evaluate(img=>img.naturalWidth>0));
+  await about.click();
+  const panel=page.getByRole('dialog',{name:'关于软件',exact:true});
+  await panel.waitFor();
+  assert.equal(await panel.locator('strong').textContent(),'GLIMMER');
+  assert.equal(await page.textContent('#aboutVersion'),'版本 '+version);
+  assert.equal(await page.getAttribute('#aboutContent > img','src'),'Icon.png');
+  assert.equal(await page.textContent('#projectAddress span'),'github.com/wow13022024/Glimmer');
+  assert(await page.locator('#projectAddress span').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  assert.equal(await page.getAttribute('#openProject','title'),'https://github.com/wow13022024/Glimmer');
+  assert.equal(await page.getAttribute('#openFeedback','title'),'mooebing@gmail.com');
+  const buttons=panel.locator('.actions button');
+  assert.deepEqual(await buttons.allTextContents(),['项目地址','意见反馈','请我喝茶']);
+  assert(await buttons.evaluateAll(items=>items.every(el=>{
+    const rect=el.getBoundingClientRect(),first=items[0].getBoundingClientRect();
+    const style=getComputedStyle(el),reference=getComputedStyle(items[0]);
+    return rect.y===first.y && rect.width===108 && rect.height===44 && el.scrollWidth<=el.clientWidth &&
+      style.background===reference.background && style.color===reference.color &&
+      el.querySelector('span').getBoundingClientRect().y===items[0].querySelector('span').getBoundingClientRect().y;
+  })));
+  assert(await panel.locator('img').evaluateAll(images=>images.every(img=>img.naturalWidth>0)));
+  assert(await page.isHidden('#shortcuts') && await page.isHidden('#teaContent'));
+  await view('about');
+  await page.click('#projectAddress');
+  await page.click('#openProject');
+  const mailCalls=()=>page.evaluate(()=>window.calls.filter(([name])=>name==='openFeedback'));
+  await page.evaluate(()=>{window.delayMail=true;});
+  await page.dblclick('#openFeedback');
+  await page.keyboard.down('Enter');
+  assert.deepEqual(await mailCalls(),[['openFeedback',undefined]]);
+  await page.evaluate(()=>{window.delayMail=false;window.finishMail(true);});
+  await page.waitForFunction(()=>document.querySelector('#openFeedback').ariaBusy==='false');
+  await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  assert.equal((await mailCalls()).length,1,'按住回车不得重复创建反馈邮件');
+  assert(await page.isHidden('#notice'));
+  await page.evaluate(()=>{window.mailUnavailable=true;});
+  await page.keyboard.press('Enter');
+  await page.locator('#notice').waitFor();
+  assert.equal((await mailCalls()).length,2,'松开后再次主动点击或按键可重新尝试');
+  assert.equal(await page.textContent('#notice'),'请发邮件至 mooebing@gmail.com');
+  await page.click('#notice');
+  await page.locator('#notice').waitFor({state:'hidden'});
+  await page.evaluate(()=>{window.mailUnavailable=false;});
+  await page.click('#support');
+  assert(await page.getByRole('dialog',{name:'请我喝茶',exact:true}).isVisible());
+  assert.equal(await page.locator('#teaContent img').getAttribute('src'),'Tea.png');
+  assert.deepEqual(await page.evaluate(()=>window.calls.filter(([name])=>name==='openProject')),[['openProject',undefined],['openProject',undefined]]);
+  await view('tea');
+  const fits=()=>page.locator('#aboutPanel').evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight);
+  await page.setViewportSize({width:390,height:360});
+  assert(await fits());
+  await page.keyboard.press('Escape');
+  assert(await panel.isVisible() && await fits());
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'support');
+  await page.click('#support');
+  await page.getByRole('button',{name:'返回关于软件'}).click();
+  await page.getByRole('button',{name:'返回功能'}).click();
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'showAbout');
+  assert.equal(await page.evaluate(()=>window.resizeTarget),homeHeight);
+  await page.setViewportSize({width:390,height:homeHeight});
+}
 async function checkSettingsPanel(page,view,homeHeight){
   const gear=page.locator('#showSettings'),panel=page.locator('#settingsPanel');
   const close=await page.locator('#dismissShortcuts').boundingBox(),icon=await gear.boundingBox();
@@ -190,8 +292,8 @@ async function checkSettingsPanel(page,view,homeHeight){
   await checkPageEntries(page,'#settingRows',4);
   assert(await page.getByRole('dialog',{name:'设置',exact:true}).isVisible());
   assert(await page.isHidden('#shortcuts') && await gear.isHidden());
-  assert.deepEqual(await panel.getByRole('switch').evaluateAll(rows=>rows.map(el=>[el.id,el.offsetHeight])),
-    [['launchAtLogin',56],['autoConnect',56],['hideTrayIcon',56],['autoCheckUpdates',56]]);
+  assert.deepEqual(await panel.getByRole('switch').evaluateAll(rows=>rows.map(el=>[el.id,el.closest('.preference').offsetHeight])),
+    [['launchAtLogin',56],['autoConnect',56],['hideTrayIcon',56],['hideTaskbarIcon',56],['autoCheckUpdates',56],['idleEnabled',56],['unifiedAccess',56]]);
   assert(await panel.locator('.preferenceText').evaluateAll(labels=>labels.length>0 && labels.every(label=>{
     const [title,detail]=label.children;
     return detail.offsetTop>=title.offsetTop+title.offsetHeight &&
@@ -209,10 +311,15 @@ async function checkSettingsPanel(page,view,homeHeight){
       return safe;
     });
   }),'空间不足时名称和描述应独立在末尾省略，开关位置不变');
-  assert(await panel.locator('img').evaluateAll(images=>images.length===3 && images.every(img=>img.naturalWidth>0)));
+  assert(await panel.locator('img').evaluateAll(images=>images.length===4 && images.every(img=>img.naturalWidth>0)));
   const login=panel.getByRole('switch',{name:'开机自启',exact:true});
   const connect=panel.getByRole('switch',{name:'自动连接',exact:true});
   const tray=panel.getByRole('switch',{name:'隐藏托盘图标',exact:true});
+  const taskbar=panel.getByRole('switch',{name:'隐藏任务栏图标',exact:true});
+  const checkIcons=async (trayHidden,taskbarHidden)=>{
+    assert.deepEqual(await Promise.all([tray.isChecked(),taskbar.isChecked()]),[trayHidden,taskbarHidden]);
+    assert.equal(await page.evaluate(()=>window.resizeTarget),homeHeight);
+  };
   const check=async (a,b)=>{
     assert.deepEqual(await Promise.all([login,connect].map(s=>s.getAttribute('aria-checked'))),[String(a),String(b)]);
     assert.equal(await page.evaluate(()=>window.resizeTarget),homeHeight);
@@ -235,10 +342,26 @@ async function checkSettingsPanel(page,view,homeHeight){
   };
   await check(false,false);
   await view('settings-panel');
-  await checkUpdates(page,view);
-  assert.equal(await tray.getAttribute('aria-checked'),'false');
+  await checkIcons(false,false);
   await drag(tray,true);
-  assert.equal(await tray.getAttribute('aria-checked'),'true');
+  await checkIcons(true,false);
+  await page.evaluate(()=>{window.delayIconChange=true;});
+  await taskbar.click();
+  await checkIcons(false,true);
+  await tray.click();
+  await checkIcons(false,true);
+  await page.evaluate(()=>{window.delayIconChange=false;window.saveIcons(false);});
+  await checkIcons(true,false);
+  await drag(taskbar,true);
+  await checkIcons(false,true);
+  assert.equal(await page.getAttribute('#close','aria-label'),'关闭窗口');
+  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+  await view('settings-taskbar');
+  await taskbar.press('Enter');
+  await checkIcons(false,false);
+  await taskbar.click();
+  await tray.press('Space');
+  await checkIcons(true,false);
   assert.equal(await page.getAttribute('#close','aria-label'),'关闭窗口并最小化到任务栏');
   await check(false,false);
   assert(await panel.evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
@@ -264,10 +387,135 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert(await page.isVisible('#shortcuts') && await panel.isHidden());
   await gear.click();
   await check(true,false);
+  await checkUpdates(page,view);
   await page.evaluate(()=>window.setState({launchAtLogin:false}));
   await check(false,false);
   assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>['launchAtLogin','autoConnect'].includes(op))),
     [['launchAtLogin',true],['launchAtLogin',false],['autoConnect',true],['launchAtLogin',true],['autoConnect',false]]);
+  const idle=panel.getByRole('switch',{name:'智能休眠',exact:true});
+  const showIdle=panel.getByRole('button',{name:'选择智能休眠时长'});
+  const checkIdle=async (minutes,enabled)=>{
+    assert.equal(await idle.isChecked(),enabled);
+    assert.equal(await page.textContent('#idleHint'),'空闲 '+minutes+' 分钟后释放内存');
+    assert(await page.locator('#idleHint').evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
+    assert(await page.isHidden('#idleOptions'));
+  };
+  await checkIdle(15,false);
+  const rows=page.locator('#settingRows');
+  await rows.evaluate(el=>{el.scrollTop=el.scrollHeight;});
+  await page.waitForTimeout(340);
+  const initialTop=await rows.evaluate(el=>el.scrollTop);
+  await showIdle.click();
+  assert(await page.getByRole('dialog',{name:'智能休眠',exact:true}).isVisible());
+  assert(await rows.isHidden() && await page.isHidden('#checkUpdates'));
+  assert.equal(await page.evaluate(()=>window.resizeTarget),homeHeight);
+  assert.deepEqual(await panel.locator('#idleOptions button').allTextContents(),['5 分钟','15 分钟','30 分钟','60 分钟']);
+  assert.equal(await page.evaluate(()=>document.activeElement.value),'15');
+  assert(await panel.locator('#idleOptions button').evaluateAll(buttons=>buttons.every((b,i)=>{
+    const bounds=b.getBoundingClientRect();
+    return b.scrollWidth<=b.clientWidth && bounds.height===50 && bounds.bottom<=innerHeight &&
+      (!i || bounds.top===buttons[i-1].getBoundingClientRect().bottom);
+  })));
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  await checkIdle(5,false);
+  assert.equal(await rows.evaluate(el=>el.scrollTop),initialTop);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'showIdle');
+  await drag(idle,true);
+  await checkIdle(5,true);
+  await page.click('#showIdle > svg');
+  assert.equal(await page.evaluate(()=>document.activeElement.value),'5');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Escape');
+  await checkIdle(5,true);
+  await page.click('#idleHint');
+  await page.getByRole('button',{name:'返回设置'}).click();
+  await checkIdle(5,true);
+  for(const value of [30,60,15]) {
+    await showIdle.click();
+    await panel.locator('#idleOptions button[value="'+value+'"]').click();
+    await checkIdle(value,true);
+    assert.equal(await rows.evaluate(el=>el.scrollTop),initialTop);
+  }
+  await idle.click();
+  await checkIdle(15,false);
+  await page.click('#idleTitle');
+  assert.deepEqual(await panel.locator('#idleOptions button[aria-pressed="true"]').allTextContents(),['15 分钟']);
+  assert.equal(await panel.locator('#idleOptions svg:visible').count(),1);
+  await view('settings-idle');
+  await page.click('#dismissSettings');
+  await idle.press('Space');
+  await checkIdle(15,true);
+  assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>op==='idleMinutes'||op==='idleEnabled')),
+    [['idleMinutes',5],['idleEnabled',true],['idleMinutes',30],['idleMinutes',60],['idleMinutes',15],
+      ['idleEnabled',false],['idleEnabled',true]]);
+  const unified=panel.getByRole('switch',{name:'统一接入',exact:true});
+  const detail=panel.getByRole('switch',{name:'启用接入',exact:true});
+  assert(await page.isHidden('#unifiedFields'));
+  await unified.click();
+  assert.equal(await unified.getAttribute('aria-checked'),'true');
+  assert(await page.isHidden('#unifiedFields'));
+  const position=await page.locator('#settingRows').evaluate(el=>el.scrollTop);
+  assert(position>0);
+  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+  const arrow=page.locator('#showUnified > svg');
+  const [chevron,track,other]=await Promise.all([arrow,unified.locator('.switchTrack'),tray.locator('.switchTrack')].map(el=>el.boundingBox()));
+  assert.equal(track.x,other.x);
+  assert.equal(track.x-chevron.x-chevron.width,12);
+  assert.equal(chevron.y+chevron.height/2,track.y+track.height/2);
+  const idleArrow=await page.locator('#showIdle > svg').boundingBox();
+  const idleTrack=await idle.locator('.switchTrack').boundingBox();
+  assert.equal(idleArrow.x,chevron.x);
+  assert.equal(idleTrack.x,track.x);
+  assert.equal(idleArrow.y+idleArrow.height/2,idleTrack.y+idleTrack.height/2);
+  await view('settings-access-row');
+  await page.click('#unifiedTitle');
+  assert(await page.getByRole('dialog',{name:'统一接入',exact:true}).isVisible());
+  assert(await page.isHidden('#settingRows') && await page.isHidden('#checkUpdates'));
+  assert.equal(await detail.getAttribute('aria-checked'),'true');
+  assert(await page.isVisible('#unifiedFields') && await page.isDisabled('#unifiedURL'));
+  assert.equal(await page.textContent('#unifiedURL'),'启动模型后可复制');
+  await page.evaluate(()=>window.setState({unifiedPort:11436}));
+  assert.equal(await page.textContent('#unifiedURL'),'http://127.0.0.1:11436/v1');
+  assert.equal(await page.textContent('#unifiedAlias'),'Glimmer Current');
+  assert.equal(await page.getAttribute('#unifiedAlias','aria-label'),'复制模型 ID');
+  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+  assert(await panel.locator('#unifiedFields').evaluate(el=>{
+    const viewport=el.parentElement.getBoundingClientRect();
+    return el.getBoundingClientRect().bottom<=viewport.bottom &&
+      [...el.querySelectorAll('button span')].every(text=>text.scrollWidth<=text.clientWidth);
+  }),'统一接入的本机 API 和模型 ID 应完整显示');
+  await view('settings-unified');
+  for (const selector of ['#unifiedURL','#unifiedAlias']) {
+    await page.click(selector);
+    assert.equal(await page.textContent(selector),'已复制');
+  }
+  assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>op==='localCopy')),
+    [['localCopy','localURL'],['localCopy','localAlias']]);
+  await page.keyboard.press('Escape');
+  assert(await page.isVisible('#settingRows') && await page.isVisible('#checkUpdates'));
+  assert.equal(await page.locator('#settingRows').evaluate(el=>el.scrollTop),position);
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'showUnified');
+  await arrow.click();
+  assert(await detail.isVisible() && await detail.isChecked());
+  await page.keyboard.press('Escape');
+  await page.click('#showUnified .preferenceIcon');
+  assert.equal(await page.textContent('#unifiedAlias'),'Glimmer Current');
+  await drag(detail,false);
+  assert(await page.isDisabled('#unifiedAlias') && await page.isDisabled('#unifiedURL'));
+  assert.deepEqual(await page.locator('#unifiedFields button').allTextContents(),['—','—']);
+  await page.getByRole('button',{name:'返回设置'}).click();
+  assert(await page.isHidden('#unifiedFields'));
+  assert.equal(await unified.getAttribute('aria-checked'),'false');
+  assert.equal(await page.locator('#settingRows').evaluate(el=>el.scrollTop),position);
+  await page.locator('#showUnified').press('Enter');
+  assert.equal(await detail.getAttribute('aria-checked'),'false');
+  await detail.press('Space');
+  assert.equal(await page.textContent('#unifiedAlias'),'Glimmer Current');
+  await page.keyboard.press('Escape');
+  await drag(unified,false);
+  assert.deepEqual(await page.evaluate(()=>window.calls.filter(([op])=>op==='unifiedAccess').map(([,v])=>v)),[true,false,true,false]);
+  assert.equal(await page.evaluate(()=>window.resizeTarget),homeHeight);
   await page.click('#dismissSettings');
   assert(await page.locator('#shortcuts').evaluate(el=>!el.getAnimations({subtree:true}).length),'从设置返回功能时不播放入场动画');
 }
@@ -535,7 +783,7 @@ async function checkUsageUpdates(browser,url){
   const page=await browser.newPage({viewport:{width:390,height:370},locale:'zh-CN'});
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
-  await page.addInitScript(preload);
+  await page.addInitScript(preload,modelRules);
   const now=new Date(2026,11,24,10);
   await page.clock.install({time:now});
   await page.clock.pauseAt(new Date(now.getTime()+1000));
@@ -642,7 +890,7 @@ async function checkWindowEdges(browser,url){
   for (const scale of [1,1.25,1.5,1.75,2]) {
     const page=await browser.newPage({viewport:{width:390,height:367},deviceScaleFactor:scale});
     try {
-      await page.addInitScript(preload);
+      await page.addInitScript(preload,modelRules);
       await page.goto(url);
       await page.waitForFunction(()=>window.resizeTarget);
       const checkEdges=async()=>{
@@ -723,9 +971,9 @@ async function run(){
   const browser=await chromium.launch({channel:'chromium',ignoreDefaultArgs:['--hide-scrollbars']});
   try {
     await checkTray(browser,root);
-    for(const f of ['index.html','style.css','renderer.js'])fs.copyFileSync(path.join(root,'Windows',f),path.join(tmp,f));
+    for(const f of ['index.html','style.css','model-display.js','renderer.js'])fs.copyFileSync(path.join(root,'Windows',f),path.join(tmp,f));
     fs.cpSync(path.join(root,'Resources','Lucide'),path.join(tmp,'Lucide'),{recursive:true});
-    for(const f of ['Icon.png','Share.svg','Usage.svg','ChironGoRoundTCVF.ttf'])fs.copyFileSync(path.join(root,'Resources',f),path.join(tmp,f));
+    for(const f of ['Icon.png','UserAvatar.svg','Tea.png','Share.svg','Usage.svg','ChironGoRoundTCVF.ttf'])fs.copyFileSync(path.join(root,'Resources',f),path.join(tmp,f));
     await checkWindowEdges(browser,pathToFileURL(path.join(tmp,'index.html')).href);
     await checkUsageUpdates(browser,pathToFileURL(path.join(tmp,'index.html')).href);
     const page=await browser.newPage({viewport:{width:390,height:370},locale:'zh-CN',deviceScaleFactor:2,reducedMotion:'no-preference'});
@@ -733,7 +981,7 @@ async function run(){
     page.on('pageerror',e=>errors.push(e.message));
     page.on('console',msg=>{if(msg.type()==='error')errors.push(msg.text());});
     page.setDefaultTimeout(4000);
-    await page.addInitScript(preload);
+    await page.addInitScript(preload,modelRules);
     await page.goto(pathToFileURL(path.join(tmp,'index.html')).href);
     for (const colorScheme of ['dark','light']) {
       await page.emulateMedia({colorScheme});
@@ -814,6 +1062,11 @@ async function run(){
     await page.evaluate(()=>window.setState({selected:{backend:'GGUF',id:'file',name:'weights-Q4_K_M',
       modelName:'Llama-3.2-3B-Instruct',badges:['GGUF','Q4_K_M']}}));
     assert.equal(await page.getAttribute('#model','aria-label'),'Llama-3.2 3B-Instruct');
+    for (const [modelName,title] of [['Qwen4 35B','Qwen4 35B-A3B'],['Qwen4 32B','Qwen4 32B']]) {
+      await page.evaluate(modelName=>window.setState({selected:{backend:'GGUF',id:'file',name:'qwen4-35b-a3b-Q4_K_M',
+        modelName,badges:['GGUF','Q4_K_M']}}),modelName);
+      assert.equal(await page.getAttribute('#model','aria-label'),title);
+    }
     await page.evaluate(models=>window.setState({models,selected:models[0]}),normalModels);
     for (const [name,badges,expected] of require('./model-titles.json')) {
       await page.evaluate(selected=>window.setState({selected}),{...normalModel,name,badges});
@@ -872,6 +1125,7 @@ async function run(){
     assert.equal(await page.textContent('#settings'),'功能');
     assert.equal(await page.getAttribute('#settings img','src'),'Lucide/layout-grid.svg');
     assert(await page.isHidden('#showSettings') && await page.isHidden('#settingsPanel'));
+    assert(await page.isHidden('#showAbout') && await page.isHidden('#aboutPanel'));
     await stablePress('#settings');
     await page.click('#settings');
     assert(await page.isVisible('#shortcuts') && await page.isHidden('#settings'));
@@ -887,6 +1141,7 @@ async function run(){
     assert.deepEqual(await page.locator('#shortcuts strong').allTextContents(),['网络共享','用量统计']);
     assert(await page.locator('#shortcuts img').evaluateAll(images=>images.length===2 && images.every(img=>img.naturalWidth>0)));
     assert.equal(await page.evaluate(()=>window.resizeTarget),homeHeight);
+    await checkAbout(page,view,homeHeight);
     await checkSettingsPanel(page,view,homeHeight);
     // SVG gradients can re-rasterize with one-bit differences. Compare the text area.
     await stablePress('#showShare span');
@@ -907,17 +1162,21 @@ async function run(){
       assert.equal(await page.getAttribute('#appIcon','aria-expanded'),'false');
       assert(await page.isVisible('#model'));
     }
-    for (const fromSettings of [false,true]) for (const event of ['browse','sharePanel','usagePanel']) {
+    for (const fromSettings of [false,true,'unified','idle','tea']) for (const event of ['browse','sharePanel','usagePanel']) {
       await page.click('#appIcon');
-      if (fromSettings) await page.click('#showSettings');
+      if (fromSettings==='tea') {await page.click('#showAbout');await page.click('#support');}
+      else if (fromSettings) await page.click('#showSettings');
+      if (fromSettings==='unified') await page.click('#showUnified');
+      if (fromSettings==='idle') await page.click('#showIdle');
       await page.evaluate(event=>window.notify(event),event);
-      assert(await page.isHidden('#shortcuts') && await page.isHidden('#settingsPanel'));
+      assert(await page.isHidden('#shortcuts') && await page.isHidden('#settingsPanel') && await page.isHidden('#aboutPanel') && await page.isHidden('#teaContent') &&
+        await page.isHidden('#unifiedPanel') && await page.isHidden('#idleOptions'));
       assert(await page.isVisible(event==='browse'?'#picker':'#'+event));
       await page.keyboard.press('Escape');
       assert(await page.isVisible('#model'));
     }
     await stablePress('#model');
-    assert(await page.locator('.actions img').evaluateAll(images=>images.length===5 && images.every(img=>img.naturalWidth>0)));
+    assert(await page.locator('main .actions img').evaluateAll(images=>images.length===5 && images.every(img=>img.naturalWidth>0)));
     assert(await page.isVisible('#toggle .play') && await page.isHidden('#toggle svg'));
     await stablePress('#toggle');
     const before=await page.locator('#toggle').screenshot();
@@ -1049,34 +1308,50 @@ async function run(){
     assert(await grid.evaluate(el=>el.clientWidth===el.offsetWidth && el.clientWidth===el.firstElementChild.offsetWidth));
     await checkCorners({12:'#sizes button',9:'.contextStack i'});
     await view('context-first');
-    const entries=(top,area=grid)=>area.evaluate((el,top)=>{
+    const entries=(top,area)=>area.evaluate((el,top)=>{
       if(top!==null){
         el.scrollTop=top;
         el.dispatchEvent(new Event('scroll'));
       }
-      return el.getAnimations({subtree:true}).map(({effect})=>{
-        const start=effect.getKeyframes()[0];
-        return [effect.getTiming().duration,start.opacity,start.transform];
+      return el.getAnimations({subtree:true}).map(a=>a.id);
+    },top);
+    const contextRows=top=>grid.evaluate(async(el,top)=>{
+      if(top!==null)el.scrollTop=top;
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      const viewport=el.getBoundingClientRect();
+      return Array.from(el.querySelectorAll('button')).flatMap(card=>{
+        const y=viewport.top+card.offsetTop-el.scrollTop;
+        if(y>=viewport.bottom || y+card.offsetHeight<=viewport.top)return [];
+        const rect=card.getBoundingClientRect();
+        if(Math.abs(rect.top-y)>.01)throw Error('上下文卡片应与滚动位置同步');
+        const edge=y<viewport.top ? rect.bottom-4 : y+4;
+        if(document.elementFromPoint(rect.x+rect.width/2,edge)?.closest('button')!==card)
+          throw Error('滚动时上下文卡片的点击位置偏移');
+        return [Math.round(100*Number(getComputedStyle(card).opacity))];
       });
     },top);
-    assert.deepEqual(await entries(null),[]);
-    assert.deepEqual(await entries(40),Array(2).fill([300,'0','translateY(16px)']));
-    await entries(120);
-    await grid.evaluate(el=>el.getAnimations({subtree:true}).forEach(a=>a.finish()));
-    await page.waitForTimeout(160);
-    assert.deepEqual(await entries(80),Array(3).fill([300,'0','translateY(-16px)']));
-    await grid.evaluate(el=>el.getAnimations({subtree:true}).forEach(a=>a.finish()));
-    await entries(0);
+    const fullyShown=n=>Array(n).fill(100);
+    assert.deepEqual(await contextRows(null),fullyShown(6));
+    assert.deepEqual(await contextRows(20),[...fullyShown(6),86,86]);
+    assert.deepEqual(await contextRows(40),fullyShown(8));
+    assert.deepEqual(await contextRows(120),fullyShown(5));
+    assert.deepEqual(await contextRows(100),[86,86,86,...fullyShown(5)]);
+    assert.deepEqual(await contextRows(0),fullyShown(6));
     await grid.hover();
     await page.mouse.wheel(0,600);
     await page.waitForFunction(()=>{const el=document.getElementById('sizes');return el.scrollTop+el.clientHeight===el.scrollHeight;});
     assert.deepEqual(await page.locator('#contextTitle').boundingBox(),header);
+    await page.mouse.click(left.x+left.width+6,left.y+56);
+    await page.mouse.click(right.x+right.width/2,right.y+160);
+    assert(await page.isVisible('#contextPicker'));
+    assert(!await page.evaluate(()=>window.calls.some(([op])=>op==='close'||op==='minimize')));
     await sizes.nth(7).click();
     assert.equal(await page.textContent('#contextText'),'1M');
     await page.click('#contextControl');
     assert(await sizes.nth(7).evaluate(el=>el===document.activeElement && el.getBoundingClientRect().bottom<=el.closest('#sizes').getBoundingClientRect().bottom));
     await view('context-last');
-    assert.deepEqual(await entries(null),[]);
+    assert.deepEqual(await contextRows(null),fullyShown(5));
     await page.keyboard.press('ArrowUp');
     await page.keyboard.press('ArrowUp');
     assert(await sizes.nth(1).evaluate(el=>el===document.activeElement));
@@ -1096,7 +1371,7 @@ async function run(){
     await page.keyboard.press('Escape');
     await sizesFor([8,16,32,64,128,256,512,1024,2048,4096],8);
     await page.click('#contextControl');
-    assert.deepEqual((await entries(240)).filter(([ms])=>ms===100),Array(4).fill([100,'0.8',undefined]));
+    assert.deepEqual(await contextRows(240),fullyShown(4));
     await page.keyboard.press('Escape');
     const maximum=0x7fffffff/1024;
     await sizesFor([8,maximum],maximum);
@@ -1367,6 +1642,10 @@ async function run(){
     await page.evaluate(models=>window.setState({models}),savedModels);
     await page.fill('#search','http://127.0.0.1:8000/v1');
     await view('connect');
+    for (const q of ['QWEN4 35B A3B','qwen4_35b_a3b','qwen435ba3b','qwen4:35b-a3b-dflash2-nvfp4']) {
+      await page.fill('#search',q);
+      assert.deepEqual(await page.locator('.entry .title').allTextContents(),['Qwen4 35B-A3B']);
+    }
     await page.fill('#search','Qwen4 35B-A3B');
     await view('model-search');
     assert.equal(await page.inputValue('#search'),'Qwen4 35B-A3B');
@@ -1424,7 +1703,8 @@ async function run(){
     assert(await page.isHidden('#picker'));
     assert(await page.isVisible('#sharePanel'));
     assert.equal(await page.textContent('#shareTitle'),'网络共享');
-    assert.equal(await page.locator('#shareNote,#shareStatus').count(),0);
+    const shareStatus=page.locator('#sharePanel [role="status"]');
+    assert.equal(await shareStatus.textContent(),'开启后可供局域网设备访问');
     assert.equal(await page.locator('#shareFields .row').first().evaluate(el=>el.firstChild.textContent),'API 地址');
     assert(await page.isEnabled('#shareToggle'));
     assert(await page.getByRole('switch',{name:'启用共享',exact:true}).isVisible());
@@ -1435,7 +1715,7 @@ async function run(){
     assert(resetBox.x>switchBox.x+switchBox.width);
     assert.equal(resetBox.y+resetBox.height/2,switchBox.y+switchBox.height/2);
     assert.equal(await page.locator('#shareFields button:disabled').count(),3);
-    await checkTracking('#shareFields .row,#shareFields button');
+    await checkTracking('#shareFields .row,#shareFields button,#shareStatus');
     await view('share-off');
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'false');
     await stablePress('#shareToggle');
@@ -1460,6 +1740,7 @@ async function run(){
     await page.locator('#notice').waitFor({state:'hidden'});
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'true');
     assert.equal(await page.locator('#shareFields button:disabled').count(),3);
+    assert.equal(await shareStatus.textContent(),'等待模型启动');
     await page.keyboard.press('Escape');
     const choose=async term=>{
       await page.click('#model');
@@ -1474,6 +1755,7 @@ async function run(){
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'true');
     await page.evaluate(()=>window.setState({phase:'loading'}));
     assert.equal(await page.textContent('#shareModel'),'加载中');
+    assert.equal(await shareStatus.textContent(),'正在启动模型');
     assert.equal(await page.locator('#shareFields button:disabled').count(),3);
     await view('share-loading');
     await page.keyboard.press('Escape');
@@ -1497,13 +1779,50 @@ async function run(){
     const stopLabel = await page.locator('#toggle span').boundingBox();
     await page.waitForFunction(()=>document.getElementById('runtime').textContent==='00:00:01');
     assert.deepEqual(await page.locator('#toggle span').boundingBox(),stopLabel);
+    for (const [sleeping,waking,label] of [[true,false,'休眠中'],[true,true,'正在唤醒'],[false,false,'运行中']]) {
+      await page.evaluate(s=>window.setState(s),{sleeping,waking});
+      assert.equal(await page.textContent('#phase'),label);
+      assert.equal(await page.textContent('#toggle span'),'停止模型');
+      assert(await page.isEnabled('#chatToggle') && await page.isEnabled('#toggle'));
+      assert.equal(await page.isHidden('#runtime'),sleeping);
+      assert.equal(await page.evaluate(()=>window.resizeTarget),initialHeight);
+    }
     await openShare();
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'true');
     assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:65535/v1');
     assert.equal(await page.textContent('#shareModel'),'Gemma-4-Q4_K_M');
     assert.match(await page.textContent('#shareKeyMask'),/^•+$/);
     assert.equal(await page.evaluate(()=>window.resizeTarget),initialHeight);
+    assert.equal(await shareStatus.textContent(),'等待设备接入');
     await view('share');
+    const fieldsBox=await page.locator('#shareFields').boundingBox();
+    const heights=await page.evaluate(()=>window.calls.filter(([name])=>name==='height').length);
+    const devices=count=>page.evaluate(n=>window.setShareDevices(n),count);
+    await devices(2);
+    assert.equal(await shareStatus.textContent(),'当前连接 2 台设备');
+    for (const height of [360,initialHeight]) {
+      await page.setViewportSize({width:390,height});
+      assert(await shareStatus.evaluate(el=>{
+        const {x,y,width,height}=el.getBoundingClientRect();
+        const bottom=document.getElementById('shareFields').getBoundingClientRect().bottom;
+        const panel=el.parentElement;
+        return x+width/2===innerWidth/2 && Math.abs(y+height/2-(innerHeight+bottom)/2)<=1 &&
+          getComputedStyle(el).textAlign==='center' && el.scrollWidth<=el.clientWidth &&
+          panel.scrollHeight<=panel.clientHeight;
+      }),'连接设备数应在原有留白中居中显示，无需滚动');
+      assert.deepEqual(await page.locator('#shareFields').boundingBox(),fieldsBox);
+    }
+    await view('share-devices');
+    await page.evaluate(()=>window.setState({sleeping:true,waking:true}));
+    assert.equal(await shareStatus.textContent(),'当前连接 2 台设备');
+    await devices(0);
+    assert.equal(await shareStatus.textContent(),'正在唤醒模型');
+    await page.evaluate(()=>window.setState({waking:false}));
+    assert.equal(await shareStatus.textContent(),'模型已休眠 请求时唤醒');
+    await page.evaluate(()=>window.setState({sleeping:false}));
+    assert.equal(await shareStatus.textContent(),'等待设备接入');
+    assert.deepEqual(await page.locator('#shareFields').boundingBox(),fieldsBox);
+    assert.equal(await page.evaluate(()=>window.calls.filter(([name])=>name==='height').length),heights);
     await page.evaluate(shareModel=>window.setState({shareModel}),full);
     assert.match(await page.textContent('#shareModel'),/^Qwen3\.5.*….*2507$/);
     assert.equal(await page.getAttribute('#shareModel','title'),full);
@@ -1516,6 +1835,8 @@ async function run(){
       const button=page.locator('[data-copy="'+field+'"]');
       await button.click();
       assert.equal(await button.textContent(),'已复制');
+      await devices(1);
+      assert.equal(await button.textContent(),'已复制');
       await page.evaluate(()=>window.setState({}));
       assert.equal(await button.textContent(),'已复制');
     }
@@ -1525,13 +1846,17 @@ async function run(){
     assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:65535/v1');
     await page.click('#shareReset');
     assert.equal(await page.textContent('#shareReset'),'已重置');
+    assert.equal(await shareStatus.textContent(),'等待设备接入');
     await page.waitForFunction(()=>document.getElementById('shareReset').textContent==='重置密钥');
     assert.equal(await page.evaluate(()=>window.calls.filter(([op])=>op==='resetShareKey').length),4);
     await page.click('#dismissShare');
     assert(await page.isHidden('#sharePanel'));
+    await devices(1);
     await openShare();
+    assert.equal(await shareStatus.textContent(),'当前连接 1 台设备');
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'true');
     await page.click('#shareToggle');
+    assert.equal(await shareStatus.textContent(),'开启后可供局域网设备访问');
     assert.equal(await page.locator('#shareFields button:disabled').count(),3);
     assert.equal(await page.textContent('#shareURL'),'—');
     assert.deepEqual(await page.evaluate(n=>window.calls.filter(([k])=>k==='share').slice(n),dragCalls),[['share',true],['share',false]]);
@@ -1557,6 +1882,20 @@ async function run(){
     assert(await page.evaluate(()=>document.querySelector('#homeViewport').scrollTop>0 &&
       document.querySelector('#message').getBoundingClientRect().bottom<=innerHeight &&
       document.querySelector('#titlebar').getBoundingClientRect().top===0),'小屏幕应能滚动到输入框并保留标题栏');
+    const homeScroll=()=>page.locator('#homeViewport').evaluate(el=>el.scrollTop);
+    const chatOffset=await homeScroll();
+    await page.click('#settings');
+    assert(await page.locator('#showAbout,#showSettings,#dismissShortcuts').evaluateAll(buttons=>
+      buttons.length===3 && buttons.every(button=>{
+        const r=button.getBoundingClientRect();
+        return r.top>=document.querySelector('#titlebar').getBoundingClientRect().bottom &&
+          button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      })),'小屏幕从聊天底部进入功能页时顶部按钮应完整可点');
+    await page.click('#showAbout');
+    await page.keyboard.press('Escape');
+    await page.click('#dismissShortcuts');
+    assert.equal(await focused(),'message');
+    assert.equal(await homeScroll(),chatOffset,'返回聊天时应保留原滚动位置');
     await page.setViewportSize({width:390,height:chatHeight});
     await page.evaluate(()=>window.notify('usagePanel'));
     await page.getByRole('button',{name:'累计'}).click();
@@ -1626,6 +1965,16 @@ async function run(){
     assert.equal(await page.locator('.bubble').count(),2);
     assert.equal(await page.locator('.bubble.user').textContent(),draft);
     await checkTracking('.bubble');
+    await checkCorners({8:'.turn img',10:'.bubble'});
+    const avatars=await page.locator('.turn').evaluateAll(rows=>Promise.all(rows.map(async row=>{
+      const [image,message]=row.children;
+      await image.decode();
+      const a=image.getBoundingClientRect(),b=message.getBoundingClientRect();
+      return [image.getAttribute('src'),a.width,a.height,a.top-b.top,a.left>b.left?a.left-b.right:a.right-b.left];
+    })));
+    assert.deepEqual(avatars,[['UserAvatar.svg',32,32,2,8],['Icon.png',32,32,2,-8]]);
+    const fills=await page.locator('.bubble').evaluateAll(els=>els.map(el=>getComputedStyle(el).backgroundColor));
+    assert.notEqual(fills[0],fills[1],'用户与模型的气泡颜色应易于区分');
     assert.deepEqual(await page.locator('.bubble.user .indent').allTextContents(),[' ','    ']);
     assert(await page.locator('.bubble.user .indent').evaluateAll(els=>els.every(el=>{
       const style=getComputedStyle(el);
@@ -1709,6 +2058,32 @@ async function run(){
     await page.fill('#message','草稿内容\n第二行');
     await page.keyboard.press('Enter');
     assert.equal(await page.inputValue('#message'),'草稿内容\n第二行','请求失败且没有回复时应恢复原始草稿');
+    await page.evaluate(()=>{window.failSend=false;window.waitForCancel=true;});
+    await page.keyboard.press('Enter');
+    await page.click('#send');
+    assert.equal(await page.inputValue('#message'),'草稿内容\n第二行','首字前取消应恢复原始草稿');
+    await page.keyboard.press('Enter');
+    await page.fill('#message','下一条');
+    await page.click('#send');
+    assert.equal(await page.inputValue('#message'),'下一条','取消不能覆盖新输入');
+    const switchDraft=id=>page.evaluate(id=>window.setState({selected:{id,name:'same',badges:[]}}),id);
+    await switchDraft('draft-a');
+    assert.equal(await page.inputValue('#message'),'');
+    await page.fill('#message','  A  \n第二行');
+    await switchDraft('draft-b');
+    assert.equal(await page.inputValue('#message'),'');
+    await page.evaluate(()=>window.notify('update',{phase:'available',version:'1.2.3'}));
+    await page.click('#installUpdate');
+    assert.equal(await page.evaluate(()=>window.calls.findLast(([op])=>op==='installUpdate')[1]),true);
+    await page.click('#dismissUpdate');
+    await page.fill('#message','B');
+    await switchDraft('draft-a');
+    assert.equal(await page.inputValue('#message'),'  A  \n第二行');
+    await page.fill('#message','');
+    await switchDraft('draft-b');
+    assert.equal(await page.inputValue('#message'),'B');
+    await switchDraft('draft-a');
+    assert.equal(await page.inputValue('#message'),'');
     await closeChat();
     await page.evaluate(()=>window.setState({borrowed:true,actualContext:8192}));
     assert.equal(await page.textContent('#actual'),'8K');

@@ -78,18 +78,28 @@ struct SettingsPanel: View {
     @ObservedObject var m:Model
     private let rowHeight:CGFloat = 56
     private let rowGap:CGFloat = 10
+    private enum Detail:String {case idle="智能休眠",unified="统一接入"}
+    @State private var detail:Detail?
+
+    private func back() {
+        if detail != nil {detail=nil}
+        else {m.page = .navigation}
+    }
 
     var body:some View {
-        VStack(spacing:14) {
+        VStack(spacing:detail == nil ? 14:16) {
             HStack {
-                Text("设置").centeredText(.modelTitle)
+                Text(detail?.rawValue ?? "设置").centeredText(.modelTitle)
                 Spacer()
-                RefreshButton(title:"检查更新"){m.checkUpdates?()}
-                    .font(.system(size:14,weight:.medium)).foregroundStyle(.primary.opacity(0.75))
-                Button {m.page = .navigation} label:{
+                if detail == nil {
+                    RefreshButton(title:"检查更新"){m.checkUpdates?()}
+                        .font(.system(size:14,weight:.medium)).foregroundStyle(.primary.opacity(0.75))
+                }
+                Button(action:back) {
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
                         .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
-                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("返回功能")
+                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(detail == nil ? "返回功能":"返回设置")
             }
             ScrollView {
                 VStack(spacing:rowGap) {
@@ -102,52 +112,143 @@ struct SettingsPanel: View {
                     row("eye-off","隐藏菜单栏图标","关闭窗口后可从程序坞重新打开",
                         Binding(get:{m.hideMenuBarIcon},set:m.setHideMenuBarIcon))
                         .scrollEntry()
+                    row("dock","隐藏程序坞图标","关闭窗口后可从菜单栏重新打开",
+                        Binding(get:{m.hideDockIcon},set:m.setHideDockIcon))
+                        .scrollEntry()
                     row("arrow.clockwise","自动检查更新","发现新版本时提醒我",
                         Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates))
                         .scrollEntry()
+                    row("moon",Detail.idle.rawValue,"空闲 \(m.idleMinutes) 分钟后释放内存",
+                        Binding(get:{m.idleEnabled},set:m.setIdleEnabled)) {detail = .idle}
+                        .scrollEntry()
+                    row("link",Detail.unified.rawValue,"切换模型时沿用本机地址和别名",
+                        Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess)) {detail = .unified}
+                        .scrollEntry()
                 }.coordinateSpace(name:"entryList")
             }.scrollBounceBehavior(.basedOnSize)
-                .frame(maxHeight:m.chat ? .infinity : 4*rowHeight+3*rowGap)
+            .frame(maxHeight:m.chat ? .infinity : 4*rowHeight+3*rowGap)
+            // Keep the list mounted so returning restores its exact scroll position.
+            .opacity(detail == nil ? 1:0).disabled(detail != nil)
+            .allowsHitTesting(detail == nil).accessibilityHidden(detail != nil)
+            .overlay(alignment:.top) {
+                if detail == .idle {idleOptions}
+                else if detail == .unified {UnifiedDetails(m:m)}
+            }
         }
         .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
-        .onExitCommand {m.page = .navigation}
+        .onExitCommand(perform:back)
     }
 
-    private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>)->some View {
-        HStack(spacing:0) {
-            Button {value.wrappedValue.toggle()} label:{
-                HStack(spacing:12) {
-                    Group {
-                        if icon=="arrow.clockwise" {
-                            Image(systemName:icon).font(.system(size:19,weight:.medium))
-                        }else{lucideIcon(icon,size:20)}
-                    }.foregroundStyle(accent)
-                        .frame(width:38,height:38).background(accent.opacity(0.11),in:HaloShape.control)
-                    let labels = VStack(alignment:.leading,spacing:2) {
-                        Text(title).centeredText(.glimmer(15,600))
-                        spacedText(detail).centeredText(.glimmer(12),lift:0.5).foregroundStyle(.secondary)
-                    }
-                    labels.lineLimit(1).truncationMode(.tail)
-                    .frame(minWidth:0,maxWidth:.infinity,alignment:.leading)
-                    #if DEBUG
-                    // Measure the full copy independently of the visible text's truncation.
-                    .background {
-                        labels.fixedSize().hidden().onGeometryChange(for:Bool.self) { proxy in
-                            guard let column=proxy.bounds(of:.named("settingColumn")),column.width>0 else{return true}
-                            return proxy.size.width<=column.width
-                        } action:{ fits in
-                            assert(fits,"设置文案超宽，请精简名称或描述：\(title)")
+    private var disclosure:some View {
+        Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold))
+            .foregroundStyle(.secondary).frame(width:16,height:16).accessibilityHidden(true)
+    }
+
+    private var idleOptions:some View {
+        VStack(spacing:0) {
+            ForEach(Model.idleChoices,id:\.self) { minutes in
+                let active=m.idleMinutes==minutes
+                if minutes != Model.idleChoices.first {Divider()}
+                Button {
+                    m.setIdleMinutes(minutes)
+                    detail=nil
+                } label:{
+                    HStack {
+                        spacedText("\(minutes) 分钟").centeredText(.glimmer(14,500),lift:0.5)
+                        Spacer()
+                        if active {
+                            Image(systemName:"checkmark").font(.system(size:14,weight:.semibold))
+                                .accessibilityHidden(true)
                         }
-                    }
-                    .coordinateSpace(name:"settingColumn")
-                    #endif
-                    .padding(.trailing,12)
-                }.frame(height:rowHeight).contentShape(Rectangle())
-            }.buttonStyle(QuietButton()).accessibilityHidden(true)
+                    }.foregroundStyle(active ? accent:Color.primary)
+                        .frame(height:50).contentShape(Rectangle())
+                }.buttonStyle(QuietButton()).accessibilityAddTraits(active ? .isSelected:[])
+            }
+        }.padding(.horizontal,16).haloSurface(HaloShape.row)
+    }
+
+    private func label(_ icon:String,_ title:String,_ detail:String)->some View {
+        HStack(spacing:12) {
+            Group {
+                if ["arrow.clockwise","moon","link"].contains(icon) {
+                    Image(systemName:icon).font(.system(size:19,weight:.medium))
+                }else{lucideIcon(icon,size:20)}
+            }.foregroundStyle(accent)
+                .frame(width:38,height:38).background(accent.opacity(0.11),in:HaloShape.control)
+            let labels = VStack(alignment:.leading,spacing:2) {
+                Text(title).centeredText(.glimmer(15,600))
+                spacedText(detail).centeredText(.glimmer(12),lift:0.5).foregroundStyle(.secondary)
+            }
+            labels.lineLimit(1).truncationMode(.tail)
+            .frame(minWidth:0,maxWidth:.infinity,alignment:.leading)
+            #if DEBUG
+            // Measure the full copy independently of the visible text's truncation.
+            .background {
+                labels.fixedSize().hidden().onGeometryChange(for:Bool.self) { proxy in
+                    guard let column=proxy.bounds(of:.named("settingColumn")),column.width>0 else{return true}
+                    return proxy.size.width<=column.width
+                } action:{ fits in
+                    assert(fits,"设置文案超宽，请精简名称或描述：\(title)")
+                }
+            }
+            .coordinateSpace(name:"settingColumn")
+            #endif
+            .padding(.trailing,12)
+        }.frame(height:rowHeight).contentShape(Rectangle())
+    }
+
+    private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>,open:(()->Void)?=nil)->some View {
+        HStack(spacing:0) {
+            Button(action:open ?? {value.wrappedValue.toggle()}) {
+                HStack(spacing:0) {
+                    label(icon,title,detail)
+                    if open != nil {disclosure.padding(.trailing,5)}
+                }
+            }.buttonStyle(QuietButton()).accessibilityHidden(open==nil)
+                .accessibilityLabel(title+"详情")
             GlimmerSwitch(label:title,isOn:value).accessibilityHint(detail)
         }
         .padding(.leading,16).padding(.trailing,8).haloSurface(HaloShape.row)
+    }
+}
+
+private struct UnifiedDetails: View {
+    @ObservedObject var m:Model
+    @State private var copied:(text:String,id:UUID)?
+
+    var body:some View {
+        VStack(spacing:16) {
+            HStack(spacing:10) {
+                Image(systemName:"link").font(.system(size:16))
+                    .foregroundStyle(m.unifiedAccess ? accent:.secondary)
+                Text("启用接入").centeredBody(500)
+                Spacer(minLength:0)
+                GlimmerSwitch(label:"启用接入",isOn:Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess))
+            }
+            .padding(.horizontal,16).frame(height:60).haloSurface(HaloShape.row)
+            VStack(spacing:0) {
+                row("本机 API",m.unifiedPort.map{"http://127.0.0.1:\($0)/v1"})
+                Divider()
+                row("模型 ID","Glimmer Current")
+            }
+            .padding(.horizontal,16).haloSurface(HaloShape.row)
+        }
+        .onChange(of:m.unifiedAccess) { _,_ in copied=nil }
+        .task(id:copied?.id) {
+            guard copied != nil else{return}
+            do {try await Task.sleep(for:.milliseconds(1500))} catch {return}
+            copied=nil
+        }
+    }
+
+    private func row(_ title:String,_ value:String?)->some View {
+        ConnectionField(title:title,value:m.unifiedAccess ? value:nil,
+                        placeholder:m.unifiedAccess ? "启动模型后可复制":"—",copied:copied?.text==value,height:75) {
+            guard m.unifiedAccess,let value else{return}
+            NSPasteboard.general.clearContents()
+            if NSPasteboard.general.setString(value,forType:.string) {copied=(value,UUID())}
+        }
     }
 }
 
@@ -212,6 +313,13 @@ struct SharingPanel: View {
             }
             .padding(.horizontal, 16)
             .haloSurface(HaloShape.row)
+            .overlay(alignment:.bottom) {
+                // Use the existing space below the card without changing the panel's size.
+                spacedText(m.shareStatus).centeredText(.glimmer(12),lift:0.5)
+                    .foregroundStyle(.secondary).lineLimit(1)
+                    .frame(maxWidth:.infinity).frame(height:50).offset(y:50)
+                    .allowsHitTesting(false)
+            }
         }
         .padding(.horizontal, 23).padding(.top, 6).padding(.bottom, 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -237,8 +345,7 @@ struct SharingPanel: View {
     }
 
     private func row(_ title: String, _ value: String?, secret: Bool = false, modelID:Bool=false, placeholder: String = "—") -> some View {
-        let display = value ?? placeholder
-        return Button {
+        ConnectionField(title:title,value:value,placeholder:placeholder,copied:copied==title,modelID:modelID) {
             guard let value, m.access != nil, !m.resettingKey, !copyingKey else { return }
             if !secret {copy(value,title);return}
             copyingKey = true
@@ -247,19 +354,33 @@ struct SharingPanel: View {
                 guard let key = await m.shareKeyForCopy(), m.page == .sharing else {return}
                 copy(key,title)
             }
-        } label: {
+        }.disabled(m.resettingKey)
+    }
+}
+
+private struct ConnectionField: View {
+    let title:String
+    let value:String?
+    let placeholder:String
+    let copied:Bool
+    var modelID=false
+    var height:CGFloat=50
+    let copy:()->Void
+
+    var body:some View {
+        Button(action:copy) {
             HStack(spacing: 7) {
                 spacedText(title).font(.glimmer(13,500)).fixedSize()
-                CopyLabel(text: display, copied: value != nil && copied == title, modelID:modelID && value != nil)
+                CopyLabel(text:value ?? placeholder,copied:value != nil && copied,modelID:modelID && value != nil)
                     .lineLimit(1)
                     .truncationMode(.middle).minimumScaleFactor(0.88)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .transaction { $0.animation = nil }
             }
             .foregroundStyle(.primary)
-            .frame(height: 50).contentShape(Rectangle())
+            .frame(height:height).contentShape(Rectangle())
         }
-        .buttonStyle(QuietButton(dimWhenDisabled: false)).disabled(value == nil || m.resettingKey)
+        .buttonStyle(QuietButton(dimWhenDisabled: false)).disabled(value == nil)
         .accessibilityLabel("复制" + title).help("复制" + title)
     }
 }

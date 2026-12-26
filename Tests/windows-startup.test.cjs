@@ -61,6 +61,25 @@ test('默认不开启，选择模型后下次冷启动只触发一次且可取�
     assert.deepEqual(loads,[models[1].id]);
 });
 
+test('关闭自动连接只取消正在自动加载的模型，保留手动启动和已就绪的模型',async t=>{
+    const {first,boot}=fixture(t);
+    await first.invoke('initialize');
+    await first.invoke('autoConnect',true);
+    const app=boot();
+    assert.equal((await app.invoke('initialize')).phase,'starting');
+    assert.equal((await app.invoke('autoConnect',false)).phase,'off');
+    await app.invoke('autoConnect',true);
+    const manual=app.invoke('start');
+    assert.equal((await app.invoke('autoConnect',false)).phase,'starting');
+    await app.invoke('stop');
+    await manual;
+    await app.invoke('autoConnect',true);
+    const ready=boot();
+    ready.load=async()=>ready.push({phase:'ready'});
+    await ready.invoke('initialize');
+    assert.equal((await ready.invoke('autoConnect',false)).phase,'ready');
+});
+
 test('自动连接等待目录恢复，扫描过程中关闭开关可取消本次计划',async t=>{
     const {first,boot,loads,models}=fixture(t);
     await first.invoke('initialize');
@@ -128,6 +147,62 @@ test('无模型时可开启自动连接，手动启动后才记住目标，加�
     assert.equal(attempts,1);
 });
 
+test('智能休眠开关和时长独立保存，沿用旧时长且不误启用关闭或损坏的偏好',async t=>{
+    const {first,boot}=fixture(t);
+    const check=(app,enabled,minutes)=>{
+        assert.equal(app.s.idleEnabled,enabled);
+        assert.equal(app.s.idleMinutes,minutes);
+    };
+    check(first,false,15);
+    for (const bad of [0,1,'15',true]) await first.invoke('idleMinutes',bad);
+    await first.invoke('idleEnabled',1);
+    check(first,false,15);
+    await first.invoke('idleMinutes',60);
+    check(boot(),false,60);
+    await first.invoke('idleEnabled',true);
+    await first.invoke('idleMinutes',30);
+    check(boot(),true,30);
+    await first.invoke('idleEnabled',false);
+    const restored=boot();
+    check(restored,false,30);
+    await restored.invoke('idleEnabled',true);
+    check(restored,true,30);
+    for (const old of [0,9,'15',5]) {
+        fs.writeFileSync(first.path,JSON.stringify({idleMinutes:old}));
+        check(boot(),old===5,old===5?5:15);
+    }
+});
+
+test('托盘和任务栏只能隐藏一个，兼容旧值，保存失败同时恢复两个开关',async t=>{
+    const {first,home,boot}=fixture(t);
+    const check=(state,tray,taskbar)=>assert.deepEqual([state.hideTrayIcon,state.hideTaskbarIcon],[tray,taskbar]);
+    check(first.snapshot(),false,false);
+    for(const saved of [{hideTrayIcon:true},{hideTrayIcon:true,hideTaskbarIcon:true}]){
+        fs.writeFileSync(first.path,JSON.stringify(saved));
+        check(boot().snapshot(),true,false);
+    }
+    const app=boot();
+    check(await app.invoke('hideTaskbarIcon',1),true,false);
+    check(await app.invoke('hideTaskbarIcon',false),true,false);
+    check(await app.invoke('hideTaskbarIcon',true),false,true);
+    check(boot().snapshot(),false,true);
+    check(await app.invoke('hideTrayIcon',true),true,false);
+    check(boot().snapshot(),true,false);
+    check(await app.invoke('hideTrayIcon',false),false,false);
+    check(boot().snapshot(),false,false);
+    const file=path.join(home,'blocked');
+    fs.writeFileSync(file,'');
+    for (const [active,other] of [['hideTrayIcon','hideTaskbarIcon'],['hideTaskbarIcon','hideTrayIcon']]) {
+        const instance=boot();
+        await instance.invoke(active,true);
+        instance.path=path.join(file,'local-models.json');
+        const failed=await instance.invoke(other,true);
+        assert(failed[active] && !failed[other]);
+        assert.match(failed.error,/未能保存/);
+        assert(boot().snapshot()[active]);
+    }
+});
+
 test('偏好保存失败回滚开关并报告错误',async t=>{
     const {first,home}=fixture(t);
     await first.invoke('initialize');
@@ -140,4 +215,6 @@ test('偏好保存失败回滚开关并报告错误',async t=>{
     const failed=await first.invoke('hideTrayIcon',true);
     assert.equal(failed.hideTrayIcon,false);
     assert.match(failed.error,/未能保存/);
+    assert.equal((await first.invoke('idleEnabled',true)).idleEnabled,false);
+    assert.equal((await first.invoke('idleMinutes',60)).idleMinutes,15);
 });

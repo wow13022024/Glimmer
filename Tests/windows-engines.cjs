@@ -43,14 +43,20 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
     const opts={dataDir:path.join(home,'prefs'),resourcesDir:home,home,env,ports:{ollama:port,studio:port}};
     app=new Backend(opts);
     const {models:found,folders}=await app.invoke('initialize');
+    await app.invoke('unifiedAccess',true);
+    await app.invoke('idleMinutes',5);
+    await app.invoke('idleEnabled',true);
     assert.deepEqual(folders,[]);
     assert.deepEqual(found.map(m=>m.backend).sort(),['GGUF','Ollama']);
     const totals=async b=>(await b.usageReport(true)).periods[2].local;
+    let fixed;
     for (const m of found) {
         await app.invoke('select',m.id);
         const state=await app.invoke('start');
         assert.equal(state.phase,'ready',state.error);
         assert.equal(state.borrowed,false);
+        fixed??=state.endpoint;
+        assert.equal(state.endpoint,fixed);
         assert.equal((await totals(app)).calls,0);
         const reply=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
             body:JSON.stringify({model:m.name,messages:[{role:'user',content:'Hello'}],max_tokens:2,stream:false})});
@@ -60,10 +66,18 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         assert.equal(local.reported,1);
         assert.ok(local.input>0 && local.output>0);
         assert.equal(local.input+local.cache+local.output,usage.total_tokens);
+        const child=app.track.child;
+        await app.sleep(app.track);
+        assert.equal(app.s.sleeping,true);
+        assert(child.exitCode!==null || child.signalCode!==null);
+        assert.deepEqual((await (await fetch(fixed+'/v1/models')).json()).data.map(m=>m.id),[m.name,'Glimmer Current']);
+        assert.equal(app.s.sleeping,true);
         const stream=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({model:m.name,messages:[{role:'user',content:'Time'}],max_tokens:64,
+            body:JSON.stringify({model:'Glimmer Current',messages:[{role:'user',content:'Time'}],max_tokens:64,
                 stream:true,stream_options:{include_usage:true}})});
         assert.equal(stream.status,200);
+        assert.equal(app.s.sleeping,false);
+        assert.notEqual(app.track.child,child);
         const events=(await stream.text()).split('\n').filter(s=>s.startsWith('data: {')).map(s=>JSON.parse(s.slice(5)));
         const {timings}=events.find(e=>e.timings);
         const count=events.findLast(e=>e.usage).usage.completion_tokens;

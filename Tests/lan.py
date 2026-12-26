@@ -105,7 +105,10 @@ def main():
             server.calls = []
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                subprocess.run([test, str(server.server_port)], timeout=40, check=True)
+                with socket.socket() as previous:
+                    # Reserve an unreachable old endpoint. Wake must use the fresh route.
+                    previous.bind(('127.0.0.1', 0))
+                    subprocess.run([test, str(server.server_port), str(previous.getsockname()[1])], timeout=40, check=True)
             finally:
                 server.gate.set()
                 server.shutdown()

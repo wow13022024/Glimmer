@@ -1,6 +1,83 @@
 import Foundation
 import Combine
 @main struct Test {
+    static func switchHeaders(_ tiny:URL) throws {
+        let dir=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:dir)}
+        let headers=Catalog.SwitchHeaders()
+        let file=dir.appendingPathComponent("tiny.gguf")
+        try fm.copyItem(at:tiny,to:file)
+        let model=LocalModel(backend:.gguf,name:"tiny",path:file.path)
+        let fresh=Catalog.inspectedGGUF(model,headers:headers)
+        precondition(fresh != nil && Catalog.inspectedGGUF(model,headers:headers)==fresh)
+        var data=try Data(contentsOf:file)
+        let name=data.range(of:Data("Glimmer fixture".utf8))!
+        data[name.lowerBound]=65
+        try data.write(to:file)
+        precondition(Catalog.inspectedGGUF(model,headers:headers)?.modelName=="Alimmer fixture")
+        let config:Object=["model_type":"fixture"]
+        let weights=dir.appendingPathComponent("model.safetensors")
+        let raw="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
+        try Data("{}".utf8).write(to:dir.appendingPathComponent("tokenizer.json"))
+        try Data(raw.utf8).write(to:weights)
+        func valid()->Bool {(try? MLXRuntime.validatedSize(in:dir,config:config,headers:headers)) != nil}
+        precondition(valid() && valid())
+        let invalid=dir.appendingPathComponent("bad")
+        try Data(raw.replacingOccurrences(of:"[0,1]",with:"[0,2]").utf8).write(to:invalid)
+        try fm.removeItem(at:weights)
+        try fm.createSymbolicLink(at:weights,withDestinationURL:invalid)
+        precondition(!valid())
+        try Data(raw.utf8).write(to:invalid)
+        precondition(valid())
+        try Data("x".utf8).write(to:dir.appendingPathComponent("model-new.safetensors"))
+        precondition(!valid())
+        print("Switch rechecks same-size replacements, symlink targets and shard changes OK")
+    }
+
+    @MainActor static func draftRecovery() async {
+        let domain="local.mooebing.glimmer.tests."+UUID().uuidString
+        let prefs=UserDefaults(suiteName:domain)!
+        defer {prefs.removePersistentDomain(forName:domain)}
+        let a=LocalModel(backend:.ollama,name:"test:latest",path:"/test/a")
+        let b=LocalModel(backend:.ollama,name:"test:latest",path:"/test/b")
+        let m=Model(preferences:prefs)
+        m.models=[a,b]
+        precondition(m.modelList("test").map(\.id)==[a.id,b.id])
+        var changed=a
+        changed.modelName="aurora-v2-7b"
+        changed.capabilities=["视觉"]
+        m.models=[changed]
+        await Task.yield()
+        precondition(m.modelList("aurora_v2").first?.title=="Aurora-V2 7B")
+        precondition(m.modelList("视觉").map(\.id)==[a.id])
+        m.models=[b,a]
+        try? await Task.sleep(for:.milliseconds(10))
+        precondition(m.modelList("视觉").isEmpty && m.modelList("").map(\.id)==[b.id,a.id])
+        m.models=[]
+        m.apply(a)
+        m.draft=" 第一份草稿 "
+        m.apply(b)
+        precondition(m.draft.isEmpty && m.updateNeedsConfirmation)
+        m.draft="第二份草稿"
+        m.apply(nil)
+        m.apply(a)
+        precondition(m.draft==" 第一份草稿 ")
+        m.phase = .ready
+        m.send();m.reply?.cancel();await m.reply?.value
+        precondition(m.draft==" 第一份草稿 " && m.turns.isEmpty && !m.generating)
+        m.send();m.draft="下一条";m.reply?.cancel();await m.reply?.value
+        precondition(m.draft=="下一条" && m.turns.isEmpty)
+        m.phase = .off
+        m.draft=""
+        m.apply(b)
+        precondition(m.draft=="第二份草稿")
+        m.draft=""
+        m.apply(a)
+        precondition(m.draft.isEmpty && !m.updateNeedsConfirmation)
+        print("Per-model drafts and cancellation before first text OK")
+    }
+
     @MainActor static func preferenceMigration() throws {
         let name="local.mooebing.glimmer.tests."+UUID().uuidString
         let legacy=name+".old"
@@ -51,17 +128,19 @@ import Combine
         }
         let first=restored()
         first.apply(a)
-        precondition(!first.shareEnabled)
+        precondition(!first.shareEnabled && first.shareStatus=="开启后可供局域网设备访问")
         first.setSharing(true)
-        precondition(first.access==nil)
+        precondition(first.access==nil && first.shareStatus=="等待模型启动")
         first.phase = .ready
+        precondition(first.shareStatus=="正在开启共享")
         let old=try await connection(first)
+        precondition(first.shareStatus=="等待设备接入")
         first.phase = .off
         precondition(first.access==nil && first.shareEnabled)
         let next=restored()
         precondition(next.selected==a && next.shareEnabled)
         next.phase = .loading
-        precondition(next.access==nil)
+        precondition(next.access==nil && next.shareStatus=="正在启动模型")
         next.phase = .ready
         let resumed=try await connection(next)
         precondition(resumed.verifier==old.verifier)
@@ -85,6 +164,11 @@ import Combine
         off.setSharing(false)
         try await Task.sleep(nanoseconds:50_000_000)
         precondition(!off.shareEnabled && off.access==nil)
+        off.testingHost=LANHost(ip:"invalid",mask:"255.0.0.0",interface:"lo0")
+        off.setSharing(true)
+        for _ in 0..<200 where off.shareError.isEmpty {try await Task.sleep(for:.milliseconds(10))}
+        precondition(off.shareStatus=="共享已暂停")
+        off.setSharing(false)
         off.phase = .off
         let legacy=LANKeyStore(legacyKey:Data(repeating:0x1b,count:32))
         let upgrade=Model(shareKeys:legacy,preferences:preferences)
@@ -94,6 +178,7 @@ import Combine
         for _ in 0..<200 where !upgrade.needsShareAuthorization {try await Task.sleep(for:.milliseconds(10))}
         let silent=await legacy.secretReads
         precondition(silent==0 && upgrade.access==nil && upgrade.needsShareAuthorization && upgrade.phase == .ready)
+        precondition(upgrade.shareStatus=="等待授权")
         upgrade.authorizeSharing()
         let migrated=try await connection(upgrade)
         let copy=await upgrade.shareKeyForCopy()
@@ -109,6 +194,8 @@ import Combine
         print("share preference, restart, migration without automatic secret reads, reset and cancellation OK")
     }
     @MainActor static func main() async throws {
+        try switchHeaders(URL(fileURLWithPath:CommandLine.arguments[1]).appendingPathComponent("Tiny.gguf"))
+        await draftRecovery()
         try preferenceMigration()
         try await sharedSelection()
         let model=Model()

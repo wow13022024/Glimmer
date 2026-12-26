@@ -59,6 +59,17 @@ extension Delegate {
                 mouse(.leftMouseDown,x,y)
                 mouse(.leftMouseUp,x,y)
             }
+            @MainActor func escape(){
+                let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53)!
+                NSApp.sendEvent(event)
+            }
+            @MainActor func scrollView(in view:NSView,height:CGFloat)->NSScrollView? {
+                if let scroll=view as? NSScrollView,scroll.contentSize.height==height {return scroll}
+                for child in view.subviews {
+                    if let scroll=scrollView(in:child,height:height){return scroll}
+                }
+                return nil
+            }
             @MainActor func snapshot(_ name:String){
                 let shot=Process()
                 shot.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
@@ -72,7 +83,7 @@ extension Delegate {
                 if test=="share" {
                     let height=w.frame.height
                     m.testingHost=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
-                    for name in ["play","square","chevron-up","message-square","layout-grid","settings","power","plug-zap","eye-off","gauge","monitor","globe","box"] {
+                    for name in ["play","square","chevron-up","message-square","layout-grid","book-open","settings","coffee","arrow-up-right","external-link","mail","power","plug-zap","eye-off","dock","gauge","monitor","globe","box"] {
                         precondition(NSImage(named:name+".svg") != nil,"缺少图标 "+name)
                     }
                     snapshot("HaloBeforeStart")
@@ -260,7 +271,20 @@ extension Delegate {
                     status.menu!.performActionForItem(at:1)
                     while m.phase != .off {await pause()}
                     precondition(m.turns.count==4 && m.turns.allSatisfy{!($0["content"] ?? "").isEmpty})
-                }else{m.phase = .off}
+                }else{
+                    let size=w.frame.size
+                    guard let chat=scrollView(in:w.contentView!,height:170) else{fatalError("缺少对话列表")}
+                    m.turns=[["role":"user","content":"你好"],["role":"assistant","content":""]]
+                    await pause()
+                    let initial=chat.documentView!.frame.size
+                    m.turns[1]["content"]=String(repeating:"Glimmer",count:100)
+                    await pause()
+                    let expanded=chat.documentView!.frame.size
+                    precondition(expanded.height>initial.height && expanded.width<=chat.contentSize.width)
+                    precondition(w.frame.size==size && m.draft==question+"？")
+                    m.turns=[]
+                    m.phase = .off
+                }
                 expectMenu("启动模型")
                 precondition(showingActiveRing && button.image?.tiffRepresentation==idle.tiffRepresentation)
                 print("menu bar follows ready and stopped states")
@@ -281,6 +305,7 @@ extension Delegate {
                 precondition(UsagePanel.ringLengths([0,1,9],radius:radius,minimum:width+3)[0]==0)
             }
             precondition(w.title=="Glimmer" && NSImage(named:"Share.svg") != nil && NSImage(named:"Usage.svg") != nil)
+            precondition(NSImage(named:"UserAvatar.svg")?.isValid==true,"缺少用户头像")
             precondition(ModelBadges.visibleIndices([42,51,30],width:137,gap:7)==[0,1,2])
             precondition(ModelBadges.visibleIndices([42,51,30],width:136,gap:7)==[0,2])
             precondition(ModelBadges.visibleIndices([42,51,30,10],width:176,gap:7)==[0,1,2])
@@ -291,23 +316,141 @@ extension Delegate {
             try? await Task.sleep(for:.milliseconds(65));snapshot("GlimmerPagesOpen")
             await pause();snapshot("GlimmerPages")
             precondition(m.page == .navigation && w.frame==initialWindow)
+            click(282,60);await pause()
+            precondition(m.page == .about && w.frame==initialWindow)
+            snapshot("GlimmerAbout")
+            let mail=URLComponents(url:Panel.feedbackURL(version:"2.3.4")!,resolvingAgainstBaseURL:false)!
+            precondition(mail.scheme=="mailto" && mail.path=="mooebing@gmail.com")
+            precondition(mail.queryItems==[URLQueryItem(name:"subject",value:"【Glimmer】意见反馈 · macOS · v2.3.4")])
+            precondition(NSImage(named:"Tea.png")?.isValid==true,"缺少赞赏码")
+            click(313,306);await pause()
+            precondition(m.page == .tea && w.frame==initialWindow)
+            snapshot("GlimmerTea")
+            escape();await pause()
+            precondition(m.page == .about && w.frame==initialWindow)
+            click(313,306);await pause()
+            click(354,52);await pause()
+            precondition(m.page == .about && w.frame==initialWindow)
+            escape();await pause()
+            precondition(m.page == .navigation && w.frame==initialWindow)
+            click(282,60);await pause()
+            click(313,306);await pause()
+            status.menu!.performActionForItem(at:2);await pause()
+            precondition(m.page == .sharing && m.shareEnabled==initialSharing)
+            escape();await pause()
+            precondition(m.page==nil && w.frame==initialWindow)
+            let selectionBeforeMenu=m.selected
+            m.selected=nil
+            for page:Model.Page in [.about,.tea,.settings] {
+                m.page=page;await pause()
+                let before=w.frame
+                precondition(m.phase == .off && m.selected == nil)
+                status.menu!.performActionForItem(at:1);await pause()
+                precondition(m.browsing && m.page==nil && !m.choosingContext && m.phase == .off)
+                precondition(w.isVisible && w.frame==before)
+                escape();await pause()
+                precondition(!m.browsing && m.page==nil)
+            }
+            m.selected=selectionBeforeMenu;await pause()
+            click(46,60);await pause()
+            click(282,60);await pause()
+            click(354,52);await pause()
+            precondition(m.page == .navigation && w.frame==initialWindow)
             click(318,60)
             try? await Task.sleep(for:.milliseconds(65));snapshot("GlimmerSettingsOpen")
             await pause();snapshot("GlimmerSettings")
             precondition(m.page == .settings && w.frame==initialWindow)
+            guard let settings=scrollView(in:w.contentView!,height:254) else{fatalError("Missing settings list")}
+            let settingsTop=w.frame.height-settings.convert(settings.bounds,to:nil).maxY
+            @MainActor func rowY(_ index:Int)->CGFloat {
+                settingsTop+28+CGFloat(index)*66-settings.contentView.bounds.minY
+            }
+            @MainActor func expectIcons(menuHidden:Bool,dockHidden:Bool) {
+                precondition(m.hideMenuBarIcon==menuHidden && m.hideDockIcon==dockHidden)
+                precondition(status.isVisible == !menuHidden && NSApp.activationPolicy() == (dockHidden ? .accessory:.regular))
+                precondition(w.isVisible && w.frame==initialWindow && m.page == .settings)
+            }
+            expectIcons(menuHidden:false,dockHidden:false)
+            click(130,rowY(2));await pause()
+            expectIcons(menuHidden:true,dockHidden:false)
+            click(332,rowY(3));await pause()
+            expectIcons(menuHidden:false,dockHidden:true)
+            w.performClose(nil);await pause()
+            precondition(!w.isVisible && status.isVisible)
+            status.menu!.performActionForItem(at:0);await pause()
+            expectIcons(menuHidden:false,dockHidden:true)
+            click(332,rowY(2));await pause()
+            expectIcons(menuHidden:true,dockHidden:false)
+            click(130,rowY(2));await pause()
+            expectIcons(menuHidden:false,dockHidden:false)
+            click(130,rowY(3));await pause()
+            expectIcons(menuHidden:false,dockHidden:true)
+            click(130,rowY(3));await pause()
+            expectIcons(menuHidden:false,dockHidden:false)
+            settings.contentView.scroll(to:NSPoint(x:0,y:198))
+            settings.reflectScrolledClipView(settings.contentView)
+            await pause()
             var checks=0
             m.checkUpdates={checks+=1}
             precondition(m.autoCheckUpdates)
-            click(130,308);await pause()
+            click(130,rowY(4));await pause()
             precondition(!m.autoCheckUpdates && w.frame==initialWindow)
             click(318,52);await pause()
             precondition(checks==1 && !m.autoCheckUpdates)
-            click(130,308);await pause()
+            click(130,rowY(4));await pause()
             precondition(m.autoCheckUpdates && w.frame==initialWindow)
-            click(130,242);await pause()
-            precondition(m.hideMenuBarIcon && !status.isVisible && w.isVisible)
-            click(130,242);await pause()
-            precondition(!m.hideMenuBarIcon && status.isVisible && w.frame==initialWindow)
+            precondition(!m.idleEnabled && m.idleMinutes==15 && !m.unifiedAccess)
+            let offset=settings.contentView.bounds.minY
+            let idleY=rowY(5)
+            click(130,idleY);await pause()
+            snapshot("GlimmerIdle")
+            click(354,52);await pause()
+            precondition(m.page == .settings && m.idleMinutes==15 && !m.idleEnabled && settings.contentView.bounds.minY==offset)
+            for (x,value) in [(292,5),(130,30),(58,60),(292,15)] {
+                if value==30 {
+                    click(332,idleY);await pause()
+                    precondition(m.idleEnabled && m.idleMinutes==5 && settings.contentView.bounds.minY==offset)
+                }
+                let enabled=m.idleEnabled
+                click(CGFloat(x),idleY);await pause()
+                if m.idleMinutes==60 {snapshot("GlimmerIdleSelected")}
+                let index=Model.idleChoices.firstIndex(of:value)!
+                click(120,settingsTop+27+CGFloat(index)*50);await pause()
+                precondition(m.idleMinutes==value && m.idleEnabled==enabled && w.frame==initialWindow)
+                precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
+            }
+            click(292,idleY);await pause()
+            escape();await pause()
+            precondition(m.page == .settings && m.idleEnabled && m.idleMinutes==15 && settings.contentView.bounds.minY==offset)
+            click(332,idleY);await pause()
+            precondition(!m.idleEnabled && m.idleMinutes==15 && settings.contentView.bounds.minY==offset)
+            let unifiedY=rowY(6)
+            click(130,unifiedY);await pause()
+            precondition(!m.unifiedAccess && m.page == .settings && w.frame==initialWindow)
+            snapshot("GlimmerUnifiedOff")
+            click(324,110);await pause()
+            precondition(m.unifiedAccess && m.unifiedPort==nil && w.frame==initialWindow)
+            snapshot("GlimmerUnifiedPending")
+            click(354,52);await pause()
+            precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
+            // The disclosure chevron beside the switch opens details without changing the preference.
+            click(292,unifiedY);await pause()
+            precondition(m.unifiedAccess && w.frame==initialWindow)
+            click(354,52);await pause()
+            precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
+            click(332,unifiedY);await pause()
+            precondition(!m.unifiedAccess && settings.contentView.bounds.minY==offset)
+            m.phase = .ready
+            click(332,unifiedY);await pause()
+            precondition(m.unifiedAccess && m.unifiedPort==m.port && settings.contentView.bounds.minY==offset)
+            click(58,unifiedY);await pause()
+            precondition(m.unifiedAccess && w.frame==initialWindow)
+            snapshot("GlimmerUnified")
+            escape();await pause()
+            precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
+            click(332,unifiedY);await pause()
+            precondition(!m.unifiedAccess && w.frame==initialWindow)
+            m.phase = .off
             expectMenu("启动模型")
             click(354,52);await pause()
             precondition(m.page == .navigation && w.frame==initialWindow)
@@ -353,8 +496,7 @@ extension Delegate {
             mouse(.leftMouseDown,111,132);await pause();snapshot("HaloPressed")
             mouse(.leftMouseUp,111,132);await pause();snapshot("HaloPicker")
             precondition(m.browsing);print("opened",m.browsing)
-            let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53)!
-            NSApp.sendEvent(event);await pause()
+            escape();await pause()
             precondition(!m.browsing);print("escaped",!m.browsing)
             if !m.browsing {click(111,132);await pause()}
             click(132,162);await pause()
@@ -369,7 +511,7 @@ extension Delegate {
             let initialHeight=w.frame.height
             click(309,222);await pause();snapshot("HaloContexts")
             precondition(m.choosingContext && w.frame.height==initialHeight)
-            NSApp.sendEvent(event);await pause()
+            escape();await pause()
             precondition(!m.choosingContext && m.context==32)
             click(338,222);await pause()
             precondition(m.choosingContext)
@@ -385,6 +527,26 @@ extension Delegate {
             m.context=1024
             click(309,222);await pause()
             precondition(m.choosingContext && w.frame.height==initialHeight)
+            guard let grid=scrollView(in:w.contentView!,height:232) else{fatalError("Missing context grid")}
+            let top=w.frame.height-grid.convert(grid.bounds,to:nil).maxY
+            precondition(!w.isMovableByWindowBackground && grid.contentView.bounds.minY==120)
+            // The last cell, both gaps, the margin and the cut-off corner are all empty.
+            for (x,y) in [(313,top+170),(135,top+52),(195,top+116),(12,top+45),(24,top+1)] {
+                click(CGFloat(x),y)
+                precondition(m.choosingContext && m.context==1024 && w.isVisible && !w.isMiniaturized)
+            }
+            precondition(w.frame==initialWindow)
+            // Reverse direction and click the newly visible edge before a timed animation could settle.
+            for offset:CGFloat in [0,24,120,96] {
+                grid.contentView.scroll(to:NSPoint(x:0,y:offset))
+                grid.reflectScrolledClipView(grid.contentView)
+                try? await Task.sleep(for:.milliseconds(40))
+                precondition(grid.contentView.bounds.minY==offset)
+            }
+            click(195,top+12);await pause()
+            precondition(!m.choosingContext && m.context==16 && w.isMovableByWindowBackground)
+            m.context=1024
+            click(309,222);await pause()
             click(195,154);await pause()
             precondition(!m.choosingContext && m.context==128)
             fixture.maxContext=98000

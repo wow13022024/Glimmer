@@ -28,9 +28,14 @@ struct UsageCount: Codable, Equatable {
 // Keep only numeric snapshots for one request, never add overlapping totals.
 struct ReplyUsage {
     private var counts:UsageCount?
-    private var explicit=false
+    private var explicit=false, explicitCache=false
     private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
     private var first:TimeInterval?, last:TimeInterval?
+
+    private func matches(prompt:Int,output:Int)->Bool {
+        guard let counts else{return false}
+        return counts.output==output && counts.input+counts.cache==prompt
+    }
 
     static func failed(_ obj:Object)->Bool {
         func hasError(_ data:Object)->Bool {
@@ -81,16 +86,26 @@ struct ReplyUsage {
         if let prompt=number(usage?["prompt_tokens"] ?? usage?["input_tokens"] ?? obj["prompt_eval_count"]),
            let generated=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) {
             let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? Object
-            let cached=min(prompt,number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"]) ?? 0)
-            counts=UsageCount(calls:1,reported:1,input:prompt-cached,output:generated,cache:cached)
+            let hits=number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"])
+            // A repeated totals-only frame must not erase the matching cache breakdown.
+            if hits != nil || !matches(prompt:prompt,output:generated) {
+                let cached=min(prompt,hits ?? 0)
+                counts=UsageCount(calls:1,reported:1,input:prompt-cached,output:generated,cache:cached)
+                explicitCache=hits != nil
+            }
             explicit=true
             output=generated
-        }else if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
+        }
+        if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
             // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
-            if !explicit {counts=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)}
-            output=predicted
+            if !explicit || (!explicitCache && cached>0 && matches(prompt:fresh+cached,output:predicted)) {
+                counts=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)
+            }
+            output=output ?? predicted
         }
         let tokens=predicted ?? output
+        // A late partial timing must not displace a duration for the final token count.
+        if let predicted,let final=counts?.output,timing?.tokens==final,predicted != final {return output != nil}
         if (times?["predicted_n"] == nil || predicted != nil), tokens != nil || timing?.tokens==nil {
             let eval=metric(obj["eval_duration"]) ?? 0
             let seconds=eval>0 ? eval/1e9:(metric(times?["predicted_ms"]) ?? 0)/1000
@@ -208,6 +223,10 @@ struct UsageRow: Codable, Equatable {
     var values:UsageCount
     var modelID:String?
 
+    fileprivate var storageKey:String? {
+        modelID.map{"usage.v2."+day+"."+source+"."+$0}
+    }
+
     static func day(_ date:Date)->String {
         var calendar=Calendar(identifier:.gregorian)
         calendar.timeZone = .current
@@ -257,7 +276,10 @@ struct UsageSchedule:Equatable {
 
 @MainActor final class UsageBook:ObservableObject {
     private let defaults:UserDefaults
-    @Published private(set) var rows=[UsageRow]()
+    // Keep usage.v1 read-only. Each v2 entry contains just the additions for one day, model and source.
+    private var slots=[String:(index:Int,delta:UsageCount)]()
+    private var damaged=Set<String>()
+    private(set) var rows=[UsageRow]()
     @Published private(set) var failed=false
     @Published private(set) var external=OpenCodeUsage.Snapshot()
     @Published private(set) var refreshing=false
@@ -271,9 +293,23 @@ struct UsageSchedule:Equatable {
         let before=(defaults.object(forKey:"legacyBefore") as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970*1000)
         defaults.set(before,forKey:"legacyBefore")
         self.reader=reader ?? OpenCodeUsage(before:before)
-        if let data=defaults.data(forKey:"usage.v1") {
-            do {rows=try JSONDecoder().decode([UsageRow].self,from:data)}
-            catch {failed=true}
+        let decoder=JSONDecoder()
+        if let value=defaults.object(forKey:"usage.v1") {
+            if let data=value as? Data,let baseline=try? decoder.decode([UsageRow].self,from:data) {
+                rows=baseline
+                for (i,row) in baseline.enumerated() {
+                    if let key=row.storageKey {slots[key]=(i,UsageCount())}
+                }
+            }else{failed=true}
+        }
+        for (key,value) in defaults.dictionaryRepresentation() where key.hasPrefix("usage.v2.") {
+            guard let data=value as? Data,let row=try? decoder.decode(UsageRow.self,from:data),
+                  row.storageKey==key,row.source=="chat" || row.source=="lan" else{
+                damaged.insert(key)
+                failed=true
+                continue
+            }
+            merge(row,key:key)
         }
     }
     deinit {polling?.cancel()}
@@ -304,15 +340,26 @@ struct UsageSchedule:Equatable {
         }
     }
 
-    func record(_ count:UsageCount,model:LocalModel,lan:Bool=false,now:Date=Date()) {
-        guard !failed else{return}
-        let day=UsageRow.day(now), source=lan ? "lan":"chat", id=model.usageID
-        if let i=rows.lastIndex(where:{$0.day==day && $0.modelID==id && $0.source==source}) {
-            rows[i].values.add(count)
+    @discardableResult private func merge(_ row:UsageRow,key:String)->UsageCount {
+        if var slot=slots[key] {
+            rows[slot.index].values.add(row.values)
+            slot.delta.add(row.values)
+            slots[key]=slot
+            return slot.delta
         }else{
-            rows.append(UsageRow(day:day,model:model.name,source:source,values:count,modelID:id))
+            slots[key]=(rows.count,row.values)
+            rows.append(row)
+            return row.values
         }
-        do {defaults.set(try JSONEncoder().encode(rows),forKey:"usage.v1")}
+    }
+
+    func record(_ count:UsageCount,model:LocalModel,lan:Bool=false,now:Date=Date()) {
+        var row=UsageRow(day:UsageRow.day(now),model:model.name,source:lan ? "lan":"chat",values:count,modelID:model.usageID)
+        guard let key=row.storageKey,!damaged.contains(key) else{return}
+        // Notify once per request without making @Published copy the whole array on each mutation.
+        objectWillChange.send()
+        row.values=merge(row,key:key)
+        do {defaults.set(try JSONEncoder().encode(row),forKey:key)}
         catch {failed=true}
     }
 }

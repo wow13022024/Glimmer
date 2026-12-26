@@ -26,9 +26,9 @@ async function wait(fn) {
 
 // Only bind to loopback in tests. Simulate the private interface and peer
 // address at the socket boundary without requiring access to the host LAN.
-async function local(t, answer, autostart=true) {
+async function local(t, answer, autostart=true, owned) {
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-local-'));
-    const events=[],calls=[];
+    const events=[],devices=[],calls=[];
     let interfaces=wifi(), peer='192.168.45.89', base='', busy=false;
     const engine=http.createServer(async (req,res)=>{
         let body='';
@@ -38,8 +38,15 @@ async function local(t, answer, autostart=true) {
             case '/api/tags':return reply({models:[{name:'local-a',size:1000},{name:'local-b',size:1000}]});
             case '/api/v1/models':return reply({models:[]});
             case '/api/show':return reply({capabilities:['completion']});
-            case '/api/ps':return reply({models:[{name:'local-a'},{name:'local-b'}]});
-            case '/api/generate':
+            case '/api/ps':return reply({models:owned && !owned.loaded ? []:[{name:'local-a'},{name:'local-b'}]});
+            case '/api/generate': {
+                if (owned && Object.hasOwn(JSON.parse(body),'keep_alive')) {
+                    owned.loaded=JSON.parse(body).keep_alive!==0;
+                    owned.events.push(owned.loaded?'load':'unload');
+                    await owned.wait;
+                    return reply({done:true});
+                }
+            }
             case '/api/chat':
             case '/v1/responses':
             case '/v1/chat/completions':{
@@ -83,7 +90,7 @@ async function local(t, answer, autostart=true) {
     const instances=[];
     const make=()=>{
         const instance=new Backend({dataDir:dir,home:dir,ports:{ollama:port,studio:port},env:{},safeStorage,
-            notify:(_e,s)=>events.push(s)});
+            notify:(event,s)=>event==='shareDevices' ? devices.push(s):events.push(s)});
         instances.push(instance);
         return instance;
     };
@@ -108,9 +115,140 @@ async function local(t, answer, autostart=true) {
         signal,body:body?JSON.stringify(body):undefined
     });
     const chat=(body={},opts={})=>send('/v1/chat/completions',{...opts,body:{model:'local-a',messages:[{role:'user',content:'hello'}],...body}});
-    return {b,make,safeStorage,vault,send,chat,events,calls,dir,attempts,base:()=>base,
+    return {b,make,safeStorage,vault,send,chat,events,devices,calls,dir,attempts,base:()=>base,
         peer:p=>peer=p,nic:n=>interfaces=n,conflict:()=>busy=true};
 }
+
+test('统一接入固定本机入口，模型别名随选择切换，独立归属用量，端口冲突不顺延',async t=>{
+    const {b,make,send,chat,calls}=await local(t);
+    const alias='Glimmer Current',base=b.s.endpoint;
+    const ids=async()=> (await (await fetch(base+'/v1/models')).json()).data.map(row=>row.id);
+    const post=async(model,route='/v1/chat/completions')=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model,messages:[{role:'user',content:'ok'}]})});
+    assert.deepEqual(await ids(),['local-a']);
+    assert.equal((await post(alias)).status,404);
+    assert.equal((await b.invoke('unifiedAccess',1)).unifiedAccess,false);
+    const port=Number(new URL(base).port);
+    assert.equal((await b.invoke('unifiedAccess',true)).unifiedPort,port);
+    assert.deepEqual(await ids(),['local-a',alias]);
+    assert.deepEqual((await (await fetch(base+'/api/tags')).json()).models.map(m=>m.name),['local-a',alias]);
+    await b.invoke('share',true);
+    assert.deepEqual((await (await send('/v1/models')).json()).data.map(m=>m.id),['local-a']);
+    assert.equal((await chat({model:alias})).status,400);
+    await (await post(alias+':latest','/api/chat')).text();
+    await (await post('local-a')).text();
+    await b.invoke('idleMinutes',5);
+    await b.invoke('idleEnabled',true);
+    await b.sleep(b.track);
+    assert(!b.s.sleeping && b.s.borrowed);
+    assert.equal((await b.usageReport(false)).periods[2].local.calls,2);
+    assert.equal((await b.invoke('select',b.s.models.find(m=>m.name==='local-b').id)).endpoint,base);
+    assert.deepEqual(await ids(),['local-b',alias]);
+    await (await post(alias)).text();
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a','local-a','local-b']);
+    assert.equal((await b.usageReport(false)).periods[2].local.calls,1);
+    await b.invoke('quit');
+    const other=make();
+    const state=await other.invoke('initialize');
+    assert.equal(state.unifiedPort,port);
+    assert.equal(state.idleMinutes,5);
+    assert.equal(state.idleEnabled,true);
+    const taken=http.createServer();
+    taken.listen({host:'127.0.0.1',port});
+    await once(taken,'listening');
+    t.after(()=>taken.close());
+    const failed=await other.invoke('start');
+    assert.equal(failed.phase,'off');
+    assert.match(failed.error,new RegExp(port+'.*占用'));
+    assert.equal(failed.endpoint,base);
+    assert.equal((await other.invoke('unifiedAccess',false)).unifiedPort,null);
+    assert.notEqual((await other.invoke('start')).endpoint,base);
+});
+
+test('休眠保留监听与授权，查询和无效请求不唤醒，内置、本机、共享并发请求只触发一次加载',async t=>{
+    const owned={events:[]};
+    let finish;
+    const {b,send,chat}=await local(t,({messages},res)=>{
+        if (messages[0].content==='hold') {finish=()=>res.end('{"choices":[{}]}');return;}
+        res.end('{"done":true,"message":{"content":"ok"},"usage":{"prompt_tokens":2,"completion_tokens":1}}');
+    },true,owned);
+    const base=b.s.endpoint;
+    const post=(body,route='/v1/chat/completions')=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const model='Glimmer Current',messages=[{role:'user',content:'ok'}];
+    assert.equal((await b.invoke('idleMinutes',1)).idleMinutes,15);
+    await b.invoke('unifiedAccess',true);
+    const share=await b.invoke('share',true);
+    const key=b.shareKey();
+    assert(!b.track.idle);
+    const timer=globalThis.setTimeout;
+    let elapsed;
+    t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+        if (ms===15*60000) elapsed=fn;
+        return timer(fn,ms,...args);
+    });
+    await b.invoke('idleMinutes',5);
+    await b.sleep(b.track);
+    assert(!b.s.sleeping && !b.track.idle);
+    await b.invoke('idleEnabled',true);
+    assert(b.track.idle && !elapsed);
+    await b.invoke('idleMinutes',15);
+    assert(elapsed);
+    await b.invoke('idleEnabled',false);
+    await elapsed();
+    assert(!b.s.sleeping && !b.track.idle);
+    elapsed=null;
+    await b.invoke('idleEnabled',true);
+    assert(elapsed);
+    await elapsed();
+    assert(b.s.sleeping && b.s.sharing);
+    assert.deepEqual(owned.events,['load','unload']);
+    assert.equal((await send('/v1/models')).status,200);
+    assert.equal((await chat({},{token:'wrong'})).status,401);
+    assert.equal((await chat({messages:[]})).status,400);
+    assert.equal((await post({model:'foreign',messages})).status,404);
+    assert.equal((await post({model,messages:[]})).status,400);
+    assert.equal((await post({model},'/api/show')).status,503);
+    assert.deepEqual(await (await fetch(base+'/api/ps')).json(),{models:[]});
+    assert(b.s.sleeping);
+    const latch=Promise.withResolvers();
+    owned.wait=latch.promise;
+    const calls=[post({model,messages}),chat(),b.invoke('send','hello')];
+    await wait(()=>b.s.waking && b.lan.busy && b.track.closeLocal.busy() && owned.events.length===3);
+    assert.equal(b.snapshot().shareDevices,1);
+    latch.resolve();
+    const [one,two,state]=await Promise.all(calls);
+    await Promise.all([one.text(),two.text()]);
+    assert.equal(one.status,200);
+    assert.equal(two.status,200);
+    assert.equal(state.turns.at(-1).content,'ok');
+    assert.deepEqual(owned.events,['load','unload','load']);
+    assert.equal(b.s.endpoint,base);
+    assert.equal(b.shareKey(),key);
+    assert.equal(b.s.shareURL,share.shareURL);
+    assert(!b.s.sleeping && !b.s.waking);
+    const usage=(await b.usageReport(false)).periods[2];
+    assert.equal(usage.local.calls,2);
+    assert.equal(usage.lan.calls,1);
+    const active=chat({messages:[{role:'user',content:'hold'}]});
+    await wait(()=>finish);
+    const blocked=await b.invoke('select',b.s.models.find(m=>m.name==='local-b').id);
+    assert.equal(blocked.selected.name,'local-a');
+    assert.match(blocked.error,/请求处理中/);
+    await b.sleep(b.track);
+    assert(!b.s.sleeping);
+    finish();
+    await (await active).text();
+    await wait(()=>!b.updateBusy());
+    await b.sleep(b.track);
+    assert(b.s.sleeping);
+    assert.equal((await b.invoke('idleMinutes',30)).sleeping,true);
+    assert.equal((await b.invoke('idleEnabled',false)).sleeping,false);
+    assert.equal(b.s.idleMinutes,30);
+    assert(!b.track.idle);
+    assert.equal(owned.events.at(-1),'load');
+    await b.invoke('stop');
+    assert.equal(owned.events.at(-1),'unload');
+});
 
 test('复用磁盘模型时共享列表和客户端用磁盘 ID，只有本机引擎用服务别名',async t=>{
     const {b,send,chat,calls}=await local(t);
@@ -220,6 +358,45 @@ test('仅向本机固定模型转发已验证的文本、函数调用和生成�
     assert.deepEqual(b.snapshot().turns,[]);
 });
 
+test('共享设备按校验后的活跃请求去重，排队计入，取消或结束立即移除，不保存地址',async t=>{
+    const {b,chat,send,peer,events,devices}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.flushHeaders();
+    });
+    assert.equal((await b.invoke('share',true)).shareDevices,0);
+    const snapshots=events.length;
+    assert.equal((await fetch(b.s.endpoint+'/v1/models')).status,200);
+    assert.equal((await send('/v1/models',{token:'wrong'})).status,401);
+    assert.equal((await chat({messages:[]})).status,400);
+    assert.equal((await send('/other')).status,404);
+    assert.deepEqual(devices,[]);
+    assert.equal((await send('/v1/models')).status,200);
+    await wait(()=>devices.length===2);
+    assert.deepEqual(devices,[1,0]);
+    devices.length=0;
+    const first=await chat({stream:true});
+    const second=chat({stream:true},{headers:{'X-Forwarded-For':'192.168.45.77'}});
+    await wait(()=>b.lan.waiting.length===1);
+    assert.deepEqual(devices,[1]);
+    peer('192.168.45.101');
+    const abort=new AbortController();
+    const third=assert.rejects(chat({stream:true},{signal:abort.signal}));
+    await wait(()=>b.lan.waiting.length===2);
+    assert.equal(b.snapshot().shareDevices,2);
+    abort.abort();
+    await third;
+    await wait(()=>b.snapshot().shareDevices===1);
+    await first.body.cancel();
+    const next=await second;
+    assert.equal(b.snapshot().shareDevices,1);
+    await next.body.cancel();
+    await wait(()=>b.snapshot().shareDevices===0);
+    assert.deepEqual(devices,[1,2,1,0]);
+    assert.equal(events.length,snapshots);
+    assert(!JSON.stringify(b.snapshot()).includes('192.168.45.101'));
+    assert(!fs.readFileSync(b.path,'utf8').includes('shareDevices'));
+});
+
 test('引擎已开始流式响应时，首个字到达前就能收到响应头并取消生成',async t=>{
     let upstream;
     const {b,chat,calls}=await local(t,(_body,res)=>{
@@ -238,7 +415,7 @@ test('引擎已开始流式响应时，首个字到达前就能收到响应头�
 
 test('流式文本实时到达，串行三路等待，超过上限拒绝，断连清理',async t=>{
     const open=[];
-    const {b,chat,calls}=await local(t,(_body,res)=>{
+    const {b,chat,calls,peer,devices}=await local(t,(_body,res)=>{
         open.push(res);
         res.write('data: {"choices":[{"delta":{"content":"早"}}]}\n\n');
     });
@@ -250,20 +427,31 @@ test('流式文本实时到达，串行三路等待，超过上限拒绝，断�
     assert.match(text,/早/);
     const waiting=[1,2,3].map(()=>chat({stream:true}));
     await wait(()=>b.lan.waiting.length===3);
+    peer('192.168.45.101');
     assert.equal((await chat({stream:true})).status,429);
+    assert.deepEqual(devices,[1]);
     assert.equal(calls.length,1);
     open[0].end('data: [DONE]\n\n');
     await wait(()=>open.length===2);
     assert.equal(calls.length,2);
     await reader.cancel();
     await Promise.allSettled([b.invoke('share',false),...waiting]);
+    assert.equal(b.snapshot().shareDevices,0);
     await wait(()=>open[1].destroyed);
     assert.equal(calls.length,2);
     assert.equal(b.shareKey(),'');
 });
 
 test('网络变更、切换、停止和退出均撤销共享，保持本机服务独立',async t=>{
-    const {b,nic,send,base}=await local(t);
+    const {b,nic,send,base,chat}=await local(t,(_payload,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.flushHeaders();
+    });
+    const connect=async()=>{
+        const live=await chat({stream:true});
+        assert.equal(b.snapshot().shareDevices,1);
+        return {closed:assert.rejects(live.text())};
+    };
     nic({});
     assert.ok((await b.invoke('share',true)).shareError);
     assert.equal(b.snapshot().shareEnabled,true);
@@ -271,8 +459,11 @@ test('网络变更、切换、停止和退出均撤销共享，保持本机服�
     assert.equal(b.snapshot().phase,'ready');
     nic(wifi());
     await b.invoke('share',true);
+    const lost=await connect();
     nic(wifi('192.168.45.13'));
     await assert.rejects(send('/v1/models'));
+    await lost.closed;
+    assert.equal(b.snapshot().shareDevices,0);
     assert.equal(b.snapshot().sharing,false);
     assert.equal(b.snapshot().shareEnabled,true);
     assert.equal(b.snapshot().phase,'ready');
@@ -280,7 +471,10 @@ test('网络变更、切换、停止和退出均撤销共享，保持本机服�
     await b.invoke('share',true);
     const prior=base();
     const next=b.snapshot().models.find(m=>m.name==='local-b');
+    const switched=await connect();
     await b.invoke('select',next.id);
+    await switched.closed;
+    assert.equal(b.snapshot().shareDevices,0);
     assert.equal(b.snapshot().phase,'ready');
     assert.equal(b.snapshot().shareEnabled,false);
     assert.equal(b.shareKey(),'');
@@ -356,7 +550,9 @@ test('手动重置原子替换密钥，保留端口，立即断开流式对话�
     const streamClosed=assert.rejects(reader.read());
     const requests=[1,2,3].map(()=>assert.rejects(chat({stream:true})));
     await wait(()=>b.lan.waiting.length===3);
+    assert.equal(b.snapshot().shareDevices,1);
     const reset=await b.invoke('resetShareKey');
+    assert.equal(reset.shareDevices,0);
     const renewed=b.shareKey();
     assert.equal(reset.shareKeyError,'');
     assert.equal(reset.shareEnabled,true);

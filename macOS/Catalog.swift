@@ -30,6 +30,37 @@ enum APIEngine:String,Codable {
     case llamafile="llamafile",mistralrs="mistral.rs"
     case basalt="Basalt",splash="Splash"
 }
+// Source tests run from the project root. An installed app only reads its bundled rules.
+private struct ModelRules:Decodable {
+    let spellings:[String]
+    let prefixes:[[String]]
+    let capabilities:[[String]]
+    let capabilityOrder:[String]
+    let quantization:String
+    let ggufTypes:[String?]
+    let contextFields:[String]
+    static let shared:ModelRules={
+        let file:URL
+        if Bundle.main.bundleURL.pathExtension=="app" {
+            file=Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/ModelRules.json")
+        }else{
+            file=URL(fileURLWithPath:"Resources/ModelRules.json")
+        }
+        guard let data=try? Data(contentsOf:file),let rules=try? JSONDecoder().decode(Self.self,from:data),
+              rules.prefixes.allSatisfy({$0.count==2}),rules.capabilities.allSatisfy({$0.count==2}) else{
+            // A damaged resource must not prevent startup or recognition by the original model ID.
+            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],quantization:"(?!)",ggufTypes:[],contextFields:[])
+        }
+        return rules
+    }()
+    static let names=shared.spellings.reduce(into:[String:String]()) {$0[$1.lowercased()]=$1}
+    static let aliases=shared.capabilities.reduce(into:["图像":"视觉"]) {$0[$1[0].uppercased()]=$1[1]}
+    static let replacements=shared.prefixes.compactMap{pair -> (NSRegularExpression,String)? in
+        guard let regex=try? NSRegularExpression(pattern:pair[0],options:.caseInsensitive) else{return nil}
+        return (regex,pair[1])
+    }
+}
+
 struct LocalModel:Identifiable,Equatable,Codable {
     let backend:Backend
     let name:String
@@ -57,6 +88,14 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var modelFormat:String?
     // Keep the original disk identity when discovery replaces a model with its live service.
     var usageID:String {diskUsageID ?? legacyAPIUsageID ?? Data(SHA256.hash(data:Data(id.utf8))).base64EncodedString()}
+    // Only a matching local manifest can link the service to a specific model directory.
+    var contextKey:String {
+        if backend == .external,let repository,let diskUsageID {
+            let disk=LocalModel(backend:.ollama,name:name,path:repository)
+            if disk.usageID==diskUsageID {return "ctx."+disk.id}
+        }
+        return "ctx."+id
+    }
     // Preferences use K units. Division by 1024 also preserves a non-round token limit exactly.
     var contexts:[Double] {
         let limit=Double(maxContext ?? 65536)/1024
@@ -91,14 +130,26 @@ struct LocalModel:Identifiable,Equatable,Codable {
         return root
     }
     // Only presentation changes. Paths, service names, preference keys and usage IDs stay raw.
-    private static let spellings=["Qwen","DeepSeek","Llama","Gemma","Mistral","Mixtral","Phi","GLM","MiniMax","Yi","GPT","OSS","QwQ",
-                                  "Instruct","Chat","Coder","Thinking","Base","Distill","VL","MoE","IT","MLX","GGUF","DFlash2","NVFP4",
-                                  "HY","Flash","Inkling","Ling","NemoChonk","Hunyuan","Kimi","InternVL","InternLM","Baichuan",
-                                  "ERNIE","MistralSmall","Magistral","NVIDIA","Nemotron","Granite","SmolLM","LFM","OLMo",
-                                  "MiniCPM","Command","Codestral","Devstral","Nano","Mini","Small","Medium","Large","Next","Pro"]
-        .reduce(into:[String:String]()) {$0[$1.lowercased()]=$1}
+    private static let spellings=ModelRules.names
+    private static let titleCache:NSCache<NSString,NSString>={
+        let cache=NSCache<NSString,NSString>()
+        cache.countLimit=512
+        return cache
+    }()
     var title:String {displayTitle(badges)}
+    static func searchKey(_ value:String)->String {
+        value.lowercased().filter{!"-_: ".contains($0)}
+    }
     func displayTitle(_ labels:[String])->String {
+        // Include visible badges, since hidden features must remain in the title.
+        let fields=[name,modelName ?? "",backend.rawValue,modelFormat ?? ""]+labels
+        let key=fields.map{"\($0.utf8.count):"+$0}.joined() as NSString
+        if let cached=Self.titleCache.object(forKey:key) {return cached as String}
+        let result=formattedTitle(labels)
+        Self.titleCache.setObject(result as NSString,forKey:key)
+        return result
+    }
+    private func formattedTitle(_ labels:[String])->String {
         let name=modelName ?? self.name
         let start=name.lastIndex(of:"/").map{name.index(after:$0)} ?? name.startIndex
         let raw=String(name[start...]).replacingOccurrences(of:#"(?i):latest$"#,with:"",options:.regularExpression)
@@ -113,19 +164,35 @@ struct LocalModel:Identifiable,Equatable,Codable {
                 .trimmingCharacters(in:CharacterSet(charactersIn:"-_.: "))
         }
         guard !text.isEmpty else{return name}
-        text=text.replacingOccurrences(of:#"(?i)^qwen[-_ ]+(?=\d)"#,with:"Qwen",options:.regularExpression)
-        text=text.replacingOccurrences(of:#"(?i)^(llama|gemma|phi|glm)[_ -]*(?=\d)"#,with:"$1-",options:.regularExpression)
+        // A GGUF header can omit the active parameter count included in its filename.
+        if modelName != nil,(backend == .gguf || modelFormat == "GGUF"),
+           let active=self.name.firstMatch(of:#/(?i)^(.+\d[bmt])[-_: ]+(a\d+(?:\.\d+)?b)(?=$|[-_.: ])/#),
+           Self.searchKey(String(active.1))==Self.searchKey(text) {text+="-"+active.2}
+        for (pattern,replacement) in ModelRules.replacements {
+            let range=NSRange(text.startIndex...,in:text)
+            if let match=pattern.firstMatch(in:text,range:range) {
+                let value=pattern.replacementString(for:match,in:text,offset:0,template:replacement)
+                text=(text as NSString).replacingCharacters(in:match.range,with:value)
+            }
+        }
+        // Format unfamiliar model slugs, leaving free-form aliases and mixed-case brands alone.
+        let structured=text.contains(where:{"-_:".contains($0) || $0.isNumber}) || (text.contains(" ") && text==text.lowercased())
         text=text.replacing(#/(^|[-_: ]+)([a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)(?=$|[-_: ])/#) { match in
             let word=String(match.2), key=word.lowercased()
             let sep=match.1.isEmpty ? "" : (match.1.first==" " ? " ":"-")
-            if key.wholeMatch(of:#/\d+(?:\.\d+)?b/#) != nil {return (sep.isEmpty ? "":" ")+word.uppercased()}
-            if key.wholeMatch(of:#/[rvkm]\d+(?:\.\d+)?/#) != nil {return sep+word.uppercased()}
+            if key.wholeMatch(of:#/(?:\d+x)?\d+(?:\.\d+)?[bmt]/#) != nil {
+                return (sep.isEmpty ? "":" ")+word.uppercased().replacingOccurrences(of:"X",with:"x")
+            }
+            if key.wholeMatch(of:#/[rvkm]?\d+(?:\.\d+)*/#) != nil {return sep+word.uppercased()}
             if key.wholeMatch(of:#/a\d+(?:\.\d+)?b/#) != nil {return (sep.isEmpty ? "":"-")+word.uppercased()}
             if let spelling=Self.spellings[key] {return sep+spelling}
             let family=key.prefix(while:{$0.isLetter})
             let version=key.dropFirst(family.count)
             if let spelling=Self.spellings[String(family)],version.wholeMatch(of:#/\d+(?:\.\d+)*/#) != nil {
                 return sep+spelling+String(version)
+            }
+            if structured,word.wholeMatch(of:#/(?:[a-z]{2,}|[A-Z]{5,})(?:\d+(?:\.\d+)*)?/#) != nil {
+                return sep+key.prefix(1).uppercased()+key.dropFirst()
             }
             return String(match.1)+word
         }
@@ -143,12 +210,13 @@ struct LocalModel:Identifiable,Equatable,Codable {
         }
         if let apiEngine {add(apiEngine.rawValue)}
         if let modelFormat {add(modelFormat)}
-        let lower=((backend == .compatible ? modelName:nil) ?? name).split(separator:"/").last?.lowercased() ?? ""
+        let useTitle=backend == .compatible || backend == .mlx || modelFormat=="MLX"
+        let lower=((useTitle ? modelName:nil) ?? name).split(separator:"/").last?.lowercased() ?? ""
         if backend != .gguf,
            lower.range(of:#"(?:^|[-_: ])mlx(?=$|[-_: ])"#,options:.regularExpression) != nil {add("MLX")}
         if lower.contains("nvfp4") {add("NVFP4")}
         else if let quant=notes.first(where:{$0 != "DFlash2"}) {add(quant)}
-        else if let match=lower.range(of:#"(?<![a-z0-9])(?:(?:ud[-_])?i?q[1-8](?:_(?:k(?:_x{0,3}[sml])?|[01](?:_[48]_[48])?|x{0,3}[sl]|nl|m))?|[2-8][- _]?bit|mxfp[48]|bf16|fp16|fp8|int[248]|awq|gptq|exl2|tq[12]_0)(?![a-z0-9])"#,options:.regularExpression) {
+        else if let match=lower.range(of:ModelRules.shared.quantization,options:.regularExpression) {
             add(String(lower[match]))
         }
         if lower.contains("dflash2") || notes.contains("DFlash2") {add("DFlash2")}
@@ -169,16 +237,15 @@ struct LocalModel:Identifiable,Equatable,Codable {
         if let draft=info["draft"] as? Object, draft["architecture"] as? String=="DFlash2DraftModel",
            !notes.contains("DFlash2") {notes.append("DFlash2")}
     }
-    var techniques:[String] {
+    var techniques:[String] {techniques(for:badges)}
+    func techniques(for badges:[String])->[String] {
         var labels=[backend.rawValue.uppercased()]
         if showsPort,let port=servicePort {labels.append("127.0.0.1:\(port)")}
         for label in badges.map({$0.uppercased()}) where !labels.contains(label) {labels.append(label)}
         return labels
     }
     var capabilityLabels:[String] {
-        let aliases=["TEXT":"文本","IMAGE":"视觉","图像":"视觉","AUDIO":"音频","VIDEO":"视频","VISION":"视觉",
-                     "TOOLS":"工具","THINKING":"思考","REASONING":"思考"]
-        let order=["文本","视觉","音频","视频","工具","思考"]
+        let aliases=ModelRules.aliases,order=ModelRules.shared.capabilityOrder
         let values=(capabilities ?? []).map{aliases[$0.uppercased()] ?? $0.uppercased()}
         var labels=order.filter{values.contains($0)}
         for value in values where !labels.contains(value) {labels.append(value)}
@@ -189,6 +256,43 @@ struct LocalModel:Identifiable,Equatable,Codable {
         return name+" · "+backend.rawValue+suffix
     }
 }
+// Immutable snapshot for the picker. Keep search data out of saved catalogs and model identity.
+struct ModelListItem:Identifiable {
+    let model:LocalModel
+    let id:String
+    let title:String
+    let features:String
+    let inputs:String
+    private let keys:[String]
+    private let text:String
+
+    init(_ model:LocalModel) {
+        self.model=model
+        id=model.id
+        let labels=model.badges
+        title=model.displayTitle(labels)
+        let techniques=model.techniques(for:labels),capabilities=model.capabilityLabels
+        features=techniques.joined(separator:" · ")
+        inputs=capabilities.isEmpty ? "能力未标明":capabilities.joined(separator:" · ")
+        let names=[title,model.name,model.modelName ?? ""]
+        keys=names.map(LocalModel.searchKey)
+        text=(names+[model.menuTitle]+techniques+capabilities).joined(separator:" ")
+    }
+
+    static func results(_ rows:[Self],query:String,selectedID:String?)->[Self] {
+        let q=query.trimmingCharacters(in:.whitespacesAndNewlines),key=LocalModel.searchKey(q)
+        var matches=q.isEmpty ? rows:rows.filter { row in
+            if !key.isEmpty,row.keys.contains(where:{$0.contains(key)}) {return true}
+            return row.text.localizedCaseInsensitiveContains(q)
+        }
+        if let selectedID,let i=matches.firstIndex(where:{$0.id==selectedID}),i>0 {
+            let current=matches.remove(at:i)
+            matches.insert(current,at:0)
+        }
+        return matches
+    }
+}
+
 enum Catalog {
     private static func manifestDigest(_ data:Data)->String {
         SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
@@ -250,10 +354,10 @@ enum Catalog {
         if let modalities=(info["modalities"] ?? info["input_modalities"] ?? (info["architecture"] as? Object)?["input_modalities"]) as? [String] {
             flags.formUnion(modalities.map{$0.lowercased()})
         }
-        let names=[("completion","文本"),("text","文本"),("image","视觉"),("vision","视觉"),("tools","工具"),("thinking","思考"),
-                   ("reasoning","思考"),("audio","音频"),("video","视频"),("insert","补全"),("embedding","嵌入")]
         var labels=[String]()
-        for (key,label) in names where flags.remove(key) != nil && !labels.contains(label) {labels.append(label)}
+        for pair in ModelRules.shared.capabilities where flags.remove(pair[0]) != nil && !labels.contains(pair[1]) {
+            labels.append(pair[1])
+        }
         for flag in flags.sorted() where flag.range(of:#"^[a-z][a-z0-9_-]{0,31}$"#,options:.regularExpression) != nil {
             labels.append(flag)
         }
@@ -262,13 +366,21 @@ enum Catalog {
 
     static func contextLimit(_ info:Object?)->Int? {
         guard let info else{return nil}
-        let text=info["text_config"] as? Object
         let arch=info["general.architecture"] as? String
-        let key=arch.map{$0+".context_length"} ?? info.keys.first{$0.hasSuffix(".context_length") && $0.split(separator:".").count==2}
-        let meta=info["meta"] as? Object
-        return tokenLimit([key.flatMap{info[$0]},text?["max_position_embeddings"],
-                      text?["max_seq_len"],info["max_position_embeddings"],info["max_seq_len"],
-                      info["max_context_length"],meta?["n_ctx_train"],info["context_length"],info["max_model_len"]])
+        if let arch,let limit=tokenLimit([info[arch+".context_length"]]) {return limit}
+        func fields(_ config:Object)->Int? {
+            let meta=config["meta"] as? Object
+            return tokenLimit(ModelRules.shared.contextFields.map {key in
+                key=="meta.n_ctx_train" ? meta?["n_ctx_train"]:config[key]
+            })
+        }
+        // A multimodal wrapper can expose a different limit from its text model.
+        if let text=info["text_config"] as? Object,let limit=fields(text) {return limit}
+        if arch==nil {
+            let keys=info.keys.filter{$0.hasSuffix(".context_length") && $0.split(separator:".").count==2}
+            if keys.count==1,let limit=tokenLimit([info[keys[0]]]) {return limit}
+        }
+        return fields(info)
     }
     static func tokenLimit(_ values:[Any?])->Int? {
         for value in values {
@@ -278,9 +390,7 @@ enum Catalog {
         return nil
     }
     // general.file_type uses llama_ftype. Prefer more specific file tags such as UD-Q4_K_XL.
-    private static let ggufTypes:[String?]=["F32","F16","Q4_0","Q4_1",nil,nil,nil,"Q8_0","Q5_0","Q5_1","Q2_K","Q3_K_S","Q3_K_M","Q3_K_L",
-        "Q4_K_S","Q4_K_M","Q5_K_S","Q5_K_M","Q6_K","IQ2_XXS","IQ2_XS","Q2_K_S","IQ3_XS","IQ3_XXS","IQ1_S",
-        "IQ4_NL","IQ3_S","IQ3_M","IQ2_S","IQ2_M","IQ4_XS","IQ1_M","BF16",nil,nil,nil,"TQ1_0","TQ2_0","MXFP4","NVFP4","Q1_0","Q2_0","F8_E4M3"]
+    private static let ggufTypes=ModelRules.shared.ggufTypes
     // ggml_type is per tensor. Quantized blocks include their scales and zero points.
     private static let ggmlBlocks:[UInt32:(elements:UInt64,bytes:UInt64)]=[
         0:(1,4),1:(1,2),2:(32,18),3:(32,20),6:(32,22),7:(32,24),8:(32,34),9:(32,36),
@@ -308,6 +418,7 @@ enum Catalog {
             let widths=[1,1,2,2,4,4,4,1,0,0,8,8,8]
             var alignment=32
             var contextKey:String?
+            var earlyContexts=[String:Int]()
             var hasIndex=false,hasTotal=false
             for _ in 0..<count {
                 guard let key=string(),var type=read(UInt32.self) else{return partial}
@@ -356,7 +467,9 @@ enum Catalog {
                 if key=="general.architecture",type==8 {
                     guard let arch=string(),!arch.isEmpty,
                           !["clip","bert","nomic-bert","nomic-bert-moe","modernbert","jina-bert","roberta","t5encoder","wavtokenizer-dec"].contains(arch.lowercased()) else{return false}
-                    contextKey=arch+".context_length"
+                    let target=arch+".context_length"
+                    contextKey=target
+                    if let limit=earlyContexts[target] {model.maxContext=limit}
                     continue
                 }
                 if key=="general.type",type==8 {
@@ -367,7 +480,9 @@ enum Catalog {
                    contextKey==nil || key==contextKey,[4,5,10,11].contains(type) {
                     let n=type<10 ? read(UInt32.self).map(UInt64.init):read(UInt64.self)
                     guard let n,n>0,n<=Int32.max else{return partial}
-                    model.maxContext=Int(n)
+                    // GGUF metadata has no ordering guarantee. Wait for the primary architecture.
+                    if contextKey==nil {earlyContexts[key]=Int(n)}
+                    else {model.maxContext=Int(n)}
                     continue
                 }
                 if key=="tokenizer.chat_template",type==8 {
@@ -563,7 +678,19 @@ enum Catalog {
     private static func auxiliaryGGUF(_ path:String)->Bool {
         strataPart(path) || nonChatName(path) || path.range(of:#"(?i)(?:mmproj|dflash2-draft)[^/]*$|(?:^|[/_. -])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$"#,options:.regularExpression) != nil
     }
-    static func inspectedGGUF(_ model:LocalModel)->LocalModel? {
+    // Lives only across one preflight and launch. Always reopen each shard and compare
+    // the exact header used by the parser. Never cache a path, port or executable as trusted.
+    final class SwitchHeaders {
+        fileprivate struct Key:Hashable {
+            let path:String
+            let size:Int64
+            let digest:SHA256.Digest
+        }
+        fileprivate var gguf=[Int:(path:String,size:Int64,total:Int,header:Data,metadata:LocalModel)]()
+        fileprivate var tensors=[Key:Set<String>]()
+        fileprivate var remaining=16*1024*1024
+    }
+    static func inspectedGGUF(_ model:LocalModel,headers:SwitchHeaders?=nil)->LocalModel? {
         guard model.backend == .gguf,model.path.hasPrefix("/") else{return nil}
         let u=URL(fileURLWithPath:model.path)
         let name=u.deletingPathExtension().lastPathComponent
@@ -584,11 +711,17 @@ enum Catalog {
             let real=file.resolvingSymlinksInPath()
             guard volumes.insert(real.path).inserted,localItem(real),!auxiliaryGGUF(real.path),
                   let bytes=regularSize(real),bytes<=Int64.max-fresh.size,let header=ggufHeader(real,size:bytes,part:part,total:total) else{return nil}
-            if part==0 {
-                guard readGGUF(header,size:bytes,into:&fresh,total:total) else{return nil}
+            if let previous=headers?.gguf[part],previous.path==real.path,previous.size==bytes,
+               previous.total==total,previous.metadata.id==fresh.id,previous.header==header {
+                if part==0 {fresh=previous.metadata}
             }else{
                 var check=fresh
                 guard readGGUF(header,size:bytes,into:&check,part:part,total:total) else{return nil}
+                if part==0 {fresh=check}
+                if let headers,header.count<=headers.remaining {
+                    headers.gguf[part]=(real.path,bytes,total,header,fresh)
+                    headers.remaining-=header.count
+                }
             }
             fresh.size+=bytes
         }
@@ -605,6 +738,17 @@ enum Catalog {
         let tag=MLXRuntime.quantizationLabel(info)
         let name=repo.components(separatedBy:"--").last ?? repo
         var model=LocalModel(backend:.mlx,name:name,path:dir.path,notes:tag.map{[$0]} ?? [],size:size,maxContext:contextLimit(info))
+        // Only accept a plain repository ID, never an absolute path or a URL from a training machine.
+        if name.wholeMatch(of:#/(?i)models?|weights|checkpoint|export|mlx|[a-f0-9]{32,64}/#) != nil {
+            for key in ["_name_or_path","name_or_path"] {
+                guard let value=info[key] as? String,
+                      let match=value.wholeMatch(of:#/(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\/)?([A-Za-z0-9][A-Za-z0-9_.-]{0,191})/#),
+                      match.1.contains(where:{$0.isLetter}),match.1.contains(where:{$0.isNumber}),
+                      match.1.wholeMatch(of:#/(?i)[a-f0-9]{32,64}/#)==nil else{continue}
+                model.modelName=String(match.1)
+                break
+            }
+        }
         model.mlxType=type
         model.mlxClasses=MLXRuntime.classes(info)
         var meta=info
@@ -1031,7 +1175,8 @@ enum AppleCLI {
         return nil
     }
     static func family(_ model:LocalModel)->String? {
-        let name=(model.name+" "+(model.modelName ?? "")).lowercased().replacingOccurrences(of:"[_ ]+",with:"-",options:.regularExpression)
+        // An MLX config may refer to a base model. Never select a draft from this display hint.
+        let name=(model.name+" "+(model.backend == .mlx ? "":model.modelName ?? "")).lowercased().replacingOccurrences(of:"[_ ]+",with:"-",options:.regularExpression)
         guard !name.contains("-dflash2"),!name.contains("-assistant") else{return nil}
         if name.contains("ornith-1.5-122b") {return "Qwen3.5-122B-A10B"}
         return families.first{name.contains($0.lowercased())}
@@ -1338,15 +1483,17 @@ enum MLXRuntime {
         "U16":2,"I16":2,"F16":2,"BF16":2,"U32":4,"I32":4,"F32":4,
         "U64":8,"I64":8,"F64":8,"C64":8]
     // Read only the safetensors header. A nonempty file can be a Git LFS pointer or an incomplete download.
-    fileprivate static func tensorNames(in url:URL,bytes:Int64)->Set<String>? {
+    fileprivate static func tensorNames(in url:URL,bytes:Int64,headers:Catalog.SwitchHeaders?=nil)->Set<String>? {
         guard bytes>8,Catalog.localItem(url.resolvingSymlinksInPath()),
               let stream=try? FileHandle(forReadingFrom:url) else{return nil}
         defer {try? stream.close()}
         guard let prefix=try? stream.read(upToCount:8),prefix.count==8 else{return nil}
         let n=prefix.withUnsafeBytes{UInt64(littleEndian:$0.loadUnaligned(as:UInt64.self))}
         guard n>0,n<=100_000_000,n<=bytes-8,
-              let data=try? stream.read(upToCount:Int(n)),data.count==n,data.first==123,
-              let header=(try? JSONSerialization.jsonObject(with:data)) as? Object else{return nil}
+              let data=try? stream.read(upToCount:Int(n)),data.count==n,data.first==123 else{return nil}
+        let key=headers.map{_ in Catalog.SwitchHeaders.Key(path:url.resolvingSymlinksInPath().path,size:bytes,digest:SHA256.hash(data:data))}
+        if let key,let names=headers?.tensors[key] {return names}
+        guard let header=(try? JSONSerialization.jsonObject(with:data)) as? Object else{return nil}
         let available=bytes-8-Int64(n)
         var ranges=[Range<Int64>]()
         for (key,entry) in header where key != "__metadata__" {
@@ -1372,11 +1519,16 @@ enum MLXRuntime {
             end=range.upperBound
         }
         guard end==available,!header.isEmpty else{return nil}
-        return Set(header.keys).subtracting(["__metadata__"])
+        let names=Set(header.keys).subtracting(["__metadata__"])
+        if let headers,let key,data.count<=headers.remaining {
+            headers.tensors[key]=names
+            headers.remaining-=data.count
+        }
+        return names
     }
 
     // Use the same checks for discovery and launch, including partially downloaded snapshots.
-    static func validatedSize(in folder:URL,config:Object)throws->Int64 {
+    static func validatedSize(in folder:URL,config:Object,headers:Catalog.SwitchHeaders?=nil)throws->Int64 {
         guard let type=config["model_type"] as? String,
               type.range(of:#"\A[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}\z"#,options:.regularExpression) != nil else {
             throw Issue("无法读取 MLX 配置 请检查模型目录")
@@ -1420,7 +1572,7 @@ enum MLXRuntime {
             try Task.checkCancellation()
             let bytes=size(shard)
             guard bytes>0,bytes<=Int64.max-total,
-                  let keys=tensorNames(in:folder.appendingPathComponent(shard),bytes:bytes),!keys.isEmpty else{throw invalid}
+                  let keys=tensorNames(in:folder.appendingPathComponent(shard),bytes:bytes,headers:headers),!keys.isEmpty else{throw invalid}
             for key in keys {
                 if let expected=map?[key] {
                     guard expected==shard else{throw invalid}
@@ -1452,13 +1604,14 @@ enum MLXRuntime {
     }
 
     static func resolve(_ model:LocalModel,preferredEnvironment:String?=nil,
-                        environment:[String:String]=ProcessInfo.processInfo.environment,userHome:URL=home) throws -> URL {
+                        environment:[String:String]=ProcessInfo.processInfo.environment,userHome:URL=home,
+                        headers:Catalog.SwitchHeaders?=nil) throws -> URL {
         let folder=URL(fileURLWithPath:model.path,isDirectory:true)
         guard model.path.hasPrefix("/"),let config=configuration(in:folder),
               let type=config["model_type"] as? String else {
             throw Issue("无法读取 MLX 配置，请检查模型目录。")
         }
-        _=try validatedSize(in:folder,config:config)
+        _=try validatedSize(in:folder,config:config,headers:headers)
         let architecture=Architecture(type:type,classes:classes(config))
         guard let engine=engines(for:[architecture],preferredEnvironment:preferredEnvironment,
                                  environment:environment,userHome:userHome)[architecture] else {

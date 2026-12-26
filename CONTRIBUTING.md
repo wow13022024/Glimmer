@@ -6,16 +6,17 @@
 
 从自己的 Fork 创建分支，每次提交聚焦一个问题。以下检查无需下载模型，也不需要完整的打包缓存。
 
-**Node.js 24** 可运行 Windows 后端、模型发现、Strata 模拟服务、共享与用量测试。部分子进程用例仅在类 Unix 系统执行。
+**Node.js 24** 可运行 Windows 后端、模型发现与命名、Strata 模拟服务、共享与用量测试。部分子进程用例仅在类 Unix 系统执行。
 
 ```sh
 node --test Tests/windows-*.test.cjs
 ```
 
-**Apple Silicon Mac** 可使用 Xcode 27.3 或兼容工具链检查 Swift 源码、用量统计和本机回环共享。
+**Apple Silicon Mac** 可使用 Xcode 27.3 或兼容工具链检查 Swift 源码、模型识别、用量统计和本机回环共享。
 
 ```sh
 swiftc -DDEBUG -typecheck -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift Tests/UI.swift
+cat macOS/Catalog.swift macOS/Strata.swift Tests/MLXCatalog.swift Tests/ModelLocations.swift | swift -
 cat macOS/Catalog.swift macOS/Strata.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 -B Tests/lan.py
 ```
@@ -28,6 +29,7 @@ python3 -B Tests/lan.py
 
 - 说明复现方法、改动理由、测试环境和未覆盖项。界面变动请附截图，明确区分原生窗口与模拟数据。
 - 修复问题时尽量添加能复现问题的测试。涉及两端共用的交互时，分别说明 macOS 与 Windows 的表现。
+- 修改 `Resources/ModelRules.json` 中的命名规则时，请在 `Tests/model-titles.json` 补充样例。两个平台共用这组样例，显示名称的变化不应改变模型的原始 ID。
 - 不提交模型、安装包、凭据、本机数据库或原始聊天记录。请检查日志、截图、剪贴板内容和文件路径，删除私人信息。
 - 保留第三方许可和来源。仅提交有权按本项目许可共享的内容。日常贡献无需修改版本号或生成安装包。
 

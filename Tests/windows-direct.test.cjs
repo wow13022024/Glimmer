@@ -127,6 +127,19 @@ async function fixture(t){
     assert.deepEqual(models.map(m=>m.backend).sort(),['Basalt','OpenVINO','Seppia']);
     return {home,b,models,env,opts,marker:()=>JSON.parse(fs.readFileSync(env.TEST_MARK))};
 }
+test('通用目录优先使用配置中的展示名，保留 OpenVINO 启动 ID 与缓存',options,async t=>{
+    const {home,b,models,opts}=await fixture(t);
+    const dir=path.join(home,'extra','weights');
+    fs.cpSync(path.dirname(models.find(m=>m.backend==='OpenVINO').path),dir,{recursive:true});
+    fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({model_type:'qwen3',_name_or_path:'org/qwen3-8b-int4'}));
+    const added=await b.invoke('addFolder',dir);
+    const item=added.models.find(m=>m.name==='weights');
+    assert.equal(item.modelName,'qwen3-8b-int4');
+    assert.deepEqual(item.badges,['OpenVINO','INT4']);
+    const cached=new Backend(opts);
+    try {assert.equal(cached.s.models.find(m=>m.id===item.id)?.modelName,item.modelName);}
+    finally {await cached.invoke('quit');}
+});
 test('大量新格式候选不挤占 GGUF 和其他引擎的扫描名额',options,async t=>{
     const {home,b}=await fixture(t);
     const root=path.join(home,'Models'),fsp=fs.promises,direct=require('../Windows/engines.cjs');

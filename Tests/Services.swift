@@ -104,7 +104,7 @@ import SQLite3
         let pathModels=Catalog.serviceModels(.compatible,["models":[
             ["id":pathID,"servicePort":14211],["id":"/tmp/Kimi-K2.5-00001-of-00002.gguf","servicePort":14212],
             ["id":"bge-m3","servicePort":14213,"task":"text-generation"]]],engines:[14211:.mlx,14212:.llamafile])
-        precondition(pathModels.map(\.title)==["Qwen3.5 9B","Kimi-K2.5","bge-M3"])
+        precondition(pathModels.map(\.title)==["Qwen3.5 9B","Kimi-K2.5","BGE-M3"])
         precondition(pathModels[0].name==pathID && pathModels[0].badges.contains("4bit"))
         let apple:[Object]=[
             ["id":"claude-local/org--qwen4-35b-a3b-4bit","servicePort":14214,"owned_by":"basalt","is_loaded":true,
@@ -134,6 +134,7 @@ import SQLite3
         precondition(scoped.count==2 && linked.id != distinct.id && linked.usageID != distinct.usageID)
         precondition(scoped.allSatisfy{$0.separateService==true && !$0.readsOpenCode(in:scoped)})
         precondition(linked.usageID==file.usageID && linked.verifiedRepository()==file.path)
+        precondition(linked.contextKey==file.contextKey && distinct.contextKey != file.contextKey)
         precondition(distinct.verifiedRepository()==nil)
         let manifests=root.appendingPathComponent("manifests").path
         precondition(Catalog.excluding(manifests,from:disk).isEmpty)
@@ -463,16 +464,24 @@ import SQLite3
         // Select a cached disk model while refresh is waiting on the old service.
         // The new list represents the selected file by its matching live endpoint.
         let initial=LocalModel(backend:.external,name:"qwen4:fixture",servicePort:ollamaPort)
+        // /api/show advertises 128K, below the local file's 1M. Test a value supported by both.
+        m.preferences.set(128.0,forKey:"ctx."+file.id)
         m.models=[initial,file];m.apply(initial)
         try Data().write(to:signals.appendingPathComponent("refresh-requested"))
         m.scan()
         try await wait{fm.fileExists(atPath:signals.appendingPathComponent("refresh").path)}
         m.select(file)
+        precondition(m.context==128)
         try Data().write(to:signals.appendingPathComponent("refresh-continue"))
         try await wait{!m.scanning}
         precondition(!m.models.contains{$0.name=="auto-test"})
         precondition(m.selected?.backend == .external && m.selected?.usageID==file.usageID)
         precondition(m.selected?.verifiedRepository()==file.path)
+        precondition(m.selected?.maxContext==131072 && m.context==128)
+        m.preferences.set(64.0,forKey:m.selected!.contextKey)
+        m.apply(file)
+        precondition(m.context==64)
+        m.apply(m.models.first{$0.usageID==file.usageID}!)
         precondition(m.selected?.capabilities?.contains("视觉")==true)
         print("Refresh follows the latest selection across a disk-to-service merge OK")
         let env=m.portHome.appendingPathComponent(".venvs/compatible")
@@ -622,6 +631,12 @@ import SQLite3
         precondition(m.selected?.capabilities==["文本","视觉","工具","思考"])
         m.start();try await wait{m.phase == .ready}
         precondition(m.borrowed && m.actualContext==4096)
+        m.testIdleDelay = .milliseconds(50)
+        m.setIdleMinutes(5)
+        m.setIdleEnabled(true)
+        try await Task.sleep(for:.milliseconds(150))
+        precondition(!m.sleeping && m.borrowed && m.phase == .ready)
+        m.setIdleEnabled(false)
         _=try await m.json("/test/stop",at:"http://127.0.0.1:\(api.servicePort!)")
         try await rejectedSwitch(api,"未找到此模型 请检查本机 API 服务并刷新")
         print("Live disk borrowing, switch protection and notices for changed manifest, missing GGUF and stopped service OK")
@@ -648,8 +663,16 @@ import SQLite3
         precondition(m.error=="模型回复中断，请重试。" && m.turns.last?["content"]=="partial")
         m.select(lm);try await wait{m.selected==lm && m.phase == .ready}
         precondition(!m.borrowed && m.chatName=="test-instance" && m.contextTokens==4096)
+        let studioAddress=m.endpoint
+        m.setIdleMinutes(15)
+        m.setIdleEnabled(true)
+        try await wait{m.sleeping && !m.loadedHere}
+        m.testIdleDelay = .seconds(60)
         m.draft="hello";m.send();try await wait{!m.generating}
+        precondition(m.endpoint==studioAddress && !m.sleeping && m.loadedHere)
         precondition(m.error.isEmpty && m.turns.last?["content"]=="test-ok")
+        m.setIdleEnabled(false)
+        print("Borrowed Ollama stays loaded, managed Studio sleeps and resumes through the same address OK")
         m.draft="finish";m.send();try await wait{!m.generating}
         precondition(m.error.isEmpty && m.turns.last?["content"]=="finished")
         let externalStream=try await client("/v1/chat/completions",["model":lm.name,"messages":[["role":"user","content":"hello"]],"stream":true])
@@ -711,6 +734,7 @@ import SQLite3
             if kind == .gguf {
                 precondition(model.selected?.modelName=="Glimmer fixture" && model.selected?.maxContext==8192)
                 precondition(model.selected?.id==item.id && model.contextTokens<=8192)
+                precondition(model.actualContext==8192)
             }
             precondition(!model.borrowed && model.process?.isRunning==true)
             let listing=try await model.json("/v1/models",at:model.endpoint)

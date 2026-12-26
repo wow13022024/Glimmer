@@ -21,28 +21,18 @@ function generationSeconds(obj,output) {
     return seconds<86400 ? seconds:0;
 }
 function responseCounts(obj) {
-    const u=obj?.usage ?? obj?.response?.usage;
-    const prompt=u?.prompt_tokens ?? u?.input_tokens ?? obj?.prompt_eval_count;
-    let output=u?.completion_tokens ?? u?.output_tokens ?? obj?.eval_count,input,cache;
-    if (valid(prompt) && valid(output)) {
-        const cached=u?.prompt_tokens_details?.cached_tokens ?? u?.input_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
-        cache=valid(cached) ? Math.min(cached,prompt):0;
-        input=prompt-cache;
-    } else {
-        // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
-        input=obj?.timings?.prompt_n;
-        output=obj?.timings?.predicted_n;
-        cache=obj?.timings?.cache_n ?? 0;
-        if (!valid(input) || !valid(output) || !valid(cache)) return null;
-    }
-    const seconds=generationSeconds(obj,output);
-    return {calls:1,reported:1,input,output,cache,timedTokens:seconds?output:0,seconds};
+    const meter=new ReplyUsage();
+    meter.update(obj);
+    return meter.result();
 }
 
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
     counts=null;
+    matches(prompt,output) {
+        return this.counts?.output===output && this.counts.input+this.counts.cache===prompt;
+    }
     static failed(obj) {
         const errors=['failed','cancelled','canceled','error'];
         return !!(obj.error || obj.response?.error || errors.includes(obj.response?.status ?? obj.status) ||
@@ -58,25 +48,42 @@ class ReplyUsage {
             this.first??=now;
             this.last=now;
         }
-        const counts=responseCounts(obj);
-        const explicit=obj?.usage || obj?.response?.usage || valid(obj?.eval_count);
-        if (counts && (explicit || !this.explicit)) {
-            this.counts=counts;
-            this.explicit=!!explicit;
+        const usage=obj?.usage ?? obj?.response?.usage;
+        const prompt=usage?.prompt_tokens ?? usage?.input_tokens ?? obj?.prompt_eval_count;
+        const output=usage?.completion_tokens ?? usage?.output_tokens ?? obj?.eval_count;
+        const explicit=valid(prompt) && valid(output);
+        if (explicit) {
+            const hits=usage?.prompt_tokens_details?.cached_tokens ?? usage?.input_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
+            // A repeated totals-only frame must not erase the matching cache breakdown.
+            if (valid(hits) || !this.matches(prompt,output)) {
+                this.explicitCache=valid(hits);
+                const cache=this.explicitCache ? Math.min(hits,prompt):0;
+                this.counts={...empty(),calls:1,reported:1,input:prompt-cache,output,cache};
+            }
+            this.explicit=true;
         }
-        const tokens=obj?.timings?.predicted_n ?? counts?.output;
+        // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
+        const {prompt_n:fresh,predicted_n:predicted,cache_n:cache=0}=obj?.timings ?? {};
+        const breakdown=valid(fresh) && valid(predicted) && valid(cache);
+        if (breakdown && (!this.explicit || (!this.explicitCache && cache>0 && this.matches(fresh+cache,predicted)))) {
+            this.counts={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
+        }
+        const tokens=predicted ?? (explicit ? output:null);
         if (tokens==null && (obj?.timings || obj?.stats)) {
             this.extra={timings:{predicted_ms:obj.timings?.predicted_ms,
                 predicted_per_second:obj.timings?.predicted_per_second ?? obj.stats?.tokens_per_second}};
         } else if (valid(tokens)) {
-            const seconds=counts?.seconds || generationSeconds(obj,tokens);
+            // A late partial timing must not displace a duration for the final token count.
+            const final=this.counts?.output;
+            if (final!=null && this.timing?.timedTokens===final && tokens!==final) return explicit || breakdown;
+            const seconds=generationSeconds(obj,tokens);
             if (seconds) this.timing={timedTokens:tokens,seconds};
         }
-        return !!counts;
+        return explicit || breakdown;
     }
     result() {
         const c=this.counts;
-        if (!c || c.seconds) return c;
+        if (!c) return c;
         if (this.timing?.timedTokens===c.output) return {...c,...this.timing};
         if (!this.timing && this.extra) {
             const duration=generationSeconds(this.extra,c.output);
@@ -115,7 +122,7 @@ function stamp(file) {
     return stat && [stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
 }
 
-// Read only local Ollama counts. Keep the external data out of usage.json.
+// Read only local Ollama counts. Never persist external data in Glimmer's counters.
 function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
     const {DatabaseSync}=require('node:sqlite');
     const db=new DatabaseSync(file,{readOnly:true});
@@ -154,35 +161,79 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
 
 if (!isMainThread && workerData?.usageQuery) parentPort.postMessage(openCodeRows(workerData));
 
+const validTotals=values=>Object.keys(empty()).every(k=>Number.isFinite(values?.[k]) && values[k]>=0);
+
 class UsageBook {
     constructor(dataDir,home,env,notify) {
-        this.file=path.join(dataDir,'usage.json');
+        this.file=path.join(dataDir,'usage.sqlite');
         this.db=env.OPENCODE_DB || path.join(env.XDG_DATA_HOME || path.join(home,'.local/share'),'opencode/opencode.db');
         this.notify=notify;
         this.queries=new Set();
         this.rows=[];
+        this.daily=new Map();
+        this.pending=new Set();
+        // Keep the previous version's records read-only. New totals never include the baseline.
         try {
-            const rows=JSON.parse(fs.readFileSync(this.file,'utf8'));
+            const rows=JSON.parse(fs.readFileSync(path.join(dataDir,'usage.json'),'utf8'));
             if (!Array.isArray(rows) || !rows.every(r=>typeof r.day==='string' && typeof r.model==='string' &&
-                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) &&
-                Object.keys(empty()).every(k=>Number.isFinite(r.values?.[k]) && r.values[k]>=0))) throw Error();
+                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) && validTotals(r.values))) throw Error();
             this.rows=rows;
         } catch(e) {if (e.code!=='ENOENT') this.corrupt=true;}
+        if (fs.existsSync(this.file)) this.flush();
+    }
+    accumulate(day,modelID,source,count) {
+        const key=day+':'+modelID+':'+source;
+        let row=this.daily.get(key);
+        if (!row) {
+            row={day,modelID,source,values:empty()};
+            this.daily.set(key,row);
+            this.rows.push(row);
+        }
+        if (count) add(row.values,count);
+        else row.values.calls++;
+        if (count?.estimated) row.estimated=true;
+        return row;
+    }
+    openStore() {
+        const {DatabaseSync}=require('node:sqlite');
+        fs.mkdirSync(path.dirname(this.file),{recursive:true});
+        if (!fs.existsSync(this.file)) fs.closeSync(fs.openSync(this.file,'wx',0o600));
+        const store=new DatabaseSync(this.file);
+        try {
+            store.exec('PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;'+
+                'CREATE TABLE IF NOT EXISTS daily(day TEXT,modelID TEXT,source TEXT,totals TEXT NOT NULL,'+
+                'PRIMARY KEY(day,modelID,source)) WITHOUT ROWID');
+            const save=store.prepare('INSERT OR REPLACE INTO daily(day,modelID,source,totals) VALUES(?,?,?,?)');
+            // Validate the entire read before merging, including when retrying a locked database.
+            const rows=store.prepare('SELECT day,modelID,source,totals FROM daily').all().map(({day,modelID,source,totals})=>{
+                const count=JSON.parse(totals);
+                if (!/^\d{4}-\d\d-\d\d$/.test(day) || typeof modelID!=='string' ||
+                    !['chat','lan'].includes(source) || !validTotals(count)) throw Error();
+                return {day,modelID,source,count};
+            });
+            for (const r of rows) this.accumulate(r.day,r.modelID,r.source,r.count);
+            this.store=store;
+            this.save=save;
+        } catch (e) {store.close();throw e;}
+    }
+    flush() {
+        try {
+            if (!this.store) this.openStore();
+            // A failed write keeps its bucket dirty. Retrying the same total is idempotent.
+            for (const row of this.pending) {
+                this.save.run(row.day,row.modelID,row.source,JSON.stringify({...row.values,estimated:row.estimated}));
+                this.pending.delete(row);
+            }
+            this.failed=false;
+        } catch {this.failed=true;}
+    }
+    close() {
+        if (this.pending.size) this.flush();
+        if (this.store?.isOpen) this.store.close();
     }
     record(item,source,count,now=new Date()) {
-        const day=dateKey(now),modelID=modelKey(item);
-        let row=this.rows.findLast(r=>r.modelID===modelID && r.day===day && r.source===source);
-        if (!row) this.rows.push(row={day,model:item.name,modelID,source,values:empty()});
-        add(row.values,count ?? {...empty(),calls:1});
-        if (count?.estimated) row.estimated=true;
-        if (!this.corrupt) {
-            try {
-                fs.mkdirSync(path.dirname(this.file),{recursive:true});
-                fs.writeFileSync(this.file+'.tmp',JSON.stringify(this.rows),{mode:0o600});
-                fs.renameSync(this.file+'.tmp',this.file);
-                this.failed=false;
-            } catch {this.failed=true;}
-        }
+        this.pending.add(this.accumulate(dateKey(now),modelKey(item),source,count));
+        this.flush();
         this.cache=null;
         this.notify('usageChanged');
     }
@@ -238,7 +289,7 @@ class UsageBook {
             return cached.data;
         const id=item && modelKey(item);
         // Legacy entries only identify a model by name. Never guess between duplicates.
-        const rows=item ? this.rows.filter(r=>r.model===item.name && (r.modelID===undefined ? unique:r.modelID===id)):[];
+        const rows=item ? this.rows.filter(r=>r.modelID===undefined ? unique && r.model===item.name : r.modelID===id):[];
         if (external?.rows) rows.push(...external.rows);
         const data={periods:[0,1,2].map(i=>report(rows,i,now)),failed:!!(this.failed||this.corrupt),unavailable:!!external?.unavailable};
         this.cache={item,unique,external,day,data};

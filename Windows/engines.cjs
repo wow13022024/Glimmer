@@ -4,6 +4,7 @@ const fs=require('node:fs/promises');
 const path=require('node:path');
 const os=require('node:os');
 const {createHash,randomBytes}=require('node:crypto');
+const {validLimit,contextLimit}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 
 const local=file=>localPath(file) && !/(?:^|[\\/])(?:OneDrive(?: - [^\\/]+)?|iCloudDrive|Dropbox|Google Drive|\$Recycle\.Bin)(?:[\\/]|$)/i.test(file);
@@ -197,9 +198,17 @@ async function inspect(file,engines,gguf,active=()=>true) {
         const {config={},name,...meta}=data;
         const alias=name.trim().replace(/[^\p{L}\p{N}_.-]+/gu,'-').replace(/^[_.-]+|[_.-]+$/g,'');
         if (!alias || alias.length>255) return;
-        const arch=config['general.architecture'];
-        const maxContext=[data.maxContext,config[arch+'.context_length'],config.text_config?.max_position_embeddings,
-            config.max_position_embeddings,config.max_seq_len,config.max_context_length].find(n=>Number.isInteger(n) && n>0 && n<=0x7fffffff);
+        // A generic folder can hide a model ID. Never use the training path as a launch alias.
+        if (['config.json','openvino_model.xml'].includes(leaf) && /^(?:models?|weights|checkpoint|export|openvino|[a-f0-9]{32,64})$/i.test(alias)) {
+            for (const value of [config._name_or_path,config.name_or_path]) {
+                const repo=typeof value==='string' && value.match(/^(?:[a-z0-9][a-z0-9_.-]{0,95}\/)?([a-z0-9][a-z0-9_.-]{0,191})$/i)?.[1];
+                if (repo && /[a-z]/i.test(repo) && /\d/.test(repo) && !/^[a-f0-9]{32,64}$/i.test(repo)) {
+                    meta.modelName=repo;
+                    break;
+                }
+            }
+        }
+        const maxContext=validLimit(data.maxContext) ? data.maxContext:contextLimit(config) ?? undefined;
         return {backend,file,...engine,name:alias,capabilities:['文本'],...meta,maxContext};
     } catch {return;}
 }
@@ -231,4 +240,4 @@ async function prepare(track,plan,env) {
         '--cors-origin','off','--admin-api-key-file',auth,'--log-level','OFF'];
 }
 
-module.exports={discover,inspect,prepare};
+module.exports={discover,inspect,prepare,validLimit,contextLimit};

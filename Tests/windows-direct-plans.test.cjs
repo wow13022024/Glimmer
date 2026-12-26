@@ -142,8 +142,18 @@ test('解析 Hugging Face 快照中的 Safetensors，拒绝越界索引、缺片
     const second=write(dir+'model-02.safetensors',tensor('b'));
     const plan=await read(file);
     assert.equal(plan.name,'Qwen3.6-35B-A3B');
+    const hint=write('model/config.json','{"model_type":"qwen4","_name_or_path":"team/qwen4-35b-a3b"}');
+    write('model/tokenizer.json','{}');
+    write('model/model.safetensors',tensor('a'));
+    const generic=await read(hint);
+    assert.equal(generic.modelName,'qwen4-35b-a3b');
+    assert.equal((await launch(generic)).arg('--model-id'),'model');
+    write('model/config.json','{"model_type":"qwen4","name_or_path":"/tmp/private/qwen4-35b-a3b"}');
+    assert.equal((await read(hint)).modelName,undefined);
     assert.equal(plan.maxContext,40960);
     assert.equal((await launch(plan)).args[1],path.dirname(file));
+    write(dir+'config.json','{"model_type":"qwen3_5_moe","max_position_embeddings":65536,"text_config":{"max_seq_len":16384}}');
+    assert.equal((await launch(await read(file))).arg('--ctx'),'16384');
     write(dir+'config.json','{"model_type":"bert"}');
     assert(!await read(file));
     write(dir+'config.json','{"model_type":"qwen3_5_moe"}');
