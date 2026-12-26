@@ -41,6 +41,36 @@ enum HaloShape {
     static let badge = RoundedRectangle(cornerRadius: 6, style: .continuous)
 }
 
+@available(macOS 26,*)
+private struct HaloGlass:View {
+    let shape:RoundedRectangle
+    let tint:Color?
+    @Environment(\.appearsActive) private var active
+
+    var body:some View {
+        Color.clear.glassEffect(Glass.regular.tint(tint),in:shape)
+            .padding(-1.5).clipShape(shape)
+            .overlay {
+                // Inactive glass loses its tint and edge highlights. Restore only the
+                // finish so the real key window, text editing and live content stay independent.
+                if !active {
+                    GeometryReader { proxy in
+                        let height=max(1,proxy.size.height)
+                        let edge=min(0.5,5/height)
+                        let body=Color.white.opacity(height>80 ? 0.025:0.045)
+                        let rim=Color.white.opacity(height>80 ? 0.06:0.08)
+                        shape.fill(LinearGradient(stops:[
+                            .init(color:rim,location:0),.init(color:body,location:edge),
+                            .init(color:body,location:1-edge),.init(color:rim,location:1)
+                        ],startPoint:.top,endPoint:.bottom))
+                    }
+                    if let tint {shape.fill(tint)}
+                }
+            }
+            .allowsHitTesting(false)
+    }
+}
+
 extension View {
     // Only non-destructive chat controls respond to the activating click.
     @ViewBuilder func acceptChatClick() -> some View {
@@ -51,60 +81,14 @@ extension View {
     func haloSurface(_ shape:RoundedRectangle,tint:Color?=nil) -> some View {
         background {
             if #available(macOS 26,*) {
-                // Keep the glass, but crop its directional rim and shadow before drawing a uniform edge.
-                Color.clear.glassEffect(Glass.regular.tint(tint),in:shape)
-                    .padding(-1.5).clipShape(shape)
+                HaloGlass(shape:shape,tint:tint)
             } else {
                 shape.fill(.thinMaterial).background(tint ?? .clear,in:shape)
+                    .environment(\.appearsActive,true)
             }
         }
         .overlay(shape.strokeBorder(.white.opacity(0.14),lineWidth:0.5).allowsHitTesting(false))
     }
-}
-
-extension NSFont {
-    // Load the bundled face by URL, without changing the user's installed fonts.
-    private static let glimmerDescriptor:NSFontDescriptor? = {
-        guard let url=Bundle.main.url(forResource:"ChironGoRoundTCVF",withExtension:"ttf")
-        else{return nil}
-        return (CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [NSFontDescriptor])?.first
-    }()
-    static func glimmer(_ size:CGFloat,_ weight:Int=400)->NSFont {
-        guard let face=glimmerDescriptor else{return .systemFont(ofSize:size)}
-        let descriptor=face.addingAttributes([.variation:[0x77676874:weight]]) // wght
-        return NSFont(descriptor:descriptor,size:size) ?? .systemFont(ofSize:size)
-    }
-}
-
-let dataTracking:CGFloat = 0.5
-
-extension Font {
-    static func glimmer(_ size:CGFloat,_ weight:Int=400)->Font {Font(NSFont.glimmer(size,weight))}
-    static let modelTitle = Font.glimmer(21,600)
-    static let pickerOption = Font.glimmer(14,600)
-    static let contextText = Font.glimmer(13)
-}
-
-extension View {
-    // Center Chiron’s visible glyphs within its line box at the app’s fixed sizes.
-    // Shift only the glyph layer, before applying the control frame or background.
-    func centeredText(_ font:Font, lift:CGFloat=1)->some View {
-        self.font(font).offset(y:-lift)
-    }
-    func centeredBody(_ weight:Int=400)->some View {
-        centeredText(.glimmer(13,weight),lift:0.5)
-    }
-}
-
-// Apply spacing only between adjacent non-space characters. Keep model IDs and queries unchanged.
-func spacedText(_ value:String)->Text {
-    if !value.contains(where:\.isWhitespace) {return Text(value).tracking(dataTracking)}
-    var label=AttributedString(value)
-    label.tracking=0
-    for word in label.characters.split(whereSeparator:\.isWhitespace) where word.count>1 {
-        label[word.startIndex..<word.index(before:word.endIndex)].tracking=dataTracking
-    }
-    return Text(label)
 }
 
 // Try the complete name, then remove whole middle segments. For an unbroken ID,
@@ -142,11 +126,21 @@ struct ModelName:View {
     }
 }
 
+class ChatFieldCell:NSTextFieldCell {
+    static let textInset:CGFloat=2
+    override func drawInterior(withFrame frame:NSRect,in view:NSView) {
+        // The field editor positions typed text itself. Match its baseline for unfocused drafts.
+        let inset=stringValue.isEmpty ? 0:Self.textInset
+        super.drawInterior(withFrame:frame.offsetBy(dx:0,dy:view.isFlipped ? inset:-inset),in:view)
+    }
+}
+
 struct SpacedField:NSViewRepresentable {
     @Environment(\.isEnabled) private var enabled
     @Binding var query:String
     var prompt:String?=nil
     var focus:Binding<Bool>?=nil
+    var pasteImage:((NSPasteboard)->Bool)?=nil
     let submit:()->Void
 
     final class Field:NSTextField {
@@ -163,31 +157,27 @@ struct SpacedField:NSViewRepresentable {
             if focus?.wrappedValue==true, currentEditor()==nil {focus?.wrappedValue=false}
         }
 
-        static func space(_ text:NSMutableAttributedString){
-            text.beginEditing()
-            text.removeAttribute(.kern,range:NSRange(location:0,length:text.length))
-            let value=text.string
-            for word in value.split(whereSeparator:\.isWhitespace) where word.count>1 {
-                let range=NSRange(word.startIndex..<word.index(before:word.endIndex),in:value)
-                text.addAttribute(.kern,value:dataTracking,range:range)
-            }
-            text.endEditing()
-        }
         func display(_ value:String) {
             let label=NSMutableAttributedString(string:value,attributes:[.font:NSFont.glimmer(13),.foregroundColor:NSColor.labelColor])
-            Self.space(label)
+            applyTextTracking(label)
             attributedStringValue=label
         }
         override func textDidChange(_ notification:Notification) {
             super.textDidChange(notification)
             guard let editor=currentEditor() as? NSTextView,!editor.hasMarkedText(),let text=editor.textStorage else{return}
-            Self.space(text)
+            applyTextTracking(text)
             changed?(editor.string)
         }
     }
 
     func makeNSView(context:Context)->Field {
         let field=Field()
+        if prompt != nil {
+            field.cell=pasteImage == nil ? ChatFieldCell(textCell:"") : ImagePasteCell(textCell:"")
+            field.setContentCompressionResistancePriority(.defaultLow,for:.vertical)
+            field.isEditable=true
+            field.isSelectable=true
+        }
         field.isBordered=false;field.drawsBackground=false;field.focusRingType = .none
         field.font = .glimmer(13);field.usesSingleLineMode=true;field.lineBreakMode = .byClipping
         field.cell?.isScrollable=true
@@ -200,9 +190,11 @@ struct SpacedField:NSViewRepresentable {
     func updateNSView(_ field:Field,context:Context) {
         field.isEnabled=enabled
         field.focus=focus
+        (field.cell as? ImagePasteCell)?.editor.onImage=pasteImage
         if field.placeholderString != prompt {
             field.placeholderAttributedString=prompt.map{
-                NSAttributedString(string:$0,attributes:[.font:NSFont.glimmer(13),.kern:dataTracking,.foregroundColor:NSColor.placeholderTextColor])
+                NSAttributedString(string:$0,attributes:[.font:NSFont.glimmer(13),.kern:dataTracking,
+                    .baselineOffset:-ChatFieldCell.textInset,.foregroundColor:NSColor.placeholderTextColor])
             }
             field.setAccessibilityLabel(prompt ?? "搜索名称、格式、能力或粘贴本机 API 地址")
         }
@@ -407,18 +399,21 @@ struct PressTracking: NSViewRepresentable {
 }
 
 struct ContextButton:View {
-    let value:Double
+    let value:Double?
     let open:()->Void
     var body:some View {
         Button(action:open) {
-            contextValue(value)
+            Group {
+                if let value {contextValue(value)}
+                else {Text("—")}
+            }
                 .centeredBody(500).lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width:80,height:26,alignment:.center)
                 .haloSurface(HaloShape.compact)
                 .contentShape(Rectangle())
         }
         .buttonStyle(QuietButton(dimWhenDisabled: false))
-        .accessibilityLabel("选择上下文").accessibilityValue(contextLabel(value))
+        .accessibilityLabel("选择上下文").accessibilityValue(value.map(contextLabel) ?? "尚未选择模型")
     }
 }
 
@@ -455,16 +450,18 @@ private struct ScrollEntry:ViewModifier {
         let visible:Bool
     }
     let start:CGFloat? // nil starts at the end of a conversation
+    let fadeOnly:Bool
     @State private var previous:(sample:Sample,time:TimeInterval,speed:Double)?
     @State private var trigger:TimeInterval?
-    @State private var shift:CGFloat=0
+    @State private var direction:CGFloat=0
 
     func body(content:Content)->some View {
-        content.keyframeAnimator(initialValue:0.0,trigger:trigger){[shift] view,remaining in
-            view.offset(y:shift*remaining).opacity(1-remaining*(shift==0 ? 0.2:1))
+        content.keyframeAnimator(initialValue:0.0,trigger:trigger){[direction] view,remaining in
+            view.offset(y:fadeOnly ? 0:16*direction*remaining)
+                .opacity(1-remaining*(direction==0 ? 0.2:fadeOnly ? 0.55:1))
         } keyframes:{_ in
             MoveKeyframe(1.0)
-            LinearKeyframe(0.0,duration:shift==0 ? 0.10:0.30,timingCurve:.easeOut)
+            LinearKeyframe(0.0,duration:direction==0 ? 0.10:fadeOnly ? 0.22:0.30,timingCurve:.easeOut)
         }
         .onGeometryChange(for:Sample?.self){proxy in
             guard let viewport=proxy.bounds(of:.scrollView),viewport.height>0,
@@ -490,7 +487,7 @@ private struct ScrollEntry:ViewModifier {
             let speed=elapsed<0.12 ? last.speed+(distance/elapsed-last.speed)*(1-exp(-elapsed/0.15)) : distance/0.15
             previous=(sample,now,speed)
             if delta != 0 && sample.visible && !last.sample.visible {
-                shift=speed>=2 ? 0:(delta>0 ? 16:-16)
+                direction=speed>=2 ? 0:(delta>0 ? 1:-1)
                 trigger=now
             }
         }
@@ -498,7 +495,9 @@ private struct ScrollEntry:ViewModifier {
 }
 
 extension View {
-    func scrollEntry(start:CGFloat?=0)->some View {modifier(ScrollEntry(start:start))}
+    func scrollEntry(start:CGFloat?=0,fadeOnly:Bool=false)->some View {
+        modifier(ScrollEntry(start:start,fadeOnly:fadeOnly))
+    }
 }
 
 struct ContextBrowser:View {
@@ -541,7 +540,7 @@ struct ContextBrowser:View {
         .accessibilityLabel(contextLabel(n)+"，"+label)
         .accessibilityAddTraits(current ? .isSelected:[])
     }
-    private func grid(_ options:[Double])->some View {
+    private func grid(_ options:[Double],start:CGFloat=0)->some View {
         VStack(spacing:rowGap){
             ForEach(0..<((options.count+columns-1)/columns),id:\.self){row in
                 HStack(spacing:12) {
@@ -552,10 +551,7 @@ struct ContextBrowser:View {
                     }
                 }
                 .frame(maxWidth:options.count<columns ? CGFloat(options.count)*118-12:.infinity)
-                // Keep the hit area and the glass on the same scroll position, even on reversal.
-                .scrollTransition(.interactive(timingCurve:.linear).threshold(.visible(0.2)),axis:.vertical) { view,phase in
-                    view.opacity(1 - 0.3 * abs(phase.value))
-                }
+                .scrollEntry(start:start,fadeOnly:true)
             }
         }
     }
@@ -577,12 +573,14 @@ struct ContextBrowser:View {
                 }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
             }
             if options.count>columns*2 {
+                let selected=options.firstIndex(of:value) ?? 0
+                let start=CGFloat(max(0,selected/columns-1))*(cardHeight+rowGap)
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
-                        grid(options)
+                        grid(options,start:start).coordinateSpace(name:"entryList")
                     }
                     .onAppear {
-                        if let i=options.firstIndex(of:value),i>=columns*2 {proxy.scrollTo(i,anchor:.bottom)}
+                        if start>0 {proxy.scrollTo(selected,anchor:.bottom)}
                     }
                 }.frame(height:viewport).id(options)
             }else{

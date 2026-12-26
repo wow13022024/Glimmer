@@ -1,25 +1,80 @@
 import AppKit
 
-// Glass changes brightness when another app gains focus. Compare the shape
-// of the title and launch label separately from the material underneath.
+// Compare label shapes separately from the glass underneath.
 func pixels(_ name:String)->NSBitmapImageRep {
     let folder=CommandLine.arguments.dropFirst().first ?? NSTemporaryDirectory()
     let path=URL(fileURLWithPath:folder).appendingPathComponent(name+".png")
     return NSBitmapImageRep(data:try! Data(contentsOf:path))!
 }
 let chatTest=ProcessInfo.processInfo.environment["CHAT_TEST"] ?? ""
+let expandedHeight=367+12+350
 let checkingShare=chatTest=="share"
+// Check visible glyphs, not just the 40 pt button frames. Skip the blinking insertion point.
+func checkComposer(_ image:NSBitmapImageRep,attachments:Bool) {
+    let scale=image.pixelsWide/390,mid=image.pixelsHigh-43*scale
+    func checkInk(_ xRange:Range<Int>,icon:Bool) {
+        var bounds=CGRect.null
+        for y in (mid-15*scale)..<(mid+15*scale) {
+            for x in (xRange.lowerBound*scale)..<(xRange.upperBound*scale) {
+                let c=image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!
+                if icon ? (c.redComponent>0.64 && c.redComponent-c.blueComponent>0.28) : c.greenComponent>0.56 {
+                    bounds=bounds.union(CGRect(x:x,y:y,width:1,height:1))
+                }
+            }
+        }
+        precondition(!bounds.isNull && abs(bounds.midY-CGFloat(mid))<=1,"输入栏内容未垂直居中")
+        if icon {
+            let center=(xRange.lowerBound+xRange.upperBound)*scale/2
+            precondition(abs(bounds.midX-CGFloat(center))<=1,"输入栏图标未水平居中")
+        }
+    }
+    if attachments {checkInk(23..<63,icon:true)}
+    checkInk(attachments ? 69..<119:41..<91,icon:false)
+    checkInk(327..<367,icon:true)
+}
+if chatTest=="image" {
+    let idle=pixels("ImageIdle"),loading=pixels("ImageLoading"),transition=pixels("ImageTransition"),ready=pixels("ImageReady")
+    let scale=idle.pixelsWide/390
+    let managed=pixels("ManagedContext")
+    let frames=[idle,loading,transition,ready,managed,pixels("ImagePicker"),pixels("ImageOptions"),
+                pixels("ImageUsageTokens"),pixels("ImageUsagePrompt"),pixels("ImageUsageNoTokens")]
+    precondition(frames.allSatisfy{$0.pixelsWide==390*scale && $0.pixelsHigh==367*scale})
+    for y in [2*scale,managed.pixelsHigh-2*scale] {
+        precondition(managed.colorAt(x:195*scale,y:y)!.alphaComponent>0.8,"引擎管理与手选上下文应占用相同行高")
+    }
+    precondition(pixels("ImageChat").pixelsHigh==expandedHeight*scale)
+    checkComposer(pixels("ImagePrompt"),attachments:true)
+    let samples=[idle,loading,transition,ready,pixels("ImageSwitch"),pixels("ImageStop")]
+    let levels=samples.map{$0.colorAt(x:34*scale,y:$0.pixelsHigh-45*scale)!.usingColorSpace(.sRGB)!.greenComponent}
+    print("Action transition",levels)
+    precondition(levels[0]>levels[1] && levels[1]>levels[2] && levels[2]>levels[3],"加载和停止的按钮颜色应连续变化")
+    precondition(levels[3]<levels[4] && levels[4]<levels[1],"模型切换时按钮应向加载颜色过渡")
+    precondition(levels[3]<levels[5] && levels[5]<levels[0],"模型停止后按钮应向启动颜色过渡")
+    exit(0)
+}
 if !chatTest.isEmpty && !checkingShare {
     let main=pixels("ChatMain"),draft=pixels("ChatAgain")
     let reply=pixels(chatTest=="live" ? "ChatAnswer":"ChatMessages")
     let scale=main.pixelsWide/390
     precondition(scale>0 && main.pixelsWide==draft.pixelsWide && reply.pixelsWide==draft.pixelsWide)
-    precondition(main.pixelsHigh==367*scale && draft.pixelsHigh==679*scale && reply.pixelsHigh==draft.pixelsHigh)
+    precondition(main.pixelsHigh==367*scale && draft.pixelsHigh==expandedHeight*scale && reply.pixelsHigh==draft.pixelsHigh)
+    checkComposer(pixels("ChatPrompt"),attachments:false)
+    checkComposer(draft,attachments:false)
     for image in [draft,reply] {
         precondition(image.colorAt(x:195*scale,y:373*scale)!.alphaComponent<0.1,"Gap between panels must stay transparent")
     }
     // Both fixture messages fit at normal height. A live answer may scroll the user offscreen.
     if chatTest != "live" {
+        let inactive=pixels("ChatInactive")
+        // Compare patches away from the system title bar, timer, text and insertion cursor.
+        for (x,y) in [(34,323),(204,170),(213,311),(250,expandedHeight-43)] {
+            func rgb(_ image:NSBitmapImageRep)->[CGFloat] {
+                let c=image.colorAt(x:x*scale,y:y*scale)!.usingColorSpace(.sRGB)!
+                return [c.redComponent,c.greenComponent,c.blueComponent]
+            }
+            let delta=zip(rgb(reply),rgb(inactive)).map{abs($0-$1)}.max()!
+            precondition(delta<0.025,"Window activation changed the colour at \(x),\(y) by \(delta)")
+        }
         for (left,mine) in [(23,false),(335,true)] {
             var ink=0
             for y in (379+52)*scale..<(reply.pixelsHigh-73*scale) {
@@ -120,16 +175,16 @@ check("launch label",NSRect(x:55,y:307,width:104,height:32),light:false)
 check("model held down",NSRect(x:40,y:116,width:263,height:32),light:true,comparedTo:pixels("HaloPressed"))
 
 // Measure the ink, since a centered text frame can still have a low baseline.
-func checkCenter(_ image:NSBitmapImageRep,_ name:String,_ columns:Range<Int>) {
+func checkCenter(_ image:NSBitmapImageRep,_ name:String,_ columns:Range<Int>,centerY:Int=53) {
     var ink=CGRect.null
-    for y in (44*scale)..<(62*scale) {
+    for y in ((centerY-9)*scale)..<((centerY+9)*scale) {
         for x in (columns.lowerBound*scale)..<(columns.upperBound*scale) {
             if image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.redComponent>0.58 {
                 ink=ink.union(CGRect(x:x,y:y,width:1,height:1))
             }
         }
     }
-    let dy=ink.midY/CGFloat(scale)-53
+    let dy=ink.midY/CGFloat(scale)-CGFloat(centerY)
     print(name,"vertical offset",dy)
     precondition(!ink.isNull && abs(dy)<=1/CGFloat(scale))
 }
@@ -159,7 +214,8 @@ let usage=pixels("HaloUsage")
 for center in [187,231,276] {
     checkCenter(usage,"usage period "+String(center),(center-15)..<(center+15))
 }
-checkCenter(pixels("HaloPicker"),"model count",117..<180)
+// The three-card picker starts its 30 pt header at y=34.
+checkCenter(pixels("HaloPicker"),"model count",117..<180,centerY:49)
 
 // Check that the value is centered in the whole capsule with no arrow.
 // The 80 × 26 pt control occupies x 269…349, y 209…235 in the panel.

@@ -1,4 +1,4 @@
-// cat macOS/Catalog.swift macOS/Strata.swift Tests/MLXCatalog.swift | swift -
+// cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift | swift -
 func checkMLXCatalog() throws {
     for row in try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-titles.json"))) as! [[Any]] {
         let model=LocalModel(backend:.mlx,name:row[0] as! String)
@@ -176,6 +176,11 @@ func checkMLXCatalog() throws {
     precondition(fallback.path==tool.path)
     let matches=MLXRuntime.engines(for:["llama","fixture_moe","unsupported"],preferredEnvironment:venv.path,environment:[:],userHome:root)
     precondition(matches.count==2 && matches["llama"]?.path==local.path && matches["fixture_moe"]?.path==tool.path)
+    let wrapped=local.deletingLastPathComponent().appendingPathComponent("python3")
+    try Data("#!/bin/sh\n'''exec' \"\(wrapped.path)\" \"$0\" \"$@\"\n' '''\n".utf8).write(to:local)
+    precondition(auto(["VIRTUAL_ENV":venv.path])==tool.path)
+    try fm.createSymbolicLink(at:wrapped,withDestinationURL:URL(fileURLWithPath:"/bin/sh"))
+    precondition(auto(["VIRTUAL_ENV":venv.path])==local.path)
     try put("config.json",#"{"model_type":"../fixture_moe"}"#)
     try rejects("配置")
     try put("config.json",#"{"model_type":"llama"}"#)
@@ -288,3 +293,16 @@ func checkMLXCatalog() throws {
     print("Mixed Ollama and GGUF folders, missing weights, digest, shard sizes and aliases OK")
 }
 try checkMLXCatalog()
+
+do {
+    let models=Catalog.serviceModels(.compatible,["models":["PolyStrata","ProjectMaya","Basalt-Ada","InferSSD"].enumerated().map {
+        ["id":"opaque","servicePort":30000+$0.offset,"owned_by":$0.element,"display_name":"glm-5.3-flash"] as Object
+    }])
+    let entries=models.map(ModelListItem.init)
+    for (i,query) in ["poly strata","Project Maya","BasaltAda","infer_ssd"].enumerated() {
+        let result=ModelListItem.results(entries,query:query,selectedID:nil)
+        precondition(result.count==1 && result[0].title=="GLM-5.3-Flash")
+        let item=result[0].model
+        precondition(item.apiEngine==nil && item.servicePort==30000+i && item.name=="opaque")
+    }
+}

@@ -79,9 +79,11 @@ struct SettingsPanel: View {
     private let rowHeight:CGFloat = 56
     private let rowGap:CGFloat = 10
     @State private var choosingIdle=false
+    @State private var confirmingReset=false
 
     private func back() {
-        if choosingIdle {choosingIdle=false}
+        if confirmingReset {confirmingReset=false}
+        else if choosingIdle {choosingIdle=false}
         else {m.page = .navigation}
     }
 
@@ -90,10 +92,6 @@ struct SettingsPanel: View {
             HStack {
                 Text(choosingIdle ? "智能休眠":"设置").centeredText(.modelTitle)
                 Spacer()
-                if !choosingIdle {
-                    RefreshButton(title:"检查更新"){m.checkUpdates?()}
-                        .font(.system(size:14,weight:.medium)).foregroundStyle(.primary.opacity(0.75))
-                }
                 Button(action:back) {
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
                         .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
@@ -108,20 +106,21 @@ struct SettingsPanel: View {
                     row("plug-zap","自动连接","打开软件时启动上次选择的模型",
                         Binding(get:{m.autoConnect},set:m.setAutoConnect))
                         .scrollEntry()
+                    row("link",LANAccess.alias,"切换模型时保持统一的模型 ID",
+                        Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess))
+                        .scrollEntry()
                     row("eye-off","隐藏菜单栏图标","关闭窗口后可从程序坞重新打开",
                         Binding(get:{m.hideMenuBarIcon},set:m.setHideMenuBarIcon))
                         .scrollEntry()
                     row("dock","隐藏程序坞图标","关闭窗口后可从菜单栏重新打开",
                         Binding(get:{m.hideDockIcon},set:m.setHideDockIcon))
                         .scrollEntry()
-                    row("arrow.clockwise","自动检查更新","发现新版本时提醒我",
-                        Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates))
-                        .scrollEntry()
                     row("moon","智能休眠","空闲 \(m.idleMinutes) 分钟后释放内存",
-                        Binding(get:{m.idleEnabled},set:m.setIdleEnabled)) {choosingIdle=true}
+                        Binding(get:{m.idleEnabled},set:m.setIdleEnabled),open:{choosingIdle=true})
                         .scrollEntry()
-                    row("link",LANAccess.alias,"切换模型时保持统一的模型 ID",
-                        Binding(get:{m.unifiedAccess},set:m.setUnifiedAccess))
+                    resetRow.scrollEntry()
+                    row("arrow.down.circle","自动检查更新","发现新版本时提醒我",
+                        Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates),checkNow:{m.checkUpdates?()})
                         .scrollEntry()
                 }.coordinateSpace(name:"entryList")
             }.scrollBounceBehavior(.basedOnSize)
@@ -169,7 +168,7 @@ struct SettingsPanel: View {
     private func label(_ icon:String,_ title:String,_ detail:String)->some View {
         HStack(spacing:12) {
             Group {
-                if ["arrow.clockwise","moon","link"].contains(icon) {
+                if ["arrow.down.circle","arrow.counterclockwise","moon","link"].contains(icon) {
                     Image(systemName:icon).font(.system(size:19,weight:.medium))
                 }else{lucideIcon(icon,size:20)}
             }.foregroundStyle(accent)
@@ -196,7 +195,33 @@ struct SettingsPanel: View {
         }.frame(height:rowHeight).contentShape(Rectangle())
     }
 
-    private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>,open:(()->Void)?=nil)->some View {
+    private var resetRow:some View {
+        Button {confirmingReset=true} label:{
+            HStack(spacing:0) {
+                label("arrow.counterclockwise","重置统计数据","清除所有模型的用量记录")
+                Text("重置").centeredBody(600).foregroundStyle(accent).frame(width:54)
+            }.padding(.leading,16).padding(.trailing,8).contentShape(Rectangle())
+                .haloSurface(HaloShape.row)
+        }.buttonStyle(QuietButton())
+        .accessibilityLabel("重置统计数据").accessibilityHint("清除所有模型的用量记录")
+        .popover(isPresented:$confirmingReset,arrowEdge:.bottom) {
+            VStack(spacing:10) {
+                Text("重置所有模型的用量统计？").font(.glimmer(14,600))
+                Text("此操作无法撤销").foregroundStyle(.secondary)
+                HStack(spacing:10) {
+                    Button("取消"){confirmingReset=false}.keyboardShortcut(.cancelAction)
+                    Button("重置",role:.destructive) {
+                        confirmingReset=false
+                        m.usage.reset()
+                        m.showNotice("统计数据已重置")
+                    }
+                }.buttonStyle(.bordered).controlSize(.large).padding(.top,4)
+            }.padding(18).font(.glimmer(13))
+        }
+    }
+
+    private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>,
+                     open:(()->Void)?=nil,checkNow:(()->Void)?=nil)->some View {
         HStack(spacing:0) {
             Button(action:open ?? {value.wrappedValue.toggle()}) {
                 HStack(spacing:0) {
@@ -205,6 +230,10 @@ struct SettingsPanel: View {
                 }
             }.buttonStyle(QuietButton()).accessibilityHidden(open==nil)
                 .accessibilityLabel(title+"详情")
+            if let checkNow {
+                RefreshButton(title:"立即检查更新",refresh:checkNow)
+                    .font(.system(size:14,weight:.medium)).foregroundStyle(accent).padding(.trailing,5)
+            }
             GlimmerSwitch(label:title,isOn:value).accessibilityHint(detail)
         }
         .padding(.leading,16).padding(.trailing,8).haloSurface(HaloShape.row)

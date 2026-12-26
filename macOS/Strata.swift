@@ -13,6 +13,7 @@ struct StrataProfile:Sendable,Equatable {
     private let control:URL
     private let store:URL
     private let config:Data
+    private(set) var backend:Backend = .strata
 
     private static func path(_ value:String?)->URL? {
         guard let value,value.hasPrefix("/"),!value.hasPrefix("//"),!value.contains("\0") else{return nil}
@@ -147,7 +148,8 @@ struct StrataProfile:Sendable,Equatable {
         return path(String(data:b[start..<start+Int(n)],encoding:.utf8))
     }
 
-    static func catalog(environment env:[String:String],userHome:URL,folder:String?=nil,target:String?=nil)->[String:StrataProfile?] {
+    static func catalog(environment env:[String:String],userHome:URL,folder:String?=nil,target:String?=nil,backend:Backend = .strata)->[String:StrataProfile?] {
+        if backend != .strata {return forkCatalog(backend,env,userHome,folder,target)}
         func configured(_ value:String?)->URL? {
             if let value,value.hasPrefix("~/") {return path(userHome.path+value.dropFirst())}
             return path(value)
@@ -382,6 +384,168 @@ struct StrataProfile:Sendable,Equatable {
                              control:control,store:store,config:data)
     }
 
+    // Both upstream checkouts use serve.server with a local Metal engine. Only
+    // accept executables at the installation's own build paths, never a model folder.
+    private static func visitForkConfigs(_ backend:Backend,_ env:[String:String],_ userHome:URL,
+                                         _ visit:(Object,URL,URL)->Bool)->Bool {
+        guard backend == .polyStrata || backend == .projectMaya else{return false}
+        let poly=backend == .polyStrata
+        let name=poly ? "PolyStrata":"project-maya"
+        let location=env[poly ? "POLYSTRATA_HOME":"PROJECT_MAYA_HOME"]
+        let roots=location.map{[$0]} ?? ["","Developer/","Documents/GitHub/",".local/share/"].flatMap{dir in
+            [name,name+"-main"].map{userHome.appendingPathComponent(dir+$0).path}
+        }
+        var seen=Set<String>(),budget=256
+        for root in roots {
+            guard let dir=path(root),dir.path != "/",Catalog.localItem(dir),
+                  !dir.pathComponents.contains(where:{["downloads","models","snapshots","blobs","下载","模型"].contains($0.lowercased())}) else{continue}
+            let base=poly && dir.lastPathComponent=="terminal" ? dir.deletingLastPathComponent():dir
+            let control=poly ? base.appendingPathComponent("terminal"):base
+            let server=control.appendingPathComponent("serve/server.py")
+            let python=control.appendingPathComponent(".venv/bin/python")
+            guard seen.insert(control.path).inserted,server.resolvingSymlinksInPath().path==server.path,present(server),
+                  present(python),fm.isExecutableFile(atPath:python.path),
+                  let files=fm.enumerator(at:control,includingPropertiesForKeys:nil,options:[.skipsSubdirectoryDescendants,.skipsHiddenFiles]) else{continue}
+            for case let file as URL in files {
+                if Task.isCancelled || budget==0 {return false}
+                let leaf=file.lastPathComponent
+                guard leaf.hasPrefix(poly ? "strata-":"maya-"),leaf.hasSuffix(".json"),!leaf.hasSuffix(".shared-settings.json") else{continue}
+                budget-=1
+                guard file.resolvingSymlinksInPath().path==control.appendingPathComponent(leaf).path,let cfg=read(file) else{continue}
+                if !visit(cfg,control,base) {return false}
+            }
+        }
+        return true
+    }
+
+    // Read only for a confirmed listener. Neither the key nor the source config belongs in a profile.
+    static func configuredKey(_ backend:Backend,port:Int,environment env:[String:String],userHome:URL)->String? {
+        guard (1024...65535).contains(port) else{return nil}
+        var result:String?
+        let complete=visitForkConfigs(backend,env,userHome) {cfg,_,_ in
+            let configured=cfg["port"] ?? 8080
+            guard (configured as? Int)==port || (configured as? String)==String(port),
+                  let host=(cfg["host"] ?? "127.0.0.1") as? String,
+                  ["localhost","127.0.0.1","0.0.0.0","::"].contains(host.lowercased()) else{return true}
+            let raw=cfg["api_key"]
+            let first=(raw as? [String])?.first ?? (raw as? String).map{String($0.prefix{$0 != ","})}
+            guard let first,first.utf8.count<=4096,first.utf8.allSatisfy({(32...126).contains($0)}) else{return false}
+            let key=first.trimmingCharacters(in:.whitespaces)
+            guard !key.isEmpty,backend != .polyStrata || key.lowercased() != "none",
+                  result==nil || result==key else{return false}
+            result=key
+            return true
+        }
+        return complete ? result:nil
+    }
+
+    private static func forkCatalog(_ backend:Backend,_ env:[String:String],_ userHome:URL,
+                                    _ folder:String?,_ target:String?)->[String:StrataProfile?] {
+        #if arch(arm64)
+        let poly=backend == .polyStrata
+        let prefix=path(folder).map{$0.path+"/"},wanted=path(target)?.path
+        var result=[String:StrataProfile?]()
+        _=visitForkConfigs(backend,env,userHome) {cfg,control,base in
+            guard cfg["backend"] as? String=="metal",let args=cfg["args"] as? [String],args.count<=180,
+                  let i=args.firstIndex(where:{poly ? ["--model","--native"].contains($0):$0=="--gguf"}),
+                  i+1<args.count,let primary=path(args[i+1]),wanted==nil || primary.path==wanted,
+                  prefix.map({primary.path.hasPrefix($0)}) ?? true,
+                  let profile=forkProfile(backend,cfg,args,primary,control,base,&result) else{return true}
+            // Conflicting profiles for one engine and file cannot be chosen safely.
+            if let prior=result[profile.file],prior != profile {result.updateValue(nil,forKey:profile.file)}
+            else {result[profile.file]=profile}
+            return true
+        }
+        return result
+        #else
+        return [:]
+        #endif
+    }
+
+    private static func forkProfile(_ backend:Backend,_ cfg:Object,_ source:[String],_ primary:URL,
+                                    _ control:URL,_ base:URL,_ reserved:inout [String:StrataProfile?])->StrataProfile? {
+        let poly=backend == .polyStrata
+        let cwd=poly ? base.appendingPathComponent("engine"):base
+        let programs=poly ? ["strata-poly":"--model","strata-q36":"--native","strata":"--native"]:
+            ["maya-metal":"--gguf","maya-metal-mm3":"--gguf"]
+        guard let exe=path(cfg["exe"] as? String),let flag=programs[exe.lastPathComponent],
+              exe.path==cwd.appendingPathComponent("build-metal/"+exe.lastPathComponent).path,
+              present(exe),fm.isExecutableFile(atPath:exe.path),
+              let name=cfg["model_name"] as? String,name.range(of:#"^[\w][\w./:+-]{0,255}$"#,options:.regularExpression) != nil,
+              let tokenizer=path(cfg["tokenizer"] as? String),
+              ["vocab.json","token_type.json","merges.txt"].allSatisfy({present(tokenizer.appendingPathComponent($0))}),
+              primary.pathExtension.lowercased()=="gguf",let gguf=Catalog.inspectedGGUF(.init(backend:.gguf,name:name,path:primary.path)) else{return nil}
+        let switches:Set<String>=["--mmap-experts","--no-draft","--metal-optimize","--no-metal-optimize","--kv-whole",
+            "--basinkv","--basinkv-paged","--ple-direct","--ple-mmap","--tail-renorm","--no-tail-renorm","--kv-sparse","--prefill-prefetch"]
+        let values:Set<String>=["--max-context","--expert-cache","--prefill","--spec","--spec-min-p","--suffix-draft",
+            "--threads","--parallel","--conversation-cache-mib","--conversation-cache-min-free-mib","--vram-reserve-mib",
+            "--kv","--kv-resident","--window","--tail-skip","--pool-workers","--expert-vram","--batch-mtp",
+            "--basinkv-index","--basinkv-kv-quant","--basinkv-hot-quant","--basinkv-pool-mib","--metal-memory","--snap-dtype",
+            "--defer-rank","--shared-prefix-mib","--attn-requant","--dense-requant","--cache-bias","--cache-bias-from-rank",
+            "--consensus-bias","--prefill-cache-bias","--prefill-cache-bias-max","--skip-weight","--prompt-batch"]
+        var args=[String](),seen=Set<String>(),i=0,context:Int?
+        var companions=[String]()
+        while i<source.count {
+            let option=source[i]
+            guard seen.insert(option).inserted else{return nil}
+            i+=1
+            if switches.contains(option) {args.append(option);continue}
+            guard i<source.count else{return nil}
+            let value=source[i]
+            i+=1
+            if values.contains(option) || (option=="--mtp" && exe.lastPathComponent=="strata-q36") {
+                guard value.range(of:#"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$"#,options:.regularExpression) != nil else{return nil}
+                if option=="--max-context" {context=Int(value)}
+                args += [option,value]
+                continue
+            }
+            guard let file=path(value) else{return nil}
+            switch option {
+            case flag,"--native-dense-gguf":
+                guard file==primary else{return nil}
+            case "--pack":
+                guard file.appendingPathComponent("tokenizer").path==tokenizer.path,present(file.appendingPathComponent("native_experts.txt")) else{return nil}
+            case "--mtp":
+                guard metalMTP(file,&reserved) || ["dense.bin","experts.bin"].allSatisfy({present(file.appendingPathComponent($0))}) else{return nil}
+            case "--ple-gguf","--draft-model","--dflash":
+                guard present(file),["gguf","safetensors"].contains(file.pathExtension.lowercased()) else{return nil}
+                if file.pathExtension.lowercased()=="gguf",file != primary {
+                    guard Catalog.ggufHeader(file) != nil else{return nil}
+                    companions.append(file.path)
+                }
+            case "--expert-profile","--expert-profile-save":
+                guard ["txt","bin"].contains(file.pathExtension.lowercased()) else{return nil}
+            case "--shared-prefix-dir":
+                continue // Do not use another server's writable prompt cache.
+            default:return nil
+            }
+            args += [option,file.path]
+        }
+        guard seen.contains(flag),let ctx=context,ctx>0,ctx<=Int32.max,
+              exe.lastPathComponent != "strata" || (seen.contains("--pack") && seen.contains("--ple-gguf")) else{return nil}
+        var safe:Object=["exe":exe.path,"cwd":cwd.path,"args":args,"backend":"metal","model_name":name,
+                         "tokenizer":tokenizer.path,"parallel":1,"web_ui":false,"model_management":false]
+        for key in ["arch","family","reasoning_effort","drafting"] {
+            if let text=cfg[key] as? String,text.range(of:#"^[\w.-]{1,96}$"#,options:.regularExpression) != nil {safe[key]=text}
+        }
+        if let mtp=cfg["mtp"] as? Bool {safe["mtp"]=mtp}
+        if poly,let mode=(cfg["env"] as? Object)?["STRATA_METAL_STREAM"] as? String,["0","1"].contains(mode) {
+            safe["env"]=["STRATA_METAL_STREAM":mode]
+        }
+        if poly,let vision=cfg["vision"] as? Object,let reader=path(vision["exe"] as? String),
+           reader.path==cwd.appendingPathComponent("build-vision/bin/strata-vision").path,fm.isExecutableFile(atPath:reader.path),
+           path(vision["model"] as? String)==primary,let mm=path(vision["mmproj"] as? String),present(mm),Catalog.ggufHeader(mm) != nil {
+            safe["vision"]=["exe":reader.path,"model":primary.path,"mmproj":mm.path,"gpu":vision["gpu"] as? Bool ?? true] as Object
+            companions.append(mm.path)
+        }
+        guard let data=try? JSONSerialization.data(withJSONObject:safe,options:.sortedKeys) else{return nil}
+        for part in companions where reserved[part]==nil {reserved.updateValue(nil,forKey:part)}
+        let recorded=(cfg["installer"] as? Object)?["quant"] as? String
+        let quant=recorded.flatMap{$0.wholeMatch(of:#/[\w.+ -]{1,40}/#) != nil ? $0:nil}
+        return StrataProfile(name:name,file:primary.path,size:gguf.size,maxContext:min(ctx,gguf.maxContext ?? ctx),
+            quant:quant ?? gguf.notes.first,vision:safe["vision"] != nil,port:cfg["port"] as? Int,control:control,store:base,config:data,backend:backend)
+    }
+
     func prepare(port:Int,context:Int,directory:URL,apiKey:String,environment:[String:String]) throws ->
         (executable:URL,cwd:URL,args:[String],environment:[String:String]) {
         guard (1024...65535).contains(port),context>0,!apiKey.isEmpty,
@@ -390,6 +554,17 @@ struct StrataProfile:Sendable,Equatable {
         let limit=min(context,maxContext)
         args[i+1]=String(limit)
         if let j=args.firstIndex(of:"--kv-resident"),let n=Int(args[j+1]),n>limit {args[j+1]=String(limit)}
+        if backend != .strata {
+            for flag in ["--expert-profile","--expert-profile-save"] {
+                guard let i=args.firstIndex(of:flag) else{continue}
+                let original=URL(fileURLWithPath:args[i+1])
+                let dest=directory.appendingPathComponent(String(flag.dropFirst(2))+"."+original.pathExtension)
+                if Self.present(original),let bytes=regularSize(original),bytes<=64*1024*1024 {
+                    try fm.copyItem(at:original,to:dest)
+                }
+                args[i+1]=dest.path
+            }
+        }
         copy["args"]=args
         copy["port"]=port
         let file=directory.appendingPathComponent("model.json")
@@ -399,6 +574,27 @@ struct StrataProfile:Sendable,Equatable {
             !key.hasPrefix("STRATA_") && !key.hasPrefix("PYTHON") && !key.hasPrefix("DYLD_") && key != "VIRTUAL_ENV"
         }
         let owner=(0..<32).map{_ in String(format:"%02x",UInt8.random(in:0...255))}.joined()
+        if backend != .strata {
+            env=env.filter{key,_ in !["MAYA_","POLYSTRATA_","HF_TOKEN","HUGGING_FACE_HUB_TOKEN"].contains(where:key.hasPrefix)}
+            env["HF_HUB_OFFLINE"]="1"
+            env["TRANSFORMERS_OFFLINE"]="1"
+            env["NO_PROXY"]="*"
+            let maya=backend == .projectMaya
+            let common=["-E","-s","-B","-m","serve.server","--engine",maya ? "maya":"strata","--config",file.path,
+                        "--host","127.0.0.1","--port",String(port),"--idle-unload","0"]
+            if maya {
+                env["MAYA_API_KEY"]=apiKey
+                env["MAYA_MODEL_MANAGEMENT"]="0"
+                env["MAYA_WEB_UI"]="0"
+                env["MAYA_ENGINE_WRAP_S"]="3"
+            } else {
+                env["STRATA_API_KEY"]=apiKey
+                env["STRATA_NO_ACQUIRE"]="1"
+                env["STRATA_OWNER_ATTEST_KEY"]=owner
+            }
+            return (control.appendingPathComponent(".venv/bin/python"),control,
+                    common+(maya ? ["--parent-pipe"]:["--offline","--owner-fd","0","--shutdown-timeout","3"]),env)
+        }
         env.merge(["STRATA_COMPONENTS_DIR":store.path,"STRATA_CONTROL_DIR":control.path,"STRATA_NO_ACQUIRE":"1",
                    "STRATA_API_KEY":apiKey,"STRATA_OWNER_ATTEST_KEY":owner,"PYTHONNOUSERSITE":"1","PYTHONUTF8":"1",
                    "PYTHONDONTWRITEBYTECODE":"1","NO_PROXY":"*","HF_HUB_OFFLINE":"1"]){_,new in new}

@@ -9,19 +9,44 @@ from pathlib import Path
 
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--engine', choices=['strata'], required=True)
+parser.add_argument('--engine', choices=['strata','maya'])
 parser.add_argument('--host', choices=['127.0.0.1'], required=True)
 parser.add_argument('--port', type=int, required=True)
-parser.add_argument('--config', type=Path, required=True)
+parser.add_argument('--config', type=Path)
+parser.add_argument('--idle-unload', type=int)
+parser.add_argument('--parent-pipe', action='store_true')
+parser.add_argument('action', nargs='?', choices=['serve'])
+parser.add_argument('-m', type=Path)
+parser.add_argument('--draft-model')
+parser.add_argument('--context', type=int)
 parser.add_argument('--owner-fd', type=int)
 parser.add_argument('--shutdown-timeout', type=int)
 parser.add_argument('--offline', action='store_true')
 args = parser.parse_args()
-config = json.loads(args.config.read_text())
-name = config['model_name']
-managed = args.owner_fd is not None
+managed = args.owner_fd is not None or args.parent_pipe
+external_test = not managed and 'GLIMMER_TEST_AUTHORIZATION' in os.environ
+external_state = Path('external-state')
 mode = ''
-if managed:
+if args.action:
+    assert args.context == 8192 and args.draft_model == 'off' and args.m.exists()
+    name = args.m.name
+    key = os.environ['LLAMA_API_KEY']
+else:
+    config = json.loads(args.config.read_text())
+    name = config['model_name']
+if managed and args.idle_unload is not None:
+    maya = args.engine == 'maya'
+    assert args.idle_unload == 0 and (args.parent_pipe if maya else args.owner_fd == 0 and args.offline)
+    key = os.environ['MAYA_API_KEY' if maya else 'STRATA_API_KEY']
+    if not maya:
+        owner = os.environ["STRATA_OWNER_ATTEST_KEY"]
+        assert owner == owner.lower() and len(bytes.fromhex(owner)) == 32
+    assert len(key) >= 32 and not {'api_key','log','host'}.intersection(config)
+    flags = config['args']
+    assert flags[flags.index('--max-context') + 1] == '8192'
+    assert Path(flags[-1]).parent == args.config.parent
+    Path('started').write_text(str(args.config))
+elif managed:
     assert args.owner_fd == 0 and args.offline and args.shutdown_timeout == 3
     assert 'log' not in config and Path(config['cwd']).samefile(Path.cwd())
     assert config['port'] == args.port and args.config.stat().st_mode & 0o777 == 0o600
@@ -53,7 +78,7 @@ class Control(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def authorized(self):
-        expected = 'Bearer ' + key if managed else None
+        expected = 'Bearer ' + key if managed or args.action else os.environ.get('GLIMMER_TEST_AUTHORIZATION')
         if mode == 'unauthorized' and self.command == 'GET':
             Path('denied').touch()
             self.send_error(401)
@@ -74,17 +99,37 @@ class Control(BaseHTTPRequestHandler):
             Path('loading').touch()
             if status == 'unloaded':
                 Path('ready').touch()
-        self.respond({'data': [
+        multiple = False
+        if external_test and external_state.exists():
+            status = external_state.read_text()
+            if status == 'multiple':
+                multiple, status = True, 'loaded'
+        models = [
             {'id': name, 'owned_by': 'strata', 'context_length': 8192 if managed else 16384,
              'status': {'value': status}},
             {'id': 'trunk40', 'alias_of': name},
-        ]})
+        ]
+        if multiple:
+            models.append({'id': 'second-model', 'status': 'loaded'})
+        self.respond({'data': models})
 
     def do_POST(self):
         if not self.authorized():
             return
+        if external_test and self.path == '/models/unload':
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if request.get('model') != name:
+                return self.send_error(400)
+            if Path('busy').exists():
+                return self.send_error(409)
+            if Path('still-running').exists():
+                return self.respond({'status': 'unloaded'})
+            external_state.write_text('unloaded')
+            return self.respond({'status': 'unloaded'})
         if self.path != '/v1/chat/completions':
             return self.send_error(404)
+        if external_test:
+            Path('external-post').touch()
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if request['model'] != name:
             return self.send_error(400)

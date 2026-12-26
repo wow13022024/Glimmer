@@ -1,5 +1,8 @@
 'use strict';
 
+// The picker and the main process must use the same resolution presets.
+const imageSizeChoices=['512x512','1024x1024','1536x1536','768x1024','1024x768','1344x768','768x1344','1024x1536','1536x1024'];
+
 // Display and search are derived locally. Engine IDs and persisted catalog entries stay raw.
 function createModelDisplay(rules) {
   const spellings=new Map(rules.spellings.map(word=>[word.toLowerCase(),word]));
@@ -13,7 +16,7 @@ function createModelDisplay(rules) {
       name=modelName || name;
       const start=name.lastIndexOf('/')+1;
       const raw=name.slice(start).replace(/:latest$/i,'');
-      const tags=labels.map(label=>label.replace(/^([2-8])bit$/i,'$1-bit')
+      const tags=labels.map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/^([2-8])bit$/i,'$1-bit')
           .split(/[-_ ]+/).filter(Boolean).map(RegExp.escape).join('[-_ ]?')).filter(Boolean).join('|');
       let text=raw;
       if (tags) text=text.replace(new RegExp('(?:^|[-_.: ])(?:'+tags+')(?=$|[-_.: ])','gi'),'').replace(/^[-_.: ]+|[-_.: ]+$/g,'');
@@ -60,7 +63,7 @@ function createModelDisplay(rules) {
     const [features,inputs]=modelDetails(model);
     const names=[title,model.name,model.modelName || ''];
     const text=[...names,features,inputs,...(model.capabilities || []),model.servicePort].join(' ').toLowerCase();
-    return {model,title,features,inputs,keys:names.map(searchKey),text};
+    return {model,title,features,inputs,keys:[...names,model.backend,...model.badges].map(searchKey),text};
   }
   let entries=[];
   function update(models) {
@@ -80,4 +83,4 @@ function createModelDisplay(rules) {
   }
   return {update,search,displayTitle,featureLabels};
 }
-if (typeof module!=='undefined') module.exports={createModelDisplay};
+if (typeof module!=='undefined') module.exports={createModelDisplay,imageSizeChoices};

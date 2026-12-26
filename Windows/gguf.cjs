@@ -72,8 +72,11 @@ function readGGUF(buf,size,m,part=0,parts=1) {
                 continue;
             }
             if (key==='general.architecture' && type===8) {
+                if (arch!==undefined) return false;
                 arch=str();
+                if (part && m.ggufArch && m.ggufArch!==arch) return false;
                 if (!arch || /^(?:clip|bert|nomic-bert(?:-moe)?|modernbert|jina-bert|roberta|t5encoder|wavtokenizer-dec)$/i.test(arch)) return false;
+                if (!part) Object.defineProperty(m,'ggufArch',{value:arch,configurable:true});
                 const limit=earlyContexts.get(arch+'.context_length');
                 if (limit) m.maxContext=limit;
                 continue;
@@ -156,7 +159,7 @@ async function inspectGGUF(file,active=()=>true) {
         const stat=await fsp.stat(real);
         if (!stat.isFile()) return;
         const header=await ggufHeader(real,n===1 ? undefined:extraHeaderBytes,n===1 && count>1);
-        if (!header || !readGGUF(header,stat.size,n===1 ? model:{capabilities:[]},n-1,count)) return;
+        if (!header || !readGGUF(header,stat.size,n===1 ? model:{capabilities:[],ggufArch:model.ggufArch},n-1,count)) return;
         model.size+=stat.size;
     }
     return readMetadata(model);

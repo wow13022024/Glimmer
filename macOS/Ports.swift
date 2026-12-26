@@ -5,6 +5,7 @@ import Foundation
 struct OpenCodeRoute:Codable {
     let provider:String, name:String, owner:String
     let upstream:Int, proxy:Int
+    var engine:APIEngine?
 }
 
 // Only local HTTP endpoints are eligible. No token, host or URL from a model
@@ -51,11 +52,25 @@ struct OpenCodeEndpoint {
                         let m=value as? Object
                         return m?["modelID"] as? String ?? m?["id"] as? String ?? id
                     }
-                    entries.append(Self(file:file,text:text,group:group,key:key,section:section,port:port,backend:kind,models:models,base:base))
+                    // OpenCode can register chat and image entries for one upstream model.
+                    entries.append(Self(file:file,text:text,group:group,key:key,section:section,port:port,backend:kind,models:Array(Set(models)),base:base))
                 }
             }
         }
         return entries
+    }
+    static func localAPIKey(_ entries:[Self],port:Int,routes:[OpenCodeRoute],engine:APIEngine)->String? {
+        let matches=entries.filter{entry in
+            guard entry.backend==nil,entry.base != nil,
+                  !["/api","/api/"].contains(URLComponents(string:entry.base ?? "")?.path) else{return false}
+            if let route=entry.originalAPI(routes) {return route.upstream==port && route.engine==engine}
+            return entry.port==port
+        }
+        guard matches.count==1,let endpoint=matches.first,
+              let group=parse(endpoint.text)?[endpoint.group] as? Object,let provider=group[endpoint.key] as? Object,
+              let settings=provider[endpoint.section] as? Object,let value=settings["apiKey"] as? String,
+              !value.contains(where:{"{}$".contains($0)}) else{return nil}
+        return value
     }
     static func match(_ entries:[Self],_ model:LocalModel)->Self? {
         let kind:Backend=model.backend == .ollama ? .external:model.backend
@@ -107,17 +122,60 @@ struct OpenCodeEndpoint {
 struct LocalPorts {
     var byKind=[Backend:[Int]]()
     var engines=[Int:APIEngine]()
+    private var owners=[Int:Set<pid_t>]()
+    // Observing the process exiting does not authorize unloading its model.
+    func fileWorker(_ port:Int)->pid_t? {
+        guard engines[port]?.fileBackend != nil,let ids=owners[port],ids.count==1,
+              let pid=ids.first,pid>1,pid != getpid() else{return nil}
+        return pid
+    }
+    struct Control:Equatable,Sendable {
+        let port:Int,engine:APIEngine,pid:pid_t,started:UInt64
+        private static func stamp(_ pid:pid_t)->UInt64? {
+            var info=proc_bsdinfo()
+            let size=Int32(MemoryLayout.size(ofValue:info))
+            guard pid>1,pid != getpid(),proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,size)==size,
+                  info.pbi_uid==getuid(),info.pbi_ruid==getuid() else{return nil}
+            return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+        }
+        static func capture(_ port:Int,_ found:LocalPorts)->Self? {
+            guard let engine=found.engines[port],[.polyStrata,.projectMaya,.inferSSD,.basaltAda,.mistralrs].contains(engine),
+                  let ids=found.owners[port],ids.count==1,let pid=ids.first,let started=stamp(pid),
+                  !found.owners.contains(where:{$0.key != port && $0.value.contains(pid)}) else{return nil}
+            return Self(port:port,engine:engine,pid:pid,started:started)
+        }
+        func current()->Bool {Self.capture(port,LocalPorts.listeners())==self}
+
+        // A standalone InferSSD worker has no unload route. Never signal a router or an active worker.
+        func stopWorker()async->Bool {
+            guard engine == .inferSSD,current() else{return false}
+            let sockets=LocalPorts.output("/usr/sbin/lsof",["-nP","-a","-p",String(pid),"-i","-FntT"],deadline:.now()+2)
+            let names=sockets.split(separator:"\n").filter{$0.hasPrefix("n")}
+            guard names.count==1,["n127.0.0.1:\(port)","n*:\(port)"].contains(String(names[0])),
+                  sockets.contains("TST=LISTEN"),Self.stamp(pid)==started,kill(pid,SIGTERM)==0 else{return false}
+            for _ in 0..<50 {
+                try? await Task.sleep(for:.milliseconds(100))
+                if Self.stamp(pid) != started {return true}
+            }
+            return false
+        }
+    }
     private static let native:[String:APIEngine]=["llama-server":.llama,"koboldcpp":.kobold,"vllm":.vllm,
                                                  "sglang":.sglang,"mlx_lm.server":.mlx,"mlx_lm.server_v2":.mlx,
                                                  "mlx_vlm.server":.vlm,"llamafile":.llamafile,
-                                                 "mistralrs":.mistralrs,"mistralrs-server":.mistralrs,
+                                                 "mistralrs":.mistralrs,"mistralrs-server":.mistralrs,"inferssd-server":.inferSSD,
                                                  "basalt":.basalt,"Basalt":.basalt,"BasaltApp":.basalt,"splash":.splash]
 
-    static func output(_ file:String,_ arguments:[String],deadline:DispatchTime)->String {
+    static func output(_ file:String,_ arguments:[String],deadline:DispatchTime,limit:Int=Int.max,environment:[String:String]?=nil)->String {
         guard !Task.isCancelled,DispatchTime.now()<deadline else{return ""}
         let process=Process(),pipe=Pipe(),exited=DispatchSemaphore(value:0)
         process.executableURL=URL(fileURLWithPath:file)
         process.arguments=arguments
+        if let environment {
+            process.environment=environment
+            process.currentDirectoryURL=URL(fileURLWithPath:"/")
+        }
+        process.standardInput=FileHandle.nullDevice
         process.standardOutput=pipe
         process.standardError=FileHandle.nullDevice
         process.terminationHandler={_ in exited.signal()}
@@ -137,10 +195,11 @@ struct LocalPorts {
             let count=Darwin.read(fd.fd,&bytes,bytes.count)
             if count==0 {
                 guard exited.wait(timeout:deadline) == .success else{break}
+                if environment != nil && process.terminationStatus != 0 {return ""}
                 return String(decoding:data,as:UTF8.self)
             }
             if count<0 && errno==EINTR {continue}
-            guard count>0 else{break}
+            guard count>0,count<=limit-data.count else{break}
             data.append(contentsOf:bytes.prefix(count))
         }
         if process.isRunning {kill(process.processIdentifier,SIGKILL)}
@@ -164,7 +223,8 @@ struct LocalPorts {
     private static func isPython(_ name:String)->Bool {
         name.lowercased().wholeMatch(of:#/python(?:[0-9]+(?:\.[0-9]+)*)?/#) != nil
     }
-    static func pythonEngine(_ command:String,workingDirectory:()->URL? = {nil})->APIEngine? {
+    static func pythonEngine(_ command:String,polyHome:String?=ProcessInfo.processInfo.environment["POLYSTRATA_HOME"],
+                             workingDirectory:()->URL? = {nil})->APIEngine? {
         var args=command.split(whereSeparator:\.isWhitespace)[...]
         lazy var cwd=workingDirectory()
         func isFile(_ path:String)->Bool {
@@ -176,11 +236,11 @@ struct LocalPorts {
         }
         // ps flattens argv, including spaces inside paths. Never skip an option, another
         // absolute path or a script to find an engine name among its arguments.
-        func entry<T>(interpreter:Bool=false,module:Bool=false,_ match:(String)->T?)->T? {
-            func name(_ value:String)->String {
-                if module {return value}
-                if value=="serve/server.py" || value.hasSuffix("/serve/server.py") {return "serve/server.py"}
-                return (value as NSString).lastPathComponent
+        func entry<T>(interpreter:Bool=false,module:Bool=false,_ match:(String,String)->T?)->T? {
+            func identify(_ value:String)->T? {
+                if module {return match(value,value)}
+                if value=="serve/server.py" || value.hasSuffix("/serve/server.py") {return match("serve/server.py",value)}
+                return match((value as NSString).lastPathComponent,value)
             }
             guard var part=args.popFirst(),part.first != "-" else{return nil}
             let start=part.startIndex
@@ -191,17 +251,17 @@ struct LocalPorts {
                     part=next
                 }
                 let value=String(command[start..<part.endIndex].dropFirst().dropLast())
-                return match(name(value))
+                return identify(value)
             }
-            if module {return match(String(part))}
-            var result=match(name(String(part)))
+            if module {return identify(String(part))}
+            var result=identify(String(part))
             if !interpreter,let result {return result}
             let verifyPath = !interpreter || !part.contains("/")
             // In "/My/Python Projects/bin/python3" the first Python is only a directory prefix.
             var remainder=args
             while !part.hasSuffix(".py"),let next=args.popFirst(),next=="-" || !next.hasPrefix("-"),!next.hasPrefix("/") {
                 part=next
-                if part.contains("/"),let candidate=match(name(String(command[start..<part.endIndex]))) {
+                if part.contains("/"),let candidate=identify(String(command[start..<part.endIndex])) {
                     // A trailing argument like x/mlx_lm.server isn't part of the script path.
                     if verifyPath && !isFile(String(command[start..<part.endIndex])) {break}
                     if !interpreter {return candidate}
@@ -212,7 +272,7 @@ struct LocalPorts {
             args=remainder
             return result
         }
-        guard entry(interpreter:true,{isPython($0) ? $0:nil}) != nil else{return nil}
+        guard let interpreter=entry(interpreter:true,{isPython($0) ? $1:nil}) else{return nil}
         func token(_ value:Substring)->Substring {
             if let q=value.first,q=="\"" || q=="'",value.last==q {return value.dropFirst().dropLast()}
             return value
@@ -224,7 +284,7 @@ struct LocalPorts {
         }
         let module=args.first.map(token)=="-m"
         if module {args.removeFirst()}
-        func engine(_ name:String)->APIEngine? {
+        func engine(_ name:String,_ script:String)->APIEngine? {
             let action=args.first.map(token)
             switch name {
             case "mlx_lm.server","mlx_lm.server_v2":return .mlx
@@ -249,21 +309,56 @@ struct LocalPorts {
             case "strata.py" where !module && action=="serve":return .strata
             case "serve.server" where module, "serve/server.py" where !module:
                 // Neither a generic server nor an engine name in a later argument is enough.
+                guard let first=args.first else{return nil}
+                func optionPath(_ option:String,_ args:ArraySlice<Substring>)->String? {
+                    guard let head=args.first.map(token) else{return nil}
+                    var rest=args.dropFirst(),path:Substring
+                    if head==option,let next=rest.popFirst() {path=next}
+                    else if head.hasPrefix(option+"=") {path=head.dropFirst(option.count+1)}
+                    else {return nil}
+                    // ps flattens spaces inside a path. Stop at another option or absolute path.
+                    let tail=rest.prefix{!token($0).hasPrefix("-") && !token($0).hasPrefix("/")}
+                    return command[path.startIndex..<(tail.last?.endIndex ?? path.endIndex)].trimmingCharacters(in:CharacterSet(charactersIn:"\"'"))
+                }
+                if module,let bin=optionPath("--engine-bin",args)?.lowercased(),bin.hasPrefix("/"),
+                   bin.hasSuffix("/bin/basalt"),let folder=bin.split(separator:"/").dropLast(2).last,
+                   folder.wholeMatch(of:#/\.?basalt(?:-v?\d+(?:\.\d+)*)?[-_ ]ada(?:[-_. ][\w.-]+)?/#) != nil {
+                    return .basaltAda
+                }
                 let flags=args.prefix(2).map(token)
-                return flags.first=="--engine=strata" || flags==["--engine","strata"] ? .strata:nil
+                if flags.first=="--engine=maya" || flags==["--engine","maya"] {return .projectMaya}
+                guard flags.first=="--engine=strata" || flags==["--engine","strata"] else{return nil}
+                // PolyStrata and older Maya launches retain the original engine flag.
+                let launcher=command[..<first.startIndex].lowercased()
+                if launcher.contains(#/(?:^|/)polystrata(?:-main)?/(?:terminal/)?(?:serve/server\.py|\.venv/bin/python[\d.]*)(?:["']|\s)/#) {return .polyStrata}
+                if launcher.contains(#/(?:^|/)project-maya(?:-main)?/(?:serve/server\.py|\.venv/bin/python[\d.]*)(?:["']|\s)/#) {return .projectMaya}
+                let rest=args.dropFirst(flags.first=="--engine=strata" ? 1:2)
+                let config=optionPath("--config",rest)
+                if config?.lowercased().contains(#/(?:^|/)polystrata(?:-main)?/(?:terminal/)?strata-[\w.-]+\.json$/#)==true {return .polyStrata}
+                // A renamed checkout still has terminal/ next to the PolyStrata launcher.
+                for path in [script,interpreter,config ?? ""] where path.hasPrefix("/") && !path.hasPrefix("//") {
+                    guard let match=path.wholeMatch(of:#/(/.+/terminal)/(?:serve/server\.py|\.venv/bin/python[\d.]*|strata-[\w.-]+\.json)/#) else{continue}
+                    let control=URL(fileURLWithPath:String(match.1),isDirectory:true)
+                    let repo=control.deletingLastPathComponent()
+                    if let polyHome,polyHome.hasPrefix("/"),[control.path,repo.path].contains(URL(fileURLWithPath:polyHome,isDirectory:true).path) {return .polyStrata}
+                    let marker=repo.appendingPathComponent("polystrata.py")
+                    if Catalog.localItem(marker),regularSize(marker) != nil {return .polyStrata}
+                }
+                return .strata
             default:return nil
             }
         }
         return entry(module:module,engine)
     }
     static func parseListeners(_ text:String,python:(Int32)->APIEngine? = {_ in nil})->LocalPorts {
-        var result=LocalPorts(),pid:Int32?,command="",engine:APIEngine?
+        var result=LocalPorts(),pid:Int32?,owner:Int32?,command="",engine:APIEngine?
         for line in text.split(separator:"\n") {
-            if line.first=="p" {pid=Int32(line.dropFirst());command="";engine=nil}
+            if line.first=="p" {pid=Int32(line.dropFirst());owner=pid;command="";engine=nil}
             if line.first=="c" {command=String(line.dropFirst());engine=native[command]}
             guard line.hasPrefix("n127.0.0.1:") || line.hasPrefix("n*:"),
                   let split=line.firstIndex(of:":"),let port=Int(line[line.index(after:split)...]),
                   OpenCodeEndpoint.valid(port) else{continue}
+            if let owner {result.owners[port,default:[]].insert(owner)}
             let backend:Backend
             switch command {
             case "ollama":backend = .external

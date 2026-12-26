@@ -230,6 +230,33 @@ import SQLite3
         precondition(native.engines==[15109:.llamafile,15110:.mistralrs])
         let apple=LocalPorts.parseListeners("p20\ncbasalt\nn*:15112\np21\ncBasalt\nn127.0.0.1:15113\np22\ncBasalt-other\nn*:15114\n")
         precondition(apple.engines==[15112:.basalt,15113:.basalt])
+        let infer=LocalPorts.parseListeners("p23\ncinferssd-server\nn*:15115\np24\ncinferssd\nn*:15116\np25\ncinferssd-server-alt\nn*:15117\n")
+        precondition(infer.engines==[15115:.inferSSD])
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine maya --config maya.json")==APIEngine.projectMaya)
+        precondition(LocalPorts.pythonEngine(#"python "/AI Lab/project-maya/serve/server.py" "--engine=strata""#)==APIEngine.projectMaya)
+        precondition(LocalPorts.pythonEngine("python /opt/PolyStrata/terminal/serve/server.py --engine strata")==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine("/opt/PolyStrata/terminal/.venv/bin/python -m serve.server --engine=strata")==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --config /opt/PolyStrata/terminal/strata-demo.json")==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --prompt /opt/PolyStrata/terminal/strata-demo.json")==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine("python /opt/NotPolyStrata/terminal/serve/server.py --engine strata")==APIEngine.strata)
+        let renamed=root.appendingPathComponent("Renamed AI")
+        let control=renamed.appendingPathComponent("terminal")
+        try fm.createDirectory(at:control.appendingPathComponent("serve"),withIntermediateDirectories:true)
+        try Data().write(to:control.appendingPathComponent("serve/server.py"))
+        let serving="python \(control.path)/serve/server.py --engine strata"
+        precondition(LocalPorts.pythonEngine(serving)==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine(serving,polyHome:renamed.path)==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine(serving,polyHome:control.path+"/")==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine(serving,polyHome:renamed.path+"2")==APIEngine.strata)
+        try Data().write(to:renamed.appendingPathComponent("polystrata.py"))
+        precondition(LocalPorts.pythonEngine(serving)==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine("\(control.path)/.venv/bin/python3.12 -m serve.server --engine=strata")==APIEngine.polyStrata)
+        let configPath="\(control.path)/strata-qwen.json"
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --config \(configPath)")==APIEngine.polyStrata)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --prompt \(configPath)")==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --config /tmp/other.json --config \(configPath)")==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine strata --config /tmp/a.json --prompt /opt/PolyStrata/terminal/strata-demo.json")==APIEngine.strata)
+        precondition(LocalPorts.pythonEngine("python -m serve.server --engine-bin /opt/Basalt-Ada/bin/basalt")==APIEngine.basaltAda)
         precondition(LocalPorts.pythonEngine("/Applications/Splash.app/python/bin/python3 -u -P -m server.server /My Models/Qwen --model qwen4 --binary /My Apps/Splash/engine/splash --port 8000 --serve-record /tmp/record")==APIEngine.splash)
         precondition(LocalPorts.pythonEngine("python -m server.server /data --model q --binary /src/build/splash --port 8877")==APIEngine.splash)
         precondition(LocalPorts.pythonEngine("python -m server.server /data --model q --binary /src/build/other --port 8877")==nil)
@@ -280,6 +307,11 @@ import SQLite3
                         "python /opt/server.py --engine strata","python -m serve.server --engine strata-other",
                         "python -m serve.server --prompt --engine strata","python arbitrary.py /opt/serve/server.py --engine strata",
                         "python -m serve.server --engine mock","python strata.py inspect",
+                        "python -m serve.server --engine maya-test","python -m serve.server --prompt --engine maya",
+                        "python -m serve.server --engine-bin /opt/OtherBasalt-Ada/bin/basalt",
+                        "python -m serve.server --engine-bin /opt/other --prompt /opt/Basalt-Ada/bin/basalt",
+                        "python -m serve.server --prompt --engine-bin /opt/Basalt-Ada/bin/basalt",
+                        "python -c 'python /opt/PolyStrata/terminal/serve/server.py --engine strata'",
                         "/AI Lab/bin/python -c test /AI Lab/bin/mlx_lm.server","python -m http.server /bin/mlx_lm.server",
                         "python /My Scripts/other.py bin/vllm serve","python /bin/other /bin/mlx_lm.server",
                         "other -m mlx_lm.server","python /bin/vllm --help","python -m '/bin/mlx_lm.server'",
@@ -348,13 +380,21 @@ import SQLite3
         precondition(!restored.scanning && !restored.models.contains{$0.id==selected.id})
 
         let manual=Model()
+        var scanning=[Bool]()
+        let observingScan=manual.scanProgress.$active.sink {scanning.append($0)}
         for port in [ports[3],ports[4],ports[5],ports.last!,ports[0]] {
             let stale=LocalModel(backend:.studio,name:"previous",servicePort:port)
             manual.models=[stale]
             manual.apply(stale)
+            var refreshes=0
+            let observer=manual.objectWillChange.sink {refreshes+=1}
             let accepted=await manual.addService(port)
+            observer.cancel()
+            precondition(accepted || refreshes==0,"列表未变化时不应刷新整个窗口")
             precondition(accepted==(port==ports[0]) && !manual.scanning)
+            precondition(scanning.suffix(3)==[false,true,false],"接入完成或失败后应重新启用目录和接入操作")
         }
+        observingScan.cancel()
         precondition(manual.models.count==1 && manual.selected?.id==selected.id)
         precondition(manual.preferences.array(forKey:"apiPorts") as? [Int]==[ports[0]])
         print("OpenCode upstream restoration and stale native API port replacement OK")
@@ -437,7 +477,7 @@ import SQLite3
         precondition(m.contextTokens==4096 && fixture.contexts==[4])
         fixture.maxContext=nil
         m.apply(fixture)
-        precondition(fixture.contexts==[8,16,32,64] && m.context<=32)
+        precondition(fixture.contexts==[8,16,32,64] && m.context==64)
         func wait(_ test:()->Bool) async throws {
             for _ in 0..<180 {
                 if test(){return}
@@ -471,12 +511,16 @@ import SQLite3
         m.scan()
         try await wait{fm.fileExists(atPath:signals.appendingPathComponent("refresh").path)}
         m.select(file)
+        m.setAutoConnect(true)
+        precondition(m.preferences.string(forKey:"autoConnectModel")==file.id)
         precondition(m.context==128)
         try Data().write(to:signals.appendingPathComponent("refresh-continue"))
         try await wait{!m.scanning}
         precondition(!m.models.contains{$0.name=="auto-test"})
         precondition(m.selected?.backend == .external && m.selected?.usageID==file.usageID)
         precondition(m.selected?.verifiedRepository()==file.path)
+        precondition(m.preferences.string(forKey:"autoConnectModel")==m.selected?.id)
+        m.setAutoConnect(false)
         precondition(m.selected?.maxContext==131072 && m.context==128)
         m.preferences.set(64.0,forKey:m.selected!.contextKey)
         m.apply(file)
@@ -523,7 +567,7 @@ import SQLite3
         precondition(m.models.filter{$0.name=="auto-test"}.count==1 && !m.folders.contains(fixturePath.path))
         guard let diskMLX=m.models.first(where:{$0.backend == .mlx && $0.name=="auto-test"}),
               m.models.contains(where:{$0.apiEngine == .mlx && $0.name==fixturePath.path}) else{throw Issue("Missing test MLX listener")}
-        m.select(diskMLX);m.start();try await wait{m.phase == .ready}
+        try await wait{m.phase == .ready}
         precondition(m.borrowed && m.process==nil && m.chatName==fixturePath.path && m.actualContext==4096)
         precondition(m.selected?.id==diskMLX.id)
         m.stop();try await wait{m.phase == .off}
@@ -573,7 +617,7 @@ import SQLite3
         empty.preferences.set(m.preferences.integer(forKey:"modelCatalogVersion"),forKey:"modelCatalogVersion")
         empty.restoreSelection()
         precondition(empty.hasCatalog && empty.models.isEmpty && !empty.scanning)
-        func client(_ path:String,_ body:Object) async throws -> String {
+        @MainActor func client(_ path:String,_ body:Object) async throws -> String {
             let req=try m.request(path,body,at:m.endpoint)
             let (data,res)=try await m.session.data(for:req)
             guard (res as? HTTPURLResponse)?.statusCode==200 else{throw Issue("client request failed")}
@@ -640,16 +684,32 @@ import SQLite3
         _=try await m.json("/test/stop",at:"http://127.0.0.1:\(api.servicePort!)")
         try await rejectedSwitch(api,"未找到此模型 请检查本机 API 服务并刷新")
         print("Live disk borrowing, switch protection and notices for changed manifest, missing GGUF and stopped service OK")
-        _=try await client("/api/chat",["model":old.name,"think":"high","messages":[["role":"user","content":"hello"]]])
-        try await wait{m.usage.rows.contains{$0.modelID==old.usageID}}
+        let partial=try await client("/api/chat",["model":old.name,"think":"high","messages":[["role":"user","content":"truncated-json"]]])
+        precondition(partial.contains("partial"))
+        let early=Task { @MainActor in
+            try await client("/api/chat",["model":old.name,"think":"high","messages":[["role":"user","content":"early-done"]]])
+        }
+        defer {early.cancel()}
+        try await wait{fm.fileExists(atPath:signals.appendingPathComponent("metered").path)}
+        for _ in 0..<150 where !m.usage.rows.contains(where:{$0.modelID==old.usageID && $0.values.output==20}) {
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        let counted=m.usage.rows.contains{$0.modelID==old.usageID && $0.values.calls==1 && $0.values.output==20}
+        try Data().write(to:signals.appendingPathComponent("metered-continue"))
+        let result=try await early.value
+        precondition(counted && result.contains("part") && result.contains("end"))
+        print("Ollama JSON terminal usage before EOF and truncated single-frame exclusion OK")
         m.draft="empty";m.send();try await wait{!m.generating}
         precondition(m.error=="未收到文本回复，请重试。" && m.draft=="empty" && m.turns.isEmpty)
         m.draft="bad";m.send();m.draft="new";try await wait{!m.generating}
         precondition(m.error=="服务繁忙，请稍后重试。" && m.draft=="new" && m.turns.isEmpty)
+        let full=(0..<100).map{["role":$0%2==0 ? "user":"assistant","content":String($0)]}
+        m.turns=full
         m.draft="cancel";m.send();m.reply?.cancel();try await wait{!m.generating}
-        precondition(m.error.isEmpty && m.turns.isEmpty)
+        precondition(m.error.isEmpty && m.turns==full && m.draft=="cancel")
         m.draft="pause-reply";m.send()
         try await wait{m.turns.last?["content"]=="initial"}
+        precondition(m.turns.count==100 && m.turns.first==full[2])
         m.draft="unsent"
         m.stop()
         for _ in 0..<200 where m.phase != .off {try await Task.sleep(for:.milliseconds(10))}
@@ -698,6 +758,13 @@ import SQLite3
         precondition(reports[0].total==UsageCount(calls:2,reported:2,input:60,output:40,cache:140,timedTokens:40,seconds:1))
         precondition(reports[1].total==UsageCount(calls:3,reported:2,input:20,output:10))
         precondition(reports[0].local.speed==40 && reports[1].local.speed==nil && reports[2].total==reports[0].total)
+        for (prompt,answer) in [("ndjson","onetwo"),("pretty","ok")] {
+            m.draft=prompt;m.send();try await wait{!m.generating}
+            precondition(m.error.isEmpty && m.turns.last?["content"]==answer)
+        }
+        let afterJSON=UsageReport(m.usage.rows,period:2,selected:lm,models:m.models).total
+        precondition(afterJSON.calls==5 && afterJSON.reported==4 && afterJSON.input==28 && afterJSON.output==13)
+        print("Mislabeled NDJSON with trailing usage and pretty-printed JSON OK")
         let fixed=Date(timeIntervalSince1970:1767441600)
         let rows=[UsageRow(day:UsageRow.day(fixed),model:"a",source:"chat",values:UsageCount(calls:1)),
                   UsageRow(day:"2026-01-01",model:"a",source:"lan",values:UsageCount(calls:2)),
@@ -784,12 +851,19 @@ import SQLite3
         let first=try freePort(11601)
         let original=try await serve(first)
         defer {if original.isRunning {original.terminate()}}
+        // The cached scan predates this process. Starting the file must not allocate it twice.
+        guard let cached=model.models.first(where:{$0.backend == .gguf && $0.name=="Tiny"}) else{throw Issue("Missing cached GGUF")}
+        model.select(cached)
+        model.start();try await wait{model.phase == .ready}
+        let reused=model.borrowed && model.process==nil && model.chatName==name && model.actualContext==1024
+        model.stop();try await wait{model.phase == .off}
+        guard reused,original.isRunning else{throw Issue("Duplicate GGUF after a cache-only launch")}
+        print("Running llama.cpp appeared after the scan and was reused without a duplicate load")
         model.scan();try await wait{!model.scanning}
         guard let automatic=model.models.first(where:{$0.apiEngine == .llama && $0.name==name}) else{throw Issue("No automatic llama.cpp endpoint")}
         guard let disk=model.models.first(where:{$0.backend == .gguf && $0.name=="Tiny"}) else{throw Issue("Missing GGUF")}
-        model.select(disk)
         let earlier=model.usage.rows.filter{$0.modelID==disk.usageID}.reduce(0){$0+$1.values.calls}
-        model.start();try await wait{model.phase == .ready}
+        try await wait{model.phase == .ready}
         precondition(model.borrowed && model.process==nil && model.chatName==name && model.actualContext==1024)
         precondition(model.selected?.id==disk.id && model.selected?.servicePort==nil)
         _=try await model.json("/v1/chat/completions",["model":disk.name,"messages":[["role":"user","content":"hello"]],"max_tokens":1],at:model.endpoint)
@@ -810,5 +884,12 @@ import SQLite3
         model.stop();try await wait{model.phase == .off}
         precondition(replacement.isRunning)
         print("Automatic llama.cpp listener, safe port change and metered local client OK")
+        model.select(disk)
+        try await wait{model.phase == .ready}
+        precondition(model.borrowed && model.controlledService==nil && model.process==nil)
+        replacement.terminate()
+        try await wait{model.phase == .off}
+        precondition(model.selected?.id==disk.id)
+        print("Picker reattached the matching file and detected the external worker exiting OK")
     }
 }

@@ -385,5 +385,76 @@ import Foundation
         _=try await app.json("/v1/models",at:address,timeout:1)
         try check(other.isRunning,"independent process was stopped")
         print("Strata standalone service reuse, alias filtering and disconnect OK")
+        #if arch(arm64)
+        // One real GGUF, two separate setup profiles. Their API IDs, saved
+        // contexts and usage buckets must not be derived from the file name.
+        let alt=home.appendingPathComponent("Models/shared")
+        let altWeight=alt.appendingPathComponent("weights.gguf")
+        let descriptor=field(1)+"a"+field(1,4)+field(1)+field(0,4)+field(0)
+        let meta=header+field(1)+field(20)+"general.architecture"+field(8,4)+field(5)+"llama"+descriptor
+        try write(altWeight,meta+String(repeating:"\0",count:128-meta.utf8.count+4))
+        let sharedID="glimmer-\(UUID().uuidString.lowercased())-glm-5.3-flash"
+        for kind in [Backend.polyStrata,.projectMaya] {
+            let poly=kind == .polyStrata
+            let install=home.appendingPathComponent(poly ? "PolyStrata":"project-maya")
+            let dir=poly ? install.appendingPathComponent("terminal"):install
+            let base=poly ? install.appendingPathComponent("engine"):install
+            let exe=base.appendingPathComponent(poly ? "build-metal/strata-poly":"build-metal/maya-metal")
+            let file=dir.appendingPathComponent(poly ? "strata-glm.json":"maya-glm.json")
+            var opts=[poly ? "--model":"--gguf",altWeight.path,"--max-context","16384",
+                      poly ? "--expert-profile":"--expert-profile-save",alt.appendingPathComponent("profile.bin").path]
+            if poly {opts.insert(contentsOf:["--metal-optimize","--prefill-prefetch","--kv-sparse"],at:2)}
+            let spec:Object=["model_name":sharedID,"exe":exe.path,"backend":"metal","args":opts,"tokenizer":tokenizer.path,
+                             "cwd":base.path,"api_key":"external","host":"0.0.0.0","log":"unused"]
+            try write(exe,"#!/bin/sh\nexit 1\n",executable:true)
+            try write(dir.appendingPathComponent(".venv/bin/python"),"#!/bin/sh\nexec /usr/bin/python3 \"$@\"\n",executable:true)
+            try write(dir.appendingPathComponent("serve/__init__.py"),"")
+            try fm.copyItem(at:server,to:dir.appendingPathComponent("serve/server.py"))
+            try save(file,spec)
+            try check(files(alt).contains(where:{$0.backend==kind && $0.name==sharedID && $0.maxContext==16384}),"setup profile not found")
+            try check(!files(prepared).contains(where:{$0.backend==kind}),"unrelated manual folder")
+            for delta:Object in [["exe":altWeight.path],["args":opts+["--host","0.0.0.0"]],["args":opts+["--max-context","8"]]] {
+                try save(file,spec.merging(delta){_,v in v})
+                try check(!files(alt).contains(where:{$0.backend==kind}),"unsafe profile accepted")
+            }
+            try save(file,spec)
+        }
+        let plans=files(alt)
+        try check(plans.count==2 && Set(plans.map(\.backend))==[.polyStrata,.projectMaya],"duplicate model or lost engine")
+        app.models=plans
+        for plan in plans {
+            app.select(plan)
+            app.context=8
+            app.start()
+            try await wait{app.phase == .ready}
+            try check(app.actualContext==8192 && app.tag==sharedID && local().calls==0,"profile ID or usage leak")
+            _=try await app.json("/v1/chat/completions",["model":sharedID,"messages":[["role":"user","content":"hello"]]],at:app.endpoint)
+            try await wait{local().calls==1}
+            try check(local().output==3 && local().cache==2,"profile usage")
+            let dir=home.appendingPathComponent(plan.backend == .polyStrata ? "PolyStrata/terminal":"project-maya")
+            let session=try String(contentsOf:dir.appendingPathComponent("started"),encoding:.utf8)
+            app.stop()
+            try await wait{app.phase == .off}
+            try check(!fm.fileExists(atPath:session) && regularSize(dir.appendingPathComponent("closed")) != nil,"profile owner cleanup")
+        }
+        let cli=home.appendingPathComponent(".local/share/inferssd/current/bin/inferssd")
+        try write(cli,"#!/bin/sh\nexec /usr/bin/python3 -B \"\(server.path)\" \"$@\"\n",executable:true)
+        try fm.removeItem(at:home.appendingPathComponent("PolyStrata"))
+        try fm.removeItem(at:home.appendingPathComponent("project-maya"))
+        app.models=files(alt)
+        guard let infer=app.models.first(where:{$0.backend == .inferSSD}) else{throw Issue("Missing InferSSD")}
+        app.select(infer)
+        app.context=8
+        app.start()
+        try await wait{app.phase == .ready}
+        try check(app.chatName==altWeight.lastPathComponent && app.tag=="weights","InferSSD private name")
+        _=try await app.json("/v1/chat/completions",["model":"weights","messages":[["role":"user","content":"hello"]]],at:app.endpoint)
+        try await wait{local().calls==1}
+        try check(local().input==6 && local().output==3 && local().cache==2,"InferSSD usage")
+        app.stop()
+        try await wait{app.phase == .off}
+        print("PolyStrata, ProjectMaya and InferSSD discovery, isolation, private activation, usage and stop OK")
+        #endif
+
     }
 }

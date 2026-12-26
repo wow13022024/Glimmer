@@ -17,16 +17,20 @@ $db=New-Object -ComObject ADODB.Connection
 try {
     $db.CommandTimeout=2
     $db.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
-    $rows=$db.Execute("SELECT TOP 2048 System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.FileExtension='.gguf' OR System.FileExtension='.basalt' OR System.FileExtension='.seppia' OR System.FileName='openvino_model.xml' OR System.FileName='model.safetensors' OR System.FileName='model.safetensors.index.json' OR System.FileName='manifests' OR System.FileName='manifests-v2'")
-    while (!$rows.EOF) {
-        $file=[string]$rows.Fields.Item(0).Value
-        if ($file.Length -gt 3 -and $drives -contains $file.Substring(0,3)) {
-            try {
-                $attributes=[int][IO.File]::GetAttributes($file)
-                if (!($attributes -band 0x441000)) { $file }
-            } catch {}
+    foreach ($sql in @("SELECT TOP 2048 System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.FileExtension='.gguf' OR System.FileExtension='.basalt' OR System.FileExtension='.seppia' OR System.FileName='openvino_model.xml' OR System.FileName='model.safetensors' OR System.FileName='model_index.json' OR System.FileName='model.safetensors.index.json' OR System.FileName='manifests' OR System.FileName='manifests-v2'",
+        "SELECT TOP 512 System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.FileExtension='.safetensors' AND System.Size>=100000000")) {
+        $rows=$db.Execute($sql)
+        while (!$rows.EOF) {
+            $file=[string]$rows.Fields.Item(0).Value
+            if ($file.Length -gt 3 -and $drives -contains $file.Substring(0,3)) {
+                try {
+                    $attributes=[int][IO.File]::GetAttributes($file)
+                    if (!($attributes -band 0x441000)) { $file }
+                } catch {}
+            }
+            $rows.MoveNext()
         }
-        $rows.MoveNext()
+        $rows.Close()
     }
 } catch {} finally { if ($db.State) { $db.Close() } }
 `;
@@ -67,7 +71,8 @@ async function locations(home,env,active,search=indexed,engines={}) {
     function candidate(file) {
         if (!localPath(file) || cloud.test(file)) return;
         const name=path.basename(file);
-        if (/\.(?:gguf|basalt|seppia)$/i.test(name) || /^openvino_model\.xml$/i.test(name)) files.add(file);
+        if (/^model_index\.json$/i.test(name) || (/\.safetensors$/i.test(name) && !/^model\.safetensors$/i.test(name)) ||
+            /\.(?:gguf|basalt|seppia)$/i.test(name) || /^openvino_model\.xml$/i.test(name)) files.add(file);
         else if (/^model\.safetensors(?:\.index\.json)?$/i.test(name)) files.add(path.join(path.dirname(file),'config.json'));
     }
     // Installed engines can register individual weights outside their libraries. Read only model paths.
@@ -92,9 +97,10 @@ async function locations(home,env,active,search=indexed,engines={}) {
             return path.resolve(base,value);
     }
     const roots=['.ollama/models','.lmstudio/models','.cache/lm-studio/models','.cache/huggingface/hub',
-        '.cache/modelscope/hub','.cache/llama.cpp','Models','模型'].map(dir=>path.join(home,dir));
+        'ComfyUI/models/checkpoints','Documents/ComfyUI/models/checkpoints','ComfyUI_windows_portable/ComfyUI/models/checkpoints',
+        'stable-diffusion-webui/models/Stable-diffusion','.cache/modelscope/hub','.cache/llama.cpp','Models','模型'].map(dir=>path.join(home,dir));
     roots.push(...[env.LLAMA_CACHE,env.LLAMA_ARG_MODELS_DIR,env.MODELSCOPE_CACHE,env.OLLAMA_MODELS,
-        env.HF_HUB_CACHE,env.HUGGINGFACE_HUB_CACHE,env.TRANSFORMERS_CACHE].map(configured));
+        env.HF_HUB_CACHE,env.HUGGINGFACE_HUB_CACHE,env.TRANSFORMERS_CACHE,env.GLIMMER_IMAGE_MODELS].map(configured));
     const hf=configured(env.HF_HOME),cache=configured(env.XDG_CACHE_HOME);
     if (hf) roots.push(path.join(hf,'hub'));
     if (cache) for (const library of ['huggingface/hub','llama.cpp','modelscope/hub'])
@@ -102,10 +108,9 @@ async function locations(home,env,active,search=indexed,engines={}) {
     const roaming=configured(env.APPDATA) || path.join(home,'AppData','Roaming');
     roots.push(path.join(roaming,'LM Studio/models'),path.join(roaming,'Jan/data/models'),path.join(roaming,'Jan/data/llamacpp/models'));
     if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA,'llama.cpp'),path.join(env.LOCALAPPDATA,'nomic.ai/GPT4All'));
-    for (const engine of [engines.Basalt,engines.Seppia,engines.OpenVINO])
+    for (const engine of [engines.Basalt,engines['Basalt-Ada'],engines.Seppia,engines.OpenVINO,engines['mistral.rs']])
         if (library(engine?.cwd)) roots.push(path.join(engine.cwd,'models'));
-    const basalt=engines.Basalt?.cwd;
-    if (library(basalt)) {
+    for (const basalt of [engines.Basalt?.cwd,engines['Basalt-Ada']?.cwd].filter(library)) {
         const catalog=await json(path.join(basalt,'basalt_config.json'),true);
         if (Array.isArray(catalog?.models)) for (const entry of catalog.models.slice(0,256)) {
             const file=relative(entry?.model,basalt);

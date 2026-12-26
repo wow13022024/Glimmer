@@ -14,10 +14,11 @@ const appId='local.mooebing.glimmer';
 const file=path.join(__dirname,'index.html');
 const trayFile=path.join(__dirname,'tray.html');
 const mainURL=pathToFileURL(file).href,chatURL=mainURL+'#chat';
-const chatActions=new Set(['state','send','cancel','clear']);
-const actions=new Set(['state','initialize','scan','addService','select','context','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
+const chatHeight=350;
+const chatActions=new Set(['state','send','cancel','clear','readImage','thumbnail','saveImage']);
+const actions=new Set(['state','initialize','scan','addService','select','context','imageSettings','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','resetUsage','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
 let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
-let chat=null,chatOpen=false,chatReady=false;
+let chat=null,chatOpen=false,chatReady=false,confirmingReset=false;
 let trayIcon, trayPhase='', trayStatus='', trayBorrowed=false, trayStopTimer, popup, taskbarHidden=false;
 const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
 function loginItem(enabled){
@@ -43,12 +44,14 @@ function closeWindow(){
     if(tray)win.hide();
     else win.minimize();
 }
-function chatState({phase,selected,conversationId,turns,replyId,generating,error}){
-    return {phase,selected:selected && {id:selected.id,name:selected.name,conversationId},turns,replyId,generating,error};
+function chatState({phase,selected,conversationId,turns,imageHistory,replyId,generating,error}){
+    return {phase,selected:selected && {id:selected.id,name:selected.name,conversationId,imageMode:selected.imageMode,imageLimit:selected.imageLimit},
+        turns,...(imageHistory && {imageHistory}),replyId,generating,error};
 }
 // Only the chat renderer needs conversation text and streamed tokens.
 function mainState(state){
-    return state.turns?.length ? {...state,turns:[]}:state;
+    if(!state.turns?.length)return state;
+    return state.selected?.imageMode ? {...state,turns:[],imageHistory:true}:{...state,turns:[]};
 }
 function emit(event,data){
     if(event!=='reply' && win && !win.isDestroyed())
@@ -63,7 +66,7 @@ function placeChat(focus=false){
         return;
     }
     const {x,y,width,height}=win.getBounds();
-    const bounds={x,y:y+height+12,width,height:300};
+    const bounds={x,y:y+height+12,width,height:chatHeight};
     const current=chat.getBounds();
     if(Object.keys(bounds).some(key=>bounds[key]!==current[key]))chat.setBounds(bounds);
     if(focus && win.isFocused()){
@@ -73,7 +76,10 @@ function placeChat(focus=false){
 }
 function setChat(open){
     if(typeof open!=='boolean' || chatOpen===open || shuttingDown)return chatOpen;
-    if(open && backend.snapshot().phase!=='ready')return false;
+    if(open){
+        const current=backend.snapshot();
+        if(current.phase!=='ready' && !(current.phase==='off' && current.selected?.imageMode && (current.turns?.length || current.imageHistory)))return false;
+    }
     chatOpen=open;
     emit('chat',open);
     if(!open){
@@ -84,7 +90,7 @@ function setChat(open){
         return false;
     }
     if(chat){placeChat(true);return true;}
-    const child=chat=new BrowserWindow({...panelOptions(),parent:win,width:390,height:300,
+    const child=chat=new BrowserWindow({...panelOptions(),parent:win,width:390,height:chatHeight,
         movable:false,minimizable:false,skipTaskbar:true,title:'Glimmer · 对话'});
     protect(child);
     child.on('close',e=>{
@@ -238,8 +244,40 @@ function bind(){
             if(!chatOpen || !chat.isVisible() || !current.selected || target?.modelId!==current.selected.id ||
                 target?.conversationId!==current.selected.conversationId || target?.replyId!==current.replyId)
                 return {...current,chatStale:true};
+            const album=backend.album;
+            const stale=()=>shuttingDown || !chatOpen || !trusted(e,chat,chatURL) || !chat.isVisible() ||
+                album!==backend.album || current.replyId!==backend.snapshot().replyId;
+            if(action==='readImage' || action==='thumbnail' || action==='saveImage'){
+                if(!album)return;
+                try{
+                    const bytes=await album.read(arg);
+                    if(stale())return;
+                    if(action==='thumbnail'){
+                        const image=nativeImage.createFromBuffer(bytes);
+                        const {width,height}=image.getSize();
+                        return image.resize(width>=height ? {width:336}:{height:336}).toDataURL();
+                    }
+                    const jpeg=bytes[0]===255 && bytes[1]===216;
+                    if(action==='readImage')return 'data:image/'+(jpeg?'jpeg':'png')+';base64,'+bytes.toString('base64');
+                    const extensions=jpeg?['jpg','jpeg']:['png'];
+                    const save=await dialog.showSaveDialog(chat,{title:'保存图片',defaultPath:'Glimmer-'+arg.slice(0,8)+'.'+extensions[0],
+                        filters:[{name:jpeg?'JPEG 图片':'PNG 图片',extensions}]});
+                    if(save.canceled || stale())return null;
+                    if(!extensions.some(ext=>save.filePath?.toLowerCase().endsWith('.'+ext)))return false;
+                    await require('node:fs/promises').writeFile(save.filePath,bytes);
+                    return true;
+                }catch{return false;}
+            }
+            if(action==='clear' && album && !current.generating){
+                const {response}=await dialog.showMessageBox(chat,{
+                    type:'warning',title:'清空对话',message:'清空此模型的对话和图片？',
+                    detail:'将删除本次会话和旧版保存的图片记录、临时文件及草稿。导入的原图和另存副本会保留。',buttons:['取消','清空'],defaultId:0,cancelId:0
+                });
+                if(response!==1 || stale())return;
+            }
             const result=await backend.invoke(action,arg);
             const next=chatState(result);
+            if(result.chatCleared)next.chatCleared=true;
             if(result.chatRolledBack)next.chatRolledBack=true;
             return next;
         }
@@ -247,6 +285,17 @@ function bind(){
         if(['share','oneShare','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','unifiedAccess'].includes(action) && typeof arg!=='boolean')return;
         if((action==='share' || action==='oneShare') && (action==='oneShare')!==backend.snapshot().unifiedAccess)return;
         if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
+        if(action==='resetUsage'){
+            if(confirmingReset)return;
+            confirmingReset=true;
+            try{
+                const {response}=await dialog.showMessageBox(win,{
+                    type:'warning',title:'重置统计数据',message:'重置所有模型的用量统计？',detail:'此操作无法撤销',
+                    buttons:['取消','重置'],defaultId:0,cancelId:0
+                });
+                if(response!==1 || shuttingDown || !trusted(e))return;
+            }finally{confirmingReset=false;}
+        }
         if(action==='resetShareKey' || action==='resetOneShareKey'){
             const one=action==='resetOneShareKey';
             if(one!==backend.snapshot().unifiedAccess)return;

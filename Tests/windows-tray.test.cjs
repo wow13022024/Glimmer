@@ -137,7 +137,7 @@ test('主窗口从首次显示起固定为 390 × 366，页面、通知和旧高
     assert.deepEqual(main.getBounds(),origin);
 });
 
-test('对话窗口始终同宽且高 300，随主窗口越过屏幕边界不缩小、不隐藏、不抢焦点',async()=>{
+test('对话窗口始终同宽且高 350，随主窗口越过屏幕边界不缩小、不隐藏、不抢焦点',async()=>{
     const {main,windows,screen,update,command}=await fixture();
     main.emit('ready-to-show');
     assert.equal(await command('chat',true),false);
@@ -147,6 +147,7 @@ test('对话窗口始终同宽且高 300，随主窗口越过屏幕边界不缩�
     assert.equal(await command('chat',true),true);
     const child=windows[1],b=child.getBounds();
     assert.equal(b.parent,main);
+    assert.equal(b.height,350);
     assert(!b.movable && !b.resizable && b.skipTaskbar && b.transparent && !b.frame);
     assert.equal(b.roundedCorners,origin.roundedCorners);
     assert(b.webPreferences.sandbox && b.webPreferences.contextIsolation && !b.webPreferences.nodeIntegration);
@@ -156,7 +157,7 @@ test('对话窗口始终同宽且高 300，随主窗口越过屏幕边界不缩�
     assert.deepEqual(main.getBounds(),origin);
     const below=()=>{
         const {x,y,width,height:h}=main.getBounds();
-        assert.deepEqual([b.x,b.y,b.width,b.height],[x,y+h+12,width,300]);
+        assert.deepEqual([b.x,b.y,b.width,b.height],[x,y+h+12,width,350]);
         assert(child.isVisible());
     };
     below();
@@ -168,7 +169,7 @@ test('对话窗口始终同宽且高 300，随主窗口越过屏幕边界不缩�
     };
     main.focus();
     const focuses=child.focuses;
-    for(const space of [255,160,159,0,-80]){
+    for(const space of [349,255,160,159,0,-80]){
         move(space);
         below();
         assert(b.y+b.height>bottom && main.isFocused() && child.focuses===focuses);
@@ -259,6 +260,26 @@ test('收起、最小化、托盘和任务栏恢复保留同一对话窗口，�
     assert(!child.isVisible() && !child.isDestroyed());
 });
 
+test('内存压力由主进程转送主窗口预加载桥，子窗口不重复弹出',async()=>{
+    const {main:desktop,command,windows,notify,update}=await fixture();
+    desktop.emit('ready-to-show');
+    update({phase:'ready'});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    const source=fs.readFileSync(path.join(path.dirname(main),'preload.cjs'),'utf8');
+    const ipcRenderer=new EventEmitter(),events=[];
+    const contextBridge={exposeInMainWorld(_name,bridge){bridge.on((...args)=>events.push(args));}};
+    vm.runInNewContext(source,{location:{hash:''},require:()=>({contextBridge,ipcRenderer})});
+    for (const value of ['low','','normal']) {
+        notify('memoryPressure',value);
+        const [channel,event,data]=desktop.sent.at(-1);
+        ipcRenderer.emit(channel,{},event,data);
+    }
+    assert.deepEqual(events,[['memoryPressure','low'],['memoryPressure',''],['memoryPressure','normal']]);
+    assert(!child.sent.some(([,event])=>event==='memoryPressure'));
+});
+
 test('子窗口预加载脚本只转发对话请求，主窗口保留管理接口',async()=>{
     const source=fs.readFileSync(path.join(path.dirname(main),'preload.cjs'),'utf8');
     const calls=[];
@@ -308,6 +329,66 @@ test('主窗切换模型或新一轮回复开始后，子窗的旧发送、取�
     const stale=await invoke('send','old',child,{modelId:'b',conversationId:'old-digest',replyId:2});
     assert(stale.chatStale && stale.selected.conversationId==='new-digest');
     assert.deepEqual(calls,[]);
+});
+
+test('离线图片历史可预览和另存，清空需确认，拒绝来自旧会话或主窗口的图片操作',async t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-save-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    let response=0;
+    const saved=path.join(dir,'sample.png');
+    const dialog={showSaveDialog:async()=>({filePath:saved}),showMessageBox:async()=>({response})};
+    const {main,windows,update,command,invoke,calls,instance}=await fixture({dialog});
+    const item={id:'sd',name:'SDXL',imageMode:'strength',imageLimit:1},target={modelId:'sd',conversationId:'sd',replyId:0};
+    main.emit('ready-to-show');
+    update({selected:item,conversationId:'sd',replyId:0,phase:'off',turns:[]});
+    assert.equal(await command('chat',true),false);
+    instance.album={async read(id){if(id!=='image')throw Error();return Buffer.from('png');}};
+    update({turns:[{role:'user',content:'private'},{role:'assistant',content:'',imageID:'image'}]});
+    assert.equal((await invoke('state')).turns.length,0);
+    assert.equal((await invoke('state')).imageHistory,true);
+    assert.equal(await command('chat',true),true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    assert.equal(child.sent.find(entry=>entry[1]==='state')[2].selected.imageLimit,1);
+    assert.equal(await invoke('readImage','image',main,target),undefined);
+    assert.equal((await invoke('readImage','image',child,{...target,replyId:2})).chatStale,true);
+    assert.equal(await invoke('readImage','../text',child,target),false);
+    assert.equal(await invoke('readImage','image',child,target),'data:image/png;base64,cG5n');
+    assert.equal(await invoke('saveImage','image',child,target),true);
+    assert.equal(fs.readFileSync(saved,'utf8'),'png');
+    const jpeg=Buffer.from([255,216,255,217]);
+    const album=instance.album;
+    instance.album={async read(){return jpeg;}};
+    const copy=path.join(dir,'sample.jpeg');
+    dialog.showSaveDialog=async(_,options)=>{
+        assert.match(options.defaultPath,/\.jpg$/);
+        return {filePath:copy};
+    };
+    assert.equal(await invoke('readImage','ref',child,target),'data:image/jpeg;base64,'+jpeg.toString('base64'));
+    assert.equal(await invoke('saveImage','ref',child,target),true);
+    assert.deepEqual(fs.readFileSync(copy),jpeg);
+    instance.album=album;
+    await invoke('clear',null,child,target);
+    assert.deepEqual(calls,['state','state']);
+    response=1;
+    await invoke('clear',null,child,target);
+    assert.deepEqual(calls,['state','state','clear']);
+    const pending=Promise.withResolvers();
+    dialog.showSaveDialog=()=>pending.promise;
+    const out=path.join(dir,'stale.png'),save=invoke('saveImage','image',child,target);
+    await new Promise(resolve=>setImmediate(resolve));
+    update({replyId:1,turns:[]});
+    pending.resolve({filePath:out});
+    await save;
+    assert(!fs.existsSync(out));
+    assert.equal(fs.readFileSync(saved,'utf8'),'png');
+    await command('chat',false);
+    update({imageHistory:true});
+    assert.equal(await command('chat',true),true,'索引丢失后仍可清空残留文件');
+    assert.equal((await invoke('state',null,child)).imageHistory,true);
+    dialog.showMessageBox=async()=>{update({replyId:2});return {response:1};};
+    await invoke('clear',null,child,{...target,replyId:1});
+    assert.deepEqual(calls,['state','state','clear']);
 });
 
 test('独立对话窗口只接收当前模型对话状态，不能触发管理、分享、复制、升级或调整主窗',async()=>{
@@ -413,6 +494,32 @@ test('共享开关仅接受当前模式的主窗口布尔值，拒绝过期操�
     update({unifiedAccess:false});
     await invoke('oneShare',true);
     assert.deepEqual(calls,['share','oneShare']);
+});
+
+test('重置统计仅主窗口可请求，默认取消，拒绝重复确认和过期窗口',async()=>{
+    let response=0,dialogs=0;
+    const {invoke,main,open,calls}=await fixture({dialog:{async showMessageBox(win,options){
+        dialogs++;
+        assert.equal(win,main);
+        assert.equal(options.message,'重置所有模型的用量统计？');
+        assert.equal(options.detail,'此操作无法撤销');
+        assert.deepEqual([...options.buttons],['取消','重置']);
+        assert.equal(options.defaultId,0);
+        assert.equal(options.cancelId,0);
+        return {response};
+    }}});
+    await invoke('resetUsage',true,open());
+    assert.equal(dialogs,0);
+    await invoke('resetUsage',true);
+    assert.deepEqual(calls,[]);
+    response=1;
+    const pending=invoke('resetUsage');
+    main.webContents.mainFrame={...main.webContents.mainFrame};
+    await pending;
+    assert.deepEqual(calls,[]);
+    await Promise.all([invoke('resetUsage'),invoke('resetUsage')]);
+    assert.equal(dialogs,3);
+    assert.deepEqual(calls,['resetUsage']);
 });
 
 test('仅主窗口可操作当前共享模式，重置确认后须复核窗口与共享模式',async()=>{

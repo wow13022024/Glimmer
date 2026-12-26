@@ -103,7 +103,8 @@ import Combine
         precondition(m.draft.isEmpty && m.turns.isEmpty)
         m.apply(linked)
         precondition(m.draft=="服务草稿" && m.turns.count==1)
-        m.turns=[];m.draft=""
+        m.clearChat()
+        m.apply(b)
         m.apply(disk)
         precondition(m.turns.isEmpty && m.draft.isEmpty && !m.updateNeedsConfirmation)
         print("Per-model drafts and cancellation before first text OK")
@@ -231,6 +232,8 @@ import Combine
         try await sharedSelection()
         let model=Model()
         model.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
+        let testPort=try freePort(11434)
+        model.preferences.set(testPort,forKey:"enginePort")
         // Keep client configuration isolated while using the installed Qwen fixture.
         model.folders=[CommandLine.arguments[1]]+Catalog.files([]).filter{$0.backend == .ollama && $0.name.hasPrefix("qwen4:")}.map(\.path)
         func wait(_ test:()->Bool) async throws{
@@ -245,6 +248,11 @@ import Combine
         try await wait{!model.scanning}
         print(model.models.map{$0.menuTitle})
         guard let q=model.models.first(where:{$0.backend == .ollama && $0.name.hasPrefix("qwen4:")}),let tiny=model.models.first(where:{$0.backend == .gguf && $0.name=="Tiny"}) else{throw Issue("fixture absent")}
+        // Check the maximum without allocating a 1M context in the engine smoke test.
+        model.apply(q)
+        precondition(model.context==q.contexts.last)
+        model.preferences.set(32.0,forKey:q.contextKey)
+        model.apply(q)
         model.select(q)
         var changes=0
         let observation=model.objectWillChange.sink{changes+=1}
@@ -267,11 +275,11 @@ import Combine
         // The running service can refine model metadata after launch.
         try await wait{model.phase == .ready && model.selected?.id==q.id}
         precondition(model.turns.isEmpty)
-        print("Qwen ready",model.actualContext ?? -1,model.port);precondition(model.port==11434)
+        print("Qwen ready",model.actualContext ?? -1,model.port);precondition(model.port==testPort)
         if q.name=="qwen4:35b-a3b-dflash2-nvfp4" {
             precondition(q.badges==["MLX","NVFP4","DFlash2"])
             precondition(q.maxContext==1048576 && q.contexts==[8,16,32,64,128,256,512,1024])
-            precondition(model.actualContext==model.contextTokens && model.context<=32)
+            precondition(model.actualContext==model.contextTokens && model.context==32)
         }
         let tags=try await model.json("/api/tags")
         let matched=Catalog.merge([q],tags,nil).filter{$0.name==q.name}

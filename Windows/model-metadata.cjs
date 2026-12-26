@@ -7,8 +7,9 @@ const rules=require(existsSync(path.join(__dirname,'ModelRules.json')) ? './Mode
 const quantization=new RegExp(rules.quantization,'i');
 const OL = 'Ollama', LIVE = 'Ollama 服务', LM = 'LM Studio', GG = 'GGUF', API = '本机 API';
 const ST='Strata';
-const managed=new Set(['Basalt','Seppia','OpenVINO']);
+const managed=new Set(['Basalt','Basalt-Ada','Seppia','OpenVINO','InferSSD','mistral.rs']);
 const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['vllm','vLLM'],['sglang','SGLang'],
+    ['polystrata','PolyStrata'],['projectmaya','ProjectMaya'],['inferssd','InferSSD'],['basalt-ada','Basalt-Ada'],
     ['strata',ST],['llamafile','llamafile'],['mistralrs','mistral.rs'],
     ['basalt','Basalt'],['seppia','Seppia'],['ovms','OpenVINO']]);
 
@@ -66,6 +67,7 @@ function features(info) {
     for (const flag of [...flags].sort()) if (/^[a-z][a-z0-9_-]{0,31}$/.test(flag)) labels.add(flag);
     return [...labels];
 }
+const engineLabels=new Map(['polystrata','projectmaya','inferssd','basalt-ada'].map(id=>[id.replace('-',''),apiLabels.get(id)]));
 function readMetadata(m, info={}) {
     const caps=features(info);
     if (caps.length) m.capabilities=caps;
@@ -75,7 +77,13 @@ function readMetadata(m, info={}) {
     if (quant) m.quant=quant.toUpperCase();
     if (info.draft?.architecture==='DFlash2DraftModel') m.dflash=true;
     const labels=new Set([m.backend]);
-    if (m.backend===API && apiLabels.has(m.apiEngine)) labels.add(apiLabels.get(m.apiEngine));
+    if (m.backend===API) {
+        const key=String(m.apiEngine || m.owner || '').toLowerCase().replace(/[-_: ]/g,'');
+        const label=engineLabels.get(key);
+        if (label && cleanName(info.display_name) && info.display_name.length<=256) m.modelName=info.display_name;
+        if (apiLabels.has(m.apiEngine)) labels.add(apiLabels.get(m.apiEngine));
+        else if (label) labels.add(label); // Keep manual endpoint identity pinned to its port.
+    }
     if (typeof info.format==='string' && /^(gguf|mlx)$/i.test(info.format)) m.format=info.format.toUpperCase();
     if (m.format) labels.add(m.format);
     const useTitle=m.backend===API || (managed.has(m.backend) && m.format!=='GGUF');
@@ -95,4 +103,4 @@ function entry(backend, name, file = '', size = 0) {
     return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
 }
 
-module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,rules,entry,cleanName,key,validLimit,contextLimit};
+module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,readMetadata,rules,entry,cleanName,key,validLimit,contextLimit};

@@ -10,17 +10,56 @@ extension Model {
     }
 }
 
-struct Panel:View {
+// The model title and fitting badges do not change with each streamed token.
+private struct ModelHeader:View,Equatable {
     @Environment(\.displayScale) private var displayScale
+    let m:Model
+    let selected:LocalModel?
+    let selectable:Bool
+
+    static func ==(lhs:Self,rhs:Self)->Bool {
+        lhs.m === rhs.m && lhs.selected==rhs.selected && lhs.selectable==rhs.selectable
+    }
+
+    var body:some View {
+        GeometryReader { proxy in
+            let badges=ModelBadges(labels:selected?.badges.map{$0.uppercased()} ?? ["点击刷新查找本机模型"],width:proxy.size.width,scale:displayScale)
+            VStack(alignment:.leading,spacing:13) {
+                HStack {
+                    Button{m.browsing=true}label:{
+                        ModelName(selected?.displayTitle(badges.visibleLabels) ?? "选择本机模型")
+                            .centeredText(.modelTitle)
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!selectable)
+                    .help(selected?.title ?? "选择本机模型").accessibilityHint("打开本机模型列表")
+                    RefreshIcon(m:m,progress:m.scanProgress)
+                }.frame(height:26)
+                badges
+            }
+        }.frame(height:26+13+24)
+    }
+}
+
+struct Panel:View {
     fileprivate static let icon:NSImage = NSImage(contentsOf:Bundle.main.resourceURL!.appendingPathComponent("icon_128x128.png")) ?? NSApp.applicationIconImage
     @ObservedObject var m:Model
     @State private var copyEvent: (port: Int, id: UUID)?
     private var choosing:Bool {m.browsing || m.choosingContext || m.page != nil}
+    private var navigating:Bool {m.page == .navigation}
+    private var canOpenChat:Bool {
+        m.phase == .ready || (m.selected?.isImage==true && m.hasChatContent)
+    }
     private var actionTint:Color? {
-        switch m.displayPhase {
+        // A fast hand-off can finish before the loading label's debounce expires.
+        let switching=m.pending != nil || (m.displayPhase != .off && (m.phase == .starting || m.phase == .loading))
+        switch switching ? .loading:m.displayPhase {
         case .ready, .stopping:
             return m.borrowed ? nil : Color(red:1,green:135.0/255,blue:120.0/255)
-        case .off, .starting, .loading: return accent
+        case .starting, .loading: return Color(red:1,green:165.0/255,blue:97.0/255)
+        case .off: return accent
         }
     }
     private var actionTitle:String {
@@ -40,7 +79,7 @@ struct Panel:View {
                 .frame(width:26,height:26).haloSurface(HaloShape.compact)
         }.buttonStyle(QuietButton()).accessibilityLabel(title).help(title)
     }
-    private func header(navigating:Bool)->some View {
+    private var header:some View {
         HStack(spacing:10){
             Button {m.page=navigating ? nil:.navigation} label:{
                 Image(nsImage:Self.icon).resizable().frame(width:46,height:46).clipShape(HaloShape.control)
@@ -67,26 +106,23 @@ struct Panel:View {
                     }.buttonStyle(QuietButton()).accessibilityLabel("授权恢复网络共享")
                 }
                 HStack(spacing:6){
-                    Circle().fill(m.displayPhase == .ready && m.idleStatus == nil ? Color.green : (m.displayPhase == .off ? .gray : .orange)).frame(width:7,height:7)
+                    ModelStatusLight(phase:m.displayPhase,resting:m.idleStatus != nil,
+                                     active:!choosing && m.processingRequest)
                     Text(m.idleStatus ?? m.displayPhase.rawValue).centeredText(.glimmer(12,500))
+                        .accessibilityValue(m.processingRequest ? "正在处理请求":"")
                 }.padding(.horizontal,11).frame(height:26).haloSurface(HaloShape.compact)
             }
         }
     }
     private var navigation:some View {
-        VStack(spacing:18){
-            header(navigating:true)
-            ScrollView {
-                VStack(spacing:14){
-                    PageCard(title:"网络共享",subtitle:"API 地址与访问密钥",artwork:"Share"){m.page = .sharing}
-                        .frame(height:114).scrollEntry()
-                    PageCard(title:"用量统计",subtitle:"调用次数与 Token 用量",artwork:"Usage"){m.page = .usage}
-                        .frame(height:114).scrollEntry()
-                }.coordinateSpace(name:"entryList")
-            }.scrollBounceBehavior(.basedOnSize)
-        }
-        .padding(.horizontal,23).padding(.top,5).padding(.bottom,23)
-        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        ScrollView {
+            VStack(spacing:14){
+                PageCard(title:"网络共享",subtitle:"API 地址与访问密钥",artwork:"Share"){m.page = .sharing}
+                    .frame(height:114).scrollEntry()
+                PageCard(title:"用量统计",subtitle:"调用次数与 Token 用量",artwork:"Usage"){m.page = .usage}
+                    .frame(height:114).scrollEntry()
+            }.coordinateSpace(name:"entryList")
+        }.scrollBounceBehavior(.basedOnSize)
         .onExitCommand {m.page=nil}
     }
     private var about:some View {
@@ -181,46 +217,70 @@ struct Panel:View {
             }.padding(.top,10)
         }
     }
-    var body:some View{
-        VStack(spacing:18){
-            header(navigating:false)
-            VStack(alignment:.leading,spacing:13){
-                GeometryReader { proxy in
-                    let badges=ModelBadges(labels:m.selected?.badges.map{$0.uppercased()} ?? ["点击刷新查找本机模型"],width:proxy.size.width,scale:displayScale)
-                    VStack(alignment:.leading,spacing:13) {
-                        HStack {
-                            Button{m.browsing=true}label:{
-                                ModelName(m.selected?.displayTitle(badges.visibleLabels) ?? "选择本机模型")
-                                    .centeredText(.modelTitle)
-                                    .foregroundStyle(Color.primary)
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .frame(maxWidth:.infinity,alignment:.leading)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!m.selectable)
-                            .help(m.selected?.title ?? "选择本机模型").accessibilityHint("打开本机模型列表")
-                            RefreshIcon(m:m)
-                        }.frame(height:26)
-                        badges
+    private var modelButton:some View {
+        let unavailable=m.selected == nil || (m.phase == .off && m.generating)
+        // Keep the animated surface alive when changing the action cancels a held press.
+        return ZStack {
+            HaloShape.control.fill(actionTint?.opacity(0.88) ?? .clear)
+                .haloSurface(HaloShape.control,tint:actionTint ?? Color.gray.opacity(0.3))
+                .animation(.easeInOut(duration:0.28),value:actionTint)
+            Button {
+                guard m.canToggleModel else{return}
+                if m.phase == .off { m.start() } else {m.stop()}
+            } label:{
+                HStack {
+                    Group {
+                        if m.displayPhase == .loading || m.displayPhase == .stopping {ModelProgressRing()}
+                        else if m.displayPhase == .off {lucideIcon("play")}
+                        else {lucideIcon("square",size:14)}
+                    }.frame(width:16,height:16)
+                    Text(actionTitle).centeredBody(600)
+                    if m.idleStatus == nil,let start=m.readySince {
+                        ModelRuntime(start:start)
                     }
-                }.frame(height:26+13+24)
+                }.frame(maxWidth:.infinity).frame(height:44).contentShape(HaloShape.control)
+            }.buttonStyle(QuietButton(dimWhenDisabled:false))
+            .id(m.selected?.id).id(m.displayPhase).id(m.borrowed)
+            .accessibilityHint(m.displayPhase == .loading ? "点击取消加载" : "")
+        }.frame(height:44)
+        .animation(.easeInOut(duration:0.28)) { label in
+            label.foregroundStyle(actionTint == nil ? Color.white : Color.black)
+        }
+        .disabled(unavailable || !m.canToggleModel)
+        .opacity(unavailable && m.phase == .off ? 0.52:1)
+        .help(m.displayPhase == .loading ? "点击取消加载" : "")
+    }
+    private var home:some View{
+        VStack(spacing:18){
+            VStack(alignment:.leading,spacing:13){
+                ModelHeader(m:m,selected:m.selected,selectable:m.selectable).equatable()
                 Divider()
                 HStack {
                     Label {Text("上下文").centeredBody()} icon:{Image(systemName:"text.alignleft")}.foregroundStyle(.secondary)
                     Spacer()
-                    if m.actualContext == nil && (m.selected?.backend == .mlx || m.selected?.backend == .basalt || m.selected?.backend == .compatible) {
+                    if m.selected?.isImage == true {
+                        Button {m.choosingContext=true} label:{
+                            spacedText(m.imageSize.replacingOccurrences(of:"x",with:" × "))
+                                .centeredBody(500).lineLimit(1)
+                                .frame(width:116,height:26).haloSurface(HaloShape.compact)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(QuietButton(dimWhenDisabled:false))
+                            .disabled(!m.selectable)
+                            .accessibilityLabel(m.selected?.isH3Image==true ? "选择尺寸":"选择尺寸和步数").accessibilityValue(m.imageSize)
+                    } else if m.actualContext == nil && (m.selected?.backend == .mlx || m.selected?.backend == .basalt || m.selected?.backend == .compatible || m.controlledService != nil) {
                         Group {
                             if let max=m.selected?.maxContext {contextValue(Double(max)/1024,prefix:"引擎管理 · 最高 ")}
                             else {Text("引擎管理")}
                         }.centeredBody().foregroundStyle(.secondary)
-                    } else if m.borrowed || (m.actualContext != nil && m.actualContext != m.contextTokens) {
+                    } else if m.borrowed || m.controlledService != nil || (m.actualContext != nil && m.actualContext != m.contextTokens) {
                         Group {
                             if let actual=m.actualContext {contextValue(Double(actual)/1024)}
                             else {Text("已有服务")}
                         }.centeredBody().frame(minWidth:80)
                     } else {
-                        ContextButton(value:m.context){m.choosingContext=true}.disabled(m.phase != .off || m.selected == nil)
+                        ContextButton(value:m.selected == nil ? nil:m.context){m.choosingContext=true}.disabled(m.phase != .off || !m.selectable || m.selected == nil)
                     }
-                }.font(.contextText)
+                }.font(.contextText).frame(height:26)
                 HStack {
                     Label("本地服务",systemImage:"network").foregroundStyle(.secondary)
                     Spacer()
@@ -241,52 +301,47 @@ struct Panel:View {
                 }.frame(height:16)
             }.padding(18).haloSurface(HaloShape.panel)
             HStack(spacing:10){
-                Button{if m.phase == .off { m.start() } else {m.stop()}}label:{
-                    HStack {
-                        Group {
-                            if m.displayPhase == .loading || m.displayPhase == .stopping {ModelProgressRing()}
-                            else if m.displayPhase == .off {lucideIcon("play")}
-                            else {lucideIcon("square",size:14)}
-                        }.frame(width:16,height:16)
-                        Text(actionTitle).centeredBody(600)
-                        if m.idleStatus == nil,let start=m.readySince {
-                            ModelRuntime(start:start)
-                        }
-                    }.frame(maxWidth:.infinity).frame(height:44)
-                        .foregroundStyle(actionTint == nil ? Color.white : Color.black)
-                        .background(actionTint?.opacity(0.88) ?? Color.clear,in:HaloShape.control)
-                        .contentShape(HaloShape.control)
-                        .haloSurface(HaloShape.control,tint:actionTint ?? Color.gray.opacity(0.3))
-                }.buttonStyle(QuietButton(dimWhenDisabled:m.phase == .off)).disabled(m.phase == .stopping || m.selected == nil || (m.phase == .off && m.generating))
-                .accessibilityHint(m.displayPhase == .loading ? "点击取消加载" : "")
-                .help(m.displayPhase == .loading ? "点击取消加载" : "")
+                modelButton
                 Button{m.chat.toggle()}label:{
                     Label {Text(m.chat ? "收起":"对话").centeredBody()} icon:{
                         lucideIcon(m.chat ? "chevron-up":"message-square").offset(y:m.chat ? -0.5:-1)
                     }.frame(width:78,height:44).contentShape(Rectangle()).haloSurface(HaloShape.control)
-                }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(m.phase != .ready && !m.chat).acceptChatClick()
+                }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!canOpenChat && !m.chat).acceptChatClick()
                 Button {m.page = .navigation} label:{
                     Label {Text("功能").centeredBody()} icon:{
                         lucideIcon("layout-grid").offset(y:-0.5)
                     }.frame(width:78,height:44).contentShape(Rectangle()).haloSurface(HaloShape.control)
                 }.buttonStyle(QuietButton()).help("功能")
             }
+        }
+    }
+    var body:some View{
+        let covered=choosing && !navigating
+        VStack(spacing:18){
+            // Share one button between home and navigation. Reset its tracking
+            // only when a full-page overlay hides or reveals the header.
+            header.id(covered)
+            home
+                .opacity(navigating ? 0:1).allowsHitTesting(!navigating).accessibilityHidden(navigating)
+                .overlay {if navigating {navigation}}
         }.padding(.horizontal,23).padding(.bottom,23).padding(.top,5).frame(width:390)
-        .opacity(choosing ? 0:1).allowsHitTesting(!choosing).accessibilityHidden(choosing)
+        .opacity(covered ? 0:1).allowsHitTesting(!covered).accessibilityHidden(covered)
         .overlay {
-            if m.page == .navigation {navigation}
-            else if m.page == .about || m.page == .tea {about}
+            if m.page == .about || m.page == .tea {about}
             else if m.page == .settings {SettingsPanel(m:m)}
             else if m.page == .usage {UsagePanel(book:m.usage,selected:m.selected,models:m.models,notify:m.showNotice){m.page=nil}}
             else if m.page == .sharing {SharingPanel(m:m)}
-            else if m.browsing {ModelBrowser(m:m)}
-            else if m.choosingContext,let model=m.selected {
-                ContextBrowser(value:m.context,model:model,choose:{n in
-                    guard m.phase == .off,model==m.selected,model.contexts.contains(n) else{return}
-                    m.context=n
-                    m.preferences.set(n,forKey:model.contextKey)
-                    m.choosingContext=false
-                },close:{m.choosingContext=false})
+            else if !navigating,m.browsing {ModelBrowser(m:m,progress:m.scanProgress)}
+            else if !navigating,m.choosingContext,let model=m.selected {
+                if model.isImage {ImageContextBrowser(m:m)}
+                else {
+                    ContextBrowser(value:m.context,model:model,choose:{n in
+                        guard m.phase == .off,model==m.selected,model.contexts.contains(n) else{return}
+                        m.context=n
+                        m.preferences.set(n,forKey:model.contextKey)
+                        m.choosingContext=false
+                    },close:{m.choosingContext=false})
+                }
             }
         }
         .overlay(alignment:.top) {
@@ -294,6 +349,13 @@ struct Panel:View {
             NoticeBanner(m:m).frame(height:46).padding(.top,5)
         }
         .background(WindowSurface(uniform:m.choosingContext))
+        .onChange(of:m.selectable) {_,selectable in
+            // Chat and API activity can start while the user has a picker open.
+            if !selectable {
+                m.browsing=false
+                m.choosingContext=false
+            }
+        }
         .scrollIndicators(.never)
         .font(.glimmer(13))
         .tracking(dataTracking)
@@ -304,24 +366,63 @@ struct ChatPanel:View {
     @ObservedObject var m:Model
     @State private var writing=false
     @State private var followingReply=true
-    private var canWrite:Bool {m.chat && m.phase == .ready}
+    @State private var confirmingClear:LocalModel?
+    private var canWrite:Bool {m.chat && m.phase == .ready && confirmingClear==nil}
+    private var creating:Bool {m.selected?.isImage==true}
+    private var attachments:Bool {m.selected?.canEditImage==true}
+
+    private func headerIcon(_ name:String)->some View {
+        Image(systemName:name).font(.system(size:11,weight:.semibold))
+            .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
+    }
 
     private func submit(){
         guard canWrite,!m.generating else{return}
+        if creating,m.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {m.showNotice("请输入图片描述");return}
         m.send()
         writing=true
     }
 
+    private var prompt:String {
+        guard canWrite else{return "模型就绪后可输入"}
+        if !creating {return "输入消息"}
+        if !m.imageInputs.isEmpty {return "输入修改要求"}
+        return m.selected?.requiresImage==true ? "请先添加参考图":"输入图片描述"
+    }
+
     var body:some View {
         VStack(spacing:14) {
-            HStack(spacing:14) {
+            HStack(spacing:10) {
                 Text("本地对话").centeredText(.glimmer(17,600))
                 Spacer()
-                Button("清空"){m.turns=[];writing=canWrite}
-                    .disabled(m.generating || m.turns.isEmpty).buttonStyle(QuietButton()).foregroundStyle(.secondary)
+                Button {
+                    if creating {confirmingClear=m.selected}
+                    else {m.clearChat();writing=canWrite}
+                } label:{
+                    headerIcon("trash")
+                }.disabled(m.generating || !m.hasChatContent).buttonStyle(QuietButton())
+                    .accessibilityLabel("清空对话")
+                    .id(m.selected?.conversationID).id(m.generating)
+                    // A window-modal dialog dims the transparent gap between both panels.
+                    .popover(item:$confirmingClear,arrowEdge:.bottom) {model in
+                        VStack(spacing:10) {
+                            Text("清空此模型的对话和图片？").font(.glimmer(14,600))
+                            if fm.fileExists(atPath:m.imageStore(model).legacyDirectory.path) {
+                                Text("同时删除此模型的旧版图片记录")
+                            }
+                            Text("导入的原图和另存副本会保留").foregroundStyle(.secondary)
+                            HStack(spacing:10) {
+                                Button("取消"){confirmingClear=nil}.keyboardShortcut(.cancelAction)
+                                Button("清空",role:.destructive) {
+                                    confirmingClear=nil
+                                    guard m.chat,model.conversationID==m.selected?.conversationID,!m.generating else{return}
+                                    m.clearChat()
+                                }.foregroundStyle(.red)
+                            }.buttonStyle(.bordered).controlSize(.large).padding(.top,4)
+                        }.padding(18).font(.glimmer(13))
+                    }
                 Button {m.chat=false} label:{
-                    Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
-                        .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
+                    headerIcon("xmark")
                 }.buttonStyle(QuietButton()).acceptChatClick().accessibilityLabel("收起对话")
             }.frame(height:26)
             ScrollViewReader{reader in
@@ -329,8 +430,21 @@ struct ChatPanel:View {
                     VStack(alignment:.leading,spacing:10){
                         ForEach(m.turns.indices,id:\.self){i in
                             let turn=m.turns[i]
-                            ChatBubble(text:turn["content"] ?? "",mine:turn["role"] == "user")
-                                .equatable().scrollEntry(start:nil)
+                            if creating,let references=turn["references"] {
+                                HStack(alignment:.top,spacing:8) {
+                                    ChatImageGroup(urls:ImageStore.sources(references)).id(references)
+                                    ChatAvatar(mine:true)
+                                }.frame(maxWidth:.infinity,alignment:.trailing).scrollEntry(start:nil)
+                            } else if creating,let path=turn["image"] {
+                                HStack(alignment:.top,spacing:8) {
+                                    ChatAvatar(mine:false)
+                                    ChatImageResult(m:m,url:URL(fileURLWithPath:path),writing:$writing)
+                                        .id(path)
+                                }.frame(maxWidth:.infinity,alignment:.leading).scrollEntry(start:nil)
+                            } else {
+                                ChatBubble(text:turn["content"] ?? "",mine:turn["role"] == "user")
+                                    .equatable().scrollEntry(start:nil)
+                            }
                         }
                         Color.clear.frame(height:1).id("end")
                             .onGeometryChange(for:Bool.self){proxy in
@@ -340,22 +454,28 @@ struct ChatPanel:View {
                     }.coordinateSpace(name:"entryList")
                 }.overlay {
                     if m.turns.isEmpty {
-                        Text("对话仅保留在本次应用会话中").foregroundStyle(.secondary).allowsHitTesting(false)
+                        Text("本次会话保留最近 \(Model.chatLimit) 条消息")
+                            .foregroundStyle(.secondary).allowsHitTesting(false)
                     }
                 }
                 .onAppear{reader.scrollTo("end",anchor:.bottom)}
                 .onChange(of:m.selected?.conversationID){_,_ in
+                    confirmingClear=nil
                     followingReply=true
                     reader.scrollTo("end",anchor:.bottom)
                 }
                 .onChange(of:m.turns){old,new in
-                    if followingReply || new.count>old.count {reader.scrollTo("end",anchor:.bottom)}
+                    if followingReply || new.count>old.count || new.last?["content"]=="" || (creating && new.last?["image"] != old.last?["image"]) {
+                        reader.scrollTo("end",anchor:.bottom)
+                    }
                 }
             }
             HStack(spacing:0){
-                SpacedField(query:$m.draft,prompt:m.phase == .ready ? "输入消息":"模型就绪后可输入",focus:$writing) {submit()}
+                if attachments {ImageAttachmentButton(m:m,writing:$writing)}
+                SpacedField(query:$m.draft,prompt:prompt,focus:$writing,pasteImage:attachments ? {ChatAttachment.paste($0,to:m)}:nil) {submit()}
+                    .id(attachments).frame(height:19) // Keep the editor at its typing height even with a placeholder.
                     .offset(y:-0.5)
-                    .padding(.leading,12).frame(maxWidth:.infinity,minHeight:40)
+                    .padding(.leading,attachments ? 0:12).frame(maxWidth:.infinity,minHeight:40)
                     .contentShape(Rectangle())
                     .onTapGesture{writing=true}.acceptChatClick()
                 Button{
@@ -367,8 +487,9 @@ struct ChatPanel:View {
                         .font(.system(size:20)).foregroundStyle(accent)
                         .frame(width:40,height:40).contentShape(Rectangle())
                 }.buttonStyle(QuietButton())
+                .id(m.selected?.conversationID).id(m.generating)
                 .accessibilityLabel(m.generating ? "停止生成":"发送")
-            }.haloSurface(HaloShape.control).disabled(!canWrite)
+            }.id(m.chatRevision).haloSurface(HaloShape.control).disabled(!canWrite)
             .task(id:canWrite){
                 guard canWrite else{writing=false;return}
                 await Task.yield()
@@ -381,33 +502,46 @@ struct ChatPanel:View {
         .ignoresSafeArea()
         .scrollIndicators(.never)
         .font(.glimmer(13)).tracking(dataTracking)
-        .onExitCommand {if m.page==nil && !m.browsing && !m.choosingContext {m.chat=false}}
+        .dropDestination(for:URL.self){urls,_ in
+            guard canWrite,attachments,!m.generating,!urls.isEmpty else{return false}
+            ChatAttachment.attach(urls,to:m)
+            writing=true
+            return true
+        }
+        .onExitCommand {
+            if confirmingClear != nil {confirmingClear=nil}
+            else if m.page==nil && !m.browsing && !m.choosingContext {m.chat=false}
+        }
     }
 
-    private struct ChatBubble:View,Equatable {
-        let text:String
+    private struct ChatAvatar:View {
         let mine:Bool
         private static let userIcon=NSImage(named:"UserAvatar.svg").map {Image(nsImage:$0)}
             ?? Image(systemName:"person.crop.square.fill")
-        private var avatar:some View {
+        var body:some View {
             let shape=RoundedRectangle(cornerRadius:8,style:.continuous)
             return (mine ? Self.userIcon : Image(nsImage:Panel.icon))
                 .resizable().frame(width:32,height:32)
                 .clipShape(shape).overlay(shape.strokeBorder(.white.opacity(0.16),lineWidth:0.5))
                 .padding(.top,2).accessibilityHidden(true)
         }
+    }
+
+    private struct ChatBubble:View,Equatable {
+        let text:String
+        let mine:Bool
         var body:some View {
             let content=text.isEmpty ? "正在生成…":text
             let tint=mine ? Color(red:0.39,green:0.58,blue:1) : accent
             HStack(alignment:.top,spacing:8){
-                if !mine {avatar}
+                if !mine {ChatAvatar(mine:false)}
                 ChatText(text:content,mine:mine)
                     .fixedSize()
                     .accessibilityLabel(mine ? "我":"Glimmer").accessibilityValue(content)
                     .padding(.horizontal,11).padding(.vertical,9).frame(minHeight:36)
                     .background(tint.opacity(mine ? 0.20:0.12),in:HaloShape.control)
                     .haloSurface(HaloShape.control,tint:tint.opacity(0.10))
-                if mine {avatar}
+                if mine {ChatAvatar(mine:true)}
             }
             .padding(mine ? .leading:.trailing,22)
             .frame(maxWidth:.infinity,alignment:mine ? .trailing:.leading)
@@ -415,90 +549,31 @@ struct ChatPanel:View {
     }
 }
 
-// Measure the same glyphs we draw. Temporary attributes never add line breaks
-// or change the text a user selects and copies.
-struct ChatText:NSViewRepresentable {
-    let text:String
-    let mine:Bool
-    private static let word=try! NSRegularExpression(pattern:#"[\p{Latin}\p{N}_@#~./\\+-][\p{Latin}\p{M}\p{N}_./:?#&%=+~@\\'-]+"#)
-    private static let endings=NSCharacterSet(charactersIn:".:?#&=+@'-")
-    // 390 pt minus the panel margins, avatar, gap, opposite inset and bubble padding.
-    private static let maxWidth:CGFloat=390-46-32-8-22-22
-    func makeNSView(context:Context)->NSTextView {
-        let view=NSTextView(usingTextLayoutManager:false)
-        view.isEditable=false
-        view.isSelectable=true
-        view.drawsBackground=false
-        view.isVerticallyResizable=false
-        view.isHorizontallyResizable=false
-        view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding=0
-        view.textContainer?.widthTracksTextView=false
-        view.textContainer?.containerSize=NSSize(width:Self.maxWidth,height:.greatestFiniteMagnitude)
-        return view
-    }
-    func updateNSView(_ view:NSTextView,context:Context){
-        guard let container=view.textContainer,let layout=view.layoutManager else{return}
-        let paragraph=NSMutableParagraphStyle()
-        paragraph.alignment = .justified
-        paragraph.lineSpacing=1
-        let message=NSMutableAttributedString(string:text,attributes:[
-            .font:NSFont.glimmer(13),.foregroundColor:NSColor.white.withAlphaComponent(0.95),
-            .paragraphStyle:paragraph
-        ])
-        // Preserve Chinese punctuation rules where no word needs splitting.
-        let splitting=paragraph.mutableCopy() as! NSMutableParagraphStyle
-        splitting.lineBreakMode = .byCharWrapping
-        let string=text as NSString
-        string.enumerateSubstrings(in:NSRange(location:0,length:string.length),options:[.byParagraphs,.substringNotRequired]) {_,range,_,_ in
-            if Self.word.firstMatch(in:text,range:range) != nil {
-                message.addAttribute(.paragraphStyle,value:splitting,range:range)
-            }
-        }
-        SpacedField.Field.space(message)
-        // Streaming replaces the whole attributed string, which clears AppKit's selection.
-        let selection=view.selectedRange()
-        let keepSelection=selection.length>0 && text.utf16.starts(with:view.string.utf16)
-        view.textStorage?.setAttributedString(message)
-        if keepSelection {view.setSelectedRange(selection)}
-        layout.ensureLayout(for:container)
-        let range=NSRange(location:0,length:string.length)
-        layout.removeTemporaryAttribute(.foregroundColor,forCharacterRange:range)
-        let tint=mine ? NSColor(srgbRed:0.655,green:0.851,blue:1,alpha:1)
-                      : NSColor(srgbRed:1,green:0.82,blue:0.54,alpha:1)
-        Self.word.enumerateMatches(in:text,range:range){match,_,_ in
-            guard var token=match?.range else{return}
-            while token.length>1,Self.endings.characterIsMember(string.character(at:NSMaxRange(token)-1)) {token.length-=1}
-            guard token.length>1 else{return}
-            let glyphs=layout.glyphRange(forCharacterRange:token,actualCharacterRange:nil)
-            guard glyphs.length>1 else{return}
-            var line=NSRange()
-            _=layout.lineFragmentRect(forGlyphAt:glyphs.location,effectiveRange:&line)
-            if NSMaxRange(glyphs)>NSMaxRange(line) {
-                layout.addTemporaryAttribute(.foregroundColor,value:tint,forCharacterRange:token)
-            }
-        }
-        view.invalidateIntrinsicContentSize()
-    }
-    func sizeThatFits(_ proposal:ProposedViewSize,nsView view:NSTextView,context:Context)->CGSize? {
-        guard let container=view.textContainer,let layout=view.layoutManager else{return nil}
-        let used=layout.usedRect(for:container)
-        return CGSize(width:min(Self.maxWidth,ceil(used.maxX)),height:ceil(used.maxY))
-    }
-}
-
 private struct NoticeBanner:View {
     @ObservedObject var m:Model
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     @State private var hovering=false
+    private var surface:some View {
+        let shape=HaloShape.control
+        let tint=Color(red:82/255,green:80/255,blue:84/255)
+        return shape.fill(tint.opacity(opaque ? 1:0.56))
+            .overlay(shape.fill(LinearGradient(stops:[
+                .init(color:.white.opacity(0.13),location:0),
+                .init(color:.clear,location:0.35),
+                .init(color:.black.opacity(0.05),location:0.82),
+                .init(color:.white.opacity(0.05),location:1)
+            ],startPoint:.top,endPoint:.bottom)))
+            .haloSurface(shape)
+            .shadow(color:.black.opacity(0.22),radius:8,y:3)
+    }
+
     var body:some View {
         ZStack {
             if let item=m.notice {
                 Button {m.notice=nil} label:{
                     spacedText(item.text).centeredBody(500).lineLimit(1).fixedSize()
                         .foregroundStyle(.white).padding(.horizontal,16).frame(height:34)
-                        .background(Color(red:0.215,green:0.212,blue:0.22),in:HaloShape.control)
-                        .overlay(HaloShape.control.strokeBorder(.white.opacity(0.16),lineWidth:0.5))
-                        .shadow(color:.black.opacity(0.22),radius:8,y:3)
+                        .background {surface.allowsHitTesting(false)}
                 }.buttonStyle(QuietButton()).accessibilityHint("点击收起提示")
                 .onHover {hovering=$0}
                 .task(id:hovering ? nil:item.id){
@@ -511,6 +586,35 @@ private struct NoticeBanner:View {
             }
         }
         .animation(.easeInOut(duration:0.18),value:m.notice != nil)
+    }
+}
+
+// Keep the same circle across state changes so tint and request pulses can
+// finish independently, including when a request is stopped mid-pulse.
+private struct ModelStatusLight:View {
+    let phase:Phase
+    let resting:Bool
+    let active:Bool
+    @State private var dim=false
+    private var color:Color {
+        if phase == .off {return .gray}
+        return phase == .ready && !resting ? .green:.orange
+    }
+    var body:some View {
+        Circle().fill(color)
+            .animation(.easeInOut(duration:0.3),value:color)
+            .opacity(dim ? 0.35:1)
+            .frame(width:7,height:7).accessibilityHidden(true)
+            .task(id:active) {
+                guard active else {
+                    withAnimation(.easeOut(duration:0.2)) {dim=false}
+                    return
+                }
+                while !Task.isCancelled {
+                    withAnimation(.easeInOut(duration:0.6)) {dim.toggle()}
+                    do {try await Task.sleep(for:.milliseconds(600))} catch {return}
+                }
+            }
     }
 }
 

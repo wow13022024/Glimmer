@@ -4,11 +4,17 @@ import Combine
 // A single key window keeps the title bar, shadow and field editor active in both panels.
 @MainActor final class LauncherWindow:NSWindow {
     private static let mainSize=NSSize(width:390,height:367)
-    private static let chatSize=NSSize(width:mainSize.width,height:300)
+    private static let chatSize=NSSize(width:mainSize.width,height:350)
     private static let expandedHeight=mainSize.height+12+chatSize.height
     let mainPanel:NSView
     private(set) var chatPanel:NSView?
     private var chatChanges:AnyCancellable?
+
+    override func sendEvent(_ event:NSEvent) {
+        // A held Escape must not dismiss the page that the first key press revealed.
+        if event.type == .keyDown,event.isARepeat,event.charactersIgnoringModifiers=="\u{1b}" {return}
+        super.sendEvent(event)
+    }
 
     private static func panel<Content:View>(_ content:Content,size:NSSize)->NSView {
         let container=NSView(frame:NSRect(origin:.zero,size:size))
@@ -118,6 +124,7 @@ import Combine
         }
         #endif
         m.beginLaunch(startNow:CommandLine.arguments.contains("--start"))
+        m.enableRouting()
         window=LauncherWindow(model:m)
         backgroundDrag=m.$choosingContext.map { !$0 }.assign(to:\.isMovableByWindowBackground,on:window)
         watchUsage()
@@ -186,10 +193,10 @@ import Combine
         case .stopping: title="正在停止"
         }
         let tip=m.displayPhase == .loading ? "取消加载" : nil
-        for item in modelItems where item.title != title || item.toolTip != tip {
+        for item in modelItems where item.title != title || item.toolTip != tip || item.isEnabled != m.canToggleModel {
             item.title=title
             item.toolTip=tip
-            item.isEnabled=m.displayPhase != .stopping
+            item.isEnabled=m.canToggleModel
         }
         let checked:NSControl.StateValue=m.currentShare.access == nil ? .off : .on
         for item in sharingItems where item.state != checked {item.state=checked}
@@ -204,6 +211,7 @@ import Combine
     }
     @objc func quit(){NSApp.terminate(nil)}
     @objc func toggle(){
+        guard m.canToggleModel else{return}
         guard m.phase == .off else{m.stop();return}
         if m.selected == nil {
             m.page=nil;m.choosingContext=false;m.browsing=true
@@ -215,8 +223,10 @@ import Combine
         window.makeKeyAndOrderFront(nil)
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
+    func applicationWillTerminate(_ notification:Notification) {m.cleanChatSession()}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
-        if m.phase != .off {quitting=true;m.pending=nil;m.stop();return .terminateLater}
+        m.disableRouting()
+        if m.phase != .off {quitting=true;m.pending=nil;m.stop(releaseControl:false);return .terminateLater}
         return .terminateNow
     }
 }

@@ -7,15 +7,29 @@ struct UsageCount: Codable, Equatable {
     var calls=0, reported=0, input=0, output=0, cache=0
     var timedTokens=0, seconds=0.0
     var estimated:Bool?
+    // Optional for compatibility with rows created before image generation.
+    var images:Int?
+    var imageSeconds:Double?
+    var estimatedImageTokens:Bool?
+    // Legacy rows with reported tokens always included both counters.
+    var missingInput:Int?, missingOutput:Int?, unassigned:Int?
     fileprivate var valid:Bool {
         calls>=reported && reported>=0 && input>=0 && output>=timedTokens && timedTokens>=0 &&
-            cache>=0 && seconds>=0 && seconds.isFinite
+            cache>=0 && seconds>=0 && seconds.isFinite &&
+            (0...reported).contains(missingInput ?? 0) && (0...reported).contains(missingOutput ?? 0) && (unassigned ?? 0)>=0 &&
+            (images ?? 0)>=0 && (images ?? 0)<=calls && (imageSeconds ?? 0)>=0 && (imageSeconds ?? 0).isFinite
     }
     private static func sum(_ a:Int,_ b:Int)->Int {
         let (value,overflow)=a.addingReportingOverflow(b)
         return overflow ? Int.max:value
     }
-    var total:Int { Self.sum(Self.sum(input,output),cache) }
+    var total:Int { Self.sum(Self.sum(input,output),Self.sum(cache,unassigned ?? 0)) }
+    var pictureOnly:Bool {(images ?? 0)>0 && reported==0}
+    var pictureSpeed:Double? {
+        guard let images,let imageSeconds,imageSeconds>0 else{return nil}
+        let rate=Double(images)/imageSeconds
+        return rate.isFinite ? rate:nil
+    }
     var speed:Double? {
         guard seconds>0 else{return nil}
         let rate=Double(timedTokens)/seconds
@@ -25,8 +39,16 @@ struct UsageCount: Codable, Equatable {
     mutating func add(_ other:Self) {
         calls=Self.sum(calls,other.calls); reported=Self.sum(reported,other.reported)
         input=Self.sum(input,other.input); output=Self.sum(output,other.output); cache=Self.sum(cache,other.cache)
+        if let n=other.missingInput {missingInput=Self.sum(missingInput ?? 0,n)}
+        if let n=other.missingOutput {missingOutput=Self.sum(missingOutput ?? 0,n)}
+        if let n=other.unassigned {unassigned=Self.sum(unassigned ?? 0,n)}
         timedTokens=Self.sum(timedTokens,other.timedTokens); seconds=min(seconds+other.seconds,.greatestFiniteMagnitude)
         if other.estimated==true {estimated=true}
+        if let n=other.images {
+            images=Self.sum(images ?? 0,n)
+            imageSeconds=min((imageSeconds ?? 0)+(other.imageSeconds ?? 0),.greatestFiniteMagnitude)
+            if other.estimatedImageTokens==true {estimatedImageTokens=true}
+        }
     }
 
     static func response(_ obj:Object)->Self? {
@@ -39,14 +61,24 @@ struct UsageCount: Codable, Equatable {
 // Strata and llama.cpp can send usage and timings in either order.
 // Keep only numeric snapshots for one request, never add overlapping totals.
 struct ReplyUsage {
-    private var counts:UsageCount?
-    private var explicit=false, explicitCache=false
+    private var prompt:Int?,generated:Int?,total:Int?,hits:Int?
+    private var breakdown:UsageCount?
     private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
     private var first:TimeInterval?, last:TimeInterval?
 
-    private func matches(prompt:Int,output:Int)->Bool {
-        guard let counts else{return false}
-        return counts.output==output && counts.input+counts.cache==prompt
+    private var counts:UsageCount? {
+        guard prompt != nil || generated != nil || total != nil else{return breakdown}
+        // A complete llama.cpp breakdown can fill gaps only when it agrees with the reply.
+        var input=prompt,output=generated,cache=hits ?? 0
+        if let t=breakdown,(prompt==nil || prompt==t.input+t.cache),(generated==nil || generated==t.output),
+           (total==nil || total==t.total) {
+            input=t.input+t.cache; output=t.output; cache=hits ?? t.cache
+        }
+        var c=UsageCount(calls:1,reported:1,input:(input ?? 0)-cache,output:output ?? 0,cache:cache)
+        if input==nil {c.missingInput=1}
+        if output==nil {c.missingOutput=1}
+        if let total,total>c.total {c.unassigned=total-c.total}
+        return c
     }
 
     static func failed(_ obj:Object)->Bool {
@@ -94,37 +126,39 @@ struct ReplyUsage {
         let usage=obj["usage"] as? Object ?? (obj["response"] as? Object)?["usage"] as? Object
         let times=obj["timings"] as? Object
         let predicted=number(times?["predicted_n"])
-        var output:Int?
-        if let prompt=number(usage?["prompt_tokens"] ?? usage?["input_tokens"] ?? obj["prompt_eval_count"]),
-           let generated=number(usage?["completion_tokens"] ?? usage?["output_tokens"] ?? obj["eval_count"]) {
-            let details=(usage?["prompt_tokens_details"] ?? usage?["input_tokens_details"]) as? Object
-            let hits=number(details?["cached_tokens"] ?? obj["prompt_eval_cached_count"])
-            // A repeated totals-only frame must not erase the matching cache breakdown.
-            if hits != nil || !matches(prompt:prompt,output:generated) {
-                let cached=min(prompt,hits ?? 0)
-                counts=UsageCount(calls:1,reported:1,input:prompt-cached,output:generated,cache:cached)
-                explicitCache=hits != nil
-            }
-            explicit=true
-            output=generated
+        let input=number(usage?["prompt_tokens"]) ?? number(usage?["input_tokens"]) ?? number(obj["prompt_eval_count"])
+        let output=number(usage?["completion_tokens"]) ?? number(usage?["output_tokens"]) ?? number(obj["eval_count"])
+        let sum=number(usage?["total_tokens"])
+        var reported=input != nil || output != nil || sum != nil
+        if reported {
+            if let input,let prompt,input != prompt {total=nil}
+            if let output,let generated,output != generated {total=nil}
+            if let input,input != prompt {hits=nil}
+            prompt=input ?? prompt; generated=output ?? generated; total=sum ?? total
+            let cached=number((usage?["prompt_tokens_details"] as? Object)?["cached_tokens"]) ??
+                number((usage?["input_tokens_details"] as? Object)?["cached_tokens"]) ?? number(obj["prompt_eval_cached_count"])
+            if let cached,let prompt,cached<=prompt {hits=cached}
         }
         if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
             // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
-            if !explicit || (!explicitCache && cached>0 && matches(prompt:fresh+cached,output:predicted)) {
-                counts=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)
+            if generated==nil || generated==predicted {
+                breakdown=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)
             }
-            output=output ?? predicted
+            reported=true
         }
         let tokens=predicted ?? output
         // A late partial timing must not displace a duration for the final token count.
-        if let predicted,let final=counts?.output,timing?.tokens==final,predicted != final {return output != nil}
+        if let predicted,let final=counts?.output,timing?.tokens==final,predicted != final {return reported}
         if (times?["predicted_n"] == nil || predicted != nil), tokens != nil || timing?.tokens==nil {
             let eval=metric(obj["eval_duration"]) ?? 0
-            let seconds=eval>0 ? eval/1e9:(metric(times?["predicted_ms"]) ?? 0)/1000
-            let rate=metric(times?["predicted_per_second"] ?? (obj["stats"] as? Object)?["tokens_per_second"])
+            let ms=metric(times?["predicted_ms"]) ?? 0
+            // mistral.rs reports prompt and completion timings separately.
+            let seconds=eval>0 ? eval/1e9:ms>0 ? ms/1000:(metric(usage?["total_completion_time_sec"]) ?? 0)
+            let rate=metric(times?["predicted_per_second"] ?? (obj["stats"] as? Object)?["tokens_per_second"] ??
+                            usage?["avg_compl_tok_per_sec"])
             if seconds>0 || (rate ?? 0)>0 {timing=(tokens,seconds,eval>0 ? nil:rate)}
         }
-        return output != nil
+        return reported
     }
 
     var result:UsageCount? {
@@ -151,6 +185,7 @@ struct ReplyUsage {
 // A client that didn't request usage must not receive an extra choices:[] event.
 struct ReplyMeter {
     var streaming=false, includeUsage=false, native=false
+    var publicID:String?
     private var buffer=Data(), overflow=false
     private var measured=ReplyUsage()
     private var finished=false, failed=false, terminal=false
@@ -161,8 +196,26 @@ struct ReplyMeter {
         let limit=streaming ? 262144:4194304
         if !streaming {
             if buffer.count+data.count>limit {overflow=true;buffer.removeAll()}
-            if !overflow {buffer.append(data)}
-            return data
+            if !overflow {
+                buffer.append(data)
+                // Some Ollama servers send streaming rows as application/json.
+                // Inspect complete rows before a client disconnects at done:true.
+                if native && data.contains(10) {
+                    while let end=buffer.firstIndex(of:10) {
+                        let line=buffer[..<end]
+                        if !line.allSatisfy({$0==9 || $0==13 || $0==32}) {
+                            guard let obj=(try? JSONSerialization.jsonObject(with:line)) as? Object,
+                                  obj["done"] is Bool else {
+                                native=false // Retain a pretty-printed document for finish().
+                                break
+                            }
+                            _=consume(obj)
+                        }
+                        buffer.removeFirst(end-buffer.startIndex+1)
+                    }
+                }
+            }
+            return publicID==nil ? data:Data()
         }
         var output=Data()
         var remaining=data[...]
@@ -170,8 +223,9 @@ struct ReplyMeter {
             let end=remaining.firstIndex(of:10).map{$0+1}
             let part=remaining[..<(end ?? remaining.endIndex)]
             if overflow || buffer.count+part.count>limit {
-                output.append(buffer);buffer.removeAll()
-                output.append(part);overflow=end==nil
+                if publicID==nil {output.append(buffer);output.append(part)}
+                else {failed=true}
+                buffer.removeAll();overflow=end==nil
             }else{
                 buffer.append(part)
                 if end != nil {
@@ -184,18 +238,43 @@ struct ReplyMeter {
         return output
     }
 
+    // mistral.rs may use the full checkpoint path as its ID. Never substitute
+    // strings in generated content, tool arguments or user-provided data.
+    private func relabeled(_ object:Object,_ id:String)->Data {
+        var obj=object
+        if obj["model"] != nil {obj["model"]=id}
+        if var response=obj["response"] as? Object,response["model"] != nil {
+            response["model"]=id
+            obj["response"]=response
+        }
+        if !failed,let data=try? JSONSerialization.data(withJSONObject:obj,options:.withoutEscapingSlashes) {return data}
+        return Data(#"{"error":{"message":"本机模型服务不可用"}}"#.utf8)
+    }
+
     private mutating func consumeLine()->Bool {
-        guard native || buffer.starts(with:"data:".utf8) else{return false}
+        guard native || buffer.starts(with:"data:".utf8) else{
+            guard publicID != nil,buffer.count>2 else{return false}
+            let line=String(decoding:buffer,as:UTF8.self).trimmingCharacters(in:.newlines)
+            return line.wholeMatch(of:#/(?:event|id|retry):[A-Za-z0-9_. \-]*/#)==nil
+        }
         let payload=buffer.dropFirst(native ? 0:5)
         if !native,payload.drop(while:{$0==32 || $0==9}).first==91,
            String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
             terminal=true;finished=true;return false
         }
-        guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? [String:Any] else{return false}
-        return consume(obj)
+        guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? Object else{
+            if publicID != nil {failed=true;return true}
+            return false
+        }
+        if consume(obj) {return true}
+        if let publicID {
+            buffer=Data((native ? "":"data: ").utf8)+relabeled(obj,publicID)
+            buffer.append(10)
+        }
+        return false
     }
 
-    private mutating func consume(_ obj:[String:Any])->Bool {
+    private mutating func consume(_ obj:[String:Any],now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
         let response=obj["response"] as? [String:Any] ?? obj
         let status=response["status"] as? String ?? ""
         let event=obj["type"] as? String ?? ""
@@ -203,14 +282,16 @@ struct ReplyMeter {
             failed=true
         }
         let choices=obj["choices"] as? [[String:Any]]
-        let hasCounts=measured.update(obj)
+        let hasCounts=measured.update(obj,now:now)
         // Responses can stop at the token limit without a separate [DONE] event.
         if status=="incomplete" || event=="response.incomplete" {
             if measured.result==nil {failed=true}
             terminal=true;finished=true
+        }else if let done=obj["done"] as? Bool {
+            if done {terminal=true;finished=true}
         }else if !streaming {
             finished=status != "queued" && status != "in_progress"
-        }else if obj["done"] as? Bool == true || status=="completed" || event=="response.completed" {
+        }else if status=="completed" || event=="response.completed" {
             terminal=true;finished=true
         }else if choices?.first?["finish_reason"] is String {finished=true}
         return hasCounts && !includeUsage && choices?.isEmpty==true
@@ -220,10 +301,27 @@ struct ReplyMeter {
         var tail=Data()
         if streaming {
             if !buffer.isEmpty && !consumeLine() {tail=buffer}
+        }else if let publicID {
+            let object=overflow ? nil : (try? JSONSerialization.jsonObject(with:buffer)) as? Object
+            if let object {_=consume(object)} else {failed=true}
+            tail=relabeled(object ?? [:],publicID)
         }else if overflow {
             finished=true
         }else if let obj=(try? JSONSerialization.jsonObject(with:buffer)) as? [String:Any] {
             _=consume(obj)
+        }else if buffer.contains(10) {
+            // A few engines label NDJSON as one JSON object. Recover usage only
+            // from a complete stream, never estimate a speed from buffered lines.
+            streaming=true
+            var rest=buffer[...]
+            while !rest.isEmpty {
+                let end=rest.firstIndex(of:10) ?? rest.endIndex
+                let line=rest[..<end]
+                rest=rest[end...].dropFirst()
+                if line.allSatisfy({$0==9 || $0==13 || $0==32}) {continue}
+                guard let frame=(try? JSONSerialization.jsonObject(with:line)) as? Object else{failed=true;break}
+                _=consume(frame,now:0)
+            }
         }
         buffer.removeAll()
         return (tail,usage)
@@ -288,14 +386,14 @@ struct UsageSchedule:Equatable {
 
 @MainActor final class UsageBook:ObservableObject {
     private let defaults:UserDefaults
-    // Keep usage.v1 read-only. Each v2 entry contains just the additions for one day, model and source.
+    // Keep usage.v1 read-only until reset. Each v2 entry holds one day, model and source.
     private var slots=[String:(index:Int,delta:UsageCount)]()
     private var damaged=Set<String>()
     private(set) var rows=[UsageRow]()
     @Published private(set) var failed=false
     @Published private(set) var external=OpenCodeUsage.Snapshot()
     @Published private(set) var refreshing=false
-    private let reader:OpenCodeUsage
+    private var reader:OpenCodeUsage?
     private var schedule=UsageSchedule(name:nil,visible:false)
     private var polling:Task<Void,Never>?
 
@@ -304,7 +402,7 @@ struct UsageSchedule:Equatable {
         // Freeze the legacy OpenCode import before the first metered request.
         let before=(defaults.object(forKey:"legacyBefore") as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970*1000)
         defaults.set(before,forKey:"legacyBefore")
-        self.reader=reader ?? OpenCodeUsage(before:before)
+        self.reader=before>0 ? (reader ?? OpenCodeUsage(before:before)):nil
         let decoder=JSONDecoder()
         if let value=defaults.object(forKey:"usage.v1") {
             if let data=value as? Data,let baseline=try? decoder.decode([LegacyRow].self,from:data) {
@@ -335,14 +433,36 @@ struct UsageSchedule:Equatable {
 
     func refresh() {watch(schedule,manual:true)}
 
+    func reset() {
+        // A zero cutoff permanently retires the legacy import without touching the client's database.
+        defaults.set(0,forKey:"legacyBefore")
+        reader=nil
+        defaults.removeObject(forKey:"usage.v1")
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("usage.v2.") {
+            defaults.removeObject(forKey:key)
+        }
+        slots.removeAll()
+        damaged.removeAll()
+        rows.removeAll()
+        if failed {failed=false}
+        external=OpenCodeUsage.Snapshot()
+        watch(schedule)
+    }
+
     func watch(_ plan:UsageSchedule,manual:Bool=false) {
         polling?.cancel()
         if plan.name != schedule.name && (external.unavailable || !external.rows.isEmpty) {
             external=OpenCodeUsage.Snapshot()
         }
         schedule=plan
+        // Glimmer's own counters publish on each request. Only the legacy import needs a timer.
+        guard let reader,let name=plan.name else{
+            polling=nil
+            if refreshing {refreshing=false}
+            if manual {objectWillChange.send()}
+            return
+        }
         if refreshing != manual {refreshing=manual}
-        guard plan.visible || plan.name != nil || manual else{return}
         polling=Task(priority:.utility) { [weak self,reader] in
             var force=manual
             var delay:Duration = plan.visible || force ? .zero : plan.interval
@@ -350,7 +470,7 @@ struct UsageSchedule:Equatable {
                 if delay > .zero {
                     do {try await Task.sleep(for:delay)} catch {return}
                 }
-                let result=await reader.load(plan.name,force:force)
+                let result=await reader.load(name,force:force)
                 guard !Task.isCancelled,let self else{return}
                 if self.external != result {self.external=result}
                 if force {self.refreshing=false;force=false}

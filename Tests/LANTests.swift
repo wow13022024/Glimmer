@@ -173,11 +173,11 @@ private func check(_ condition: Bool, _ description: String) throws {
         let (early,_) = try await session.bytes(for: chat(a,"early-close",stream:true))
         var final=early.lines.makeAsyncIterator()
         try check(try await final.next()=="data: [DONE]", "missing terminal frame")
-        try check(server.activity.count()==1,"open stream not tracked")
+        try check(server.activity.count()==1 && server.activity.generating,"open stream not tracked")
         early.task.cancel()
         server.stop()
         try check(!server.hasRequests, "stopped relay blocks updates")
-        try check(server.activity.count()==0 && devices.last==0 && devices.allSatisfy{(0...1).contains($0)},
+        try check(server.activity.count()==0 && !server.activity.generating && devices.last==0 && devices.allSatisfy{(0...1).contains($0)},
                   "duplicate or stale device count after shutdown")
         try check(measured==UsageCount(calls:6,reported:6,input:75,output:20,cache:12),"missing terminal usage or cancellation counted")
         var probe=ReplyMeter()
@@ -304,7 +304,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         pause=true
         let pending=Task {try? await fetch(chat(remote,"revoked"))}
         for _ in 0..<100 where hold==nil {try await Task.sleep(for:.milliseconds(10))}
-        try check(hold != nil && server.hasRequests && server.activity.count()==1,"pending wake not tracked")
+        try check(hold != nil && server.hasRequests && server.activity.count()==1 && !server.activity.generating,"pending wake not tracked")
         try check(localServer.activity.count()==0,"local listener counted as a shared device")
         let rotated=try await keys.reset()
         server.replaceKey(rotated)
@@ -319,6 +319,26 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(wakes==6,"unauthorized or metadata request woke engine")
         localServer.stop()
         server.stop()
+        let plain=LocalModel(backend:.ollama,name:"text",capabilities:["text"])
+        let vision=LocalModel(backend:.ollama,name:"fixture-a",capabilities:["vision"])
+        let routing=LocalRouting(current:plain,models:[plain,vision],preferences:.standard,prepare:{id,wake,one in
+            guard id==vision.id && wake && one else{return nil}
+            return EngineRoute(port:backend,model:vision.name,key:nil)
+        },record:{_,_ in})
+        let one=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:rotated,one:true,routing:routing,onLoss:{})
+        defer {server.stop()}
+        func photo(_ url:String)async throws->(Int,Data) {
+            let image:Object=["type":"image_url","image_url":["url":url,"extra":true] as Object]
+            return try await fetch(request(one.url+"/chat/completions",key:next.key,body:[
+                "model":LANAccess.alias,"messages":[["role":"user","content":[image]] as Object]
+            ]))
+        }
+        for bad in ["file:///tmp/a.png","https://example.org/img.png","data:image/jpeg;base64,QQ=="] {
+            try check(try await photo(bad).0==400,"Invalid vision input reached engine")
+        }
+        let (status,reply)=try await photo("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        let visionAnswer=try JSONSerialization.jsonObject(with:reply) as? Object
+        try check(status==200 && visionAnswer?["model"] as? String==LANAccess.alias,"One vision route or public ID")
         let exact=UsageCount(calls:1,reported:1,input:12,output:15,cache:18,timedTokens:15,seconds:0.25)
         try check(localUsage==exact && sharedUsage==exact,"split timing lost or response counted more than once")
     }

@@ -39,6 +39,10 @@ test('GGUF 核对每卷数据范围，保留乱序、量化、自定义对齐及
     put('split-00002-of-00002',mixed);
     const scan=async()=>(await b.invoke('addFolder',folder)).models.map(m=>m.name).sort();
     assert.deepEqual(await scan(),['custom','mixed','plain','split-00001-of-00002']);
+    const other=Buffer.from(mixed);
+    other.write('qwen3',other.indexOf('llama'));
+    put('split-00002-of-00002',other);
+    assert.deepEqual(await scan(),['custom','mixed','plain'],'分卷架构不同');
     put('split-00002-of-00002',mixed.subarray(0,-1));
     assert.deepEqual(await scan(),['custom','mixed','plain']);
     put('late',gguf([[0,0,1]],4,32,{llama:98000,vision:2048}));
@@ -46,4 +50,25 @@ test('GGUF 核对每卷数据范围，保留乱序、量化、自定义对齐及
     const {models}=await b.invoke('addFolder',folder);
     assert.equal(models.find(m=>m.name==='late').maxContext,98000);
     assert(!models.find(m=>m.name==='unrelated').maxContext);
+});
+
+test('Safetensors 按偏移校验分卷，支持乱序，拒绝重叠、空洞和声明长度不符',async t=>{
+    const {tensorHeader}=require('../Windows/engines.cjs');
+    const home=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-tensor-'));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    const file=path.join(home,'fixture.safetensors');
+    const read=async (a,b,dtype='U8',shape=[b-a])=>{
+        const raw=Buffer.from(JSON.stringify({b:{data_offsets:[4,8],dtype:'F32',shape:[1]},
+            a:{data_offsets:[a,b],dtype,shape}}));
+        const header=Buffer.alloc(8);
+        header.writeBigUInt64LE(BigInt(raw.length));
+        fs.writeFileSync(file,Buffer.concat([header,raw,Buffer.alloc(8)]));
+        return tensorHeader(file);
+    };
+    assert.ok(await read(0,4));
+    assert.ok(await read(0,4,'F32',[]));
+    assert.equal(await read(0,5),undefined);
+    assert.equal(await read(1,4),undefined);
+    assert.equal(await read(0,4,'F32'),undefined);
+    assert.equal(await read(0,4,'U8',[1,0]),undefined);
 });

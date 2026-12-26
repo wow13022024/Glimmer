@@ -20,6 +20,7 @@ const native=[
     ['ovms',/^ovms$/i],
     ['seppia',/^seppia$/i],
     ['basalt',/^basalt$/i],
+    ['inferssd',/^inferssd-server$/i],
     ['llama.cpp',/^(?:llama-server(?:[-_](?:avx[0-9]*|cuda[0-9]*|vulkan|cpu))?|llama_cpp\.server)$/i],
     ['koboldcpp',/^koboldcpp(?:[-_](?:nocuda|cuda|rocm|vulkan|cpu|windows|avx[0-9]*|[0-9.]+))*$/i],
     ['vllm',/^vllm$/i],
@@ -32,6 +33,18 @@ const word=name=>'(?:"'+name+'"|'+name+')';
 const moduleArg=name=>word('-m')+'\\s+'+word(name);
 const scriptArg=name=>'(?:"(?!-)(?:[^"]*[\\\\/])?'+name+'"|(?:(?!-)[^\\s"]*[\\\\/])?'+name+')';
 const serveCLI=(cli,entry)=>'(?:'+moduleArg(entry)+'|'+scriptArg(cli+'\\.exe')+')\\s+'+word('serve');
+const server='(?:'+moduleArg('serve\\.server')+'|'+scriptArg('serve[\\\\/]server\\.py')+')';
+const selected=name=>'\\s+(?:"--engine='+name+'"|'+word('--engine')+'(?:\\s+|=)'+word(name)+')';
+const polyRoot='PolyStrata(?:-main)?[\\\\/](?:terminal[\\\\/])?';
+const polyRules=file=>[
+    ['polystrata',file('serve[\\\\/]server\\.py')+selected('strata')],
+    ['polystrata',server+selected('strata'),file('(?:\\.venv[\\\\/]Scripts|python)[\\\\/]python\\.exe')],
+    ['polystrata',server+selected('strata')+'\\s+'+word('--config')+'(?:\\s+|=)'+file('strata-[\\w.-]+\\.json')]
+];
+const basaltServer=moduleArg('serve\\.server')+'\\s+'+word('--engine-bin')+'(?:\\s+|=)';
+const ada='\\.?basalt(?:-v?\\d+(?:\\.\\d+)*)?[-_ ]ada(?:[-_. ][\\w.-]+)?[\\\\/]bin[\\\\/]basalt\\.exe';
+const pythonPattern=(pattern,interpreter=/(?:"[^"]+"|[^\s"]+)/.source)=>
+    '^'+interpreter+/\s+(?:(?:-[uEsBIOSqP]+|-X\s*utf8(?:=[01])?)\s+)*/.source+'(?:'+pattern+')'+/(?:\s|$)/.source;
 const python=[
     ['vllm',moduleArg('vllm\\.entrypoints\\.openai\\.api_server')],
     ['vllm',serveCLI('vllm','vllm(?:\\.entrypoints\\.cli\\.main)?')],
@@ -39,33 +52,50 @@ const python=[
     ['sglang',serveCLI('sglang','sglang(?:\\.cli\\.main)?')],
     ['llama.cpp',moduleArg('llama_cpp\\.server')],
     // Basalt and Strata both use serve.server. Require the engine-specific first argument.
-    ['basalt',moduleArg('serve\\.server')+'\\s+'+word('--engine-bin')+'(?:\\s+|=)'+
+    ['basalt-ada',basaltServer+'(?:"[a-z]:[\\\\/](?:[^"]*[\\\\/])?'+ada+'"|[a-z]:[\\\\/](?:[^\\s"]*[\\\\/])?'+ada+')'],
+    ['basalt',basaltServer+
         '(?:"[a-z]:[\\\\/][^"]*[\\\\/]basalt\\.exe"|[a-z]:[\\\\/][^\\s"]*[\\\\/]basalt\\.exe)'],
-    // The generic serve.server launcher needs an explicit engine before any other arguments.
-    ['strata','(?:'+moduleArg('serve\\.server')+'|'+scriptArg('serve[\\\\/]server\\.py')+')\\s+'+
-        '(?:"--engine=strata"|'+word('--engine')+'(?:\\s+|=)'+word('strata')+')'],
+    // PolyStrata still selects "strata". Require its launcher, interpreter or immediate config path.
+    ...polyRules(file=>scriptArg(polyRoot+file)),
+    ['projectmaya',server+selected('maya')],
+    ['projectmaya',scriptArg('project-maya(?:-main)?[\\\\/]serve[\\\\/]server\\.py')+selected('strata')],
+    ['strata',server+selected('strata')],
     ['strata',scriptArg('strata\\.py')+'\\s+'+word('serve')],
     ['koboldcpp',moduleArg('koboldcpp')+'|'+scriptArg('koboldcpp\\.py')]
-].map(([engine,pattern])=>[engine,new RegExp(
-    /^(?:"[^"]+"|[^\s"]+)\s+(?:(?:-[uEsBIOSq]+|-X\s*utf8(?:=[01])?)\s+)*/.source+'(?:'+pattern+')'+/(?:\s|$)/.source,'i')]);
+].map(([engine,pattern,interpreter])=>[engine,new RegExp(pythonPattern(pattern,interpreter),'i')]);
+
+// Resolve renamed checkouts in the child without returning command lines or user paths.
+const control=/(?<control>"[a-z]:[\\/][^":*?<>|\r\n]+[\\/]terminal|[a-z]:[\\/][^\s":*?<>|]+[\\/]terminal)[\\/]/.source;
+const renamed=polyRules(file=>control+file+'"?').map(([,pattern,interpreter])=>
+    "$cmd -match '"+pythonPattern(pattern,interpreter)+"'").join(' -or ');
 
 function classify(rules,variable) {
     return rules.map(([engine,regex],i)=>(i?'elseif':'if')+
         " ("+variable+" -match '"+regex.source+"') { $engine='"+engine+"' }").join(' ');
 }
-const script=[
-    "$ErrorActionPreference='Stop'",
-    "$sockets=Get-NetTCPConnection -State Listen | Where-Object { ($_.LocalAddress -in '127.0.0.1','0.0.0.0','::') -and $_.LocalPort -ge 1024 }",
-    'foreach ($group in ($sockets | Group-Object OwningProcess)) {',
-    '  $owner=[int]$group.Name',
-    '  $name=(Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName',
+const identifyEngine=[
     '  $engine=$null',
     '  '+classify(native,'$name'),
     "  if ($name -match '^pythonw?(?:[0-9.]+)?$') {",
     // Query only the listening Python PID. No command line leaves this child.
     '    $cmd=(Get-CimInstance Win32_Process -Filter "ProcessId=$owner" -Property CommandLine -ErrorAction SilentlyContinue).CommandLine',
     '    '+classify(python,'$cmd'),
-    '  }',
+    "    if ($engine -eq 'strata' -and ("+renamed+")) {",
+    '      $control=$Matches.control.TrimStart(\'"\').Replace("/","\\")',
+    '      $repo=[IO.Path]::GetDirectoryName($control)',
+    '      $homeDir="$env:POLYSTRATA_HOME".Replace("/","\\").TrimEnd("\\")',
+    '      if ($control -eq $homeDir -or $repo -eq $homeDir -or',
+    '          ([IO.DriveInfo]::new($control.Substring(0,3)).DriveType -in "Fixed","Removable" -and [IO.File]::Exists("$repo\\polystrata.py"))) { $engine="polystrata" }',
+    '    }',
+    '  }'
+].join('\n');
+const script=[
+    "$ErrorActionPreference='Stop'",
+    "$sockets=Get-NetTCPConnection -State Listen | Where-Object { ($_.LocalAddress -in '127.0.0.1','0.0.0.0','::') -and $_.LocalPort -ge 1024 }",
+    'foreach ($group in ($sockets | Group-Object OwningProcess)) {',
+    '  $owner=[int]$group.Name',
+    '  $name=(Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName',
+    identifyEngine,
     '  if ($engine) { foreach ($socket in $group.Group) { "$engine $($socket.LocalPort)" } }',
     '}'
 ].join('\n');
@@ -75,8 +105,8 @@ function listener(engine,port) {
     if (!valid(port) || !engines.has(engine)) return;
     return engine==='studio' || engine==='ollama' ? engine+':'+port : 'compatible:'+port+':'+engine;
 }
-function runSystem(file,args) {
-    return new Promise(resolve=>execFile(file,args,{windowsHide:true,timeout:3500,maxBuffer:4096*1024},
+function runSystem(file,args,timeout=3500) {
+    return new Promise(resolve=>execFile(file,args,{windowsHide:true,timeout,maxBuffer:4096*1024},
         (err,out)=>resolve(err?null:out)));
 }
 async function listeners(root=process.platform==='win32' && process.env.SystemRoot,run=runSystem) {
@@ -113,6 +143,77 @@ async function listeners(root=process.platform==='win32' && process.env.SystemRo
     }
     return [...found];
 }
+// Only handles issued by this process can request a stop. Neither the command
+// line nor an executable path leaves PowerShell, and no PID comes from the UI.
+const controls=new WeakMap();
+const controlled=new Set(['polystrata','projectmaya','basalt-ada','inferssd','mistralrs']);
+async function controlQuery(target,root,run,stop=false) {
+    const {port,engine,pid,started,address}=target;
+    if (!valid(port) || !controlled.has(engine) || typeof root!=='string' || !/^[a-z]:[\\/]/i.test(root)) return;
+    const shell=path.win32.join(root,'System32','WindowsPowerShell','v1.0','powershell.exe');
+    const command=[
+        "$ErrorActionPreference='Stop'",
+        '$port='+port,
+        '$listeners=@(Get-NetTCPConnection -State Listen)',
+        '$target=@($listeners | Where-Object LocalPort -eq $port)',
+        "if ($target.Count -ne 1 -or $target[0].LocalAddress -notin '127.0.0.1','0.0.0.0','::') {return}",
+        '$address=$target[0].LocalAddress',
+        address ? "if ($address -ne '"+address+"') {return}":'',
+        '$owner=[int]$target[0].OwningProcess',
+        'if ($owner -le 4 -or @($listeners | Where-Object OwningProcess -eq $owner).Count -ne 1) {return}',
+        pid ? 'if ($owner -ne '+pid+') {return}':'',
+        '$p=Get-Process -Id $owner',
+        // Retain a handle through the final operation to avoid a PID-reuse race.
+        '$null=$p.Handle',
+        '$started=$p.StartTime.ToUniversalTime().Ticks',
+        started ? 'if ($started -ne '+started+') {return}':'',
+        'if ($p.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {return}',
+        '$instance=Get-CimInstance Win32_Process -Filter "ProcessId=$owner"',
+        '$account=Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid',
+        'if ($account.ReturnValue -ne 0 -or $account.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {return}',
+        '$name=$p.ProcessName',
+        identifyEngine,
+        "if ($p.HasExited -or $engine -ne '"+engine+"') {return}",
+        ...(stop ? [
+            // Never close a tree, a shared listener, or a process still serving a client.
+            'if (@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$owner").Count) {return}',
+            'if (@(Get-NetUDPEndpoint | Where-Object OwningProcess -eq $owner).Count) {return}',
+            '$connections=@(Get-NetTCPConnection)',
+            "$live=@($connections | Where-Object { $_.State -eq 'Listen' -and ($_.LocalPort -eq $port -or $_.OwningProcess -eq $owner) })",
+            'if ($live.Count -ne 1 -or $live[0].LocalPort -ne $port -or $live[0].OwningProcess -ne $owner -or $live[0].LocalAddress -ne $target[0].LocalAddress) {return}',
+            "if (@($connections | Where-Object { $_.OwningProcess -eq $owner -and $_.State -notin 'Listen','Bound','Closed','TimeWait' }).Count -or $p.HasExited) {return}",
+            'if ($p.MainWindowHandle -ne [IntPtr]::Zero) {if (-not $p.CloseMainWindow()) {return}} else {$p.Kill()}',
+            'if (-not $p.WaitForExit(3000)) {return}',
+            'if (@(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port).Count) {return}'
+        ]:[]),
+        '"$engine $port $owner $started $address"'
+    ].join('\n');
+    try {
+        const output=await run(shell,['-NoProfile','-NonInteractive','-Command',command],stop?9000:4500);
+        const match=output?.trim().match(/^([a-z-]+) (\d+) ([1-9]\d{0,9}) ([1-9]\d{16,18}) (127\.0\.0\.1|0\.0\.0\.0|::)$/);
+        if (!match || match[1]!==engine || +match[2]!==port || +match[3]<=4 || +match[3]>0x7fffffff ||
+            (pid && (pid!==+match[3] || started!==match[4] || address!==match[5]))) return;
+        return Object.freeze({port,engine,pid:+match[3],started:match[4],address:match[5]});
+    } catch {}
+}
+async function acquireControl(port,engine,root=process.platform==='win32' && process.env.SystemRoot,run=runSystem) {
+    const handle=await controlQuery({port,engine},root,run);
+    if (handle) controls.set(handle,{root,run});
+    return handle;
+}
+async function verifyControl(handle) {
+    const saved=controls.get(handle);
+    return !!(saved && await controlQuery(handle,saved.root,saved.run) && controls.has(handle));
+}
+async function releaseControl(handle) {
+    const saved=controls.get(handle);
+    if (!saved || handle.engine!=='inferssd') return false;
+    controls.delete(handle);
+    const stopped=await controlQuery(handle,saved.root,saved.run,true);
+    // An active connection can veto the stop. Keep the original identity for a verified retry.
+    if (!stopped) controls.set(handle,saved);
+    return !!stopped;
+}
 function apiEngine(found,port) {
     const engines=found.filter(row=>row.startsWith('compatible:'+port+':')).map(row=>row.split(':')[2]);
     return engines.length===1 && listener(engines[0],port)?.startsWith('compatible:') ? engines[0]:undefined;
@@ -132,6 +233,18 @@ function parse(text) {
     // Keep strings intact, including URLs and comment delimiters inside them.
     const without=text.replace(/^\uFEFF/,'').replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n\r]*|\/\*[\s\S]*?\*\//g,s=>s.startsWith('"')?s:' ');
     return JSON.parse(without.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g,s=>s===','?'':s));
+}
+// Only an exact loopback endpoint may supply a literal client key. Never expand references.
+function localAPIKey(home,env,port,routes=[],engine) {
+    const endpoints=configs(home,env).filter(e=>{
+        if (e.kind || !e.base || /\/api\/?$/i.test(e.base)) return false;
+        const route=originalAPI(routes,e);
+        return route ? route.upstream===port && route.engine===engine:e.port===port;
+    });
+    if (endpoints.length!==1) return;
+    const {text,group,key,section}=endpoints[0];
+    const value=parse(text)[group][key][section].apiKey;
+    if (typeof value==='string' && !/[{}$]/.test(value)) return value;
 }
 function configs(home,env) {
     const dir=env.OPENCODE_CONFIG_DIR || path.join(env.XDG_CONFIG_HOME || path.join(home,'.config'),'opencode');
@@ -153,7 +266,8 @@ function configs(home,env) {
                     const match=typeof base==='string' && base.match(/^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})(?:\/(?:v1|api))?\/?$/i);
                     const port=match ? +match[2] : base===undefined && group==='providers' && kind ? (kind==='studio'?1234:11434):0;
                     if (!valid(port) || (p[section]!==undefined && (!p[section] || typeof p[section]!=='object' || Array.isArray(p[section])))) continue;
-                    const models=Object.entries(p.models || {}).map(([id,v])=>v?.modelID || v?.id || id);
+                    // Chat and image entries can share one upstream model ID.
+                    const models=[...new Set(Object.entries(p.models || {}).map(([id,v])=>v?.modelID || v?.id || id))];
                     result.push({file,text,group,key,section,port,kind,models,base});
                 }
             }
@@ -208,4 +322,5 @@ function sync(entry,port) {
     } catch {} finally {if (created) try {fs.unlinkSync(tmp);} catch {}}
     return false;
 }
-module.exports={valid,localPort,configs,binding,sync,providerID,originalAPI,listeners,apiEngine,candidates};
+module.exports={valid,localPort,configs,localAPIKey,binding,sync,providerID,originalAPI,listeners,apiEngine,candidates,
+    acquireControl,verifyControl,releaseControl};

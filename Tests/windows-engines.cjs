@@ -40,7 +40,8 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
     await once(blank,'listening');
     t.after(()=>blank.close());
     const port=blank.address().port;
-    const opts={dataDir:path.join(home,'prefs'),resourcesDir:home,home,env,ports:{ollama:port,studio:port}};
+    // Keep the test engine off the macOS suite's default internal port during handovers.
+    const opts={dataDir:path.join(home,'prefs'),resourcesDir:home,home,env,ports:{ollama:port,studio:port,internal:31525}};
     app=new Backend(opts);
     const {models:found,folders}=await app.invoke('initialize');
     await app.invoke('unifiedAccess',true);
@@ -63,9 +64,9 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         assert.equal((await totals(app)).calls,0);
         const request=model=>fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
             body:JSON.stringify({model,messages:[{role:'user',content:'Hello'}],max_tokens:2,stream:false})});
-        assert.equal((await request(m.name)).status,404);
-        const reply=await request('Glimmer One');
+        const reply=await request(m.name);
         assert.equal(reply.status,200);
+        assert(!app.s.unifiedAccess && app.s.endpoint===fixed);
         assert(!app.lan,'本机调用不能自动开启网络共享');
         const {usage}=await reply.json(),local=await totals(app);
         assert.equal(local.calls,1);
@@ -76,13 +77,15 @@ test('Windows 后端首开自动识别磁盘 GGUF、Ollama，实际启动并独�
         await app.sleep(app.track);
         assert.equal(app.s.sleeping,true);
         assert(child.exitCode!==null || child.signalCode!==null);
-        assert.deepEqual((await (await fetch(fixed+'/v1/models')).json()).data.map(m=>m.id),['Glimmer One']);
-        assert.equal(app.s.sleeping,true);
+        assert.deepEqual((await (await fetch(fixed+'/v1/models')).json()).data.map(item=>item.id),
+            [m.name,...found.filter(item=>item.id!==m.id).map(item=>item.name),'Glimmer One']);
+        assert(app.s.sleeping && !app.s.unifiedAccess);
         const stream=await fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
             body:JSON.stringify({model:'Glimmer One',messages:[{role:'user',content:'Time'}],max_tokens:64,
                 stream:true,stream_options:{include_usage:true}})});
         assert.equal(stream.status,200);
         assert.equal(app.s.sleeping,false);
+        assert(app.s.unifiedAccess && app.s.endpoint===fixed && !app.lan);
         assert.notEqual(app.track.child,child);
         const events=(await stream.text()).split('\n').filter(s=>s.startsWith('data: {')).map(s=>JSON.parse(s.slice(5)));
         const {timings}=events.find(e=>e.timings);

@@ -1,0 +1,88 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const os=require('node:os');
+const infer=require('../Windows/inferssd.cjs');
+const {inspectGGUF}=require('../Windows/gguf.cjs');
+
+test('InferSSD 识别源码安装的当前虚拟环境，只使用同一发行目录下的引擎描述',async t=>{
+    const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'Glimmer 源码 ')));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    const base=path.join(home,'inferssd'),release=path.join(base,'releases','source.123');
+    const file=(name,content='MZ')=>{
+        const p=path.join(release,name);
+        fs.mkdirSync(path.dirname(p),{recursive:true});
+        fs.writeFileSync(p,content);
+        return p;
+    };
+    const exe=file('venv/Scripts/inferssd.exe');
+    file('venv/pyvenv.cfg','home = python');
+    file('venv/Scripts/python.exe');
+    fs.symlinkSync(release,path.join(base,'current'),'junction');
+    const options={INFERSSD_HOME:base};
+    assert(!await infer.discover(home,options));
+    const binary=file('source/build/bin/inferssd-server.exe');
+    const data={schema:'inferssd-engine 1',binary,probes:{cpu:file('source/build/bin/inferssd-cpuprobe.exe')}};
+    const resources=file('engine-resources.json',JSON.stringify(data));
+    const engine=await infer.discover(home,options);
+    assert.deepEqual(engine,{exe,cwd:path.dirname(exe),resources});
+    const env={INFERSSD_RESOURCES:binary,PYTHONPATH:home},track={ctx:8192,port:31001};
+    t.after(()=>{if (track.sessionDir) fs.rmSync(track.sessionDir,{recursive:true,force:true});});
+    await infer.prepare(track,{...engine,file:'Tiny.gguf'},env);
+    assert.equal(env.INFERSSD_RESOURCES,resources);
+    assert(!env.PYTHONPATH);
+    const outside=file('../other/inferssd-server.exe');
+    for (const invalid of [{binary:outside},{binary:file('models/inferssd-server.exe')},{probes:{cpu:outside}}]) {
+        fs.writeFileSync(resources,JSON.stringify({...data,...invalid}));
+        assert(!await infer.discover(home,options));
+    }
+});
+
+test('InferSSD 仅使用本机命令和完整 GGUF，隔离会话及模型目录',async t=>{
+    const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'Glimmer 推理 ')));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    const root=path.join(home,'AppData','Local','inferssd');
+    const dir=infer.models(home,{});
+    assert.equal(dir,path.join(root,'models'));
+    fs.mkdirSync(dir,{recursive:true});
+    const rogue=path.join(dir,'inferssd.exe');
+    fs.writeFileSync(rogue,'MZ');
+    assert(!await infer.discover(home,{INFERSSD_EXE:rogue,Path:dir}));
+    const exe=path.join(root,'current','bin','inferssd.exe');
+    fs.mkdirSync(path.dirname(exe),{recursive:true});
+    fs.writeFileSync(exe,'MZ');
+    const installed={InferSSD:await infer.discover(home,{})};
+    assert.equal(installed.InferSSD.exe,exe);
+    const file=path.join(dir,'Qwen4-35B-A3B-00001-of-00002.gguf');
+    const last=file.replace('00001','00002');
+    const data=Buffer.alloc(132);
+    let cursor=0;
+    const number=(n,width=8)=>{data.writeUInt32LE(n,cursor);cursor+=width;};
+    const string=s=>{number(s.length);cursor+=data.write(s,cursor);};
+    cursor=data.write('GGUF');number(3,4);number(1);number(1);
+    string('general.architecture');number(8,4);string('qwen4exp');
+    string('w');number(1,4);number(1);number(0,4);number(0);
+    fs.writeFileSync(file,data);
+    fs.writeFileSync(last,data);
+    const gguf=await inspectGGUF(file);
+    const plan=await infer.inspect(file,installed,gguf);
+    assert.equal(plan.size,2*data.length);
+    assert.equal(plan.backend,'InferSSD');
+    assert(!await infer.inspect(file,installed,{...gguf,ggufArch:'llada'}));
+    assert(!await infer.inspect(file,installed,{...gguf,ggufArch:'qwen4exp',name:'DSpark-Qwen4'}));
+    assert(!await infer.inspect(file,{},gguf));
+    const env={INFERSSD_RESOURCES:rogue,LLAMA_ARG_MODEL_URL:'bad',Path:dir,HF_TOKEN:'secret'};
+    const track={ctx:8192,port:31001};
+    t.after(()=>{if (track.sessionDir) fs.rmSync(track.sessionDir,{recursive:true,force:true});});
+    const args=await infer.prepare(track,plan,env);
+    assert.deepEqual(args,['serve','-m',file,'--host','127.0.0.1','--port','31001','--context','8192','--draft-model','off']);
+    assert.equal(env.LLAMA_OFFLINE,'1');
+    assert.equal(env.LOCALAPPDATA,track.sessionDir);
+    assert.equal(track.instance,path.basename(file));
+    assert(track.upstreamKey && env.LLAMA_API_KEY===track.upstreamKey);
+    assert(!env.INFERSSD_RESOURCES && !env.LLAMA_ARG_MODEL_URL && !env.HF_TOKEN && !env.PATH.includes(dir));
+    fs.truncateSync(last,24);
+    assert(!await inspectGGUF(file));
+});

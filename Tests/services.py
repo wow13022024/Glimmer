@@ -51,6 +51,11 @@ class Echo(BaseHTTPRequestHandler):
    prompt=body['messages'][-1]['content']
    if prompt=='empty':self.answer('{"message":{"thinking":"test"},"done":true}\n')
    elif prompt=='bad':self.answer('{"error":{"message":"服务繁忙"}}',503)
+   elif prompt=='truncated-json':
+    self.answer('{"message":{"content":"partial"},"done":false}\n',mime='application/json')
+   elif prompt=='early-done':
+    self.answer('{"message":{"content":"part"},"done":false}\n{"message":{"content":"end"},"done":true,"prompt_eval_count":100,"prompt_eval_cached_count":70,"eval_count":20,"eval_duration":500000000}\n',mime='application/json')
+    pause('metered')
    elif prompt=='incomplete':self.answer('{"message":{"content":"partial"}}\n')
    elif prompt=='pause-reply':
     self.answer('{"message":{"content":"initial"}}\n')
@@ -68,11 +73,16 @@ class Echo(BaseHTTPRequestHandler):
    assert body['model']=='test-instance'
    if body['messages'][-1]['content']=='finish':
     self.answer('data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}\n\n')
+   elif body['messages'][-1]['content']=='ndjson':
+    self.answer('{"choices":[{"delta":{"content":"one"}}]}\n{"choices":[{"delta":{"content":"two"},"finish_reason":"stop"}]}\n{"usage":{"prompt_tokens":7,"completion_tokens":2}}\n',mime='application/json')
+   elif body['messages'][-1]['content']=='pretty':
+    self.answer('{\n  "choices":[{"message":{"content":"ok"}}],\n  "usage":{"prompt_tokens":1,"completion_tokens":1}\n}\n',mime='application/json')
    else:self.answer(': heartbeat\nid: 1\nretry: 1000\nevent: message\ndata: {"choices":[{"delta":{"content":"test-ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
   else:self.answer('{"instance_id":"test-instance"}')
- def answer(self,msg,status=200):
+ def answer(self,msg,status=200,mime=None):
   self.send_response(status)
-  if self.path=='/api/chat':self.send_header("Content-Type","application/x-ndjson")
+  if mime:self.send_header("Content-Type",mime)
+  elif self.path=='/api/chat':self.send_header("Content-Type","application/x-ndjson")
   if msg.startswith((":","data:")):self.send_header("Content-Type","text/event-stream")
   self.end_headers();self.wfile.write(msg.encode())
 ports=[]

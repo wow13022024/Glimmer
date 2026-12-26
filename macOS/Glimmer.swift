@@ -1,11 +1,51 @@
 import AppKit
 import Combine
-import Metal
 import ServiceManagement
 
 enum Phase:String {
     case off = "已停止", starting = "正在启动", loading = "加载中", ready = "运行中", stopping = "正在停止"
 }
+
+enum MemoryCondition {
+    case normal, elevated, low
+
+    static func current()->Self? {
+        var level:Int32=0
+        var length=MemoryLayout.size(ofValue:level)
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level",&level,&length,nil,0)==0,level>0 else{return nil}
+        let pressure=DispatchSource.MemoryPressureEvent(rawValue:UInt(level))
+        return classify(pressure,available:pressure == .warning ? availableBytes():nil,
+                        total:ProcessInfo.processInfo.physicalMemory)
+    }
+
+    static func classify(_ pressure:DispatchSource.MemoryPressureEvent,available:UInt64?,total:UInt64)->Self? {
+        if pressure == .normal {return .normal}
+        if pressure == .critical {return .low}
+        guard pressure == .warning else{return nil}
+        guard let available,total>0,available<=min(total/20,2<<30) else{return .elevated}
+        return .low
+    }
+
+    private static func availableBytes()->UInt64? {
+        let host=mach_host_self()
+        defer {mach_port_deallocate(mach_task_self_,host)}
+        var stats=vm_statistics64_data_t()
+        let capacity=MemoryLayout.size(ofValue:stats)/MemoryLayout<integer_t>.stride
+        var count=mach_msg_type_number_t(capacity)
+        let result=withUnsafeMutablePointer(to:&stats) {p in
+            p.withMemoryRebound(to:integer_t.self,capacity:capacity) {
+                host_statistics64(host,HOST_VM_INFO64,$0,&count)
+            }
+        }
+        guard result==KERN_SUCCESS else{return nil}
+        // free_count already includes speculative pages. Allow for reclaimable file cache.
+        let speculative=UInt64(stats.speculative_count)
+        let cached=min(UInt64(stats.external_page_count),UInt64(stats.inactive_count)+speculative)
+        guard stats.free_count>=stats.speculative_count else{return nil}
+        return (UInt64(stats.free_count)-speculative+cached)*UInt64(vm_kernel_page_size)
+    }
+}
+
 final class LocalOnly:NSObject,URLSessionTaskDelegate {
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping (URLRequest?)->Void){completionHandler(nil)}
 }
@@ -35,7 +75,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             if phase == .ready && oldValue != .ready {readySince=borrowed ? nil:(readySince ?? .now)}
             if phase != .starting && phase != .loading {autoConnecting=false}
             updateDisplayPhase()
+            checkMemory()
             if phase == .ready {
+                if let id=selected?.id {
+                    let recent=preferences.stringArray(forKey:"recentEngines") ?? []
+                    if recent.first != id {preferences.set([id]+recent.filter{$0 != id}.prefix(11),forKey:"recentEngines")}
+                }
                 let share=currentShare
                 share.restoring = shareEnabled && (oldValue == .loading || oldValue == .starting)
                 startSharingIfNeeded(share)
@@ -43,17 +88,19 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }
             else {
                 idleTimer?.cancel()
-                closeShares()
+                if !routingEnabled || (pending != nil && !unifiedAccess) {closeShares()}
             }
             changed?()
         }
     }
     // The service always uses phase. Only the labels coalesce short-lived states.
     @Published private(set) var displayPhase = Phase.off
+    private var actionPhase:Phase {phase == .starting ? .loading:phase}
+    var canToggleModel:Bool {phase != .stopping && displayPhase == actionPhase}
     private var phaseLabel: Task<Void, Never>?
     private func updateDisplayPhase() {
         if phase == .off && pending != nil {return}
-        let next:Phase = phase == .starting ? .loading : phase
+        let next=actionPhase
         // Starting and loading share a single deadline. Fast failures never paint either state.
         if phase == .loading && phaseLabel != nil {return}
         phaseLabel?.cancel()
@@ -99,7 +146,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     var currentShare:ShareSession {unifiedAccess ? oneSharing:sharing}
     private var shareUpdates:AnyCancellable?
     private let localAPI=LANServer()
-    @Published private(set) var localInUse=false
+    private var routingEnabled=false
+    private var listeningPort:Int?
+    private var stoppingTask:Task<Void,Never>?
+    @Published private var localActivity=DeviceActivity()
+    var localInUse:Bool {localActivity.local}
+    var processingRequest:Bool {
+        phase == .ready && !sleeping && !waking && (generating || localActivity.generating || currentShare.activity.generating)
+    }
     private var upstream=11434
     let preferences:UserDefaults
     @Published private(set) var shareEnabled=false
@@ -121,6 +175,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             if share.needsAuthorization {return "等待授权"}
             return share.error.isEmpty ? "正在开启共享":"共享已暂停"
         }
+        if phase == .off {return "收到请求自动唤醒模型"}
+        if phase == .starting || phase == .loading {return "正在启动模型"}
         if waking {return "正在唤醒模型"}
         return sleeping ? "模型已休眠 请求时唤醒":"等待设备接入"
     }
@@ -159,9 +215,10 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     @Published private(set) var idleEnabled=false
     @Published private(set) var idleMinutes=15
     @Published private(set) var unifiedAccess=false
+    private var restoreOneOnStop=false
     @Published private(set) var unifiedPort:Int?
-    @Published private(set) var sleeping=false
-    @Published private(set) var waking=false
+    @Published private(set) var sleeping=false {didSet {if oldValue != sleeping {checkMemory()}}}
+    @Published private(set) var waking=false {didSet {if oldValue != waking {checkMemory()}}}
     private var idleTimer:Task<Void,Never>?
     private var idleRelease:Task<Void,Never>?
     private var wakeTask:Task<Bool,Never>?
@@ -185,7 +242,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             loginBusy || servingAPI || [sharing,oneSharing].contains {$0.resetting || $0.requested}
     }
     var updateNeedsConfirmation:Bool {
-        phase != .off || !draft.isEmpty || !drafts.isEmpty || !turns.isEmpty || !histories.isEmpty
+        phase != .off || !draft.isEmpty || !drafts.isEmpty || !imageInputs.isEmpty || !imageDrafts.isEmpty ||
+            !turns.isEmpty || !histories.isEmpty
     }
     private var didLaunch=false
     private var launchTask:Task<Void,Never>?
@@ -226,6 +284,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         let fixed=self.preferences.integer(forKey:"unifiedPort")
         if unifiedAccess && OpenCodeEndpoint.valid(fixed) {unifiedPort=fixed}
+        memoryEvents.setEventHandler { [weak self] in self?.checkMemory() }
+        memoryEvents.resume()
         refreshLoginState()
     }
 
@@ -322,17 +382,90 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return "http://127.0.0.1:\(target)/v1"
     }
     func setUnifiedAccess(_ enabled:Bool) {
-        guard enabled != unifiedAccess else{return}
+        guard enabled != unifiedAccess || restoreOneOnStop else{return}
+        if routingEnabled {localAPI.cancelRequests()}
+        changeMode(enabled)
+        if routingEnabled {refreshRouting()}
+        else {localAPI.setUnifiedAccess(enabled);startSharingIfNeeded(currentShare)}
+        changed?()
+    }
+    private func changeMode(_ enabled:Bool,automatic:Bool=false) {
         closeShare(currentShare)
-        // A mode change switches the public identity, never the user's LAN opt-in.
+        // Temporary use of another key cannot grant or revoke One's LAN access.
+        if automatic && enabled && restoreOneOnStop {shareEnabled=preferences.bool(forKey:"oneShareEnabled")}
         unifiedAccess=enabled
+        // A named request can borrow single-model mode without losing One on restart.
+        restoreOneOnStop=automatic && !enabled
+        if restoreOneOnStop {return}
         saveSharing()
         preferences.set(enabled,forKey:"glimmerOneEnabled")
-        pin(enabled ? (phase == .ready || phase == .loading ? port:previousOnePort):nil)
-        localAPI.setUnifiedAccess(enabled)
-        startSharingIfNeeded(currentShare)
+        pin(enabled ? (listeningPort ?? (phase == .ready || phase == .loading ? port:previousOnePort)):nil)
         if phase == .off {port=portFor(selected)}
-        changed?()
+    }
+
+    // The application's API outlives each individual engine. No process or
+    // launch agent remains listening after the user quits Glimmer.
+    func enableRouting() {
+        routingEnabled=true
+        refreshRouting()
+    }
+    func disableRouting() {
+        routingEnabled=false
+        cancelLaunchTask()
+        checking?.cancel()
+        localAPI.stop()
+        listeningPort=nil
+        closeShares()
+    }
+    private func requestRouting(_ model:LocalModel,share:UUID?=nil)->LocalRouting {
+        LocalRouting(current:model,models:models,preferences:preferences,prepare:{ [weak self] id,mayWake,one in
+            await self?.routeRequest(id,mayWake:mayWake,one:mayWake ? one:nil,share:share)
+        },record:{ [weak self] count,model in
+            Task { @MainActor in self?.usage.record(count,model:model,lan:share != nil) }
+        })
+    }
+    private func refreshRouting() {
+        guard routingEnabled else{return}
+        guard let model=selected else {
+            localAPI.stop()
+            closeShares()
+            listeningPort=nil
+            return
+        }
+        let routing=requestRouting(model)
+        if unifiedAccess,oneSharing.access != nil {
+            oneSharing.server.updateRouting(requestRouting(model,share:oneSharing.id),unified:true)
+        }
+        if let listeningPort {
+            if port != listeningPort {port=listeningPort}
+            localAPI.updateRouting(routing,unified:unifiedAccess)
+        }else {
+            do {
+                let target=try freePort(port,locked:unifiedPort != nil,excluding:model.servicePort)
+                try bindLocalAPI(target,model:model,routing:routing)
+                listeningPort=target
+                port=target
+                if unifiedAccess {pin(target)}
+                else {preferences.set(target,forKey:"enginePort")}
+            }catch {
+                showNotice("本地端口不可用 请释放后重试")
+            }
+        }
+        startSharingIfNeeded(currentShare)
+    }
+
+    private func bindLocalAPI(_ address:Int,model:LocalModel,routing:LocalRouting?=nil)throws {
+        try localAPI.startLocal(port:address,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,
+                                upstreamKey:upstreamKey,unified:unifiedAccess,engine:engineProvider(),
+                                image:ImageOptions(model,preferences:preferences),routing:routing,
+                                capabilities:model.capabilityLabels,onDevices:{ [weak self] activity in
+            DispatchQueue.main.async {
+                guard let self,self.localActivity != activity,self.localAPI.activity==activity else{return}
+                self.localActivity=activity
+            }
+        }) { [weak self] count in
+            Task { @MainActor in self?.usage.record(count,model:model) }
+        }
     }
 
     private func rememberConnection(_ model:LocalModel){
@@ -349,10 +482,15 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     func beginLaunch(startNow:Bool=false) {
         guard !didLaunch else{return}
         didLaunch=true
-        let wanted=autoConnect ? preferences.string(forKey:"autoConnectModel"):nil
-        restoreSelection()
-        if !hasCatalog {scan()}
-        guard startNow || wanted != nil else{return}
+        ImageStore.removeAbandonedSessions(in:chatSession.deletingLastPathComponent())
+        ImageStore.removeAbandonedWork(in:imageHistoryRoot)
+        let saved=autoConnect && !startNow ? preferences.string(forKey:"autoConnectModel"):nil
+        // Bind the listener and sharing policy to the intended startup model from the first frame.
+        restoreSelection(preferred:saved)
+        let requested=startNow || saved != nil
+        if !hasCatalog {scan(observeRunning:!requested)}
+        else if !requested {checkRunning()}
+        guard requested else{return}
         let initialScan=scanTask
         launchTask=Task { [weak self] in
             await initialScan?.value
@@ -360,7 +498,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             self.launchTask=nil
             guard self.hasCatalog,self.phase == .off,!self.generating else{return}
             if startNow {self.start();return}
-            guard self.autoConnect,let wanted else{return}
+            // A scan can replace a saved service with its verified file or vice versa.
+            guard self.autoConnect,let wanted=self.preferences.string(forKey:"autoConnectModel") else{return}
             guard let target=self.models.first(where:{$0.id==wanted}) else{
                 self.showNotice("上次选择的模型不可用 请刷新列表")
                 return
@@ -389,7 +528,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         else if !old.isEmpty && notice?.message==old {notice=nil}
     }
 
-    // Stopping a model closes both sockets but preserves each opt-in.
+    // Retire the old authorization whenever the selected model or mode changes.
     private func closeShares(){
         closeShare(sharing)
         closeShare(oneSharing)
@@ -416,6 +555,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     func setSharing(_ enabled:Bool,one:Bool=false){
         guard one==unifiedAccess,one || selected != nil else{return}
         shareEnabled=enabled
+        if restoreOneOnStop && !enabled {preferences.set(false,forKey:"oneShareEnabled")}
         saveSharing()
         if enabled {startSharingIfNeeded(currentShare)} else {closeShare(currentShare)}
     }
@@ -447,7 +587,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     var sharedModelID:String? {access?.model ?? selected?.name}
 
     private func startSharingIfNeeded(_ share:ShareSession,authorize:Bool=false){
-        guard share===currentShare,phase == .ready,shareEnabled,share.access == nil,!chatName.isEmpty else{return}
+        guard share===currentShare,(phase == .ready || routingEnabled),shareEnabled,share.access == nil,
+              !chatName.isEmpty,!share.requested,authorize || !share.needsAuthorization else{return}
         share.requested=true
         guard !share.resetting else{return}
         shareProblem(share,"")
@@ -462,7 +603,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             do {
                 guard id==share.id else{return}
                 let verifier=try await share.keys.verifier(allowCreation:!preferences.bool(forKey:share.keyFlag),authorize:authorize)
-                guard id==share.id,share===currentShare,phase == .ready,shareEnabled,!share.resetting else{return}
+                guard id==share.id,share===currentShare,(phase == .ready || routingEnabled),shareEnabled,!share.resetting else{return}
                 share.requested=false
                 share.needsAuthorization = verifier == nil
                 guard let verifier,let model=selected else{return}
@@ -476,8 +617,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 let skip=reserved != 0 ? reserved:host.suggestedPort(one:other.one,excluding:saved)
                 let active=try share.server.start(host:host,backendPort:upstream,model:name,verifier:verifier,
                     upstreamModel:chatName,legacyID:legacy ? chatName:nil,preferredPort:saved,excluding:skip,one:share.one,
-                    upstreamKey:upstreamKey,engine:engineProvider(share:id),
-                    onDevices:{ [weak share] activity in
+                    upstreamKey:upstreamKey,engine:engineProvider(share:id),image:ImageOptions(model,preferences:preferences),
+                    routing:share.one && routingEnabled ? requestRouting(model,share:id):nil,
+                    capabilities:model.capabilityLabels,onDevices:{ [weak share] activity in
                         DispatchQueue.main.async {
                             guard let share,share.id==id,share.activity != activity,share.server.activity==activity else{return}
                             share.activity=activity
@@ -548,7 +690,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 share.keyRevision+=1
                 share.resetting=false
                 guard share===currentShare else{return}
-                if share.requested || share.needsAuthorization {share.needsAuthorization=false;startSharingIfNeeded(share)}
+                if share.requested || share.needsAuthorization {
+                    share.requested=false
+                    share.needsAuthorization=false
+                    startSharingIfNeeded(share)
+                }
                 else if share.access != nil || !shareEnabled {shareProblem(share,"")}
                 else if phase == .ready {shareProblem(share,"密钥已重置，请确认网络后关闭再打开共享。")}
             }catch{
@@ -579,11 +725,92 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     @Published var chat = false
     @Published var draft = ""
     @Published var turns = [[String:String]]()
+    @Published var imageSize=ImageOptions.preferredSize(nil,h3:false) {
+        didSet {
+            guard !restoringImageOptions,let model=selected,model.isImage else{return}
+            saveImageOptions()
+            if let options=ImageOptions(model,preferences:preferences) {
+                currentShare.server.updateImage(options)
+                localAPI.updateImage(options)
+            }
+        }
+    }
+    @Published var imageSteps=8 {didSet {saveImageOptions()}}
+    @Published var imageStrength=0.7 {didSet {saveImageOptions()}}
+    static let chatLimit=100
+    @Published var imageInputs=[Data]()
+    private var residualImages=false
+    var hasChatContent:Bool {
+        !turns.isEmpty || !draft.isEmpty || !imageInputs.isEmpty || (selected?.isImage==true && residualImages)
+    }
+    private(set) var chatRevision=0
+    #if DEBUG
+    var imageHistoryRoot=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    #else
+    let imageHistoryRoot=home.appendingPathComponent("Library/Application Support/Glimmer/Images")
+    #endif
+    private(set) lazy var chatSession:URL = {
+        #if DEBUG
+        let parent=imageHistoryRoot.appendingPathComponent("Sessions")
+        #else
+        let parent=fm.temporaryDirectory.appendingPathComponent("local.mooebing.glimmer.images")
+        #endif
+        return parent.appendingPathComponent("\(getpid())-\(UUID().uuidString)",isDirectory:true)
+    }()
+    func imageStore(_ model:LocalModel)->ImageStore {
+        ImageStore(root:imageHistoryRoot,session:chatSession,model:model)
+    }
+    func cleanChatSession() {
+        if fm.fileExists(atPath:chatSession.path) {try? fm.removeItem(at:chatSession)}
+    }
+    private var restoringImageOptions=false
+    private func saveImageOptions(){
+        guard !restoringImageOptions,let model=selected,model.isImage else{return}
+        preferences.set(["version":2,"size":imageSize,"steps":imageSteps,"strength":imageStrength] as Object,forKey:"imageOptions."+model.usageID)
+    }
+    private func restoreImages(_ model:LocalModel) {
+        let saved=preferences.dictionary(forKey:"imageOptions."+model.usageID)
+        var steps=saved?["steps"] as? Int ?? 0
+        let strength=saved?["strength"] as? Double ?? 0
+        // Migrate only the old Qwen 2.1 Turbo preset. Later manual choices, including 20, must stick.
+        let pipeline=model.imagePipeline ?? ImageCatalog.mfluxKind(model.name)
+        let turbo=pipeline=="qwen21-turbo" || (pipeline=="QwenImage21Pipeline" && model.name.lowercased().contains("turbo"))
+        let migrate=turbo && saved?["version"]==nil && steps==20
+        if migrate {steps=model.defaultImageSteps}
+        restoringImageOptions=true
+        imageSize=ImageOptions.preferredSize(saved?["size"] as? String,h3:model.isH3Image)
+        imageSteps=(!model.isH3Image && (1...80).contains(steps)) ? steps:model.defaultImageSteps
+        imageStrength=(0.1...1).contains(strength) ? strength:0.7
+        restoringImageOptions=false
+        if migrate {saveImageOptions()}
+        residualImages=turns.isEmpty && imageStore(model).hasResidualFiles
+    }
+    func clearChat() {
+        guard !generating else{return}
+        if let model=selected,model.isImage {
+            do {try imageStore(model).clear(workerRunning:process?.isRunning==true)}
+            catch {showNotice("图片记录未能清空 请检查文件权限");return}
+        }
+        if let id=selected?.conversationID {
+            histories[id]=nil
+            drafts[id]=nil
+            imageDrafts[id]=nil
+        }
+        chatRevision+=1
+        residualImages=false
+        reply=nil
+        draft=""
+        turns=[]
+        imageInputs=[]
+    }
     @Published var generating = false
     @Published var context = 32.0
     var contextTokens:Int {Int(context*1024)}
     @Published var models=[LocalModel]() {
-        didSet {prepareModelList()}
+        didSet {
+            prepareModelList()
+            if listeningPort != nil {refreshRouting()}
+        }
     }
     private var listings:[ModelListItem]?
     private var listPreparation:Task<Void,Never>?
@@ -618,11 +845,19 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     @Published var selected:LocalModel?
     @Published var browsing=false
     @Published var choosingContext=false
-    private(set) var scanning=false
+    // An unchanged catalog should only invalidate the controls that depend on the scan.
+    final class ScanProgress:ObservableObject {
+        @Published fileprivate(set) var active=false
+    }
+    let scanProgress=ScanProgress()
+    private(set) var scanning:Bool {
+        get {scanProgress.active}
+        set {if newValue != scanning {scanProgress.active=newValue}}
+    }
     private var scanID=UUID()
     private var scanTask:Task<Void,Never>?
     private(set) var hasCatalog=false
-    static let catalogVersion=5
+    static let catalogVersion=7
     private func saveCatalog(){
         if let data=try? JSONEncoder().encode(models) {
             preferences.set(data,forKey:"modelCatalog")
@@ -631,7 +866,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             hasCatalog=true
         }
     }
-    func restoreSelection(){
+    func restoreSelection(preferred:String?=nil){
         let defaults=preferences
         if let data=defaults.data(forKey:"modelCatalog"),
            let cached=try? JSONDecoder().decode([LocalModel].self,from:data) {
@@ -643,7 +878,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }
             models=cached
             let last=defaults.string(forKey:"lastModel")
-            apply(cached.first{$0.id==last} ?? cached.first)
+            apply(cached.first{$0.id==preferred} ?? cached.first{$0.id==last} ?? cached.first)
         }else if let data=defaults.data(forKey:"lastSelection"),
            let item=try? JSONDecoder().decode(LocalModel.self,from:data){
             models=[item];apply(item)
@@ -678,6 +913,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return matches.count==1 ? matches[0]:nil
     }
     private func portFor(_ model:LocalModel?,entries:[OpenCodeEndpoint]?=nil)->Int {
+        if let listeningPort {return listeningPort}
         if let unifiedPort {return unifiedPort}
         if unifiedAccess {return oneClient(entries ?? clientEntries())?.port ?? enginePort ?? 11434}
         guard let model else{return enginePort ?? 11434}
@@ -693,14 +929,47 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         var rows=[Object]()
         var excluded=Set<Int>()
         var fallback=[Int]()
+        var denied=Set<Int>()
         var listing:Object {["models":rows]}
     }
-    private func services(_ kind:Backend,_ ports:[Int],manual:Bool=false)async->ServiceList {
+    // Scope upstream credentials to the engine that actually owns the loopback listener.
+    private func serviceKey(_ port:Int,engines:[Int:APIEngine])async->String? {
+        guard let engine=engines[port] else{return nil}
+        let variable:String
+        switch engine {
+        case .polyStrata:variable="STRATA_API_KEY"
+        case .projectMaya:variable="MAYA_API_KEY"
+        case .inferSSD:variable="LLAMA_API_KEY"
+        case .basaltAda:variable="BASALT_ADA_API_KEY"
+        default:return nil
+        }
+        let unique = !engines.contains{$0.key != port && $0.value==engine}
+        let env=portEnvironment,user=portHome,routes=apiRoutes
+        return await Task.detached {
+            var raw=unique ? env[variable]?.components(separatedBy:",").first:nil
+            if raw?.isEmpty != false,engine == .polyStrata || engine == .projectMaya {
+                raw=StrataProfile.configuredKey(engine == .polyStrata ? .polyStrata:.projectMaya,port:port,environment:env,userHome:user)
+            }
+            if raw?.isEmpty != false {
+                raw=OpenCodeEndpoint.localAPIKey(OpenCodeEndpoint.read(home:user,env:env),port:port,routes:routes,engine:engine)
+            }
+            guard let value=raw?.trimmingCharacters(in:.whitespacesAndNewlines),
+                  (1...4096).contains(value.utf8.count),value.utf8.allSatisfy({(33...126).contains($0)}),
+                  !["none","null","off"].contains(value.lowercased()) else{return nil as String?}
+            return value
+        }.value
+    }
+    private func services(_ kind:Backend,_ ports:[Int],manual:Bool=false,engines:[Int:APIEngine]?=nil)async->ServiceList {
         let route=kind == .compatible ? "/v1/models":kind == .studio ? "/api/v1/models":"/api/tags"
+        let owners:[Int:APIEngine]
+        if kind != .compatible || ports.isEmpty {owners=[:]}
+        else if let engines {owners=engines}
+        else {owners=await Task.detached{LocalPorts.listeners().engines}.value}
         return await withTaskGroup(of:(Int,Int,[Object]?,Bool).self) { group in
-            for port in ports {
+            for port in ports where port != listeningPort {
                 group.addTask {
-                    guard let (status,listing)=try? await self.response(route,nil,at:"http://127.0.0.1:\(port)",timeout:1.5) else{return (port,0,nil,false)}
+                    let key=await self.serviceKey(port,engines:owners)
+                    guard let (status,listing)=try? await self.response(route,nil,at:"http://127.0.0.1:\(port)",timeout:1.5,key:key) else{return (port,0,nil,false)}
                     let rows=listing[kind == .compatible ? "data":"models"] as? [Object]
                     let success=status==200 && (listing["error"]==nil || listing["error"] is NSNull)
                     // Some servers return a generic 200 for unsupported paths. Only
@@ -711,8 +980,9 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             var list=ServiceList(),rows=[Int:[Object]]()
             for await (port,status,models,missingRoute) in group {
                 if let models {
-                    rows[port]=models
+                    rows[port]=owners[port] == .mistralrs ? Catalog.mistralRows(models):models
                 }
+                if [401,403].contains(status) {list.denied.insert(port)}
                 if kind == .studio && (models != nil || [401,403].contains(status)) {list.excluded.insert(port)}
                 if kind != .compatible && (missingRoute || [404,405,501].contains(status)) {list.fallback.append(port)}
             }
@@ -722,116 +992,278 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             return list
         }
     }
-    func studioAndAPI(_ studioPorts:[Int],_ apiPorts:[Int])async->(Object,Object) {
+    func studioAndAPI(_ studioPorts:[Int],_ apiPorts:[Int],engines:[Int:APIEngine]?=nil)async->(Object,Object) {
         let studio=await services(.studio,studioPorts)
         // A valid native list, even an empty one, is authoritative. Never infer
         // an alternate protocol from an authentication failure or a timeout.
         var seen=studio.excluded
         let ports=(apiPorts+studio.fallback.sorted()).filter{seen.insert($0).inserted}
-        let api=await services(.compatible,Array(ports.prefix(12)))
+        let api=await services(.compatible,Array(ports.prefix(12)),engines:engines)
         return (studio.listing,api.listing)
     }
     private enum Target {
         case service(Int,context:Int?=nil,instance:String?=nil,studio:Object?=nil)
-        case local(LocalModel,URL?=nil,StrataProfile?=nil)
+        case local(LocalModel,URL?=nil,StrataProfile?=nil,ImageRuntime?=nil)
     }
     private var checking:Task<Void,Never>?
+
+    private struct RunningAPI {
+        let model:LocalModel
+        let service:LocalModel
+    }
+    private nonisolated static let observedEngines:Set<APIEngine>=[.polyStrata,.projectMaya,.basaltAda,.inferSSD]
+    private nonisolated static func runningAPIs(_ catalog:[LocalModel],listing:Object,engines:[Int:APIEngine],
+                                               matches:[String:[LocalModel]])->[RunningAPI] {
+        guard !matches.isEmpty || engines.values.contains(where:observedEngines.contains) else{return []}
+        let rows=Dictionary(grouping:listing["models"] as? [Object] ?? [],by:{$0["servicePort"] as? Int})
+        let live=Catalog.serviceModels(.compatible,listing,previous:catalog,engines:engines)
+        return live.compactMap { service in
+            guard let engine=service.apiEngine,let port=service.servicePort,
+                  let entries=rows[port],let info=entries.first(where:{$0["id"] as? String==service.name && $0["alias_of"]==nil}),
+                  info["is_loaded"] as? Bool != false,info["is_ready"] as? Bool != false else{return nil}
+            // An idle control server may list unloaded weights. Never wake them with a probe.
+            if let state=Catalog.status(info) {
+                guard ["loaded","ready","running","active","serving"].contains(state) else{return nil}
+            }else if info["is_loaded"] as? Bool != true && info["is_ready"] as? Bool != true {
+                guard entries.filter({$0["alias_of"]==nil}).count==1 else{return nil}
+            }
+            // Do not adopt a generic service by its name alone. Only an unambiguous
+            // file match may connect an external llama.cpp or MLX worker automatically.
+            let pair=matches.first{$0.value.count==1 && $0.value[0].servicePort==port && $0.value[0].name==service.name}
+            if !observedEngines.contains(engine) {
+                guard let pair,let disk=catalog.first(where:{$0.id==pair.key}) else{return nil}
+                return RunningAPI(model:disk,service:pair.value[0])
+            }
+            let item=catalog.first{$0.backend == .compatible && ($0.apiEngine==nil || $0.apiEngine==engine) &&
+                $0.servicePort==port && $0.name==service.name && $0.apiOwner==service.apiOwner}
+            if let item,item.apiEngine==nil || item.separateService==true {
+                return RunningAPI(model:item,service:service)
+            }
+            if let pair,let disk=catalog.first(where:{$0.id==pair.key}) {
+                return RunningAPI(model:disk,service:pair.value[0])
+            }
+            if engine.strataFamily {
+                let files=catalog.filter{$0.backend.rawValue==engine.rawValue && $0.name==service.name}
+                if files.count==1,live.filter({$0.apiEngine==engine && $0.name==service.name}).count==1 {
+                    return RunningAPI(model:files[0],service:service)
+                }
+            }
+            return RunningAPI(model:item ?? service,service:service)
+        }
+    }
+    private func connectRunning(_ choices:[RunningAPI],only:String?=nil) {
+        guard phase == .off,!generating,!Task.isCancelled else{return}
+        let matches=choices.filter{only==nil || $0.model.id==only}
+        var catalog=models
+        for candidate in matches where candidate.model.backend == .compatible {
+            let item=candidate.model
+            if let i=catalog.firstIndex(where:{$0.id==item.id}) {catalog[i]=item}
+            else {catalog.append(item)}
+        }
+        if models != catalog {models=catalog;saveCatalog()}
+        guard matches.count==1,let match=matches.first else{return}
+        if selected != match.model {apply(match.model)}
+        start(entries:nil,headers:nil,existing:match.service)
+    }
+    // Cached launches and picker clicks probe only recognized listeners, never the file system catalog.
+    private func checkRunning(only model:LocalModel?=nil) {
+        let requested=model.flatMap{$0.apiEngine ?? APIEngine(rawValue:$0.backend.rawValue)}
+        let manual=model?.backend == .compatible && requested==nil ? model?.servicePort:nil
+        let files=Set((model.map{[$0]} ?? models).map(\.backend))
+        let pinned=Set(preferences.array(forKey:"apiPorts") as? [Int] ?? [])
+        guard model==nil || manual != nil || requested.map(Self.observedEngines.contains)==true ||
+              files.contains(.gguf) || files.contains(.mlx) || files.contains(.mistralrs) else{return}
+        let previous=model?.id ?? selected?.id
+        launchTask=Task {
+            let engines=await Task.detached{LocalPorts.listeners().engines}.value
+            guard !Task.isCancelled else{return}
+            let ports=engines.compactMap { port,engine -> Int? in
+                if Self.observedEngines.contains(engine) {
+                    return (requested==nil || requested==engine) && (manual==nil || manual==port) ? port:nil
+                }
+                return !pinned.contains(port) && engine.fileBackend.map(files.contains)==true ? port:nil
+            }
+            guard !ports.isEmpty,ports.count<=12 else{return}
+            let list=await services(.compatible,ports,engines:engines)
+            guard !Task.isCancelled else{return}
+            let live=Catalog.serviceModels(.compatible,list.listing,engines:engines)
+            let matches=await fileMatches(models,live,rows:list.rows)
+            guard !Task.isCancelled,selected?.id==previous else{return}
+            let choices=Self.runningAPIs(models,listing:list.listing,engines:engines,matches:matches)
+            connectRunning(choices,only:model?.id)
+        }
+    }
+    private func verifiedService(_ existing:LocalModel,for model:LocalModel)async throws->Target {
+        // Disk inventory can outlast a server restart. Recheck before even a one-token warmup.
+        let engines=await Task.detached{LocalPorts.listeners().engines}.value
+        try Task.checkCancellation()
+        guard let port=existing.servicePort,let engine=existing.apiEngine,engines[port]==engine else{
+            throw Issue("原模型服务已停止 请刷新列表")
+        }
+        let list=await services(.compatible,[port],engines:engines)
+        try Task.checkCancellation()
+        let services=Catalog.serviceModels(.compatible,list.listing,engines:engines)
+        let matches=await fileMatches(models,services,rows:list.rows)
+        let live=Self.runningAPIs(models,listing:list.listing,engines:engines,matches:matches)
+        guard let active=live.first(where:{$0.model.id==model.id && $0.service.name==existing.name && $0.service.apiOwner==existing.apiOwner}) else{
+            throw Issue("模型运行状态已变化 请刷新列表")
+        }
+        return .service(port,context:active.service.serviceContext,instance:engine.fileBackend==model.backend ? existing.name:nil)
+    }
 
     private func resolveStrata(_ model:LocalModel)async throws->Target {
         // Re-read just this installation. Never launch from paths or arguments in the cache.
         let profile=await Task.detached { [portEnvironment,portHome] in
-            StrataProfile.catalog(environment:portEnvironment,userHome:portHome,target:model.path)[model.path] ?? nil
+            StrataProfile.catalog(environment:portEnvironment,userHome:portHome,target:model.path,backend:model.backend)[model.path] ?? nil
         }.value
         try Task.checkCancellation()
         guard let profile,profile.name==model.name,profile.file==model.path else{
-            throw Issue("Strata 配置或配套文件已变更 请刷新模型列表")
+            throw Issue("\(model.backend.rawValue) 配置或配套文件已变更 请刷新模型列表")
         }
         let found=await Task.detached{LocalPorts.listeners()}.value
         try Task.checkCancellation()
+        let pinned=Set(preferences.array(forKey:"apiPorts") as? [Int] ?? [])
         let ports=found.engines.compactMap { key,engine in
-            engine == .strata && (process==nil || key != upstream) ? key:nil
+            engine.rawValue == model.backend.rawValue && !pinned.contains(key) && (process==nil || key != upstream) ? key:nil
         }.sorted()
-        guard ports.count<=12 else{throw Issue("Strata 服务较多 请按端口接入本机")}
-        let listing=await services(.compatible,ports).listing
+        guard ports.count<=12 else{throw Issue("\(model.backend.rawValue) 服务较多 请按端口接入本机")}
+        let result=await services(.compatible,ports,engines:found.engines)
+        let listing=result.listing
         try Task.checkCancellation()
         let live=Catalog.serviceModels(.compatible,listing,engines:found.engines)
         let matches=live.filter{$0.name==model.name}
         if !matches.isEmpty {
             guard matches.count==1,let port=matches[0].servicePort,
-                  models.filter({$0.backend == .strata && $0.name==model.name}).count<=1 else {
-                throw Issue("多个同名 Strata 模型 请选择对应端口")
+                  models.filter({$0.backend == model.backend && $0.name==model.name}).count<=1 else {
+                throw Issue("多个同名 \(model.backend.rawValue) 模型 请选择对应端口")
             }
             return .service(port,context:matches[0].maxContext)
         }
-        if let port=profile.port,ports.contains(port),!live.contains(where:{$0.servicePort==port}) {
-            throw Issue("无法确认 Strata 服务 请检查访问权限")
+        if let port=profile.port,ports.contains(port),!live.contains(where:{$0.servicePort==port}),
+           model.backend == .strata || !result.denied.contains(port) {
+            throw Issue("无法确认 \(model.backend.rawValue) 服务 请检查访问权限")
         }
         var fresh=Catalog.strataModel(profile)
         fresh.diskUsageID=model.diskUsageID
         return .local(fresh,nil,profile)
     }
 
-    private func llamaProperties(_ port:Int)async->(path:String?,context:Int?) {
-        let props=try? await json("/props",at:"http://127.0.0.1:\(port)",timeout:1.5)
+    private func llamaProperties(_ port:Int,inferSSD:Bool=false)async->(path:String?,context:Int?) {
+        var key:String?
+        if inferSSD {
+            let engines=await Task.detached{LocalPorts.listeners().engines}.value
+            guard engines[port] == .inferSSD else{return (nil,nil)}
+            key=await serviceKey(port,engines:engines)
+        }
+        let result=try? await response("/props",nil,at:"http://127.0.0.1:\(port)",timeout:1.5,key:key)
+        let props=result?.0==200 ? result?.1:nil
         let settings=props?["default_generation_settings"] as? Object
         return (props?["model_path"] as? String,Catalog.tokenLimit([settings?["n_ctx"]]))
     }
-    // Recheck a known listener before borrowing it. Never open a path supplied by a service.
+    private nonisolated func fileMatches(_ files:[LocalModel],_ services:[LocalModel],rows:[Object])async->[String:[LocalModel]] {
+        let kinds=Set(files.map(\.backend))
+        let candidates=services.filter{$0.apiEngine?.fileBackend.map(kinds.contains)==true}
+        guard !candidates.isEmpty else{return [:]}
+        let groups=Dictionary(grouping:rows,by:{$0["servicePort"] as? Int})
+        let properties=await withTaskGroup(of:(Int,(path:String?,context:Int?)).self) { group in
+            for service in candidates {
+                // Global /props cannot identify an individual file behind a router.
+                guard let p=service.servicePort,groups[p]?.count==1,let info=groups[p]?.first,info["alias_of"]==nil,
+                      info["is_loaded"] as? Bool != false,info["is_ready"] as? Bool != false else{continue}
+                if service.apiEngine?.fileBackend == .mlx || service.apiEngine == .mistralrs {
+                    group.addTask {(p,(nil,nil))}
+                }else {
+                    group.addTask {(p,await self.llamaProperties(p,inferSSD:service.apiEngine == .inferSSD))}
+                }
+            }
+            var found=[Int:(path:String?,context:Int?)]()
+            for await (p,props) in group {found[p]=props}
+            return found
+        }
+        return Catalog.fileServiceMatches(files,candidates,properties:properties)
+    }
+    // The listener can appear after the last scan. Verify its current file before starting a second worker.
     private func runningFile(_ model:LocalModel)async throws->Target? {
-        let engines:Set<APIEngine> = model.backend == .gguf ? [.llama,.llamafile]:[.mlx,.vlm]
-        guard models.contains(where:{$0.apiEngine.map(engines.contains)==true}) else{return nil}
         let found=await Task.detached{LocalPorts.listeners()}.value
         try Task.checkCancellation()
         let pinned=Set(preferences.array(forKey:"apiPorts") as? [Int] ?? [])
         let ports=found.engines.compactMap { p,engine in
-            engines.contains(engine) && !pinned.contains(p) && (process==nil || p != upstream) ? p:nil
+            engine.fileBackend==model.backend && !pinned.contains(p) && (process==nil || p != upstream) ? p:nil
         }.sorted()
         guard !ports.isEmpty else{return nil}
         guard ports.count<=12 else{throw Issue("本机服务较多 请按端口选择模型")}
-        let list=await services(.compatible,ports)
+        let list=await services(.compatible,ports,engines:found.engines)
         try Task.checkCancellation()
-        let byPort=Dictionary(grouping:list.rows,by:{$0["servicePort"] as? Int})
         let rows=Catalog.serviceModels(.compatible,list.listing,engines:found.engines)
-        let path=URL(fileURLWithPath:model.path).resolvingSymlinksInPath().path
-        let matches=await withTaskGroup(of:Target?.self) { group in
-            for row in rows {
-                guard let p=row.servicePort else{continue}
-                if model.backend == .gguf {
-                    // A router's global properties cannot identify one model in a list.
-                    guard byPort[p]?.count==1,byPort[p]?.first?["alias_of"]==nil else{continue}
-                }else if row.name != model.path && row.name != path {continue}
-                group.addTask {
-                    var file=row.name,context=row.serviceContext
-                    if model.backend == .gguf {
-                        let props=await self.llamaProperties(p)
-                        file=props.path ?? file
-                        context=props.context ?? context
-                    }
-                    guard file.hasPrefix("/"),file==model.path || file==path else{return nil}
-                    return .service(p,context:context,instance:row.name)
-                }
-            }
-            var matches=[Target]()
-            for await candidate in group {if let candidate {matches.append(candidate)}}
-            return matches
-        }
+        let files=models.filter{$0.backend==model.backend && $0.id != model.id}+[model]
+        let matches=await fileMatches(files,rows,rows:list.rows)[model.id] ?? []
         try Task.checkCancellation()
         guard matches.count<=1 else{throw Issue("多个服务正在使用同一模型 请选择对应端口")}
-        return matches.first
+        guard let row=matches.first,let p=row.servicePort else{return nil}
+        return .service(p,context:row.serviceContext,instance:row.name)
+    }
+
+    private var imageScript:URL {
+        #if DEBUG
+        if Bundle.main.bundleURL.pathExtension != "app" {return URL(fileURLWithPath:"Resources/ImageEngine.py").absoluteURL}
+        #endif
+        return Bundle.main.resourceURL!.appendingPathComponent("ImageEngine.py")
     }
 
     // A switch must not stop the current model just to discover the destination is missing.
     private func resolve(_ model:LocalModel,_ entries:[OpenCodeEndpoint]?=nil,headers:Catalog.SwitchHeaders?=nil)async throws->Target {
         let kind=model.backend
-        if kind == .strata {return try await resolveStrata(model)}
+        if model.isImage {
+            let candidate=await Task.detached { [portEnvironment,portHome] in
+                ImageCatalog.inspect(URL(fileURLWithPath:model.path),env:portEnvironment,user:portHome,headers:headers)
+            }.value
+            guard let (fresh,runtime)=candidate,fresh.id==model.id,regularSize(imageScript) != nil else{
+                throw Issue("图片模型或运行环境不可用 请刷新模型列表")
+            }
+            return .local(fresh,nil,nil,runtime)
+        }
+        if model.strataFamily {return try await resolveStrata(model)}
+        if kind == .inferSSD {
+            let (fresh,runtime)=try await Task.detached { [portEnvironment,portHome] in
+                try InferSSD.resolve(model,portEnvironment,portHome,headers:headers)
+            }.value
+            if let existing=try await runningFile(fresh) {return existing}
+            return .local(fresh,runtime)
+        }
         if model.appleCLI {
             let (fresh,runtime)=try await Task.detached { [portEnvironment,portHome] in
                 try AppleCLI.resolve(model,portEnvironment,portHome)
             }.value
             return .local(fresh,runtime)
         }
-        if kind == .mlx {
+        if kind == .mlx || kind == .mistralrs {
+            // A missing local snapshot must fail before probing every Python listener.
+            let present=await Task.detached {
+                guard model.path.hasPrefix("/"),!model.path.contains("\0") else{return false}
+                let file=URL(fileURLWithPath:model.path,isDirectory:true).appendingPathComponent("config.json")
+                return (regularSize(file) ?? 0)>0 && Catalog.localItem(file.resolvingSymlinksInPath())
+            }.value
+            try Task.checkCancellation()
+            guard present else{throw Issue("模型配置缺失 请刷新列表")}
             if let existing=try await runningFile(model) {return existing}
+        }
+        if kind == .mistralrs {
+            let (fresh,cli)=try await Task.detached { [portEnvironment,portHome] in
+                guard let cli=AppleCLI.executable(.mistralrs,portEnvironment,portHome)
+                else{throw Issue("未找到 mistral.rs 请检查本机引擎")}
+                guard let fresh=Catalog.inspectedSnapshot(URL(fileURLWithPath:model.path),mistral:cli,headers:headers)?.mistral,
+                      fresh.id==model.id,fresh.size==model.size
+                else{throw Issue("Mistral 模型文件已变化 请刷新列表")}
+                let help=LocalPorts.output(cli.path,["serve","--help"],deadline:.now()+4,limit:262144,
+                                           environment:AppleCLI.mistralEnvironment(ProcessInfo.processInfo.environment))
+                let flags=Set(help.split(whereSeparator:{$0.isWhitespace || $0=="," || $0=="="}).map(String.init))
+                guard flags.isSuperset(of:["--model-id","--format","--host","--port","--no-ui","--max-model-len","--max-seqs","--token-source"])
+                else{throw Issue("请更新 mistral.rs 命令行引擎")}
+                return (fresh,cli)
+            }.value
+            return .local(fresh,cli)
+        }
+        if kind == .mlx {
             let runtime=try await Task.detached { [mlxEnvironment,portEnvironment,portHome] in
                 try MLXRuntime.resolve(model,preferredEnvironment:mlxEnvironment,
                                        environment:portEnvironment,userHome:portHome,headers:headers)
@@ -909,18 +1341,48 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         throw Issue("未找到模型服务，请启动后刷新列表。")
     }
     @Published var borrowed=false
+    private(set) var controlledService:LocalPorts.Control?
+    private var exitWatch:DispatchSourceProcess?
+    private var disconnectOnError=false
     @Published var actualContext:Int?
     @Published var folders=[String]()
     @Published private(set) var mlxEnvironment:String?
     var endpoint:String {"http://127.0.0.1:\(port)"}
-    var hardware:String {
-        let gib=ProcessInfo.processInfo.physicalMemory/1073741824
-        return (MTLCreateSystemDefaultDevice()?.name ?? "Mac")+" · "+String(gib)+" GB"
-    }
-    var memoryHint:String? {
-        guard let m=selected, m.size>0, UInt64(m.size)>ProcessInfo.processInfo.physicalMemory*7/10 else{return nil}
-        if m.backend == .mlx || m.backend == .compatible {return "模型较大，建议先释放一些内存。"}
-        return "模型文件较大，建议先用较短的上下文。"
+    private let memoryEvents=DispatchSource.makeMemoryPressureSource(eventMask:[.normal,.warning,.critical],queue:.main)
+    private let memoryMessage="系统可用内存不足 请先释放内存"
+    private var memoryWarned=false
+    private var memoryCheck:Task<Void,Never>?
+    #if DEBUG
+    var readMemory=MemoryCondition.current
+    var memoryCheckDelay:Duration = .seconds(3)
+    #else
+    private let readMemory=MemoryCondition.current
+    private let memoryCheckDelay:Duration = .seconds(3)
+    #endif
+
+    // Only resample during elevated pressure. Switching models does not start a new episode.
+    func checkMemory(previousLow:Bool=false) {
+        let state=readMemory()
+        let active=phase == .starting || phase == .loading || (phase == .ready && (!sleeping || waking))
+        if state == .normal {memoryWarned=false}
+        if (!active || state == .normal),notice?.message==memoryMessage {notice=nil}
+        if !active || state != .low {
+            memoryCheck?.cancel()
+            memoryCheck=nil
+        }
+        guard active,state != nil,state != .normal,!memoryWarned else{return}
+        if state == .low,previousLow,notice==nil {
+            memoryWarned=true
+            showNotice(memoryMessage)
+            return
+        }
+        guard memoryCheck==nil else{return}
+        memoryCheck=Task { [weak self,memoryCheckDelay] in
+            do {try await Task.sleep(for:memoryCheckDelay)} catch {return}
+            guard let self,!Task.isCancelled else{return}
+            self.memoryCheck=nil
+            self.checkMemory(previousLow:state == .low)
+        }
     }
     var base=Bundle.main.resourceURL!.appendingPathComponent("Engine")
     var changed:(()->Void)?
@@ -940,10 +1402,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     var chatName:String {instance.isEmpty ? (selected?.backend == .mlx ? "default_model":tag) : instance}
     private var histories=[String:[[String:String]]]()
     private var drafts=[String:String]()
+    private var imageDrafts=[String:[Data]]()
     var selectable:Bool { !generating && (phase == .ready || phase == .off) }
     let session:URLSession = {
         let cfg=URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary=[:];cfg.timeoutIntervalForRequest=EngineTimeout.control
+        cfg.urlCache=nil
         return URLSession(configuration:cfg,delegate:LocalOnly(),delegateQueue:nil)
     }()
     func request(_ path:String,_ body:Object?=nil,at address:String?=nil) throws->URLRequest{
@@ -951,33 +1415,25 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if address==nil,let upstreamKey {r.setValue("Bearer "+upstreamKey,forHTTPHeaderField:"Authorization")}
         if let body{
             r.httpMethod="POST";r.setValue("application/json",forHTTPHeaderField:"Content-Type")
-            r.httpBody=try JSONSerialization.data(withJSONObject:body)
+            r.httpBody=try JSONSerialization.data(withJSONObject:body,options:.withoutEscapingSlashes)
         }
         return r
     }
-    private func serviceError(_ obj:Object?)->Issue? {
-        // Backends may echo prompts, tokens or private paths in their errors.
-        let text=(obj?["error"] as? Object)?["message"] as? String ?? obj?["error"] as? String
-        guard let text else{return nil}
-        if text.contains("上下文") || text.lowercased().contains("context length") {
-            return Issue("已超出上下文限制，请缩短对话。")
-        }
-        return Issue("本机服务请求失败，请检查模型状态。")
-    }
-    private func response(_ path:String,_ body:Object?,at address:String?,timeout:Double)async throws->(Int,Object){
+    private func response(_ path:String,_ body:Object?,at address:String?,timeout:Double,key:String?=nil)async throws->(Int,Object){
         var r=try request(path,body,at:address);r.timeoutInterval=timeout
+        if let key {r.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")}
         let (data,res)=try await session.data(for:r)
         let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object ?? [:]
         return ((res as? HTTPURLResponse)?.statusCode ?? 0,obj)
     }
     func json(_ path:String,_ body:Object?=nil,at address:String?=nil,timeout:Double=EngineTimeout.control)async throws->Object{
         let (status,obj)=try await response(path,body,at:address,timeout:timeout)
-        if let issue=serviceError(obj){throw issue}
+        if let issue=ChatStream.serviceError(obj){throw issue}
         guard status==200 else{throw Issue("服务未响应，请检查模型状态。")}
         return obj
     }
     func addService(_ port:Int)async->Bool {
-        guard phase == .off,!scanning,OpenCodeEndpoint.valid(port) else{return false}
+        guard phase == .off,!scanning,OpenCodeEndpoint.valid(port),port != listeningPort else{return false}
         scanning=true
         let ticket=UUID()
         scanID=ticket
@@ -1007,14 +1463,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return true
     }
     // Keep filesystem work, client configuration and catalog merging off the UI thread.
-    nonisolated private func discover(_ paths:[String],folder:String?,previous:[LocalModel])async
-        -> (models:[LocalModel],entries:[OpenCodeEndpoint],hasFiles:Bool,missingStrata:Bool)? {
+    nonisolated private func discover(_ paths:[String],folder:String?,previous:[LocalModel],appendOnly:Bool)async
+        -> (models:[LocalModel],entries:[OpenCodeEndpoint],hasFiles:Bool,missingStrata:Bool,aliases:[String:String],running:[RunningAPI])? {
         let (base,env,user,preferred,saved,remembered)=await MainActor.run {
             (self.base,portEnvironment,portHome,mlxEnvironment,preferences.array(forKey:"apiPorts") as? [Int] ?? [],apiRoutes)
         }
         guard !Task.isCancelled else{return nil}
         async let disk=Catalog.inventory(folder.map{[$0]} ?? paths,defaults:folder==nil,environment:env,userHome:user,useIndex:user==home)
-        let entries=OpenCodeEndpoint.read(home:user,env:env)
+        let entries=appendOnly ? []:OpenCodeEndpoint.read(home:user,env:env)
         let routes=entries.compactMap{$0.originalAPI(remembered)}
         let found=folder==nil ? LocalPorts.listeners():LocalPorts()
         guard !Task.isCancelled else{return nil}
@@ -1026,11 +1482,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
         let ollamaPorts=ports(.external),studioPorts=ports(.studio),apiPorts=ports(.compatible)
         async let ol=services(.external,ollamaPorts).listing
-        async let studioAPI=studioAndAPI(studioPorts,apiPorts)
+        async let studioAPI=studioAndAPI(studioPorts,apiPorts,engines:found.engines)
         let inventory=await disk
         var files=inventory.models
         guard !Task.isCancelled else{return nil}
-        if let folder {
+        if let folder,!appendOnly {
             let added=Set(files.map(\.id))
             files+=Catalog.excluding(folder,from:previous,preserveHidden:true).filter{!added.contains($0.id)}
         }
@@ -1054,13 +1510,29 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             default:return true
             }
         }
-        return (updated,entries,!files.isEmpty,inventory.missingStrata)
+        let matches=await fileMatches(updated,updated,rows:apiList["models"] as? [Object] ?? [])
+        var aliases=[String:String]()
+        for (id,services) in matches where services.count==1 &&
+            (services[0].apiEngine == .inferSSD || services[0].apiEngine == .mistralrs) {aliases[services[0].id]=id}
+        let visible=aliases.isEmpty ? updated:updated.filter{aliases[$0.id]==nil}
+        // Only a matched Ollama manifest can follow a disk ↔ service change. Equal
+        // titles, byte sizes or a pinned second server do not prove identity.
+        let linked=Dictionary(grouping:visible.filter {
+            ($0.backend == .external || $0.backend == .ollama) && $0.manifestDigest != nil && $0.separateService != true
+        },by:\.conversationID)
+        for old in previous where old.manifestDigest != nil && old.separateService != true {
+            if let items=linked[old.conversationID],items.count==1,items[0].backend != old.backend {
+                aliases[old.id]=items[0].id
+            }
+        }
+        let running=Self.runningAPIs(visible,listing:apiList,engines:found.engines,matches:matches)
+        return (visible,entries,!files.isEmpty,inventory.missingStrata,aliases,running)
     }
-    private func selectionIndex(in updated:[LocalModel])->Int? {
-        let last=preferences.string(forKey:"lastModel")
+    private func selectionIndex(in updated:[LocalModel],aliases:[String:String])->Int? {
+        let last=preferences.string(forKey:"lastModel").map{aliases[$0] ?? $0}
         if let exact=updated.firstIndex(where:{$0.id==last}) {return exact}
         if let selected,selected.backend == .gguf,
-           let i=updated.firstIndex(where:{$0.backend == .strata && $0.catalogPath==selected.catalogPath}) {return i}
+           let i=updated.firstIndex(where:{$0.strataFamily && $0.catalogPath==selected.catalogPath}) {return i}
         let prior=preferences.string(forKey:"lastName")
         let sameName=updated.indices.filter{updated[$0].name==prior}
         let linked=sameName.first{updated[$0].usageID==selected?.usageID}
@@ -1068,36 +1540,56 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return linked ?? sameService ?? (sameName.count==1 ? sameName[0]:nil) ??
             updated.firstIndex{$0.name=="qwen4:35b-a3b-dflash2-nvfp4"} ?? updated.indices.first
     }
-    func scan(folder:String?=nil){
-        guard phase == .off,!scanning,!generating else{return}
+    func scan(folder:String?=nil,observeRunning:Bool=true){
+        let appendOnly=phase == .ready
+        guard selectable,!scanning,!appendOnly || folder != nil else{return}
         cancelLaunchTask()
         scanning=true
         let ticket=UUID()
         scanID=ticket
-        let paths=folders,previous=models
+        let paths=folders,previous=models,initial=selected?.id
         scanTask=Task{
             defer {if scanID==ticket {scanning=false;scanTask=nil}}
-            guard let result=await discover(paths,folder:folder,previous:previous),
-                  scanID==ticket else{return}
+            guard let result=await discover(paths,folder:folder,previous:previous,appendOnly:appendOnly),
+                  scanID==ticket,paths==folders else{return}
+            if appendOnly {
+                // Keep the live model and its service identity, even if the folder also contains its weights.
+                guard phase == .ready,selected?.id==initial else{return}
+                let known=Set(models.map(\.id)),linked=Set(models.compactMap(\.diskUsageID))
+                let additions=result.models.filter{!known.contains($0.id) && (linked.isEmpty || !linked.contains($0.usageID))}
+                if !additions.isEmpty {
+                    models+=additions
+                    saveCatalog()
+                }else if result.models.isEmpty {
+                    showNotice(result.missingStrata ? "请检查 Strata 运行环境和模型配套文件":"此目录没有可直接启动的模型")
+                }
+                return
+            }
             var updated=result.models
-            var chosen=selectionIndex(in:updated)
+            var chosen=selectionIndex(in:updated,aliases:result.aliases)
             // A click during /api/show may select a disk entry now represented by a service.
             while folder==nil,let index=chosen {
                 let before=selected?.id
                 updated[index]=await serviceDetails(updated[index])
                 guard scanID==ticket else{return}
                 if selected?.id==before {break}
-                chosen=selectionIndex(in:updated)
+                chosen=selectionIndex(in:updated,aliases:result.aliases)
             }
             guard phase == .off,paths==folders else{return}
+            if let saved=preferences.string(forKey:"autoConnectModel"),let replacement=result.aliases[saved],
+               previous.contains(where:{$0.id==saved}) {
+                preferences.set(replacement,forKey:"autoConnectModel")
+            }
             let changedList=models != updated
             if changedList { models=updated }
             if changedList || !hasCatalog {saveCatalog()}
+            let picked=selected?.id != initial
             let next=chosen.map{updated[$0]}
             if selected != next {apply(next,entries:result.entries)}
             else {
                 let target=portFor(next,entries:result.entries)
                 if port != target {port=target}
+                refreshRouting()
                 if changedList {changed?()}
             }
             if result.missingStrata && !updated.contains(where:{$0.backend == .strata || $0.apiEngine == .strata}) {
@@ -1110,6 +1602,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }else if updated.isEmpty && result.hasFiles {
                 showNotice("已找到模型 但没有匹配的本机引擎")
             }
+            if observeRunning && folder==nil {connectRunning(result.running,only:picked ? selected?.id:nil)}
         }
     }
     func chooseMLXEnvironment(automatic:Bool=false){
@@ -1133,9 +1626,10 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if selected?.backend == .mlx {error=""}
         scan()
     }
-    func manageFolder(_ remove:String?=nil){
-        guard !scanning,phase == .off else{return}
+    @discardableResult func manageFolder(_ remove:String?=nil)->Bool {
+        guard !scanning,selectable else{return false}
         if let remove {
+            guard phase == .off,folders.contains(remove) else{return false}
             folders.removeAll{$0==remove}
             models=Catalog.excluding(remove,from:models,keeping:folders)
             let next=models.first{$0.id==selected?.id} ?? models.first
@@ -1144,12 +1638,13 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }else{
             let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false
             panel.prompt="添加目录"
-            guard panel.runModal() == .OK,let url=panel.url else{return}
-            if url.path=="/" || url.path==home.path {showNotice("请选择具体的模型目录。");return}
+            guard panel.runModal() == .OK,!scanning,selectable,let url=panel.url else{return false}
+            if url.path=="/" || url.path==home.path {showNotice("请选择具体的模型目录。");return false}
             if !folders.contains(url.path){folders.append(url.path)}
             scan(folder:url.path)
         }
         preferences.set(folders,forKey:"folders")
+        return true
     }
     private func serviceDetails(_ model:LocalModel)async->LocalModel {
         guard model.backend == .external,model.maxContext==nil || model.capabilities==nil,
@@ -1163,33 +1658,37 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         let options=model.contexts
         let saved=preferences.object(forKey:model.contextKey) as? Double ?? preferences.double(forKey:"ctx."+model.id)
         let prior=model.name=="qwen4:35b-a3b-dflash2-nvfp4" ? preferences.double(forKey:"context") : 0
-        let fallback:Double=memoryHint != nil || ProcessInfo.processInfo.physicalMemory < 32*1024*1024*1024 ? 8:32
         let preferred=saved>0 ? saved:prior
-        let target=options.contains(preferred) ? preferred : (preferred>0 ? min(preferred,fallback):fallback)
-        context=options.last{$0<=target} ?? options[0]
+        context=options.contains(preferred) ? preferred:options[options.count-1]
     }
     private func updateDetails(_ model:LocalModel){
         guard selected?.id==model.id,selected != model else{return}
         let limitChanged=selected?.maxContext != model.maxContext
         selected=model
         if let i=models.firstIndex(where:{$0.id==model.id}) {models[i]=model;saveCatalog()}
+        else {refreshRouting()}
         preferences.set(try? JSONEncoder().encode(model),forKey:"lastSelection")
         if limitChanged {restoreContext(model)}
     }
-    func apply(_ next:LocalModel?,entries:[OpenCodeEndpoint]?=nil){
+    func apply(_ next:LocalModel?,entries:[OpenCodeEndpoint]?=nil,onDemand:Bool=false){
         let switching=selected?.id != next?.id
         if switching {
             notice=nil
             choosingContext=false
-            closeShares()
-            if !unifiedAccess {shareEnabled=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false}
+            if !routingEnabled || !unifiedAccess || next==nil {closeShares()}
+            if !unifiedAccess {
+                let allowed=next.map{preferences.bool(forKey:"share."+$0.id)} ?? false
+                shareEnabled=allowed && (!onDemand || shareEnabled)
+            }
         }
         let previousChat=selected?.conversationID,nextChat=next?.conversationID
         if previousChat != nextChat {
             if let previousChat {
                 if !turns.isEmpty {histories[previousChat]=turns}
                 if !draft.isEmpty {drafts[previousChat]=draft}
+                if !imageInputs.isEmpty {imageDrafts[previousChat]=imageInputs}
             }
+            imageInputs=nextChat.flatMap{imageDrafts.removeValue(forKey:$0)} ?? []
             draft=nextChat.flatMap{drafts.removeValue(forKey:$0)} ?? ""
             turns=nextChat.flatMap{histories.removeValue(forKey:$0)} ?? []
         }
@@ -1200,9 +1699,10 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             d.set(try? JSONEncoder().encode(next),forKey:"lastSelection")
             d.set(next.id,forKey:"lastModel");d.set(next.name,forKey:"lastName")
             restoreContext(next)
-            if switching,let hint=memoryHint {showNotice(hint)}
+            if next.isImage,switching {restoreImages(next)}
         }
         else {preferences.removeObject(forKey:"lastSelection")}
+        refreshRouting()
         changed?()
     }
     func select(_ model:LocalModel){
@@ -1210,18 +1710,19 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         cancelLaunchTask()
         if phase == .off || selected?.id==model.id {rememberConnection(model)}
         checking?.cancel()
+        if phase == .off && !scanning {checkRunning(only:model)}
         guard model.id != selected?.id else{return}
         if phase == .ready {
             error=""
             func servingRequest()->Bool {
-                guard unifiedAccess && (servingAPI || waking) else{return false}
+                guard (routingEnabled || unifiedAccess || selected?.isImage==true) && (servingAPI || waking) else{return false}
                 showNotice("请求处理中 请稍后切换模型")
                 return true
             }
             guard !servingRequest() else{return}
             checking=Task {
                 do {
-                    let headers=model.backend == .gguf || model.backend == .mlx ? Catalog.SwitchHeaders():nil
+                    let headers=switchHeaders(model)
                     _=try await resolve(model,headers:headers)
                     guard !Task.isCancelled,phase == .ready,!generating,!servingRequest() else{return}
                     pending=(model,headers)
@@ -1249,7 +1750,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         case .service(let next,let actual,let alias,let studio):
             upstream=next
             if let alias {instance=alias}
-            else if model.backend != .ollama && model.backend != .strata && model.servicePort != next {
+            else if model.backend != .ollama && !model.strataFamily && model.servicePort != next {
                 var updated=model
                 updated.servicePort=next
                 updateDetails(updated)
@@ -1258,24 +1759,54 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 phase = .loading
                 let preferred=client?.port ?? enginePort ?? 11434
                 let legacy=preferred==upstream ? (enginePort ?? 11434):preferred
-                port=try freePort(unifiedPort ?? legacy,locked:unifiedPort != nil,excluding:upstream)
+                port=try listeningPort ?? freePort(unifiedPort ?? legacy,locked:unifiedPort != nil,excluding:upstream)
             }
             if model.backend == .studio {try await loadStudio(studio)}
-            else if model.backend == .compatible || model.backend == .strata || alias != nil {
+            else if model.backend == .compatible || model.strataFamily || alias != nil {
                 borrowed=true
                 actualContext=actual
+                let owners=await Task.detached{LocalPorts.listeners()}.value
+                let expected=model.apiEngine ?? APIEngine(rawValue:model.backend.rawValue)
+                if let expected,(Self.observedEngines.contains(expected) || expected.fileBackend != nil),owners.engines[next] != expected {
+                    throw Issue("本机引擎已变化 请刷新模型列表")
+                }
+                if alias != nil,owners.engines[next]?.fileBackend != model.backend {throw Issue("原模型服务已停止 请刷新列表")}
+                upstreamKey=await serviceKey(next,engines:owners.engines)
+                try Task.checkCancellation()
                 try await warmup()
+                try Task.checkCancellation()
+                var control=LocalPorts.Control.capture(next,owners)
+                if control?.engine == .mistralrs {
+                    // Only a file match and an explicit model-level status API allow
+                    // unloading. Older or manually pinned services stay disconnect-only.
+                    if model.backend != .mistralrs || alias==nil {control=nil}
+                    else if (try? await mistralState(chatName)) != "loaded" {control=nil}
+                    try Task.checkCancellation()
+                }
+                controlledService=control
+                borrowed=controlledService==nil
+                if let pid=controlledService?.pid ?? owners.fileWorker(next) {
+                    let session=sessionID
+                    let watch=DispatchSource.makeProcessSource(identifier:pid,eventMask:.exit,queue:.main)
+                    watch.setEventHandler { [weak self] in
+                        guard let self,self.sessionID==session,self.phase != .stopping else{return}
+                        self.stop(releaseControl:false)
+                    }
+                    exitWatch=watch
+                    watch.resume()
+                }
             }else {try await loadOllama(external:true)}
-        case .local(let local,let runtime,let profile):
-            if local.backend == .gguf || local.backend == .strata || local.appleCLI {updateDetails(local)}
+        case .local(let local,let runtime,let profile,let image):
+            if local.backend == .gguf || local.backend == .inferSSD || local.backend == .mistralrs || local.strataFamily || local.appleCLI || local.isImage {updateDetails(local)}
             if !waking {
                 let preferred=unifiedPort ?? client?.port ?? managedPort(model) ?? 11434
-                port=try freePort(preferred,locked:unifiedPort != nil || (client.map{$0.models.count != 1} ?? false))
+                port=try listeningPort ?? freePort(preferred,locked:unifiedPort != nil || (client.map{$0.models.count != 1} ?? false))
             }
             upstream=try freePort(11525,excluding:port)
-            try launch(local,runtime:runtime,profile:profile)
+            try launch(local,runtime:runtime,profile:profile,image:image)
             try await waitForService()
             try Task.checkCancellation()
+            if local.isImage {return}
             if ollama {try await loadOllama(external:false)}
             else{
                 if !waking {phase = .loading}
@@ -1290,51 +1821,54 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
 
     func start(entries:[OpenCodeEndpoint]?=nil,headers:Catalog.SwitchHeaders?=nil){
+        start(entries:entries,headers:headers,existing:nil)
+    }
+    private func start(entries:[OpenCodeEndpoint]?,headers:Catalog.SwitchHeaders?,existing:LocalModel?,onDemand:Bool=false){
         guard phase == .off,!generating,let model=selected else{return}
         cancelLaunchTask()
-        if !autoConnecting {rememberConnection(model)}
+        if !autoConnecting && existing==nil && !onDemand {rememberConnection(model)}
         scanTask?.cancel();scanTask=nil
-        scanID=UUID();scanning=false;browsing=false;choosingContext=false
+        scanID=UUID();scanning=false;choosingContext=false
+        if existing==nil {browsing=false}
         sessionID=UUID()
         phase = .starting;error=""
         work=Task{ [self] in
             do{
                 guard phase == .starting else{return}
-                if let unifiedPort {_=try freePort(unifiedPort,locked:true)}
+                if let unifiedPort,unifiedPort != listeningPort {_=try freePort(unifiedPort,locked:true)}
                 let entries=entries ?? clientEntries()
                 let unique=models.filter{$0.name==model.name}.count==1 && model.separateService != true
                 let original=unique ? OpenCodeEndpoint.match(entries,model):nil
                 // Recheck files, engines and listeners after shutdown, including moved services.
-                let target=try await resolve(model,entries,headers:headers)
+                let target:Target
+                if let existing {
+                    // Observation must not fall back to launching a local engine if the process disappears.
+                    target=try await verifiedService(existing,for:model)
+                }else {target=try await resolve(model,entries,headers:headers)}
                 try Task.checkCancellation()
                 guard phase == .starting else{return}
                 try await activate(target,model:model,client:unifiedAccess ? oneClient(entries):original)
                 try Task.checkCancellation()
                 guard phase != .stopping else{return}
-                let book=usage
                 do {
-                    try localAPI.startLocal(port:port,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,
-                                            upstreamKey:upstreamKey,unified:unifiedAccess,engine:engineProvider(),
-                                            onDevices:{ [weak self] activity in
-                        DispatchQueue.main.async {
-                            guard let self,self.localInUse != activity.local,self.localAPI.activity==activity else{return}
-                            self.localInUse=activity.local
-                        }
-                    }) { count in
-                        Task { @MainActor in book.record(count,model:model) }
-                    }
+                    if routingEnabled {
+                        refreshRouting()
+                        guard listeningPort==port else{throw Issue("本地端口不可用")}
+                    }else {try bindLocalAPI(port,model:model)}
                 }catch {throw Issue("本地端口 \(port) 不可用 请释放后重试")}
                 if unifiedAccess && unifiedPort != port {pin(port)}
                 if !unifiedAccess {preferences.set(port,forKey:"enginePort")}
-                notice=nil
-                let client=unifiedAccess ? oneClient(entries):original
+                if notice?.message != memoryMessage {notice=nil}
+                // A request on an already bound port must not rewrite another client's provider.
+                let client=onDemand ? nil:(unifiedAccess ? oneClient(entries):original)
                 if let client,!client.sync(to:port) {error="模型已启动，OpenCode 地址未同步。"}
-                else if !unifiedAccess,let client,client.port != port,model.backend == .compatible,model.apiEngine==nil,
-                        !(preferences.array(forKey:"apiPorts") as? [Int] ?? []).contains(upstream),
+                else if !unifiedAccess,let client,client.port != port,
+                        controlledService != nil || (model.backend == .compatible && model.apiEngine==nil &&
+                            !(preferences.array(forKey:"apiPorts") as? [Int] ?? []).contains(upstream)),
                         client.port==upstream || client.originalAPI(apiRoutes)?.upstream==upstream {
                     var routes=apiRoutes.filter{$0.provider != client.providerID}
                     routes.append(OpenCodeRoute(provider:client.providerID,name:model.name,owner:model.apiOwner ?? "",
-                                                upstream:upstream,proxy:port))
+                                                upstream:upstream,proxy:port,engine:controlledService?.engine))
                     preferences.set(try? JSONEncoder().encode(routes.suffix(12)),forKey:"openCodeRoutes")
                 }
                 phase = .ready
@@ -1342,7 +1876,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 if Task.isCancelled || phase == .stopping{return}
                 let hint=model.backend == .mlx ? "MLX 加载失败，请检查模型文件和内存。" : "启动失败，请检查模型文件和本机服务。"
                 self.error=(error as? Issue)?.message ?? hint
-                stop()
+                stop(onDemand:onDemand)
             }
         }
     }
@@ -1371,13 +1905,27 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         if let url=Self.executable(kind,base:base,env:portEnvironment,home:portHome) {return url}
         throw Issue("本机引擎已不可用 请刷新模型列表")
     }
-    private func launch(_ model:LocalModel,runtime:URL?,profile:StrataProfile?)throws{
+    private func launch(_ model:LocalModel,runtime:URL?,profile:StrataProfile?,image:ImageRuntime?)throws{
         let p=Process()
         var env=ProcessInfo.processInfo.environment
         for key in env.keys where key.hasPrefix("OLLAMA_") || key.hasPrefix("LLAMA_ARG_") || key.lowercased().hasSuffix("_proxy"){env[key]=nil}
         env["LLAMA_ARG_CORS_ORIGINS"]="localhost";env["NO_PROXY"]="*";env["HF_HUB_OFFLINE"]="1";env["TRANSFORMERS_OFFLINE"]="1"
         let local=["--host","127.0.0.1","--port",String(upstream)]
         switch model.backend{
+        case .image:
+            guard let image else{throw Issue("请检查图像引擎")}
+            let key=UUID().uuidString+UUID().uuidString
+            upstreamKey=key
+            for name in env.keys where name.hasPrefix("PYTHON") {env[name]=nil}
+            env["GLIMMER_IMAGE_KEY"]=key
+            env["GLIMMER_IMAGE_WORK_ROOT"]=imageStore(model).workRoot.path
+            env["HF_HUB_DISABLE_TELEMETRY"]="1"
+            p.executableURL=image.python
+            p.currentDirectoryURL=URL(fileURLWithPath:"/")
+            p.standardInput=FileHandle.nullDevice
+            var args=["-I",imageScript.path,"--port",String(upstream),"--model",model.path,"--id",model.name,"--kind",image.kind]
+            if let command=image.command {args+=["--engine",command.path]}
+            p.arguments=args
         case .ollama:
             p.executableURL=runtime
             p.arguments=["serve"]
@@ -1385,11 +1933,27 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         case .gguf:
             p.executableURL=runtime
             p.arguments=local+["--offline","-m",model.path,"--alias",model.name,"-c",String(contextTokens),"-np","1"]
-        case .strata:
-            guard let profile else{throw Issue("请刷新 Strata 模型列表")}
+        case .mistralrs:
+            guard let runtime else{throw Issue("未找到 mistral.rs 请刷新模型列表")}
+            p.executableURL=runtime
+            p.currentDirectoryURL=URL(fileURLWithPath:"/")
+            p.standardInput=FileHandle.nullDevice
+            env=AppleCLI.mistralEnvironment(env)
+            p.arguments=["serve","-m",model.path,"--format","plain"] + local +
+                ["--no-ui","--max-model-len",String(contextTokens),"--max-seqs","1","--token-source","none"]
+        case .inferSSD,.strata,.polyStrata,.projectMaya:
             let dir=fm.temporaryDirectory.appendingPathComponent("glimmer-strata-"+UUID().uuidString)
             try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
             strataDirectory=dir
+            if model.backend == .inferSSD {
+                guard let runtime else{throw Issue("请刷新 InferSSD 模型列表")}
+                p.executableURL=runtime
+                p.currentDirectoryURL=URL(fileURLWithPath:"/")
+                p.arguments=InferSSD.arguments(model,port:upstream,context:contextTokens,directory:dir,environment:&env)
+                upstreamKey=env["LLAMA_API_KEY"]
+                break
+            }
+            guard let profile else{throw Issue("请刷新模型列表")}
             let key=UUID().uuidString+UUID().uuidString
             let plan=try profile.prepare(port:upstream,context:contextTokens,directory:dir,apiKey:key,environment:env)
             let owner=Pipe()
@@ -1443,6 +2007,12 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             // can leave its preparation or inference worker running after the parent exits.
             if let group=self.engineGroup {kill(-group,SIGKILL);self.engineGroup=nil}
             self.process=nil
+            if model.isImage {
+                let store=self.imageStore(model)
+                do {try store.cleanWork()}
+                catch {self.showNotice("图片临时文件未能清理 请检查文件权限")}
+                self.residualImages=self.turns.isEmpty && store.hasResidualFiles
+            }
             self.loadedHere=false
             if let exit=self.engineExit {
                 self.engineExit=nil
@@ -1451,14 +2021,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }
             if self.phase == .stopping {return}
             if self.error.isEmpty {
-                self.error=self.strataDirectory != nil ? "Strata 已退出 请检查组件和可用内存":"引擎已退出，请检查模型格式和可用内存。"
+                self.error=self.strataDirectory != nil ? "引擎已退出 请检查组件和可用内存":"引擎已退出，请检查模型格式和可用内存。"
             }
             if self.waking {self.wakeTask?.cancel();return}
             self.stop()
         }}
         try p.run();process=p
         let pid=p.processIdentifier
-        if model.appleCLI,pid>1,getpgid(pid)==pid {engineGroup=pid}
+        if model.appleCLI || model.backend == .mistralrs || model.backend == .inferSSD || model.strataFamily || model.isImage,pid>1,getpgid(pid)==pid {engineGroup=pid}
     }
     private func warmup()async throws{
         let result=try await json("/v1/chat/completions",["model":chatName,"messages":[["role":"user","content":"Hi"]],"max_tokens":1,"stream":false])
@@ -1467,11 +2037,31 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
     }
     func waitForService()async throws{
-        for _ in 0..<500{
-            try await Task.sleep(nanoseconds:400_000_000)
+        for attempt in 0..<((selected?.backend == .inferSSD || selected?.backend == .mistralrs) ? 1050:500){
+            let earlyImageProbe=selected?.isImage==true && attempt<4
+            try await Task.sleep(for:.milliseconds(earlyImageProbe ? 100:400))
             guard process?.isRunning==true else{throw Issue("引擎未能启动，请检查模型格式和可用内存。")}
+            if selected?.isImage==true {
+                if let listing=try? await json("/v1/models",timeout:2),
+                   (listing["data"] as? [Object])?.first?["id"] as? String == tag {return}
+                continue
+            }
             // Recent MLX-LM scans the entire HF cache on /v1/models, which can also fail on a fresh Mac.
             if selected?.backend == .mlx, (try? await json("/health",timeout:2))?["status"] as? String == "ok" {return}
+            if let model=selected,model.backend == .mistralrs {
+                guard let listing=try? await json("/v1/models",timeout:2),
+                      let rows=listing["data"] as? [Object],!rows.isEmpty else{continue}
+                let models=Catalog.mistralRows(rows)
+                guard models.count==1,let row=models.first,let name=row["id"] as? String,
+                      [model.path,model.name,URL(fileURLWithPath:model.path).lastPathComponent,"default"].contains(name),
+                      Catalog.supportsChat(row) else{throw Issue("引擎返回的模型不符 请刷新列表")}
+                let state=Catalog.status(row) ?? ""
+                if state=="unloaded" {throw Issue("引擎未加载所选模型")}
+                if ["loading","reloading","starting","initializing"].contains(state) || row["is_ready"] as? Bool == false {continue}
+                actualContext=Catalog.tokenLimit([row["context_length"],row["max_model_len"]])
+                instance=name
+                return
+            }
             if let model=selected,model.appleCLI {
                 let basalt=model.backend == .basalt
                 let endpoint=basalt ? "/v1/models/current":"/v1/models"
@@ -1491,19 +2081,22 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                 instance=id
                 return
             }
-            guard selected?.backend == .strata else{
+            guard let model=selected,model.strataFamily || model.backend == .inferSSD else{
                 if (try? await json(ollama ? "/api/version":"/v1/models",timeout:2)) != nil {return}
                 continue
             }
             guard let (code,listing)=try? await response("/v1/models",nil,at:nil,timeout:2) else{continue}
-            if code==401 || code==403 {throw Issue("Strata 身份验证失败 请检查运行组件")}
+            if code==401 || code==403 {throw Issue("引擎身份验证失败 请检查运行组件")}
             guard code==200,let rows=listing["data"] as? [Object],!rows.isEmpty else{continue}
-            guard let row=rows.first(where:{$0["id"] as? String==tag && $0["alias_of"] as? String==nil})
-                else{throw Issue("Strata 返回的模型不符 请刷新列表")}
+            let expected=model.backend == .inferSSD ? URL(fileURLWithPath:model.path).lastPathComponent:tag
+            guard let row=rows.first(where:{$0["id"] as? String==expected && $0["alias_of"] as? String==nil})
+                else{throw Issue("引擎返回的模型不符 请刷新列表")}
             let state=Catalog.status(row)
-            if state=="loading" {continue}
-            if state=="error" || state=="failed" {throw Issue("Strata 加载失败 请检查模型配套文件")}
-            actualContext=Catalog.contextLimit(row)
+            if ["loading","starting","initializing"].contains(state ?? "") {continue}
+            if state=="error" || state=="failed" {throw Issue("引擎加载失败 请检查模型配套文件")}
+            if model.backend == .inferSSD {instance=expected}
+            actualContext=Catalog.tokenLimit([row["context_length"],(row["meta"] as? Object)?["n_ctx"]]) ??
+                min(contextTokens,model.maxContext ?? contextTokens)
             return
         }
         throw URLError(.timedOut)
@@ -1598,9 +2191,79 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         }
     }
 
+    private func switchHeaders(_ model:LocalModel)->Catalog.SwitchHeaders? {
+        model.backend == .gguf || model.backend == .inferSSD || model.backend == .mistralrs || model.backend == .mlx || model.isImage ? Catalog.SwitchHeaders():nil
+    }
+
+    // The loopback relay serializes generation requests. A LAN request can
+    // join the same startup or wake, but can never choose a different engine.
+    private func routeRequest(_ id:String,mayWake:Bool,one:Bool?=nil,share:UUID?=nil)async->EngineRoute? {
+        func valid()->Bool {
+            routingEnabled && !Task.isCancelled && (share==nil || (shareEnabled && share==currentShare.id))
+        }
+        guard valid() else{return nil}
+        let switching=selected?.id != id
+        let change=one != nil && one != unifiedAccess
+        if switching || change {
+            let previous=selected?.id,session=sessionID,state=phase,mode=unifiedAccess
+            func canSwitch()->Bool {
+                // The requesting relay serializes its own queue. Never interrupt the other relay.
+                valid() && (share==nil || (one==true && mode && share==oneSharing.id)) &&
+                    mayWake && selectable && !waking && unifiedAccess==mode &&
+                    phase==state && selected?.id==previous && sessionID==session && pending==nil &&
+                    !(share==nil ? currentShare.server:localAPI).hasRequests
+            }
+            guard canSwitch(),let target=switching ? models.first(where:{$0.id==id}):selected else{return nil}
+            let headers=switchHeaders(target)
+            if switching || state == .off || sleeping {
+                // Resolve before changing the public ID or releasing the old engine.
+                do {_=try await resolve(target,headers:headers)}
+                catch {return nil}
+                guard canSwitch(),!switching || models.contains(target) else{return nil}
+            }
+            if change,let one {
+                changeMode(one,automatic:true)
+                if !one && !switching {shareEnabled=shareEnabled && preferences.bool(forKey:"share."+id)}
+            }
+            if !switching {
+                refreshRouting()
+                changed?()
+                if state == .off {start(entries:nil,headers:headers,existing:nil,onDemand:true)}
+            }else if state == .ready {
+                pending=(target,headers)
+                // Disconnect a pre-existing external instance without killing it.
+                stop(releaseControl:false,onDemand:true)
+                await stoppingTask?.value
+            }else {
+                apply(target,onDemand:true)
+                start(entries:nil,headers:headers,existing:nil,onDemand:true)
+            }
+        }else if phase == .off {
+            guard mayWake,!generating else{return nil}
+            start(entries:nil,headers:nil,existing:nil,onDemand:true)
+        }
+        guard valid(),selected?.id==id else{return nil}
+        let session=sessionID
+        if phase == .starting || phase == .loading {
+            guard mayWake else{return nil}
+            await work?.value
+        }
+        guard valid(),sessionID==session,phase == .ready,selected?.id==id else{return nil}
+        if sleeping {
+            guard mayWake,await beginWake().value else{return nil}
+        }
+        guard valid(),sessionID==session,phase == .ready,!sleeping,selected?.id==id,upstream != listeningPort else{return nil}
+        return EngineRoute(port:upstream,model:chatName,key:upstreamKey,privateID:selected?.backend == .mistralrs)
+    }
+
     // A request already accepted by an old listener must never wake a newly selected model.
     private func engineProvider(share:UUID?=nil)->EngineProvider {
         let id=sessionID
+        if routingEnabled,let share,let target=selected?.id {
+            return { [weak self] mayWake in
+                await self?.routeRequest(target,mayWake:mayWake,share:share)
+            }
+        }
         return { [weak self] mayWake in
             guard let self,!Task.isCancelled,phase == .ready,sessionID==id,
                   share==nil || share==sharing.id || share==oneSharing.id else{return nil}
@@ -1609,7 +2272,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
             }
             guard !Task.isCancelled,phase == .ready,sessionID==id,!sleeping,
                   share==nil || share==sharing.id || share==oneSharing.id else{return nil}
-            return EngineRoute(port:upstream,model:chatName,key:upstreamKey)
+            return EngineRoute(port:upstream,model:chatName,key:upstreamKey,privateID:selected?.backend == .mistralrs)
         }
     }
 
@@ -1653,21 +2316,83 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
         return task
     }
 
-    // Release only a child we launched or a model instance we loaded. A borrowed service
-    // belongs to its original application. Relay and conversation lifetime are separate.
+    private func mistralState(_ id:String,unload:Bool=false)async throws->String? {
+        let route=unload ? "/v1/models/unload":"/v1/models/status"
+        let (code,reply)=try await response(route,["model_id":id],at:nil,timeout:unload ? 15:4)
+        if code==409 {throw Issue("模型正在使用 请稍后停止")}
+        if [401,403,404,405,501].contains(code) {return nil}
+        guard code==200,reply["error"]==nil || reply["error"] is NSNull,
+              reply["model_id"] as? String==id,let status=Catalog.status(reply)
+        else{throw Issue("未确认引擎模型状态")}
+        return status
+    }
+
+    // Only an explicit stop or switch may unload a model that was already running.
+    private func stopControlled(_ control:LocalPorts.Control)async throws {
+        func checkOwner()async throws {
+            guard await Task.detached(operation:{control.current()}).value else {
+                throw Issue("服务进程已变化 请刷新模型列表")
+            }
+        }
+        try await checkOwner()
+        let model=chatName
+        let listing=try await json("/v1/models",timeout:4)
+        let listed=listing["data"] as? [Object] ?? []
+        let rows=control.engine == .mistralrs ? Catalog.mistralRows(listed):listed.filter{$0["alias_of"]==nil}
+        let matches=rows.filter{$0["id"] as? String==model}
+        if control.engine == .mistralrs {
+            guard rows.count==1,matches.count==1,let state=try? await mistralState(model) else{
+                pending=nil
+                showNotice("模型或权限已变化 已断开连接")
+                return
+            }
+            if state=="unloaded" {return}
+            guard state=="loaded" else{throw Issue("模型正在使用 请稍后停止")}
+            try await checkOwner()
+            guard let result=try await mistralState(model,unload:true) else{
+                pending=nil
+                showNotice("引擎不允许卸载 已断开连接")
+                return
+            }
+            guard result=="unloaded",try await mistralState(model)=="unloaded" else{throw Issue("未确认引擎卸载模型")}
+            return
+        }
+        guard matches.count==1,let row=matches.first else{throw Issue("模型已变化 已取消停止")}
+        if Catalog.status(row)=="unloaded" || row["is_loaded"] as? Bool==false {return}
+        // The model-list probe may have outlived the process that owned this port.
+        try await checkOwner()
+        let route=control.engine == .polyStrata ? "/v1/unload":"/models/unload"
+        let (code,reply)=try await response(route,["model":model],at:nil,timeout:15)
+        if code==409 {throw Issue("模型正在使用 请稍后停止")}
+        if control.engine == .inferSSD,rows.count==1,[404,405,501].contains(code) {
+            guard await Task.detached(operation:{await control.stopWorker()}).value else{throw Issue("未确认引擎停止")}
+            return
+        }
+        guard code==200,reply["error"]==nil,(reply["model"] as? String ?? model)==model,
+              reply["success"] as? Bool==true || reply["unloaded"] as? Bool==true ||
+                ["unloaded","not loaded"].contains(Catalog.status(reply) ?? "") else{throw Issue("未确认引擎卸载模型")}
+        let after=try await json("/v1/models",timeout:4)
+        guard let remaining=after["data"] as? [Object],!remaining.contains(where:{
+            $0["id"] as? String==model && ($0["is_loaded"] as? Bool==true ||
+                ["ready","loaded","running","active","serving"].contains(Catalog.status($0) ?? ""))
+        }) else{throw Issue("未确认引擎卸载模型")}
+    }
+
     private func releaseEngine() async -> Bool {
         if let p=process {
+            var timeout:Task<Void,Never>?
             await withCheckedContinuation { continuation in
                 engineExit=continuation
                 guard p.isRunning else{return} // terminationHandler is already queued on the main actor
                 if let owner=strataOwner {try? owner.close();strataOwner=nil}
                 else {p.terminate()}
-                Task { [weak self] in
-                    try? await Task.sleep(for:.seconds(5))
-                    guard self?.process === p,p.isRunning,p.processIdentifier>0 else{return}
+                timeout=Task { [weak self,weak p] in
+                    do {try await Task.sleep(for:.seconds(5))} catch {return}
+                    guard let p,self?.process === p,p.isRunning,p.processIdentifier>0 else{return}
                     kill(p.processIdentifier,SIGKILL)
                 }
             }
+            timeout?.cancel()
         }else if loadedHere {
             do {
                 if ollama {_=try await json("/api/generate",["model":tag,"keep_alive":0],timeout:20)}
@@ -1679,65 +2404,153 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
     }
 
     private func cleanupEngine() {
+        exitWatch?.cancel();exitWatch=nil;controlledService=nil
         try? strataOwner?.close()
         strataOwner=nil;upstreamKey=nil
         if let dir=strataDirectory {
             do {try fm.removeItem(at:dir)}
-            catch {self.error="未能清理 Strata 临时配置"}
+            catch {self.error="未能清理引擎临时配置"}
             strataDirectory=nil
         }
         loadedHere=false
     }
 
-    func stop(){
+    func stop(releaseControl:Bool=true,onDemand:Bool=false){
         cancelLaunchTask()
-        if phase == .stopping {pending=nil;return}
+        if phase == .stopping {pending=nil;if !releaseControl {disconnectOnError=true};return}
         guard phase != .off else{return}
         checking?.cancel();checking=nil
-        phase = .stopping;localAPI.stop();reply?.cancel()
+        if releaseControl,phase == .ready,let control=controlledService {
+            guard !generating,!servingAPI else {pending=nil;showNotice("模型正在使用 请稍后停止");return}
+            error=""
+            phase = .stopping
+            disconnectOnError=false
+            Task {
+                do {try await stopControlled(control)}
+                catch {
+                    if !disconnectOnError,await Task.detached(operation:{control.current()}).value {
+                        pending=nil
+                        phase = .ready
+                        self.error=(error as? Issue)?.message ?? "未确认引擎卸载模型"
+                        return
+                    }
+                }
+                finish()
+            }
+            return
+        }
+        phase = .stopping
+        if !routingEnabled {localAPI.stop()}
+        else if !onDemand {
+            localAPI.cancelRequests()
+            currentShare.server.cancelRequests()
+        }
+        reply?.cancel()
         let opening=work,resuming=wakeTask,releasing=idleRelease,answering=reply
         // Keep an external load's reply so its new instance can be unloaded.
         if process != nil || !awaitingLoad {opening?.cancel();resuming?.cancel()}
-        Task {
+        stoppingTask=Task {
             await opening?.value
             _=await resuming?.value
             await releasing?.value
             _=await releaseEngine()
             // Let the old reply restore its draft or commit partial text before moving on.
             await answering?.value
-            finish()
+            finish(onDemand:onDemand)
+            stoppingTask=nil
         }
     }
-    private func finish(){
+    private func finish(onDemand:Bool=false){
         checking?.cancel();checking=nil
-        localAPI.stop()
+        if !routingEnabled {localAPI.stop()}
         cleanupEngine()
         sleeping=false;waking=false
         borrowed=false;actualContext=nil;instance=""
         let entries=clientEntries()
+        if pending==nil && restoreOneOnStop {changeMode(true,automatic:true)}
         port=portFor(selected,entries:entries)
         phase = .off
         if let next=pending {
             pending=nil
-            apply(next.model,entries:entries)
-            start(entries:entries,headers:next.headers)
+            apply(next.model,entries:entries,onDemand:onDemand)
+            start(entries:entries,headers:next.headers,existing:nil,onDemand:onDemand)
+        }else {refreshRouting()}
+    }
+    // Interactive images use the same validated loopback route as other clients.
+    // The relay wakes the engine and records a completed result exactly once.
+    private func sendImage(_ model:LocalModel,input:String) {
+        guard input.unicodeScalars.count<=4096 else{showNotice("图片描述最长 4096 个字符");return}
+        guard !model.requiresImage || !imageInputs.isEmpty else{showNotice("请先添加参考图");return}
+        if let warning=model.referenceWarning(imageInputs.count) {showNotice(warning);return}
+        let original=draft,images=imageInputs,previous=turns
+        let store=imageStore(model)
+        let destination=unifiedAccess ? LANAccess.alias:model.name
+        let size=imageSize,steps=imageSteps,strength=imageStrength
+        error="";draft="";imageInputs=[];generating=true
+        reply=Task {
+            var group:[String:String]?
+            defer {generating=false;scheduleIdle()}
+            do {
+                try Task.checkCancellation()
+                if !images.isEmpty {
+                    group=try await Task.detached(priority:.userInitiated) {
+                        guard images.reduce(0,{$0+$1.count})<=ImageStore.maxBatch,
+                              images.allSatisfy({ImageStore.validInput($0)}) else{throw Issue("请检查参考图格式和大小")}
+                        do {return try store.references(images)}
+                        catch {throw Issue("参考图暂存失败 请检查磁盘空间")}
+                    }.value
+                }
+                try Task.checkCancellation()
+                var incoming=group.map{[$0]} ?? []
+                incoming.append(["role":"user","content":input])
+                incoming.append(["role":"assistant","content":""])
+                turns=Array((previous+incoming).suffix(Self.chatLimit))
+                var req=try request(images.isEmpty ? ImageOptions.generate:ImageOptions.edit,at:endpoint)
+                req.httpMethod="POST"
+                req.setValue("application/json",forHTTPHeaderField:"Content-Type")
+                req.httpBody=try await Task.detached(priority:.userInitiated) {
+                    var body:Object=["model":destination,"prompt":input,"size":size,"steps":steps]
+                    if let first=images.first {
+                        if images.count==1 {body["image"]=first.base64EncodedString()}
+                        else {body["images"]=images.map{$0.base64EncodedString()}}
+                        if model.canSetStrength {body["strength"]=strength}
+                    }
+                    return try JSONSerialization.data(withJSONObject:body,options:.withoutEscapingSlashes)
+                }.value
+                try Task.checkCancellation()
+                req.timeoutInterval=EngineTimeout.generation
+                let (data,response)=try await session.data(for:req)
+                try Task.checkCancellation()
+                guard (response as? HTTPURLResponse)?.statusCode==200 else{
+                    throw Issue("生成失败 请检查模型组件和可用内存")
+                }
+                let saved=try await store.saveResponse(data)
+                if Task.isCancelled {store.discard(saved);throw CancellationError()}
+                turns[turns.count-1]=saved
+                for old in previous.prefix(max(0,previous.count+incoming.count-Self.chatLimit)) {store.discard(old)}
+            } catch {
+                if let group {store.discard(group)}
+                turns=previous
+                if draft.isEmpty {draft=original}
+                if imageInputs.isEmpty {imageInputs=images}
+                if !Task.isCancelled {self.error=(error as? Issue)?.message ?? "图片生成中断 请重试"}
+            }
         }
     }
     func send(){
         let original=draft
         let input=original.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !input.isEmpty, phase == .ready, !generating, let model=selected else{return}
+        if model.isImage {sendImage(model,input:input);return}
         error="";draft="";generating=true
-        turns.append(["role":"user","content":input])
-        let messages=turns
-        turns.append(["role":"assistant","content":""])
+        let previous=turns
+        let messages=Array(previous.suffix(Self.chatLimit-2))+[["role":"user","content":input]]
+        turns=messages+[["role":"assistant","content":""]]
         reply=Task {
             var answer=""
-            var nextUpdate=ContinuousClock.now
-            let interrupted="模型回复中断，请重试。"
             defer {
                 if answer.isEmpty {
-                    turns.removeLast(2)
+                    turns=previous
                     if draft.isEmpty {draft=original}
                 } else if turns.last?["content"] != answer {
                     turns[turns.count-1]["content"]=answer
@@ -1752,77 +2565,20 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil)throws->Int {
                     try Task.checkCancellation()
                 }
                 guard phase == .ready else{return}
-                var body:Object=["model":chatName,"messages":messages,"stream":true]
-                if ollama {
-                    if !borrowed {body["keep_alive"]=process == nil ? 300 : -1;body["options"]=["num_ctx":contextTokens]}
-                    if tag.lowercased().contains("qwen4"){body["think"]="high"}
-                }else{
-                    body["stream_options"]=["include_usage":true]
+                let chat=ChatStream(model:chatName,messages:messages,ollama:ollama,
+                                    keepAlive:borrowed ? nil:(process == nil ? 300 : -1),
+                                    contextTokens:contextTokens,think:tag.lowercased().contains("qwen4"))
+                let req=try request(ollama ? "/api/chat":"/v1/chat/completions")
+                let result=await chat.read(req,using:session) {text in
+                    self.turns[self.turns.count-1]["content"]=text
                 }
-                var req=try request(ollama ? "/api/chat":"/v1/chat/completions",body)
-                req.timeoutInterval=EngineTimeout.generation
-                let (stream,response)=try await session.bytes(for:req)
-                let status=(response as? HTTPURLResponse)?.statusCode ?? 0
-                if !(200...299).contains(status) {
-                    var data=Data()
-                    for try await byte in stream {
-                        data.append(byte)
-                        if data.count>=8192 {break}
-                    }
-                    if status==429 || status==503 {throw Issue("服务繁忙，请稍后重试。")}
-                    let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object
-                    throw serviceError(obj) ?? Issue("HTTP \(status) 请求失败，请重试。")
-                }
-                var complete=false, limit=false
-                var measured=ReplyUsage()
-                var lines=stream.lines.makeAsyncIterator()
-                while let line=try await lines.next() {
-                    try Task.checkCancellation()
-                    if line.isEmpty || line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {continue}
-                    let event=line.hasPrefix("data:")
-                    let raw=event ? String(line.dropFirst(5)).trimmingCharacters(in:.whitespaces) : line
-                    if raw=="[DONE]" {complete=true;break}
-                    if raw.isEmpty {continue}
-                    var data=Data(raw.utf8)
-                    // Some engines ignore stream:true and return a single multi-line JSON object.
-                    if !event && response.mimeType=="application/json" {
-                        while let rest=try await lines.next() {
-                            guard data.count+rest.utf8.count<16*1024*1024 else{throw Issue(interrupted)}
-                            data.append(10)
-                            data.append(contentsOf:rest.utf8)
-                        }
-                    }
-                    guard let obj=(try? JSONSerialization.jsonObject(with:data)) as? Object else{throw Issue(interrupted)}
-                    if let issue=serviceError(obj) {throw issue}
-                    if ReplyUsage.failed(obj) {throw Issue(interrupted)}
-                    measured.update(obj)
-                    let choice=(obj["choices"] as? [Object])?.first
-                    let message=choice?["message"] as? Object
-                    if (choice?["finish_reason"] as? String ?? obj["done_reason"] as? String)=="length" {limit=true}
-                    let msg=(obj["message"] as? Object) ?? (choice?["delta"] as? Object) ?? (answer.isEmpty ? message:nil)
-                    if let text=msg?["content"] as? String,!text.isEmpty {
-                        answer+=text
-                        // Publish the first text immediately, then coalesce bursts of tokens.
-                        if ContinuousClock.now >= nextUpdate {
-                            turns[turns.count-1]["content"]=answer
-                            nextUpdate = .now + .milliseconds(33)
-                        }
-                    }
-                    if obj["done"] as? Bool == true {complete=true;break}
-                    // Compatible engines can send usage after the final content delta.
-                    if choice?["finish_reason"] is String || (!event && message != nil) {complete=true}
-                }
-                guard complete else{throw Issue(interrupted)}
+                answer=result.answer
                 try Task.checkCancellation()
-                // A reasoning-only response can consume the entire output budget without visible text.
-                let counts=measured.result
-                if !answer.isEmpty || (limit && (counts?.output ?? 0)>0) {
-                    usage.record(counts ?? UsageCount(calls:1),model:model)
-                }
-                if answer.isEmpty {throw Issue("未收到文本回复，请重试。")}
+                if let counts=result.usage {usage.record(counts,model:model)}
+                if let issue=result.issue {throw issue}
             } catch {
                 if !Task.isCancelled {
-                    self.error=(error as? Issue)?.message ?? interrupted
+                    self.error=(error as? Issue)?.message ?? ChatStream.interrupted
                 }
             }
         }

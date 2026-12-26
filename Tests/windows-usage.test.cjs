@@ -22,6 +22,51 @@ function profile(t) {
     return {dir,open};
 }
 
+test('mistral.rs 只按输出耗时或输出速度计量，不混入提示处理时间',()=>{
+    const counts={prompt_tokens:32,completion_tokens:10,avg_tok_per_sec:14,total_time_sec:3};
+    assert.equal(responseCounts({usage:counts}).seconds,0);
+    for (const timing of [{avg_compl_tok_per_sec:20},{total_completion_time_sec:0.5,avg_compl_tok_per_sec:19.999}]) {
+        const reply=responseCounts({usage:{...counts,...timing}});
+        assert.deepEqual([reply.timedTokens,reply.seconds],[10,0.5]);
+        const split=new ReplyUsage();
+        split.update({usage:timing});
+        split.update({usage:counts});
+        assert.equal(split.result().seconds,0.5);
+    }
+});
+
+test('保留部分用量和真实合计，合并分帧计数，忽略错误字段，不补猜缺失项',()=>{
+    const input=responseCounts({usage:{input_tokens:12,output_tokens:true,input_tokens_details:{cached_tokens:3}}});
+    assert.deepEqual([input.input,input.cache,input.missingOutput,input.seconds],[9,3,1,0]);
+    const output=responseCounts({response:{usage:{prompt_tokens:-1,output_tokens:8,total_tokens:20}}});
+    assert.deepEqual([output.missingInput,output.output,output.unassigned],[1,8,12]);
+    const only=responseCounts({usage:{total_tokens:9}});
+    assert.deepEqual([only.unassigned,only.missingInput,only.missingOutput,only.seconds],[9,1,1,0]);
+    assert.equal(responseCounts({usage:{total_tokens:0}}).reported,1);
+    for (const usage of [{},{total_tokens:true},{prompt_tokens:'7',completion_tokens:-1,total_tokens:0.1}])
+        assert.equal(responseCounts({usage}),null);
+    for (const frames of [[{input_tokens:12},{total_tokens:20},{output_tokens:8}],
+        [{input_tokens:13,total_tokens:99},{input_tokens:12,output_tokens:8}],
+        [{total_tokens:20},{completion_tokens:4},{completion_tokens:8},{prompt_tokens:12}]]) {
+        const meter=new ReplyUsage();
+        for (const usage of frames) meter.update({usage});
+        assert.deepEqual(meter.result(),responseCounts({usage:{prompt_tokens:12,completion_tokens:8}}));
+    }
+});
+
+test('同一模型有无 Token 的图片记录混合保存，只有输出的计时参与速度',t=>{
+    const {open}=profile(t),item={id:'mixed'};
+    const book=open();
+    for (const usage of [{prompt_tokens:7},{total_tokens:12},{completion_tokens:16},{}]) {
+        const count=responseCounts({usage}) ?? {calls:1,reported:0,input:0,output:0,cache:0};
+        book.record(item,'chat',{...count,images:1,imageSeconds:5,timedTokens:count.output,seconds:count.output ? 5:0});
+    }
+    book.close();
+    const {total}=open().snapshot(item).periods[2];
+    assert.deepEqual([total.calls,total.reported,total.images,total.input,total.output,total.unassigned],[4,3,4,7,16,12]);
+    assert.deepEqual([total.missingInput,total.missingOutput,total.seconds,total.timedTokens],[2,2,5,16]);
+});
+
 test('旧 JSON 保持只读，新用量按日期、身份与来源增量保存，重开不重复累计',t=>{
     const {dir,open}=profile(t);
     const item={name:'C:\\private\\sample.gguf',id:'private-model-id'};
@@ -53,6 +98,89 @@ test('旧 JSON 保持只读，新用量按日期、身份与来源增量保存�
     const {total,local,lan}=open().snapshot(item,true,null).periods[2];
     assert.deepEqual([total.calls,total.reported,total.input,local.calls,lan.calls],[6,5,75,5,1]);
     assert.equal(fs.readFileSync(old,'utf8'),baseline);
+});
+
+test('重置覆盖文本和图片、旧 JSON 与恢复表，写锁或事务失败时保留待保存用量',t=>{
+    const {dir,open}=profile(t),item={id:'a',name:'text'},other={id:'b',name:'image'};
+    const values=responseCounts({usage:{input_tokens:4,output_tokens:2}});
+    const old=path.join(dir,'usage.json'),legacy=JSON.stringify([{day:'2026-01-01',model:item.name,source:'chat',values}]);
+    fs.writeFileSync(old,legacy);
+    const first=open();
+    first.record(item,'chat',values);
+    first.record(other,'lan',{...values,images:1,imageSeconds:2});
+    first.close();
+    const db=new DatabaseSync(first.file);
+    try {
+        db.exec("UPDATE daily SET totals='broken' WHERE source='chat'");
+        const book=open(),total=model=>book.snapshot(model,true).periods[2].total;
+        book.record(item,'chat',values);
+        db.exec('BEGIN IMMEDIATE');
+        book.record(item,'chat',values);
+        assert.throws(()=>book.reset());
+        assert.equal(total(item).calls,3);
+        db.exec('ROLLBACK');
+        db.exec("CREATE TRIGGER fail_reset BEFORE INSERT ON usage_flags BEGIN SELECT RAISE(ABORT,'busy'); END");
+        assert.throws(()=>book.reset());
+        assert.equal(total(item).calls,3);
+        assert.equal(total(other).images,1);
+        assert.equal(db.prepare('SELECT count(*) n FROM daily').get().n,2);
+        db.exec('DROP TRIGGER fail_reset');
+        assert.equal(fs.readFileSync(old,'utf8'),legacy);
+        book.reset();
+        assert(!fs.existsSync(old));
+        fs.writeFileSync(old,legacy);
+        for (const model of [item,other]) {
+            const data=book.snapshot(model,true);
+            assert(!data.failed);
+            assert(data.periods.every(p=>!p.total.calls && !p.total.images && !p.total.input));
+        }
+        assert(!db.prepare('SELECT 1 FROM daily_recovery').get());
+        book.record(item,'chat',values);
+        book.close();
+        assert(db.prepare('SELECT 1 FROM daily').get());
+        const next=open();
+        assert.equal(next.snapshot(item,true).periods[2].total.calls,1);
+        assert.equal(next.snapshot(other,true).periods[2].total.calls,0);
+        next.reset();
+        next.close();
+        fs.writeFileSync(old,legacy);
+        db.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+        const delayed=open();
+        assert.equal(delayed.snapshot(item,true).periods[2].total.calls,0);
+        db.exec('ROLLBACK');
+        delayed.record(item,'chat',values);
+        assert.equal(delayed.snapshot(item,true).periods[2].total.calls,1);
+    } finally {db.close();}
+});
+
+test('重置不删除同名的其他文件、读取后替换的文件或链接目标',t=>{
+    const values={calls:1,reported:1,input:1,cache:0,output:2,timedTokens:0,seconds:0};
+    const row={day:'2026-01-01',model:'example',source:'chat',values};
+    for (const content of ['[]','user content',JSON.stringify([{...row,note:'user data'}])]) {
+        const {dir,open}=profile(t),old=path.join(dir,'usage.json');
+        fs.writeFileSync(old,content);
+        open().reset();
+        assert.equal(fs.readFileSync(old,'utf8'),content);
+    }
+    const {dir,open}=profile(t),old=path.join(dir,'usage.json');
+    fs.writeFileSync(old,JSON.stringify([row]));
+    const book=open();
+    fs.writeFileSync(old,'new user file');
+    book.reset();
+    assert.equal(fs.readFileSync(old,'utf8'),'new user file');
+    const other=profile(t),target=path.join(other.dir,'mine.json'),link=path.join(other.dir,'usage.json');
+    fs.writeFileSync(target,JSON.stringify([row]));
+    fs.symlinkSync(target,link);
+    other.open().reset();
+    assert(fs.lstatSync(link).isSymbolicLink());
+    assert.deepEqual(JSON.parse(fs.readFileSync(target,'utf8')),[row]);
+    const source=profile(t),db=source.open();
+    db.record({id:'a'},'chat',values);
+    db.close();
+    const linked=profile(t);
+    fs.symlinkSync(db.file,path.join(linked.dir,'usage.sqlite'));
+    assert.throws(()=>linked.open().reset());
+    assert.equal(source.open().snapshot({id:'a'}).periods[2].total.calls,1);
 });
 
 test('本机用量被锁时保留不同来源的待保存计数，下次写入或退出时重试',t=>{

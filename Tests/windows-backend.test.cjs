@@ -269,7 +269,7 @@ test('Ollama 总大小含配置层，同名同大小只出现一次，同名不�
     }
     const {models,contextOptions,context}=await b.invoke('scan');
     assert.deepEqual(contextOptions,[8,16,32,64,128,256,512,1024]);
-    assert.ok(context<=32);
+    assert.equal(context,1024);
     assert.deepEqual(models.filter(m=>m.name==='local:a').map(m=>m.backend),['Ollama 服务']);
     assert.deepEqual(models.filter(m=>m.name==='local:b').map(m=>m.size).sort(),[1409,1500]);
     for (const item of models.filter(m=>m.backend==='Ollama 服务')) b.usage.record(item,'lan',null);
@@ -337,6 +337,7 @@ test('只查询当前服务模型的上限，精确保存并传递非整 K 档�
     const start=await b.invoke('scan');
     assert.deepEqual(calls,['a']);
     assert.deepEqual(start.contextOptions,[8,16,32,64,limit/1024]);
+    assert.equal(start.context,limit/1024);
     await b.invoke('context',limit/1024);
     const restored=new Backend(opts);
     assert.equal((await restored.invoke('scan')).context,limit/1024);
@@ -351,6 +352,7 @@ test('只查询当前服务模型的上限，精确保存并传递非整 K 档�
     await b.invoke('stop');
     const studio=await b.invoke('select',start.models.find(m=>m.name==='studio').id);
     assert.deepEqual(studio.contextOptions,[8,16,32,64,128]);
+    assert.equal(studio.context,128);
     assert.equal((await b.invoke('start')).actualContext,4096);
 });
 
@@ -476,6 +478,9 @@ test('LM Studio 休眠后重新核对引擎并转发到新实例，唤醒失败�
     assert.equal((await closing).phase,'off');
     assert.deepEqual(sent,['session-2']);
     assert.deepEqual(unloaded,['session-1','session-2','session-3']);
+    assert.equal((await generate()).status,200);
+    assert.deepEqual(sent,['session-2','session-4']);
+    await b.invoke('quit');
     await assert.rejects(generate());
 });
 
@@ -540,8 +545,68 @@ test('流式对话首字立即推送，后续只发增量，末帧完整收尾',
     const completed=await sending;
     assert.deepEqual(states.map(s=>[s.generating,s.turns.at(-1).content]),[[true,''],[false,'👋早安！']]);
     assert.equal(completed.turns.at(-1).content,'👋早安！');
+    const current=b.s.conversationId;
+    b.histories.set(current,b.s.turns);
+    b.histories.set('other',[{role:'user',content:'其他模型'}]);
     await b.invoke('clear');
     assert.deepEqual(b.snapshot().turns,[]);
+    assert.equal(b.s.replyId,replyId+1);
+    assert(!b.histories.has(current));
+    assert.equal(b.histories.get('other')[0].content,'其他模型');
+});
+
+test('按实际回复分帧，兼容 JSON 标头的长流式多行响应以及未标注类型的多行 JSON',async t=>{
+    const first='长段😀'.repeat(65536),suffix='接续'.repeat(5000);
+    const {b}=await fixture(t,(url,data,json,res)=>{
+        if (url==='/api/tags') return json({models:[{name:'local',size:100}]});
+        if (url==='/api/show') return json({});
+        if (url==='/api/ps') return json({models:[{name:'local'}]});
+        if (url==='/api/chat') {
+            if (data.messages.at(-1).content==='多行')
+                return res.end(JSON.stringify({message:{content:'正文'},done:true},null,2));
+            res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
+            res.write(JSON.stringify({message:{content:first},done:false})+'\r\n');
+            return res.end(JSON.stringify({message:{content:suffix},done:true}));
+        }
+        res.writeHead(404).end();
+    });
+    await b.invoke('scan');
+    await b.invoke('start');
+    const deltas=[];
+    b.notify=(event,payload)=>{if (event==='reply') deltas.push(payload);};
+    const long=await b.invoke('send','长回复');
+    assert.equal(long.error,'');
+    assert(long.turns.at(-1).content===first+suffix);
+    assert(deltas[0].text===first);
+    const pretty=await b.invoke('send','多行');
+    assert.equal(pretty.error,'');
+    assert.equal(pretty.turns.at(-1).content,'正文');
+});
+
+test('纯文字每个模型仅保留 100 条，满额后新回复成功可见，失败还原历史',async t=>{
+    const {b}=await fixture(t,(url,data,json,res)=>{
+        if (url==='/api/tags') return json({models:[{name:'local',size:100}]});
+        if (url==='/api/show') return json({});
+        if (url==='/api/ps') return json({models:[{name:'local'}]});
+        if (url==='/api/chat') {
+            assert.equal(data.messages.length,99);
+            assert.equal(data.messages[0].role,'user');
+            return json({message:{content:data.messages.at(-1).content==='新提问'?'新回答':''},done:true});
+        }
+        res.writeHead(404).end();
+    });
+    await b.invoke('scan');
+    await b.invoke('start');
+    b.s.turns=Array.from({length:100},(_,i)=>({role:i%2?'assistant':'user',content:String(i)}));
+    const inFlight=b.invoke('send','新提问');
+    assert.equal(b.s.turns.length,100);
+    const success=await inFlight;
+    assert(!success.chatRolledBack);
+    assert.equal(success.turns.length,100);
+    assert.deepEqual([success.turns[0].content,success.turns.at(-1).content],['2','新回答']);
+    const failure=await b.invoke('send','失败');
+    assert(failure.chatRolledBack);
+    assert.deepEqual(failure.turns,success.turns);
 });
 
 test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空回复和手动停止各自处理', {timeout:5000},async t=>{
@@ -695,6 +760,8 @@ http.createServer((req,res)=>{
     assert.equal(stopped.readySince,null);
     assert.equal(clientURL(),run.endpoint+'/v1');
     assert.equal(stopped.endpoint,run.endpoint);
+    assert.equal((await fetch(run.endpoint+'/health')).status,200);
+    await b.invoke('quit');
     const next=new Backend(opts);
     assert.equal((await next.invoke('initialize')).endpoint,run.endpoint);
     await next.invoke('quit');
@@ -786,6 +853,33 @@ test('自动统计复用快照，跟踪 OpenCode 数据库和 WAL，跨月及本
     assert.equal(b.usage.rows.length,2);
 });
 
+test('设置重置所有模型的统计，旧查询不回填，重启后只统计新请求且保留外部数据库',async t=>{
+    const {b,home,opts}=await fixture(t,(_url,_data,json)=>json({models:[{name:'one',size:100}]}));
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(file(home,'.local/share/opencode/opencode.db',''));
+    t.after(()=>db.close());
+    db.exec('CREATE TABLE session_message(type TEXT,time_created INTEGER,data TEXT)');
+    db.prepare('INSERT INTO session_message VALUES (?,?,?)').run('assistant',b.usage.legacyBefore-1,
+        JSON.stringify({model:{id:'one',providerID:'ollama'},tokens:{input:10,output:5}}));
+    const state=await b.invoke('initialize');
+    assert.equal((await b.usageReport(true)).periods[2].total.calls,1);
+    const old=b.usageReport(true);
+    const reset=await b.invoke('resetUsage');
+    assert(reset.usageReset);
+    assert.equal(reset.selected.id,state.selected.id);
+    assert.equal((await old).periods[2].total.calls,0);
+    assert(!(await b.usageReport(true)).unavailable);
+    b.usage.record(state.selected,'lan',null);
+    await b.invoke('quit');
+    const next=new Backend(opts);
+    try {
+        await next.invoke('initialize');
+        const totals=(await next.usageReport(true)).periods[2];
+        assert.deepEqual([totals.total.calls,totals.openCode.calls,totals.lan.calls],[1,0,1]);
+        assert.equal(db.prepare('SELECT count(*) n FROM session_message').get().n,1);
+    } finally {await next.invoke('quit');}
+});
+
 test('自动统计在模型切换和退出时取消，数据库暂时不可用时保留同模型结果并允许强制重试',async t=>{
     const {b,home}=await fixture(t,(_url,_data,json)=>json({models:[{name:'one',size:100},{name:'two',size:200}]}));
     const {DatabaseSync}=require('node:sqlite');
@@ -851,6 +945,38 @@ test('同名文件独立计量，旧记录仅在同名唯一时合并，切回�
     assert.equal((await read()).total.input,500);
     assert.equal(app.usage.rows.length,3);
     checkUsagePrivacy(app.usage,'local.gguf');
+});
+
+test('运行中只增量扫描新目录，不更换正在服务的模型和端口，也不刷新或移除',async t=>{
+    const calls=[];
+    const {b,home}=await fixture(t,(url,data,json,res)=>{
+        calls.push(url);
+        if (url==='/api/tags') return json({models:[{name:'live',size:100}]});
+        if (url==='/api/show') return json({capabilities:['completion']});
+        if (url==='/api/ps') return json({models:[{name:'live',context_length:4096}]});
+        res.writeHead(404).end();
+    });
+    engineFile(home);
+    await b.invoke('scan');
+    const ready=await b.invoke('start');
+    assert.equal(ready.phase,'ready');
+    const {selected,endpoint,actualContext}=b.s,track=b.track;
+    const count=calls.length,dir=path.join(home,'manual');
+    file(dir,'added.gguf',gguf());
+    await b.invoke('addFolder',dir);
+    await b.invoke('addFolder',dir);
+    await b.invoke('scan');
+    const result=await b.invoke('removeFolder',dir);
+    assert.equal(result.models.length,2);
+    assert(result.models.some(m=>m.name==='added'));
+    assert.deepEqual(result.folders,[dir]);
+    assert.equal(calls.length,count);
+    assert.equal(b.track,track);
+    assert.equal(b.s.selected,selected);
+    assert.equal(result.endpoint,endpoint);
+    assert.equal(result.actualContext,actualContext);
+    assert.equal(result.phase,'ready');
+    assert.equal(result.scanning,false);
 });
 
 test('首次扫描后缓存空列表，仅手动刷新重新发现，单独添加目录不查询服务',async t=>{
@@ -968,6 +1094,41 @@ test('Ollama 切换磁盘和服务仅对已验证同一清单保留对话，不�
     assert.equal(replacement.selected.id,disk.selected.id);
     assert.notEqual(replacement.conversationId,disk.conversationId);
     assert.equal(replacement.turns.length,0);
+});
+
+test('自动连接随唯一已验证的 Ollama 清单双向迁移，不按名称和大小猜测',async t=>{
+    const content=JSON.stringify({layers:[layer(42)]});
+    const digest=require('node:crypto').createHash('sha256').update(content).digest('hex');
+    let models=[];
+    const {b,home,opts}=await fixture(t,(url,data,json)=>{
+        if (url==='/api/tags' || url==='/api/ps') return json({models});
+        if (url==='/api/show') return json({capabilities:['completion']});
+        assert.fail('不应启动或卸载外部模型');
+    });
+    engineFile(home,'ollama.exe');
+    blob(path.join(home,'.ollama/models'),42);
+    file(home,'.ollama/models/manifests/registry.ollama.ai/library/local/latest',content);
+    const disk=(await b.invoke('initialize')).selected;
+    await b.invoke('autoConnect',true);
+    models=[{name:disk.name,size:42,digest}];
+    const live=(await b.invoke('scan')).selected;
+    assert.notEqual(live.id,disk.id);
+    assert.equal(JSON.parse(fs.readFileSync(b.path,'utf8')).lastId,live.id);
+    await b.invoke('quit');
+    const next=new Backend(opts);
+    t.after(()=>next.invoke('quit'));
+    await next.invoke('initialize');
+    await next.track?.loading;
+    assert.equal(next.s.phase,'ready',next.s.error);
+    assert(next.s.borrowed);
+    await next.invoke('stop');
+    models=[];
+    assert.equal((await next.invoke('scan')).selected.id,disk.id);
+    assert.equal(next.lastId,disk.id);
+    models=[{name:disk.name,size:42}];
+    const unverified=await next.invoke('scan');
+    assert.notEqual(unverified.selected.id,disk.id);
+    assert.equal(next.lastId,disk.id);
 });
 
 test('Ollama 仅为同端口同名同大小同摘要服务复用缺少的详情，保留新值且不复用路径',async t=>{
@@ -1329,6 +1490,7 @@ test('非默认服务端口贯穿发现、启动、缓存和服务改址，更�
     const cached=JSON.parse(fs.readFileSync(b.path,'utf8'));
     cached.catalog.find(m=>m.name==='local').servicePort=opts.ports.ollama;
     fs.writeFileSync(b.path,JSON.stringify(cached));
+    await b.invoke('quit');
     const restored=new Backend(opts);
     await restored.invoke('initialize');
     const reconnect=await restored.invoke('start');
@@ -1355,6 +1517,10 @@ test('OpenCode 仅修改独用的本机地址，保留注释、远程配置和�
     assert.equal(read()?.port,11434);
     assert.equal(ports.sync(read(),11435),true);
     assert.equal(fs.readFileSync(config,'utf8'),'\uFEFF'+before.replace('localhost:11434','localhost:11435'));
+    const shared=before.replace('"a":{}','"a":{},"image":{"modelID":"a","type":"image"}');
+    fs.writeFileSync(config,shared);
+    assert.deepEqual(read().models,['a']);
+    assert.equal(ports.sync(read(),11435),true);
     const multi=before.replace('"a":{}','"a":{},"b":{}');
     fs.writeFileSync(config,multi);
     assert.equal(ports.sync(read(),11436),false);
@@ -1422,6 +1588,9 @@ test('本地服务按模型统计不同客户端，流式和普通响应均只�
     assert.equal((await total()).input,4);
     assert.equal((await total()).calls,1);
     await b.invoke('stop');
+    assert.equal((await fetch(base+'/v1/models')).status,200);
+    assert.equal(b.s.phase,'off');
+    await b.invoke('quit');
     await assert.rejects(fetch(base+'/v1/models'));
 });
 
@@ -1742,6 +1911,17 @@ test('Windows 仅从本机监听进程识别引擎，Python 限定显式服务�
         assert.equal(engine('python.exe "-m" "serve.server" "--engine=strata"'),'strata');
         assert.equal(engine('python.exe -m serve.server --engine-bin "D:\\AI Tools\\bin\\basalt.exe" --config local.json'),'basalt');
         assert.equal(engine('python.exe -m serve.server --engine-bin=D:/bin/basalt.exe'),'basalt');
+        assert.equal(engine('python -m serve.server --engine-bin "D:\\AI Tools\\Basalt-Ada\\bin\\basalt.exe"'),'basalt-ada');
+        assert.equal(engine('python -m serve.server --engine-bin=C:/basalt-v0.11.0-ada.3-windows-x64/bin/basalt.exe'),'basalt-ada');
+        assert.equal(engine('python -m serve.server --engine-bin D:/NotBasalt-Ada/bin/basalt.exe'),'basalt');
+        assert.equal(engine('python -m serve.server --engine maya --config local.json'),'projectmaya');
+        assert.equal(engine('python -u "C:\\AI Lab\\project-maya\\serve\\server.py" "--engine=maya"'),'projectmaya');
+        assert.equal(engine('python D:/project-maya/serve/server.py --engine=strata'),'projectmaya');
+        assert.equal(engine('python "C:\\Models and Apps\\PolyStrata\\terminal\\serve\\server.py" --engine strata'),'polystrata');
+        assert.equal(engine('"C:\\AI Lab\\PolyStrata\\terminal\\.venv\\Scripts\\python.exe" -m serve.server --engine=strata'),'polystrata');
+        assert.equal(engine('python -m serve.server --engine strata --config D:/PolyStrata/terminal/strata-qwen.json'),'polystrata');
+        assert.equal(engine('python -m serve.server --engine strata --prompt D:/PolyStrata/terminal/strata-qwen.json'),'strata');
+        assert.equal(engine('python D:/NotPolyStrata/terminal/serve/server.py --engine strata'),'strata');
         assert.equal(engine('python.exe -m serve.server --engine-bin D:/bin/notbasalt.exe'),undefined);
         assert.equal(engine('python.exe -m serve.server --prompt "--engine-bin D:/bin/basalt.exe"'),undefined);
         assert.equal(engine('python.exe -I -X utf8 "D:\\AI Tools\\strata.py" "serve" --profile tiny'),'strata');
@@ -1759,15 +1939,20 @@ test('Windows 仅从本机监听进程识别引擎，Python 限定显式服务�
             'python -cfoo\\vllm.exe serve tiny','python -cfoo\\koboldcpp.py --model tiny','python -X utf8 -c test -m llama_cpp.server',
             'python "-cfoo\\sglang.exe" serve tiny',
             'python -m serve.server --engine mock','python -m serve.server --engine strata-other',
+            'python -m serve.server --engine maya-demo','python -m serve.server --prompt --engine maya',
+            'python -m serve.server --prompt --engine-bin D:/Basalt-Ada/bin/basalt.exe',
+            'python -c "D:/PolyStrata/terminal/serve/server.py --engine strata"','python polystrata.py benchmark',
             'python -m serve.server --prompt "--engine strata"','python server.py --engine strata',
             'python C:\\unrelated\\server.py --engine strata','python -m unrelated.serve.server --engine strata',
             'python -c "import serve.server" --engine strata','python script.py -m serve.server --engine strata',
             'python not-strata.py serve','python strata.py inspect','python strata.py serve-other',
             'python -c "print(42)" -m sglang.launch_server','python script.py --args "-m llama_cpp.server"'])
             assert.equal(engine(invalid),undefined);
-        return 'vllm 8000\r\nollama 11434\r\nstudio 1234\r\nproxy 8800\r\nvllm 8000\r\nsglang 70000\r\nstrata 8100';
+        return 'vllm 8000\r\nollama 11434\r\nstudio 1234\r\nproxy 8800\r\nvllm 8000\r\nsglang 70000\r\nstrata 8100\n'+
+            'polystrata 8101\nprojectmaya 8102\nbasalt-ada 8103\ninferssd 8104';
     });
-    assert.deepEqual(found,['compatible:8000:vllm','ollama:11434','studio:1234','compatible:8100:strata']);
+    assert.deepEqual(found,['compatible:8000:vllm','ollama:11434','studio:1234','compatible:8100:strata',
+        'compatible:8101:polystrata','compatible:8102:projectmaya','compatible:8103:basalt-ada','compatible:8104:inferssd']);
     assert.equal(ports.apiEngine(found,8000),'vllm');
     assert.equal(ports.apiEngine(found,1234),undefined);
     assert.equal(ports.apiEngine(found,8100),'strata');
@@ -1778,7 +1963,7 @@ test('Windows PowerShell 不可用时按原生程序 PID 匹配回环监听，�
     const found=await ports.listeners('C:\\Windows',async (exe,args)=>{
         if (exe.endsWith('powershell.exe')) return null;
         if (exe.endsWith('tasklist.exe')) return ['llama-server','koboldcpp_nocuda','LM Studio Helper','ollama','python','web-proxy','vllm',
-            'llamafile','mistralrs-server','mistralrs-other','ovms','seppia','basalt']
+            'llamafile','mistralrs-server','mistralrs-other','ovms','seppia','basalt','inferssd-server','inferssd','inferssd-server-alt']
             .map((name,i)=>'"'+name+'.exe","'+(i+10)+'","Console"').join('\r\n');
         assert(exe.endsWith('netstat.exe'));
         return ['  TCP    127.0.0.1:19110     0.0.0.0:0     LISTENING     10',
@@ -1794,11 +1979,14 @@ test('Windows PowerShell 不可用时按原生程序 PID 匹配回环监听，�
             '  TCP    127.0.0.1:19121     0.0.0.0:0     LISTENING     20',
             '  TCP    127.0.0.1:19122     0.0.0.0:0     LISTENING     21',
             '  TCP    127.0.0.1:19123     0.0.0.0:0     LISTENING     22',
+            '  TCP    127.0.0.1:19124     0.0.0.0:0     LISTENING     23',
+            '  TCP    127.0.0.1:19125     0.0.0.0:0     LISTENING     24',
+            '  TCP    127.0.0.1:19126     0.0.0.0:0     LISTENING     25',
             '  TCP    127.0.0.1:19117     127.0.0.1:1111     ESTABLISHED     10'].join('\r\n');
     });
     assert.deepEqual(found,['compatible:19110:llama.cpp','compatible:19111:koboldcpp','studio:19112','ollama:19113',
         'compatible:19118:llamafile','compatible:19119:mistralrs','compatible:19121:ovms',
-        'compatible:19122:seppia','compatible:19123:basalt']);
+        'compatible:19122:seppia','compatible:19123:basalt','compatible:19124:inferssd']);
 });
 
 test('自动发现的 API 要求引擎和原始 ID 一致，跨端口保留身份，拒绝同名歧义、失效缓存与伪装响应',async t=>{
@@ -1990,6 +2178,81 @@ test('按路径识别服务模型和量化标签，向引擎传回完整 ID',asy
     await b.invoke('stop');
 });
 
+test('GGUF 缓存未记录服务时，启动前核对新监听并保留磁盘身份',async t=>{
+    const {b,home}=await fixture(t);
+    engineFile(home);
+    const source=file(home,'Models/Late.gguf',gguf());
+    const found=[];
+    t.mock.method(require('../Windows/ports.cjs'),'listeners',async()=>found);
+    const {selected,endpoint}=await b.invoke('initialize');
+    const calls=[];
+    const port=await service(t,(url,body,json)=>{
+        if (url==='/v1/models') return json({data:[{id:'new-alias'}]});
+        if (url==='/props') return json({model_path:source,default_generation_settings:{n_ctx:1536}});
+        calls.push(body.model);
+        return json({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:2,completion_tokens:1}});
+    });
+    found.push('compatible:'+port+':llama.cpp');
+    const prompt=await fetch(endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:selected.name,messages:[{role:'user',content:'Hi'}]})});
+    assert.equal(prompt.status,200,b.s.error);
+    await prompt.json();
+    assert.equal(b.s.selected.id,selected.id);
+    assert.equal(b.s.actualContext,1536);
+    assert.equal(b.s.borrowed,true);
+    assert.deepEqual(calls,['new-alias','new-alias']);
+    await b.invoke('stop');
+    assert.equal((await fetch('http://127.0.0.1:'+port+'/v1/models')).status,200);
+});
+
+test('刷新仅自动接入一个路径吻合且正在运行的 GGUF 服务，保留原自动连接目标',async t=>{
+    const {b,home}=await fixture(t);
+    engineFile(home);
+    file(home,'Models/Alpha.gguf',gguf());
+    const source=file(home,'Models/Bravo.gguf',gguf());
+    const found=[],calls=[];
+    const listeners=t.mock.method(require('../Windows/ports.cjs'),'listeners',async()=>found);
+    const {models}=await b.invoke('initialize');
+    const target=models.find(m=>m.path===source),previous=models.find(m=>m!==target);
+    await b.invoke('select',previous.id);
+    await b.invoke('autoConnect',true);
+    let state='unloaded',filePath=source;
+    const listen=async(engine,id)=>{
+        const port=await service(t,(url,body,json)=>{
+            if (url==='/v1/models') return json({data:[{id,status:state}]});
+            if (url==='/props') return json({model_path:filePath});
+            calls.push(body.model);
+            return json({choices:[{message:{content:'ok'}}]});
+        });
+        return 'compatible:'+port+':'+engine;
+    };
+    found.push(await listen('llamafile','alias-one'));
+    assert.equal((await b.invoke('scan')).phase,'off');
+    state='ready';filePath=path.join(home,'other','Bravo.gguf');
+    assert.equal((await b.invoke('scan')).phase,'off');
+    filePath=source;
+    found.push(await listen('llama.cpp','alias-two'));
+    assert.equal((await b.invoke('scan')).phase,'off');
+    assert.deepEqual(calls,[]);
+    found.pop();
+    // A late launch-time observation must not undo a fresh explicit selection of the same file.
+    const gate=Promise.withResolvers();
+    listeners.mock.mockImplementationOnce(async()=>{await gate.promise;return found;});
+    const stale=b.observeRunning();
+    await b.invoke('select',previous.id);
+    gate.resolve();
+    await stale;
+    assert.equal(b.s.phase,'off');
+    assert.equal(b.s.selected.id,previous.id);
+    const running=await b.invoke('scan');
+    assert.equal(running.phase,'ready',running.error);
+    assert.equal(running.selected.id,target.id);
+    assert(running.borrowed);
+    assert.deepEqual(calls,['alias-one']);
+    assert.equal(JSON.parse(fs.readFileSync(b.path,'utf8')).lastId,previous.id);
+    await b.invoke('stop');
+});
+
 test('选中 GGUF 时按完整路径复用现有 llama.cpp，沿用别名和用量，拒绝歧义',async t=>{
     const ports=require('../Windows/ports.cjs');
     const {b,home}=await fixture(t);
@@ -2032,5 +2295,13 @@ test('选中 GGUF 时按完整路径复用现有 llama.cpp，沿用别名和用�
     const api=await b.invoke('start');
     assert.equal(api.phase,'ready',api.error);
     assert.equal(api.actualContext,1536);
+    found.pop();
+    const launch=t.mock.method(b,'launch',async()=>{throw Error('unexpected duplicate');});
+    const diskAgain=await b.invoke('select',disk.id);
+    assert.equal(launch.mock.callCount(),0);
+    assert.equal(diskAgain.phase,'ready',diskAgain.error);
+    assert.equal(diskAgain.selected.id,disk.id);
+    assert(diskAgain.borrowed);
+    assert.equal(b.track.port,match);
     await b.invoke('stop');
 });

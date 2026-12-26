@@ -3,7 +3,7 @@ const {contextBridge,ipcRenderer}=require('electron');
 const chat=location.hash==='#chat';
 contextBridge.exposeInMainWorld('glimmer',{
     invoke:async(action,arg,target)=>{
-        if(!chat || ['state','send','cancel','clear'].includes(action))
+        if(!chat || ['state','send','cancel','clear','readImage','thumbnail','saveImage'].includes(action))
             return ipcRenderer.invoke('glimmer:action',action,arg,target);
     },
     window:async(cmd,value)=>{

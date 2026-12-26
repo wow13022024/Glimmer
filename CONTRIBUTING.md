@@ -16,8 +16,8 @@ node --test Tests/windows-*.test.cjs
 
 ```sh
 swiftc -DDEBUG -typecheck -parse-as-library -swift-version 5 -target arm64-apple-macosx14.0 macOS/*.swift Tests/UI.swift
-cat macOS/Catalog.swift macOS/Strata.swift Tests/MLXCatalog.swift Tests/ModelLocations.swift | swift -
-cat macOS/Catalog.swift macOS/Strata.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
+cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift Tests/ModelLocations.swift Tests/InferCheck.swift | swift -
+cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 -B Tests/lan.py
 ```
 

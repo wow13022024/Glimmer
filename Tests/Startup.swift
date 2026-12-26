@@ -2,6 +2,64 @@ import Foundation
 import ServiceManagement
 
 @main struct StartupTests {
+    @MainActor static func checkMemoryWarnings(_ model:Model) async throws {
+        let gib:UInt64=1<<30
+        precondition(MemoryCondition.classify(.normal,available:0,total:64*gib) == .normal)
+        precondition(MemoryCondition.classify(.warning,available:8*gib,total:64*gib) == .elevated)
+        precondition(MemoryCondition.classify(.warning,available:nil,total:64*gib) == .elevated)
+        precondition(MemoryCondition.classify(.warning,available:gib,total:8*gib) == .elevated)
+        precondition(MemoryCondition.classify(.warning,available:gib,total:64*gib) == .low)
+        precondition(MemoryCondition.classify(.critical,available:nil,total:64*gib) == .low)
+        precondition(MemoryCondition.classify([],available:0,total:64*gib) == nil)
+
+        var pressure:MemoryCondition? = .normal
+        model.readMemory={pressure}
+        model.memoryCheckDelay = .milliseconds(30)
+        func settle() async throws {try await Task.sleep(for:.milliseconds(100))}
+        let h3=LocalModel(backend:.image,name:ImageCatalog.h3ID,size:ImageCatalog.h3Files.values.reduce(0,+),modelFormat:"MLX")
+        let text=LocalModel(backend:.mlx,name:"large",size:Int64.max)
+        model.apply(text);model.apply(h3)
+        precondition(model.notice==nil)
+        pressure = .low
+        model.checkMemory()
+        try await settle()
+        precondition(model.notice==nil,"仅选中模型不提示")
+        model.phase = .starting
+        pressure = .normal
+        model.checkMemory()
+        model.phase = .ready
+        try await settle()
+        precondition(model.notice==nil,"瞬时压力不提示")
+        pressure = .low
+        model.checkMemory()
+        model.showNotice("请检查模型文件")
+        try await settle()
+        precondition(model.notice?.message=="请检查模型文件")
+        model.notice=nil
+        try await settle()
+        precondition(model.notice?.message=="系统可用内存不足 请先释放内存")
+        model.notice=nil
+        model.phase = .stopping
+        model.phase = .off
+        model.apply(text)
+        model.phase = .loading
+        model.phase = .ready
+        try await settle()
+        precondition(model.notice==nil,"持续低内存时切换模型不重复提示")
+        pressure = .normal
+        model.checkMemory()
+        pressure = .low
+        model.checkMemory()
+        try await settle()
+        precondition(model.notice != nil)
+        pressure = .normal
+        model.checkMemory()
+        precondition(model.notice==nil)
+        model.phase = .off
+        model.apply(nil)
+        print("Memory pressure, transient loads, notice priority, switch suppression and recovery OK")
+    }
+
     @MainActor static func main() async throws {
         let root=fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Glimmer 启动 "+UUID().uuidString)
         let domain="local.mooebing.glimmer.test."+UUID().uuidString
@@ -31,6 +89,7 @@ import ServiceManagement
             model.portHome=root
             return model
         }
+        try await checkMemoryWarnings(app())
         let first=app()
         precondition(first.autoCheckUpdates && !first.updateBusy && !first.updateNeedsConfirmation)
         var checks=[Bool]()
@@ -55,13 +114,34 @@ import ServiceManagement
         first.generating=true
         precondition(first.updateBusy)
         first.generating=false
+        first.phase = .starting
+        precondition(!first.canToggleModel && first.displayPhase == .off)
+        try await wait{first.displayPhase == .loading}
+        precondition(first.canToggleModel)
         first.phase = .loading
-        precondition(first.updateBusy && first.updateNeedsConfirmation)
+        precondition(first.canToggleModel && first.updateBusy && first.updateNeedsConfirmation)
         first.phase = .ready
-        precondition(!first.updateBusy && first.updateNeedsConfirmation)
+        precondition(first.canToggleModel && !first.updateBusy && first.updateNeedsConfirmation)
+        first.phase = .stopping
+        precondition(!first.canToggleModel && first.displayPhase == .ready)
         first.phase = .off
-        precondition(!first.updateBusy && !first.updateNeedsConfirmation)
+        precondition(first.canToggleModel && !first.updateBusy && !first.updateNeedsConfirmation)
         // A model can become ready while the keychain is servicing a reset.
+        let sizes=Model(preferences:prefs)
+        var exact=LocalModel(backend:.gguf,name:"exact-limit",maxContext:98000)
+        sizes.apply(exact)
+        precondition(sizes.contextTokens==98000)
+        prefs.set(16.0,forKey:exact.contextKey)
+        sizes.apply(LocalModel(backend:.ollama,name:"other",maxContext:1048576))
+        precondition(sizes.contextTokens==1048576)
+        sizes.apply(exact)
+        precondition(sizes.context==16)
+        let reopened=Model(preferences:prefs)
+        reopened.restoreSelection()
+        precondition(reopened.context==16)
+        exact.maxContext=4096
+        reopened.apply(exact)
+        precondition(reopened.contextTokens==4096)
         let sharing=Model(shareKeys:LANKeyStore(failReset:true),preferences:prefs,loginItem:item)
         sharing.portHome=root
         sharing.apply(LocalModel(backend:.ollama,name:"share-reset:latest",path:root.path))
@@ -158,6 +238,7 @@ import ServiceManagement
             if let restored,restored.phase == .starting,let selected=restored.selected {starts.append(selected.id)}
         }
         restored.beginLaunch()
+        precondition(restored.selected==b)
         restored.beginLaunch()
         try await wait{!starts.isEmpty && restored.phase == .off}
         precondition(starts==[b.id] && restored.selected==b && !restored.error.isEmpty && restored.process==nil)

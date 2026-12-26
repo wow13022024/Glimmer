@@ -18,6 +18,11 @@ extension UsageCount {
         let text=scaled.formatted(scaled>=99_999.995 ? format.notation(.scientific):format)
         return text+(showUnit ? " "+unit:"")
     }
+    var pictureCount:String {
+        let n=images ?? 0
+        if n<10000 {return String(n)}
+        return n.formatted(.number.locale(Self.locale).notation(.compactName).precision(.significantDigits(2)))
+    }
     var callCount:String {
         let number=IntegerFormatStyle<Int>.number.locale(Self.locale)
         if calls<100_000_000 {return calls.formatted(number.precision(.integerLength(2...)))}
@@ -110,12 +115,18 @@ struct UsagePanel:View {
     @State private var period=0
     private let colors=[Color(red:1,green:0.765,blue:0.45),Color(red:0.443,green:0.843,blue:0.74),Color(red:0.655,green:0.71,blue:0.98)]
     private func amount(_ value:Int)->String {value.formatted(.number.locale(Locale(identifier:"zh_CN")))}
-    private func tokens(_ count:UsageCount,_ value:Int,showUnit:Bool=true)->some View {
-        let exact=count.unknown ? "未返回 Token 数":amount(value)+" Token"
+    private func rawTokens(_ count:UsageCount,_ value:Int)->Bool {
+        (selected?.isImage==true || count.missingInput != nil || count.missingOutput != nil) && (1..<10000).contains(value)
+    }
+    private func tokens(_ count:UsageCount,_ value:Int,showUnit:Bool=true,missing:Int?=nil)->some View {
+        let raw=rawTokens(count,value)
+        let unknown=count.unknown || (count.reported>0 && missing==count.reported)
+        let approximate=count.estimatedImageTokens==true && value>0 && !unknown
+        let detail=unknown ? "未返回 Token 数":(approximate ? "约 ":"")+amount(value)+" Token"
         return HStack(alignment:.firstTextBaseline,spacing:4) {
-            Text(count.quantity(value,showUnit:false)).tracking(dataTracking)
-            if showUnit && !count.unknown {Text(UsageCount.scale(value).unit).tracking(dataTracking)}
-        }.accessibilityElement(children:.ignore).accessibilityLabel(exact).help(exact)
+            Text(unknown ? "—":(raw ? String(value):count.quantity(value,showUnit:false))).tracking(dataTracking)
+            if showUnit && !unknown {Text(raw ? "Token":UsageCount.scale(value).unit).tracking(dataTracking)}
+        }.accessibilityElement(children:.ignore).accessibilityLabel(detail)
     }
 
     var body:some View {
@@ -148,14 +159,14 @@ struct UsagePanel:View {
         }
     }
 
-    // The first digit's left bearing is part of the gap seen beside the ≈ sign.
-    private func speedMarkOffset(_ speed:String)->CGFloat {
-        let digit=NSAttributedString(string:String(speed.prefix(1)),attributes:[.font:NSFont.glimmer(13,500)])
-        return CTLineGetBoundsWithOptions(CTLineCreateWithAttributedString(digit),.useGlyphPathBounds).minX/2
-    }
-
     private func summary(_ c:UsageCount,estimated:Bool)->some View {
-        let speed=c.speed.map { value in
+        let pictures=c.pictureOnly
+        let rate=pictures ? c.pictureSpeed:c.speed
+        let unit=pictures ? "Picture":rawTokens(c,c.total) ? "Token":UsageCount.scale(c.total).unit+" Token"
+        let speed=rate.map { value in
+            if pictures,value>0,value<1e10 {
+                return String(format:"%.*f",Int(min(6,max(2,1-floor(log10(value))))),value)
+            }
             if value<1e10 {return String(format:"%.1f",value)}
             return value.formatted(.number.locale(Locale(identifier:"zh_CN")).notation(.scientific).precision(.fractionLength(2)))
         }
@@ -164,27 +175,24 @@ struct UsagePanel:View {
             HStack(spacing:0) {
                 VStack(alignment:.leading,spacing:6) {
                     HStack(alignment:.firstTextBaseline,spacing:6){
-                        tokens(c,c.total,showUnit:false).font(.glimmer(29,600)).monospacedDigit()
-                            .lineLimit(1)
-                        spacedText(UsageCount.scale(c.total).unit+" Token").font(.glimmer(12,500))
+                        Group {
+                            if pictures {Text(c.pictureCount).tracking(dataTracking)}
+                            else {tokens(c,c.total,showUnit:false)}
+                        }.font(.glimmer(29,600)).monospacedDigit().lineLimit(1)
+                        spacedText(unit).font(.glimmer(12,500))
                             .foregroundStyle(.primary.opacity(0.65)).fixedSize().accessibilityHidden(true)
                     }
                     HStack(alignment:.center,spacing:4){
                         lucideIcon("gauge",size:16).foregroundStyle(.secondary).offset(y:0.5)
                         if let speed {
-                            if estimated {
-                                Text("≈").centeredText(.glimmer(13,500),lift:1.5)
-                                    .fixedSize().offset(x:speedMarkOffset(speed))
-                            }
                             Text(speed).tracking(dataTracking).centeredText(.glimmer(13,500),lift:0.5).lineLimit(1)
                         }else{
                             Capsule().frame(width:13,height:1.25)
                         }
-                        spacedText("Token / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
+                        spacedText(pictures ? "Picture / s":"Token / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
                     }
                     .accessibilityElement(children:.ignore).accessibilityLabel("平均生成速度")
-                    .accessibilityValue(speed.map{(estimated ? "约每秒 ":"每秒 ")+$0+" Token"} ?? "暂无数据")
-                    .help(estimated ? "平均生成速度，含从首个 Token 到输出结束的估算":"平均生成速度，仅统计有生成时长的请求")
+                    .accessibilityValue(speed.map{(estimated ? "约每秒 ":"每秒 ")+$0+(pictures ? " 张":" Token")} ?? "暂无数据")
                 }
                 Spacer(minLength:8)
                 ring(c,counts:counts)
@@ -194,7 +202,7 @@ struct UsagePanel:View {
                     if i>0 {Divider().frame(height:26).opacity(0.75)}
                     VStack(spacing:3){
                         Text(["输入","输出","命中"][i]).font(.glimmer(11))
-                        tokens(c,counts[i]).font(.glimmer(14,500))
+                        tokens(c,counts[i],missing:i==1 ? c.missingOutput:c.missingInput).font(.glimmer(14,500))
                             .monospacedDigit().lineLimit(1).padding(.horizontal,6)
                     }.frame(minWidth:0,maxWidth:.infinity).foregroundStyle(colors[i])
                     .accessibilityElement(children:.combine)
@@ -208,7 +216,7 @@ struct UsagePanel:View {
     // Reserve space for tiny dots by shortening only the largest arc. Totals are unchanged.
     static func ringLengths(_ counts:[Int],radius:CGFloat,minimum:CGFloat)->[CGFloat] {
         let circumference=2*CGFloat.pi*radius
-        let total=CGFloat(counts.reduce(0,+))
+        let total=counts.reduce(CGFloat(0)){$0+CGFloat($1)}
         guard total>0 else{return counts.map{_ in 0}}
         var lengths=counts.map{$0>0 ? max(minimum,circumference*CGFloat($0)/total):0}
         if let largest=counts.indices.max(by:{counts[$0]<counts[$1]}) {
@@ -224,13 +232,13 @@ struct UsagePanel:View {
             let center=CGPoint(x:rect.midX,y:rect.midY)
             let radius=rect.width/2
             let segments=counts.indices.filter{counts[$0]>0}
-            if segments.count<2 {
+            if segments.isEmpty || (segments.count==1 && (c.unassigned ?? 0)==0) {
                 let tint=segments.first.map{colors[$0]} ?? Color.white.opacity(0.10)
                 context.stroke(Path(ellipseIn:rect),with:.color(tint),lineWidth:width)
                 return
             }
             let minimum=width+3
-            let lengths=Self.ringLengths(counts,radius:radius,minimum:minimum)
+            let lengths=Self.ringLengths(counts+[c.unassigned ?? 0],radius:radius,minimum:minimum)
             var angle = -CGFloat.pi/2
             for i in segments {
                 let arc=lengths[i]/radius
@@ -258,14 +266,14 @@ struct UsagePanel:View {
             row("调用明细")
             ScrollView {
                 VStack(spacing:0){
-                    if report.total.reported<report.total.calls {
+                    if !report.total.pictureOnly && report.total.reported<report.total.calls {
                         notice("有 "+amount(report.total.calls-report.total.reported)+" 次调用未返回 Token 数")
                     }
-                    row("本机",report.local,icon:"monitor")
-                    row("网络",report.lan,icon:"globe")
+                    row("本机",report.local,icon:"monitor",pictures:report.total.pictureOnly)
+                    row("网络",report.lan,icon:"globe",pictures:report.total.pictureOnly)
                     Divider().padding(.vertical,5)
                     if let selected {
-                        row(selected.title,report.total,icon:"box",modelName:selected.name)
+                        row(selected.title,report.total,icon:"box",modelName:selected.name,pictures:report.total.pictureOnly)
                     }else{
                         Text("未选择模型").foregroundStyle(.secondary).frame(height:28)
                     }
@@ -277,23 +285,26 @@ struct UsagePanel:View {
     private func notice(_ text:String)->some View {
         Text(text).font(.glimmer(11)).foregroundStyle(accent).frame(maxWidth:.infinity,alignment:.leading).padding(.bottom,4)
     }
-    private func row(_ label:String,_ c:UsageCount?=nil,icon:String?=nil,modelName:String?=nil)->some View {
+    private func row(_ label:String,_ c:UsageCount?=nil,icon:String?=nil,modelName:String?=nil,pictures:Bool=false)->some View {
         HStack(spacing:8){
             HStack(spacing:7) {
                 if let icon {
                     lucideIcon(icon,size:16).frame(width:17).offset(y:0.5)
                         .foregroundStyle(.primary.opacity(0.64))
                 }
-                if let modelName {ModelName(label).help(modelName)}
+                if let modelName {ModelName(label).accessibilityLabel(modelName)}
                 else {Text(label)}
             }.frame(maxWidth:.infinity,alignment:.leading)
             Group {
                 if let c {
-                    Text(c.callCount).tracking(dataTracking).help(amount(c.calls)+" 次调用").accessibilityLabel(amount(c.calls)+" 次调用")
+                    Text(c.callCount).tracking(dataTracking).accessibilityLabel(amount(c.calls)+" 次调用")
                 } else {Text("次数")}
             }.frame(width:82,alignment:.trailing)
             Group {
-                if let c {tokens(c,c.total)} else {Text("用量")}
+                if let c {
+                    if pictures || c.pictureOnly {Text(c.pictureCount+" 张").tracking(dataTracking)}
+                    else {tokens(c,c.total)}
+                }else{Text("用量")}
             }.frame(width:104,alignment:.trailing)
         }
         .font(.glimmer(c==nil ? 11:13,c==nil ? 500:400))

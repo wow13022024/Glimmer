@@ -40,6 +40,13 @@ class Backend(BaseHTTPRequestHandler):
         if data.get('model') != 'fixture-a':
             self.server.failures.append('unexpected upstream model')
         prompt = data['messages'][-1]['content']
+        if isinstance(prompt, list):
+            image = prompt[0]['image_url']
+            if set(image) != {'url'} or not image['url'].startswith('data:image/png;base64,') or self.headers.get('Authorization'):
+                self.server.failures.append('vision input not sanitized')
+            self.server.calls.append('vision')
+            self.reply({'model': 'fixture-a', 'choices': [{'message': {'content': 'ok'}}]})
+            return
         expected = 'Bearer fixture-upstream-only' if prompt in ('strata', 'auth-error') else None
         if self.headers.get('Authorization') != expected:
             self.server.failures.append('wrong upstream Authorization')
@@ -96,8 +103,8 @@ class Backend(BaseHTTPRequestHandler):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / 'lan-test'
-        subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/Strata.swift',
-                        ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift',
+        subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/Strata.swift', ROOT / 'macOS/InferSSD.swift',
+                        ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift', ROOT / 'macOS/ImageModels.swift', ROOT / 'macOS/Images.swift',
                         ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:
             server.gate = threading.Event()
@@ -115,7 +122,7 @@ def main():
             if server.failures:
                 raise RuntimeError(', '.join(server.failures))
             if (server.calls[:3] != ['你好', 'cancel', 'stream'] or
-                    server.calls[6:] != ['early-close'] + ['strata','auth-error']*2 or len(set(server.calls[3:6])) != 3 or
+                    server.calls[6:] != ['early-close'] + ['strata','auth-error']*2 + ['vision'] or len(set(server.calls[3:6])) != 3 or
                     not all(s.startswith('queued-') for s in server.calls[3:6])):
                 raise RuntimeError('wrong number or order of forwarded requests')
     print('LAN loopback tests passed')

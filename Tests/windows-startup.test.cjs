@@ -33,6 +33,70 @@ function fixture(t) {
     return {home,models,first,loads,boot};
 }
 
+test('仅在模型活动时采集实际内存，压力持续才提醒，恢复、睡眠和停止正确清理',async t=>{
+    const {first:app,models}=fixture(t);
+    const MiB=2**20,events=[];
+    let total=32*1024*MiB,available=200*MiB;
+    app.notify=(event,data)=>{if (event==='memoryPressure') events.push(data);};
+    app.listenWhileIdle=async()=>{};
+    app.load=async()=>app.push({phase:'loading'});
+    t.mock.timers.enable({apis:['setInterval']});
+    t.mock.method(os,'totalmem',()=>total);
+    const read=t.mock.method(os,'freemem',()=>{
+        if (available===null) throw Error('unavailable');
+        return available;
+    });
+    const advance=(ms=3000)=>{t.mock.timers.tick(ms);return app.snapshot().memoryPressure;};
+    models[0].size=2*total;
+    app.apply(models[0],false);
+    assert(!('memoryHint' in app.snapshot()));
+    assert.equal(advance(6000),'');
+    assert.equal(read.mock.callCount(),0);
+    await app.invoke('start');
+    assert.equal(advance(2999),'');
+    available=5*1024*MiB;
+    assert.equal(advance(1),'','一次短暂低余量不应报警');
+    for (available of [0,null,-1,NaN,total+1,1*MiB,null]) assert.equal(advance(),'');
+    assert.deepEqual(events,[]);
+    app.push({phase:'ready'});
+    total=128*1024*MiB;
+    available=800*MiB;
+    assert.equal(advance(),'');
+    assert.equal(advance(),'','仅占用比例高不应报警');
+    total=8*1024*MiB;
+    available=400*MiB;
+    assert.equal(advance(),'');
+    assert.equal(advance(),'','仅可用内存低不应报警');
+    available=125*MiB;
+    app.push({generating:true});
+    assert.equal(advance(),'');
+    assert.equal(advance(),'low');
+    assert.equal(advance(),'low');
+    assert.deepEqual(events,['low']);
+    available=500*MiB;
+    assert.equal(advance(),'');
+    assert.equal(advance(),'normal');
+    app.push({sleeping:true,generating:false});
+    const before=read.mock.callCount();
+    assert.equal(advance(12000),'');
+    assert.equal(read.mock.callCount(),before);
+    available=100*MiB;
+    app.push({waking:true});
+    assert.equal(advance(),'low');
+    await app.invoke('stop');
+    const stopped=read.mock.callCount();
+    assert.equal(advance(12000),'');
+    assert.equal(read.mock.callCount(),stopped);
+    assert.deepEqual(events,['low','','normal','low']);
+    available=2*1024*MiB;
+    await app.invoke('start');
+    assert.equal(advance(),'normal');
+    await app.invoke('quit');
+    const quit=read.mock.callCount();
+    assert.equal(advance(12000),'');
+    assert.equal(read.mock.callCount(),quit);
+});
+
 test('默认不开启，选择模型后下次冷启动只触发一次且可取消', {timeout:3000},async t=>{
     const {first,models,loads,boot}=fixture(t);
     const initial=await first.invoke('initialize');

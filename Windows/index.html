@@ -2,16 +2,18 @@
 <html lang="zh-Hans">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Glimmer</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="model-display.js"></script>
+  <script defer src="chat-transcript.js"></script>
   <script defer src="renderer.js"></script>
 </head>
 <body>
   <svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 6h16M9 6V4q0-1 1-1h4q1 0 1 1v2M6 6l.8 13q.1 2 2 2h6.4q1.9 0 2-2L18 6M10 10v7m4-7v7"/></symbol>
     <symbol id="i-minimize" viewBox="0 0 24 24"><path d="M3 12h18"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M12 4a8.4 8.4 0 1 0 8.3 8.3M11 1l3 3-3 3"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></symbol>
@@ -22,7 +24,6 @@
     <symbol id="i-ok" viewBox="0 0 24 24"><path d="m5 12 5 5L20 6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><path d="m15.5 15.5 5.5 5.5"/><circle cx="10" cy="10" r="7.5"/></symbol>
-    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 7V5a1 1 0 0 1 1-1h6l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zm0 2h20m-10 3v5m-2.5-2.5h5"/></symbol>
     <symbol id="i-cube" viewBox="0 0 24 24"><path d="m11 2.5-7.4 4A1.7 1.7 0 0 0 3 8v8a2 2 0 0 0 1 1.75l7 3.75a2 2 0 0 0 2 0l7-3.75A2 2 0 0 0 21 16V8a1.7 1.7 0 0 0-.6-1.5l-7.4-4a2 2 0 0 0-2 0ZM3.5 7 12 12l8.5-5M12 12v9"/></symbol>
   </svg>
   <div id="titlebar">
@@ -60,7 +61,7 @@
       <div class="row">
         <span class="label"><svg><use href="#i-context"/></svg>上下文</span>
         <button id="contextControl" aria-haspopup="dialog" aria-controls="contextPicker" disabled>
-          <span id="contextText">32K</span>
+          <span id="contextText">—</span>
         </button>
         <span id="actual" hidden></span>
       </div>
@@ -78,13 +79,30 @@
   <section id="chat" role="dialog" aria-labelledby="chatTitle" hidden>
     <div class="row">
       <h2 id="chatTitle">本地对话</h2>
-      <button id="clear" disabled>清空</button>
+      <button id="clear" class="glass" aria-label="清空对话" disabled><svg aria-hidden="true"><use href="#i-trash"/></svg></button>
       <button id="dismissChat" class="glass" aria-label="收起对话"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="turns" role="log" aria-label="对话内容"><div id="messages"></div></div>
     <div id="composer" class="glass">
+      <input id="imageFile" type="file" accept="image/png,image/jpeg" multiple hidden>
+      <button id="attach" aria-label="添加参考图片" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="m4 18 4-4 3 3 5-6 5 5"/></svg>
+        <img id="sourceImage" alt="" draggable="false" hidden>
+        <span id="sourceCount" hidden></span>
+      </button>
+      <button id="addImage" aria-label="继续添加参考图片" title="继续添加参考图片" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+      </button>
       <textarea id="message" rows="1" placeholder="输入消息" aria-label="输入消息" spellcheck="false" disabled></textarea>
       <button id="send" aria-label="发送" disabled><svg><use href="#i-send"/></svg></button>
+    </div>
+  </section>
+  <section id="preview" role="dialog" aria-label="图片预览" hidden>
+    <img id="previewImage" alt="图片预览" draggable="false">
+    <div class="actions">
+      <button id="editImage" class="glass">再次编辑</button>
+      <button id="saveImage" class="glass">保存图片</button>
+      <button id="closeImage" class="glass">返回</button>
     </div>
   </section>
   <div id="notice" role="alert" hidden></div>
@@ -147,7 +165,6 @@
   <section id="settingsPanel" role="dialog" aria-labelledby="settingsTitle" hidden>
     <div class="row">
       <h2 id="settingsTitle">设置</h2>
-      <button id="checkUpdates" title="检查更新" aria-label="检查更新"><svg><use href="#i-refresh"/></svg></button>
       <button id="dismissSettings" class="glass" aria-label="返回功能"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="settingRows">
@@ -161,6 +178,11 @@
         <span class="preferenceText"><strong id="connectTitle">自动连接</strong><span id="connectHint">打开软件时启动上次选择的模型</span></span>
         <span class="switchTrack" aria-hidden="true"><span></span></span>
       </button>
+      <button id="unifiedAccess" class="glass preference" role="switch" aria-checked="false" aria-labelledby="unifiedTitle" aria-describedby="unifiedHint">
+        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-link"/></svg></span>
+        <span class="preferenceText"><strong id="unifiedTitle">Glimmer One</strong><span id="unifiedHint">切换模型时保持统一的模型 ID</span></span>
+        <span class="switchTrack" aria-hidden="true"><span></span></span>
+      </button>
       <button id="hideTrayIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="trayTitle" aria-describedby="trayHint">
         <span class="preferenceIcon"><img src="Lucide/eye-off.svg" alt="" draggable="false"></span>
         <span class="preferenceText"><strong id="trayTitle">隐藏托盘图标</strong><span id="trayHint">关闭窗口时最小化到任务栏</span></span>
@@ -169,11 +191,6 @@
       <button id="hideTaskbarIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="taskbarTitle" aria-describedby="taskbarHint">
         <span class="preferenceIcon"><img src="Lucide/dock.svg" alt="" draggable="false"></span>
         <span class="preferenceText"><strong id="taskbarTitle">隐藏任务栏图标</strong><span id="taskbarHint">关闭窗口后可从托盘重新打开</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
-      </button>
-      <button id="autoCheckUpdates" class="glass preference" role="switch" aria-checked="true" aria-labelledby="updateTitle" aria-describedby="updateHint">
-        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
-        <span class="preferenceText"><strong id="updateTitle">自动检查更新</strong><span id="updateHint">发现新版本时提醒我</span></span>
         <span class="switchTrack" aria-hidden="true"><span></span></span>
       </button>
       <div class="glass preference withDetail">
@@ -186,11 +203,21 @@
           <span class="switchTrack" aria-hidden="true"><span></span></span>
         </button>
       </div>
-      <button id="unifiedAccess" class="glass preference" role="switch" aria-checked="false" aria-labelledby="unifiedTitle" aria-describedby="unifiedHint">
-        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-link"/></svg></span>
-        <span class="preferenceText"><strong id="unifiedTitle">Glimmer One</strong><span id="unifiedHint">切换模型时保持统一的模型 ID</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
+      <button id="resetUsage" class="glass preference" aria-labelledby="resetUsageTitle" aria-describedby="resetUsageHint" aria-haspopup="dialog">
+        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
+        <span class="preferenceText"><strong id="resetUsageTitle">重置统计数据</strong><span id="resetUsageHint">清除所有模型的用量记录</span></span>
+        <span aria-hidden="true">重置</span>
       </button>
+      <div class="glass preference withDetail">
+        <label for="autoCheckUpdates">
+          <span class="preferenceIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg></span>
+          <span class="preferenceText"><strong id="updateTitle">自动检查更新</strong><span id="updateHint">发现新版本时提醒我</span></span>
+        </label>
+        <button id="checkUpdates" title="立即检查更新" aria-label="立即检查更新"><svg><use href="#i-refresh"/></svg></button>
+        <button id="autoCheckUpdates" role="switch" aria-checked="true" aria-labelledby="updateTitle" aria-describedby="updateHint">
+          <span class="switchTrack" aria-hidden="true"><span></span></span>
+        </button>
+      </div>
     </div>
     <div id="idleOptions" class="glass" role="group" aria-label="空闲时长" hidden></div>
   </section>
@@ -232,13 +259,21 @@
       <span id="contextLimit" hidden>最高 <span id="contextLimitValue"></span></span>
       <button id="dismissContext" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
     </div>
+    <div id="imageOptions" hidden>
+      <div id="imageSizes" role="group" aria-label="图片尺寸"></div>
+      <label class="glass">步数<input type="range" min="1" max="80" id="imageSteps"><output for="imageSteps"></output></label>
+      <label class="glass">强度<input type="range" min="10" max="100" id="imageStrength"><output for="imageStrength"></output></label>
+    </div>
     <div id="sizes"><div id="contextGrid"></div></div>
   </section>
-  <section id="picker" role="dialog" aria-label="选择模型" hidden>
+  <section id="picker" role="dialog" aria-labelledby="pickerTitle" hidden>
     <div class="row">
       <h2 id="pickerTitle">选择模型</h2>
       <span id="count"><span>0</span></span>
-      <button id="dismiss" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
+      <div id="pickerActions">
+        <button id="folderBack" class="glass" hidden aria-controls="list" aria-label="返回列表" title="返回列表"><img src="Lucide/arrow-left.svg" alt="" draggable="false"></button>
+        <button id="dismiss" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
+      </div>
     </div>
     <div id="searchRow" class="glass">
       <svg><use href="#i-search"/></svg>
@@ -248,8 +283,8 @@
     <div id="foldersHelp" hidden>移除目录不会删除模型文件</div>
     <div id="list"><div id="items"></div></div>
     <div id="footer">
-      <button id="add"><svg><use href="#i-folder"/></svg>添加目录</button>
-      <button id="manage" hidden>管理目录</button>
+      <button id="add" aria-label="添加目录" title="添加目录"><img src="Lucide/folder-plus.svg" alt="" draggable="false"></button>
+      <button id="manage" hidden aria-controls="list" aria-label="管理目录" title="管理目录"><img src="Lucide/folder-cog.svg" alt="" draggable="false"></button>
       <span id="info"><span id="infoText"></span><span id="infoMemory"></span></span>
       <button class="refresh" aria-label="刷新本机模型"><svg><use href="#i-refresh"/></svg></button>
     </div>

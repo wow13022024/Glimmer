@@ -1,5 +1,14 @@
-// cat macOS/Catalog.swift macOS/Strata.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
+// cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 func checkTimingCounts() {
+    let counts:Object=["prompt_tokens":32,"completion_tokens":10,"avg_tok_per_sec":14,"total_time_sec":3]
+    precondition(UsageCount.response(["usage":counts])?.speed==nil)
+    for timing:Object in [["avg_compl_tok_per_sec":20],["total_completion_time_sec":0.5,"avg_compl_tok_per_sec":19.999]] {
+        precondition(UsageCount.response(["usage":counts.merging(timing){_,new in new}])?.speed==20)
+        var split=ReplyUsage()
+        split.update(["usage":timing])
+        split.update(["usage":counts])
+        precondition(split.result?.speed==20)
+    }
     let timing:Object=["prompt_n":1,"cache_n":6,"predicted_n":2,"predicted_ms":250.0]
     let reported=UsageCount.response(["timings":timing])
     precondition(reported==UsageCount(calls:1,reported:1,input:1,output:2,cache:6,timedTokens:2,seconds:0.25))
@@ -17,6 +26,31 @@ func checkTimingCounts() {
     }
 }
 checkTimingCounts()
+func checkPartialCounts() throws {
+    let input=UsageCount.response(["usage":["input_tokens":12,"output_tokens":true,"input_tokens_details":["cached_tokens":3]] as Object])!
+    precondition(input.input==9 && input.cache==3 && input.missingOutput==1 && input.speed==nil)
+    let output=UsageCount.response(["response":["usage":["prompt_tokens":-1,"output_tokens":8,"total_tokens":20]]])!
+    precondition(output.missingInput==1 && output.output==8 && output.unassigned==12 && output.total==20)
+    let only=UsageCount.response(["usage":["total_tokens":9]])!
+    precondition(only.missingInput==1 && only.missingOutput==1 && only.total==9 && only.speed==nil)
+    precondition(UsageCount.response(["usage":["total_tokens":0]])?.reported==1)
+    for usage:Object in [[:],["total_tokens":true],["prompt_tokens":"7","completion_tokens":-1,"total_tokens":0.1]] {
+        precondition(UsageCount.response(["usage":usage])==nil)
+    }
+    for frames in [[["input_tokens":12],["total_tokens":20],["output_tokens":8]],
+                   [["input_tokens":13,"total_tokens":99],["input_tokens":12,"output_tokens":8]],
+                   [["total_tokens":20],["completion_tokens":4],["completion_tokens":8],["prompt_tokens":12]]] {
+        var meter=ReplyUsage()
+        for usage in frames {meter.update(["usage":usage])}
+        precondition(meter.result==UsageCount(calls:1,reported:1,input:12,output:8))
+    }
+    var mixed=UsageCount(calls:1,images:1,imageSeconds:5)
+    for count in [input,output,only] {mixed.add(count)}
+    let stored=try JSONDecoder().decode(UsageCount.self,from:JSONEncoder().encode(mixed))
+    precondition(!stored.pictureOnly && stored.total==41 && stored.calls==4 && stored.reported==3)
+    precondition(stored.missingInput==2 && stored.missingOutput==2 && stored.speed==nil)
+}
+try checkPartialCounts()
 func checkReplyUsage() throws {
     let counts:Object=["usage":["prompt_tokens":30,"completion_tokens":15,"prompt_tokens_details":["cached_tokens":18]]]
     let times:Object=["timings":["prompt_n":14,"cache_n":16,"predicted_n":15,"predicted_ms":250]]
@@ -75,6 +109,75 @@ func checkReplyUsage() throws {
     precondition(burst.result?.speed==nil)
 }
 try checkReplyUsage()
+func checkBufferedNDJSON() {
+    let first="{\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\r\n"
+    let stop="{\"choices\":[{\"finish_reason\":\"stop\"}]}\n"
+    let usage="{\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}"
+    for (text,complete) in [(first+stop+usage,true),(first+usage,false),(first+stop+"broken",false)] {
+        var meter=ReplyMeter()
+        // Mimic a server declaring application/json. Relay bytes must be unchanged.
+        for byte in text.utf8 {precondition(meter.receive(Data([byte]))==Data([byte]))}
+        let result=meter.finish()
+        precondition(result.tail.isEmpty)
+        precondition(result.usage==(complete ? UsageCount(calls:1,reported:1,input:7,output:2):nil))
+    }
+}
+checkBufferedNDJSON()
+func checkOllamaJSON() {
+    let partial="{\"done\":false,\"message\":{\"content\":\"片段\"}}"
+    let final="{\"done\":true,\"prompt_eval_count\":4,\"eval_count\":2}"
+    let expected=UsageCount(calls:1,reported:1,input:4,output:2)
+    for text in [partial,partial+"\r\n",partial+"\n"+partial+"\n"] {
+        var meter=ReplyMeter()
+        meter.native=true
+        _=meter.receive(Data(text.utf8))
+        precondition(meter.terminalUsage==nil && meter.finish().usage==nil)
+    }
+    for text in [final+"\n","\n"+partial+"\r\n"+final+"\n"] {
+        var meter=ReplyMeter()
+        meter.native=true
+        for byte in text.utf8 {precondition(meter.receive(Data([byte]))==Data([byte]))}
+        // A local client may close as soon as it sees done, before HTTP EOF.
+        precondition(meter.terminalUsage==expected)
+        let result=meter.finish()
+        precondition(result.tail.isEmpty && result.usage==expected)
+    }
+    var pretty=ReplyMeter()
+    pretty.native=true
+    let data=Data("{\n  \"done\":true,\n  \"prompt_eval_count\":4,\"eval_count\":2\n}\n".utf8)
+    precondition(pretty.receive(data)==data && pretty.finish().usage==expected)
+}
+checkOllamaJSON()
+func checkPrivateID() throws {
+    let json=#"{"model":"/private/user/model","response":{"model":"/private/user/model","status":"completed","usage":{"input_tokens":2,"output_tokens":3}},"text":"保留 /private/user/model"}"#
+    for streaming in [true,false] {
+        var meter=ReplyMeter()
+        meter.publicID="Glimmer One"
+        meter.streaming=streaming
+        var wire=Data()
+        let text=streaming ? "data: "+json+"\r\n\r\ndata: [DONE]\n\n":json
+        for byte in text.utf8 {wire+=meter.receive(Data([byte]))}
+        let result=meter.finish()
+        wire+=result.tail
+        precondition(result.usage?.total==5)
+        if streaming {
+            precondition(String(decoding:wire,as:UTF8.self).contains("data: [DONE]"))
+            wire=Data(wire.dropFirst(6).prefix(while:{$0 != 10}))
+        }
+        let data=try JSONSerialization.jsonObject(with:wire) as! Object
+        precondition(data["model"] as? String=="Glimmer One" && (data["response"] as? Object)?["model"] as? String=="Glimmer One")
+        precondition(data["text"] as? String=="保留 /private/user/model")
+        for body in [#"{"error":{"message":"/private/user/model"}}"#,"/private/user/model",json+String(repeating:" ",count:streaming ? 262145:4194305)] {
+            var bad=ReplyMeter()
+            bad.publicID="test"
+            bad.streaming=streaming
+            let bytes=bad.receive(Data((streaming ? "data: "+body+"\n\ndata: [DONE]\n\n":body).utf8))
+            let result=bad.finish()
+            precondition(result.usage==nil && !String(decoding:bytes+result.tail,as:UTF8.self).contains("/private/user/model"))
+        }
+    }
+}
+try checkPrivateID()
 for stream in [false,true] {
     for reason in ["load","unload","stop"] {
         var meter=ReplyMeter()
@@ -86,7 +189,7 @@ for stream in [false,true] {
         precondition(meter.finish().usage?.calls == (reason=="stop" ? 1:nil))
     }
 }
-func checkHistoricalUsage() throws {
+@MainActor func checkHistoricalUsage() async throws {
     let path=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
     var db:OpaquePointer?
     defer {sqlite3_close(db);try? FileManager.default.removeItem(atPath:path)}
@@ -108,8 +211,30 @@ func checkHistoricalUsage() throws {
     add("{broken")
     let rows=try OpenCodeUsage.read("local",path:path,before:cutoff)
     precondition(rows.map(\.values)==[UsageCount(calls:2,reported:2,input:12,output:4,cache:4,timedTokens:2,seconds:0.20025)])
+
+    let domain="local.mooebing.glimmer.usage-import."+UUID().uuidString
+    let prefs=UserDefaults(suiteName:domain)!
+    defer {prefs.removePersistentDomain(forName:domain)}
+    let reader=OpenCodeUsage(path:path,before:cutoff)
+    func refresh(_ book:UsageBook) async throws {
+        book.watch(UsageSchedule(name:"local",visible:true),manual:true)
+        for _ in 0..<200 where book.refreshing {try await Task.sleep(for:.milliseconds(10))}
+        precondition(!book.refreshing && !book.external.unavailable)
+    }
+    let book=UsageBook(prefs,reader:reader)
+    try await refresh(book)
+    precondition(book.external.rows==rows)
+    book.refresh()
+    book.reset()
+    precondition(!book.refreshing && book.external.rows.isEmpty)
+    try await refresh(book)
+    let reopened=UsageBook(prefs,reader:reader)
+    try await refresh(reopened)
+    precondition(book.external.rows.isEmpty && reopened.external.rows.isEmpty)
+    let unchanged=try OpenCodeUsage.read("local",path:path,before:cutoff)
+    precondition(unchanged==rows)
 }
-do {try checkHistoricalUsage()} catch {print("历史用量读取失败",error);exit(1)}
+do {try await checkHistoricalUsage()} catch {print("历史用量读取失败",error);exit(1)}
 
 @MainActor func checkIncrementalUsage() throws {
     let domain="local.mooebing.glimmer.usage-test."+UUID().uuidString
@@ -178,9 +303,20 @@ do {try checkHistoricalUsage()} catch {print("历史用量读取失败",error);e
     let isolated=UsageBook(prefs)
     precondition(isolated.failed && isolated.rows.count==mixed.rows.count && prefs.data(forKey:"usage.v1")==malformed)
     precondition(UsageReport(isolated.rows,period:0,selected:a,models:[a],now:day).local.calls==3)
+    prefs.set("keep",forKey:a.contextKey)
+    isolated.record(UsageCount(calls:1,images:1,imageSeconds:3),model:LocalModel(backend:.image,name:"picture"))
+    isolated.reset()
+    precondition(!isolated.failed && isolated.rows.isEmpty && records().isEmpty)
+    precondition(prefs.object(forKey:"usage.v1")==nil && prefs.string(forKey:a.contextKey)=="keep")
+    precondition(UsageBook(prefs).rows.isEmpty)
+    isolated.record(sample,model:a,now:day)
+    isolated.record(sample,model:a,now:day)
+    let fresh=UsageBook(prefs)
+    precondition(!fresh.failed && records().count==1 && records()[key] != nil)
+    precondition(fresh.rows.count==1 && fresh.rows[0].values.calls==2 && fresh.rows[0].values.total==2*sample.total)
     var extreme=UsageCount(calls:1,reported:1,input:Int.max,output:1)
     extreme.add(sample)
     precondition(extreme.total==Int.max && extreme.input==Int.max)
-    print("Incremental usage, legacy totals, restarts, isolated damage and model separation OK")
+    print("Incremental usage, legacy totals, reset, restarts, isolated damage and model separation OK")
 }
-try MainActor.assumeIsolated {try checkIncrementalUsage()}
+try checkIncrementalUsage()

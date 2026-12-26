@@ -287,4 +287,4 @@ async function prepare(track,plan,env) {
         '--offline','--owner-fd','0','--shutdown-timeout','3'];
 }
 
-module.exports={prepared,profile,prepare,catalog};
+module.exports={prepared,profile,prepare,catalog,nativeHeader};

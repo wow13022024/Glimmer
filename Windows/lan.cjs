@@ -8,6 +8,8 @@ const os = require('node:os');
 const {timingSafeEqual} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
 
+const images=require('./images.cjs');
+const {OL,LIVE}=require('./model-metadata.cjs');
 const {ReplyUsage}=require('./usage.cjs');
 const generationIdleMs = 20*60*1000;
 const maxBody = 1024*1024;
@@ -87,7 +89,7 @@ function toolFunction(raw,kind) {
     return allowed;
 }
 
-function textMessage(m) {
+function textMessage(m,vision) {
     requireValid(['user','assistant','system','tool','developer'].includes(m?.role));
     requireValid(!['image_url','video_url','audio','file','images','attachments'].some(k=>k in m));
     let content=m.content;
@@ -107,6 +109,16 @@ function textMessage(m) {
     if (identifier(m.name)) msg.name=m.name;
     if (Array.isArray(content)) {
         requireValid(content.length>0);
+        if (vision && m.role==='user' && content.some(p=>p?.type==='image_url')) {
+            msg.content=content.map(p=>{
+                if (p?.type==='text' && typeof p.text==='string') return {type:'text',text:p.text};
+                const url=p?.image_url?.url;
+                requireValid(p?.type==='image_url' && typeof url==='string' && /^data:image\/(png|jpeg);base64,/.test(url));
+                images.asImage(url);
+                return {type:'image_url',image_url:{url}};
+            });
+            return msg;
+        }
         content=content.map(p=>{
             requireValid(p?.type==='text' && typeof p.text==='string' &&
                 Object.keys(p).every(k=>k==='type' || k==='text'));
@@ -118,12 +130,12 @@ function textMessage(m) {
     return msg;
 }
 
-function payload(raw,model,legacyID) {
+function payload(raw,model,legacyID,vision=false) {
     requireValid(object(raw) && (raw.model===model || (legacyID && raw.model===legacyID)) && Array.isArray(raw.messages) &&
         raw.messages.length>0 && raw.messages.length<=4096);
     requireValid(!['image_url','images','audio','files','attachments','web_search_options','input_audio','video_url'].some(k=>k in raw));
     if (raw.modalities!=null) requireValid(Array.isArray(raw.modalities) && raw.modalities.every(m=>m==='text'));
-    const out={model,messages:raw.messages.map(textMessage)};
+    const out={model,messages:raw.messages.map(m=>textMessage(m,vision))};
     for (const field of ['stream','parallel_tool_calls']) {
         if (raw[field]==null) continue;
         requireValid(typeof raw[field]==='boolean');
@@ -158,9 +170,21 @@ function payload(raw,model,legacyID) {
     return out;
 }
 
+// Some engines return NDJSON under application/json. An incomplete first
+// object instead indicates pretty-printed JSON. Wait for the first nonblank line.
+function multilineJSON(buffer) {
+    const first=buffer.trimStart(),end=first.indexOf('\n');
+    if (end<0) return;
+    if (first.startsWith('{')) {
+        try {JSON.parse(first.slice(0,end));}
+        catch {return true;}
+    }
+    return false;
+}
+
 // Forward ordinary data immediately. Only the final usage-only SSE event is
 // private when the client did not request it. Bound buffered JSON and SSE lines.
-async function* meter(source,stream,include,onUsage,native=false) {
+async function* meter(source,stream,include,onUsage,native=false,publicID) {
     const usage=new ReplyUsage();
     let complete=false,failed=false,overflow=false;
     // Clients may disconnect at [DONE] before the upstream HTTP stream closes.
@@ -168,16 +192,26 @@ async function* meter(source,stream,include,onUsage,native=false) {
         if (!failed) onUsage?.(usage.result());
         onUsage=null;
     }
-    function keep(line) {
-        if (!native && !line.startsWith('data:')) return true;
+    // Managed mistral.rs may echo an absolute directory as its model ID.
+    // Replace only protocol metadata, never a user's text or tool arguments.
+    function serialize(obj) {
+        if (!object(obj) || ReplyUsage.failed(obj)) return JSON.stringify({error:{message:'本机模型服务不可用'}});
+        for (const row of [obj,obj.response]) if (object(row) && Object.hasOwn(row,'model')) row.model=publicID;
+        return JSON.stringify(obj);
+    }
+    function frame(line) {
+        if (!native && !line.startsWith('data:'))
+            return !publicID || /^(?:(?:event|id|retry):[\w.\- ]*)?\r?$/.test(line) ? line:null;
         const data=(native ? line:line.slice(5)).trim();
-        if (!native && data==='[DONE]') {record();return true;}
+        if (!native && data==='[DONE]') {record();return line;}
         let obj;
-        try {obj=JSON.parse(data);} catch {return true;}
-        return consume(obj);
+        try {obj=JSON.parse(data);} catch {if (publicID) throw new Invalid();return line;}
+        if (!consume(obj)) return null;
+        return publicID ? (native ? '':'data: ')+serialize(obj):line;
     }
     function consume(obj) {
         if (!object(obj)) return true;
+        if (native && typeof obj.done==='boolean') stream=true;
         const status=obj.response?.status ?? obj.status;
         if (ReplyUsage.failed(obj) || (obj.done===true && ['load','unload'].includes(obj.done_reason))) failed=true;
         const counts=usage.update(obj);
@@ -198,45 +232,88 @@ async function* meter(source,stream,include,onUsage,native=false) {
             pending=lines.pop();
             let send='';
             for (const line of lines) {
-                if (overflow || keep(line)) send+=line+'\n';
+                const value=overflow ? line:frame(line);
+                if (value!==null) send+=value+'\n';
                 overflow=false;
             }
+            if (publicID && pending.length>262144) throw new Invalid();
             if (overflow || pending.length>262144) {send+=pending;pending='';overflow=true;}
             if (send) yield send;
         }
-        if (pending && (overflow || keep(pending))) yield pending;
+        if (pending) {
+            const value=overflow ? pending:frame(pending);
+            if (value!==null) yield value;
+        }
+    } else if (native) {
+        // Forward bytes unchanged. Inspect complete frames before forwarding
+        // so clients can close at done:true without waiting for HTTP EOF.
+        let pending='',size=0,document;
+        const decoder=new TextDecoder();
+        for await (const chunk of source) {
+            if (!overflow) {
+                const text=decoder.decode(chunk,{stream:true});
+                pending+=text;
+                if ((size+=chunk.length)>4194304) {pending='';overflow=true;}
+                else if (document!==true && text.includes('\n')) {
+                    document??=multilineJSON(pending);
+                    if (document===false) {
+                        const lines=pending.split('\n');
+                        pending=lines.pop();
+                        size=Buffer.byteLength(pending);
+                        for (const line of lines) if (line.trim()) frame(line);
+                    }
+                }
+            }
+            yield chunk;
+        }
+        if (overflow) complete=!stream;
+        else if (pending.trim()) frame(pending);
     } else {
         const parts=[];
         let size=0;
         for await (const chunk of source) {
             if ((size+=chunk.length)<=4194304) parts.push(chunk);
-            yield chunk;
+            else if (publicID) throw new Invalid();
+            if (!publicID) yield chunk;
         }
         if (size>4194304) complete=true;
         else {
             let obj;
-            try {obj=JSON.parse(Buffer.concat(parts).toString('utf8'));} catch {return;}
+            try {obj=JSON.parse(Buffer.concat(parts).toString('utf8'));} catch {
+                if (publicID) yield serialize(null);
+                return;
+            }
             consume(obj);
+            if (publicID) yield serialize(obj);
         }
     }
     if (complete) record();
 }
 
-async function forward(gateway,body,res,signal,onUsage,localRoute) {
-    const {port,model,key}=await gateway.upstream();
+async function forward(gateway,body,res,signal,onUsage,localRoute,publicID) {
+    const {port,model,key}=await gateway.upstream(signal);
     signal.throwIfAborted();
     if (body) {
         body.model=model;
         if (localRoute==='/api/show') body.name=model;
     }
-    try {await proxy(port,body,res,signal,onUsage,localRoute,key);}
-    finally {if (body && localRoute!=='/api/show') gateway.idle();}
+    // Only actual generation reaches the indicator. Queries, preloads, queued
+    // requests and engine warm-ups never pulse the running light.
+    const active=body && localRoute!=='/api/show' &&
+        (images.routes.includes(localRoute) || mayWake(localRoute || '/v1/chat/completions',body));
+    if (active) gateway.activity(1);
+    try {await proxy(port,body,res,signal,onUsage,localRoute,key,publicID);}
+    finally {
+        if (active) gateway.activity(-1);
+        if (body && localRoute!=='/api/show') gateway.idle();
+    }
 }
-async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey) {
+async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicID) {
     const route=localRoute || '/v1/chat/completions';
     const generating=body && route!=='/api/show';
     const include=body?.stream_options?.include_usage===true;
     if (body?.stream && route.endsWith('/completions')) body.stream_options={...body.stream_options,include_usage:true};
+    const started=performance.now();
     const upstream=await new Promise((resolve,reject)=>{
         const headers={'Content-Type':'application/json'};
         if (upstreamKey) headers.Authorization='Bearer '+upstreamKey;
@@ -246,36 +323,175 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey) {
         req.setTimeout(generating ? generationIdleMs : 240000,()=>req.destroy(new Error('upstream timeout')));
         req.end(JSON.stringify(body));
     });
-    if (!localRoute && upstream.statusCode!==200) {
+    if (images.routes.includes(route)) {
+        if (upstream.statusCode!==200) {
+            upstream.destroy();
+            return fail(res,[400,413,429].includes(upstream.statusCode)?upstream.statusCode:502,'本机图片引擎未完成请求');
+        }
+        const parts=[];
+        let size=0;
+        for await (const part of upstream) {
+            if ((size+=part.length)>images.maxBody) throw Error();
+            parts.push(part);
+        }
+        signal.throwIfAborted();
+        const result=images.result(JSON.parse(Buffer.concat(parts)),(performance.now()-started)/1000);
+        onUsage(result.counts);
+        return json(res,200,result.body);
+    }
+    if ((!localRoute || publicID) && upstream.statusCode!==200) {
         upstream.destroy();
         // Native error bodies may contain model paths. Never relay them.
-        return fail(res,502,'本地模型未完成请求。');
+        return fail(res,localRoute && upstream.statusCode>=400 ? upstream.statusCode:502,'本地模型未完成请求。');
     }
     const mime=upstream.headers['content-type']?.split(';')[0].trim().toLowerCase();
     const native=localRoute && mime==='application/x-ndjson';
-    const stream=native || mime==='text/event-stream' || (!localRoute && !mime && body.stream);
+    const stream=native || mime==='text/event-stream' || ((!localRoute || publicID) && !mime && body.stream);
     res.writeHead(upstream.statusCode,{
         'Content-Type':native ? 'application/x-ndjson' : stream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
         'Connection':'close','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'
     });
     if (stream) res.flushHeaders();
     if (!generating || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
-    await pipeline(upstream,source=>meter(source,stream,include,onUsage,native),res,{signal});
+    const ollamaJSON=!stream && (route==='/api/chat' || route==='/api/generate') && body.stream!==false;
+    await pipeline(upstream,source=>meter(source,stream,include,onUsage,native || ollamaJSON,publicID),res,{signal});
 }
 
-// Only the launcher-selected model is reachable. The LAN listener below remains authenticated.
+// Only a verified One listener can route across the catalog. Single-model
+// sharing stays pinned to its selected engine.
 const alias='Glimmer One';
+const ollama=item=>item?.backend===OL || item?.backend===LIVE;
+const localRoutes=['/v1/chat/completions','/v1/completions','/v1/responses','/api/chat','/api/generate','/api/show',...images.routes];
 function mayWake(route,body) {
+    const text=v=>typeof v==='string' && !!v.trim();
+    const input=v=>text(v) || (Array.isArray(v) && v.length>0);
+    if (body.stream!=null && typeof body.stream!=='boolean') return false;
     if (route==='/api/chat' || route==='/v1/chat/completions')
-        return Array.isArray(body.messages) && body.messages.length>0 && body.messages.every(object);
-    if (route==='/v1/responses') return typeof body.input==='string' || Array.isArray(body.input) || object(body.prompt);
-    return typeof body.prompt==='string' || Array.isArray(body.prompt);
+        return Array.isArray(body.messages) && body.messages.length>0 && body.messages.every(m=>
+            object(m) && text(m.role) && (input(m.content) || m.role==='assistant' && m.tool_calls?.length>0));
+    if (route==='/v1/responses') return input(body.input) || object(body.prompt) && text(body.prompt.id);
+    return input(body.prompt);
 }
-async function openLocal({port,name,ollama,onUsage,gateway,unified,onActivity}) {
+function localChoices({selected,models}) {
+    if (!selected) return [];
+    const unique=new Map();
+    // The route distinguishes a text model and an image model with the same name.
+    const key=m=>(images.enabled(m) ? 'image:':'text:')+m.name;
+    for (const m of models) {
+        const id=key(m);
+        unique.set(id,unique.has(id) ? null:m);
+    }
+    // An already selected entry disambiguates duplicate file/service IDs.
+    unique.delete(key(selected));
+    return [selected,...Array.from(unique.values()).filter(m=>m && m.name!==alias)];
+}
+function preferred(state,choices) {
+    if (choices.length<2) return choices[0];
+    if (choices[0]===state.selected) return state.selected;
+    for (const recent of state.recent) {
+        const match=choices.find(m=>m.id===recent);
+        if (match) return match;
+    }
+    return choices[0];
+}
+const vision=m=>!images.enabled(m) && m.capabilities?.includes('视觉');
+function visualInput(route,body) {
+    const nonempty=v=>typeof v==='string' && !!v.trim();
+    const references=v=>Array.isArray(v) && v.some(nonempty);
+    if (route==='/api/generate') return references(body.images);
+    if (route==='/api/chat') return Array.isArray(body.messages) && body.messages.some(m=>references(m?.images));
+    const parts=route==='/v1/responses' ? body.input:route==='/v1/chat/completions' ? body.messages:null;
+    const picture=p=>['input_image','image_url'].includes(p?.type) &&
+        (nonempty(p.image_url?.url ?? p.image_url) || nonempty(p.file_id));
+    return Array.isArray(parts) && parts.some(m=>picture(m) || Array.isArray(m?.content) && m.content.some(picture));
+}
+function modelInfo(id,choices,chat,remote=false) {
+    const pictures=choices.filter(m=>images.enabled(m) && m.imageMode);
+    const image_edit=pictures.length>0,image_generation=pictures.some(m=>m.imageMode!=='edit');
+    const tools=chat?.capabilities?.includes('工具')===true;
+    const input=['text'],output=chat ? ['text']:[];
+    if (image_edit || !remote && choices.some(vision)) input.push('image');
+    if (image_edit) output.push('image');
+    const architecture={input_modalities:input,output_modalities:output};
+    return {id,object:'model',created:0,owned_by:remote ? 'local':'glimmer',...architecture,
+        architecture,supported_parameters:tools ? ['tools']:[],capabilities:{input,output,tools,image_generation,image_edit}};
+}
+function localCatalog(state,native=false) {
+    const choices=localChoices(state).filter(m=>!native || ollama(m));
+    if (!choices.length) return [];
+    const groups=Map.groupBy(choices,m=>m.name);
+    groups.delete(alias);
+    const names=state.one ? [alias,...groups.keys()]:[...groups.keys(),alias];
+    return names.map(id=>{
+        if (native) return {name:id,model:id};
+        const items=id===alias ? choices:groups.get(id);
+        return modelInfo(id,items,preferred(state,items.filter(m=>!images.enabled(m))));
+    });
+}
+function namedImage(models,id) {
+    if (typeof id!=='string' || !id.trim() || id===alias) throw new Invalid();
+    const matches=models.filter(m=>images.enabled(m) && m.name===id);
+    if (matches.length) return matches.length===1 ? matches[0]:undefined;
+    return images.aliasTarget(models,id);
+}
+function localTarget(state,route,body) {
+    const {selected,one,instance,ready}=state;
+    const native=route.startsWith('/api/'),image=images.routes.includes(route);
+    const id=Object.hasOwn(body,'model') ? body.model:body.name;
+    // OpenCode converts aspect ratios to multiples of 16. Align
+    // One requests without expanding the supported range.
+    if (image && body.model===alias && typeof body.size==='string') {
+        if (body.size==='auto') delete body.size;
+        else if (/^[1-9]\d{2,3}x[1-9]\d{2,3}$/.test(body.size)) {
+            const dims=body.size.split('x').map(Number);
+            if (dims.every(n=>n>=512 && n<=1536 && n%16===0))
+                body.size=dims.map(n=>Math.round(n/64)*64).join('x');
+        }
+    }
+    if (native && body.name!==undefined && body.name!==id) return;
+    if (Object.hasOwn(body,'image_model')) {
+        requireValid(image);
+        // A hint names one public catalog entry. Never fall back to another
+        // model or pass a routing field through to the engine.
+        const target=namedImage(state.models,body.image_model);
+        if (!target || !localChoices(state).includes(target)) return;
+        if (id!==undefined && id!==alias) requireValid(namedImage(state.models,id)===target);
+        return target;
+    }
+    if (id===alias || (image && id===undefined)) {
+        if (id===alias && route!=='/api/show' && body.model!==alias) return;
+        const choices=localChoices(state).filter(m=>{
+            if (!image) return !images.enabled(m) && (!native || ollama(m));
+            if (!images.enabled(m)) return false;
+            if (route===images.routes[0]) return m.imageMode!=='edit';
+            return (body.strength===undefined || m.imageMode==='strength') &&
+                (!Array.isArray(body.images) || body.images.length<=m.imageLimit);
+        });
+        if (!image && visualInput(route,body)) return preferred(state,choices.filter(vision)) ?? preferred(state,choices);
+        return preferred(state,choices);
+    }
+    if (id===undefined) {
+        if (one) return;
+        if (!ready) throw new Invalid();
+        return selected;
+    }
+    if (body.model===undefined && route!=='/api/show' && (!ready || id!==selected?.name)) throw new Invalid();
+    if (typeof id!=='string' || !id) return;
+    if (id===selected?.name && image===images.enabled(selected)) return selected;
+    const choices=localChoices(state).filter(m=>image===images.enabled(m));
+    const direct=choices.find(m=>m.name===id);
+    if (direct) return direct;
+    if (state.models.some(m=>m.name===id && image===images.enabled(m))) return;
+    if (image) {
+        const target=images.aliasTarget(state.models,id);
+        return choices.includes(target) ? target:undefined;
+    }
+    if (ready && id===instance && selected?.backend!=='mistral.rs') return selected;
+    const matches=choices.filter(m=>ollama(m) && (id+':latest'===m.name || m.name+':latest'===id));
+    if (matches.length===1) return matches[0];
+}
+async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity}) {
     const active=new Set(),generating=new Set();
-    const publicID=()=>unified() ? alias:name;
-    const calls=['/v1/chat/completions','/v1/completions','/v1/responses'];
-    if (ollama) calls.push('/api/chat','/api/generate','/api/show');
     const server=http.createServer(async (req,res)=>{
         const abort=new AbortController();
         active.add(abort);
@@ -286,53 +502,68 @@ async function openLocal({port,name,ollama,onUsage,gateway,unified,onActivity}) 
         try {
             if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.origin!==undefined ||
                 !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '')) return fail(res,403,'仅限本机访问。');
-            const route=['/chat/completions','/completions'].includes(req.url)?'/v1'+req.url:req.url;
-            let body;
+            const route=['/chat/completions','/completions','/responses','/images/generations','/images/edits'].includes(req.url)?'/v1'+req.url:req.url;
+            const image=images.routes.includes(route),native=route.startsWith('/api/');
+            let body,item,one;
             if (req.method==='GET') {
+                const state=snapshot();
+                item=state.selected;
                 if (route==='/health') return json(res,200,{status:'ok'});
-                if (route==='/v1/models') return json(res,200,{object:'list',data:[{id:publicID(),object:'model',created:0,owned_by:'glimmer'}]});
-                if (ollama && (route==='/api/tags' || (route==='/api/ps' && unified()))) {
-                    const id=publicID();
-                    return json(res,200,{models:route==='/api/ps' && gateway.sleeping() ? []:[{name:id,model:id}]});
-                }
-                if (!ollama || !['/api/ps','/api/version'].includes(route)) return fail(res,404,'接口不可用。');
+                if (route==='/v1/models') return json(res,200,{object:'list',data:localCatalog(state)});
+                if (route==='/api/tags') return json(res,200,{models:localCatalog(state,true)});
+                if (route==='/api/ps' && (!state.ready || state.one))
+                    return json(res,200,{models:state.ready && ollama(item)?[{name:alias,model:alias}]:[]});
+                if (!ollama(item) || !['/api/ps','/api/version'].includes(route)) return fail(res,404,'接口不可用。');
             } else {
-                if (req.method!=='POST' || !calls.includes(route)) return fail(res,404,'接口不可用。');
-                if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '') || req.headers['content-encoding'])
+                if (req.method!=='POST' || !localRoutes.includes(route)) return fail(res,404,'接口不可用。');
+                const type=req.headers['content-type'] || '';
+                const upload=route===images.routes[1] && /^multipart\/form-data\s*;/i.test(type);
+                if ((!upload && !/^application\/json(?:\s*;|$)/i.test(type)) || req.headers['content-encoding'])
                     return fail(res,415,'需要 JSON。');
+                const multi=route===images.routes[1] && snapshot().models.some(m=>images.enabled(m) && m.imageLimit>1);
+                const limit=multi ? images.maxEditBody:image ? images.maxBody:32*maxBody;
+                if (Number(req.headers['content-length'])>limit) return fail(res,413,'请求过大。');
                 const parts=[];
                 let size=0;
-                for await (const part of req) {
-                    if ((size+=part.length)>32*maxBody) return fail(res,413,'请求过大。');
+                for await (const part of req.iterator({destroyOnReturn:false})) {
+                    if ((size+=part.length)>limit) return fail(res,413,'请求过大。');
                     parts.push(part);
                 }
                 abort.signal.throwIfAborted();
-                body=JSON.parse(Buffer.concat(parts));
+                if (upload) {
+                    try {body=await images.editForm(Buffer.concat(parts),type);}
+                    catch {return fail(res,400,'图片参数无效');}
+                    abort.signal.throwIfAborted();
+                } else body=JSON.parse(Buffer.concat(parts));
                 requireValid(object(body));
-                if (unified()) {
-                    const id=route==='/api/show' && !Object.hasOwn(body,'model') ? body.name:body.model;
-                    if (id!==alias || (route.startsWith('/api/') && body.name!==undefined && body.name!==alias))
-                        return fail(res,404,'请使用 Glimmer One。');
-                } else {
-                    const id=body.model ?? body.name ?? name;
-                    if (id!==name && id!==gateway.model() && !(ollama && (id+':latest'===name || name+':latest'===id)))
-                        return fail(res,404,'请使用当前模型。');
-                }
-                if (route.startsWith('/api/')) delete body.keep_alive;
+                const state=snapshot();
+                item=localTarget(state,route,body);
+                if (!item || native && !ollama(item) || image!==images.enabled(item))
+                    return fail(res,404,'未找到匹配此接口的模型');
+                one=body.model===undefined ? state.one:body.model===alias;
+                if (image) {
+                    if (size>images.maxBody && !(item.imageLimit>1)) return fail(res,413,'请求过大。');
+                    const id=one ? alias:item.name;
+                    body.model=id;
+                    delete body.image_model;
+                    try {body=images.localPayload(body,id,route,item,imageSize(item));}
+                    catch {return fail(res,400,'图片参数无效');}
+                } else if (route!=='/api/show' && (!state.ready || item!==state.selected || one!==state.one)) requireValid(mayWake(route,body));
+                if (native) delete body.keep_alive;
             }
-            if (gateway.sleeping()) {
-                if (route==='/api/ps') return json(res,200,{models:[]});
-                if (!body || route==='/api/show') return fail(res,503,'模型休眠中。');
-                requireValid(mayWake(route,body));
-            }
-            // Model lists, health checks and denied requests are not active clients.
-            if (body && route!=='/api/show' && !res.destroyed) {
+            // Model lists, health checks and model details never start an engine.
+            const generation=!!body && route!=='/api/show';
+            const gateway=await activate(item,abort.signal,generation,one);
+            abort.signal.throwIfAborted();
+            if (generation) {
                 generating.add(abort);
                 if (generating.size===1) onActivity(true);
             }
-            await forward(gateway,body,res,abort.signal,onUsage,route);
+            const publicID=item.backend==='mistral.rs' ? (one ? alias:item.name):undefined;
+            await forward(gateway,body,res,abort.signal,count=>onUsage(item,count),route,publicID);
         } catch(e) {
             if (res.headersSent) res.destroy();
+            else if (e instanceof RequestError) fail(res,e.statusCode,e.message);
             else if (!res.destroyed) fail(res,e instanceof SyntaxError || e instanceof Invalid ? 400:502,'本机请求失败。');
         } finally {active.delete(abort);}
     });
@@ -343,18 +574,23 @@ async function openLocal({port,name,ollama,onUsage,gateway,unified,onActivity}) 
         server.once('listening',resolve);
         server.listen({port,host:'127.0.0.1',exclusive:true});
     });
-    // Changing the public ID revokes accepted requests, including uploads and
-    // requests awaiting wake-up, without releasing the listening port.
+    server.unref();
+    // Keep the port through cold starts, sleep and engine switches.
     const close=()=>{server.close();close.disconnect();};
+    close.port=server.address().port;
     close.disconnect=()=>{
         for (const abort of active) abort.abort();
         generating.clear();
         server.closeAllConnections();
     };
-    close.busy=()=>active.size>0;
+    close.busy=()=>generating.size>0;
+    close.pending=()=>active.size>0;
     return close;
 }
 
+class RequestError extends Error {
+    constructor(statusCode,message) {super(message);this.statusCode=statusCode;}
+}
 class NoticeError extends Error {}
 const firstPort=11434,lastPort=11524;
 const fixedPort=(port,reserved)=>Number.isInteger(port) && port>=firstPort && port<=lastPort && port!==reserved;
@@ -367,9 +603,11 @@ function sharePort(saved,reserved,one) {
 
 class LANShare {
     #secret='';
-    #gateway;
-    constructor({model,legacyID,onLost,secret,onUsage,onDevices,gateway}) {
-        this.#gateway=gateway;
+    constructor({model,legacyID,onLost,secret,onUsage,onDevices,item,activate,imageSize,snapshot}) {
+        this.snapshot=model===alias ? snapshot:undefined;
+        this.item=item;
+        this.activate=activate;
+        this.imageSize=imageSize;
         this.onUsage=onUsage;
         this.onDevices=onDevices;
         this.model=model;
@@ -495,15 +733,23 @@ class LANShare {
             this.setPeer(socket,socket.remoteAddress);
             res.once('close',()=>this.setPeer(socket,null));
         };
+        const one=!!this.snapshot;
+        const image=images.routes.includes(req.url);
+        const chat=req.url==='/v1/chat/completions';
         if (req.method==='GET' && req.url==='/v1/models') {
             active();
-            return json(res,200,{object:'list',data:[{id:this.model,object:'model',created:0,owned_by:'local'}]});
+            const row=one ? localCatalog(this.snapshot()).find(m=>m.id===alias)
+                :modelInfo(this.model,[this.item],images.enabled(this.item) ? null:this.item,true);
+            return json(res,200,{object:'list',data:row ? [row]:[]});
         }
-        if (req.method!=='POST' || req.url!=='/v1/chat/completions')
+        const limit=image ? images.maxBody:maxBody;
+        if (req.method!=='POST' || !(one ? image || chat:images.enabled(this.item) ? image:chat))
             return fail(res,404,'不支持该接口。');
-        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '') || req.headers['content-encoding'])
+        const type=req.headers['content-type'] || '';
+        const upload=one && req.url===images.routes[1] && /^multipart\/form-data\s*;/i.test(type);
+        if ((!upload && !/^application\/json(?:\s*;|$)/i.test(type)) || req.headers['content-encoding'])
             return fail(res,415,'请使用 JSON 请求。');
-        if (Number(req.headers['content-length'])>maxBody) return fail(res,413,'请求超过 1 MiB。');
+        if (Number(req.headers['content-length'])>limit) return fail(res,413,image?'请求超过 16 MiB':'请求超过 1 MiB。');
         if (this.jobs.size>=maxJobs) return fail(res,429,'排队已满，请稍后再试。');
         const job=new AbortController();
         this.jobs.add(job);
@@ -515,16 +761,26 @@ class LANShare {
         const chunks=[];
         let size=0;
         for await (const chunk of req.iterator({destroyOnReturn:false})) {
-            if ((size+=chunk.length)>maxBody) return fail(res,413,'请求超过 1 MiB。');
+            if ((size+=chunk.length)>limit) return fail(res,413,image?'请求超过 16 MiB':'请求超过 1 MiB。');
             chunks.push(chunk);
         }
         if (job.signal.aborted || this.closed) return;
-        let body;
+        let body,item=this.item;
         try {
-            body=payload(JSON.parse(Buffer.concat(chunks).toString('utf8')),this.model,this.legacyID);
-        } catch {return fail(res,400,'仅支持当前模型的文本对话及函数工具。');}
+            const bytes=Buffer.concat(chunks);
+            const raw=upload ? await images.editForm(bytes,type):JSON.parse(bytes.toString('utf8'));
+            if (job.signal.aborted || this.closed) return;
+            if (one) {
+                requireValid(raw?.model===alias);
+                item=localTarget(this.snapshot(),req.url,raw);
+                requireValid(item && image===images.enabled(item));
+                delete raw.image_model;
+            }
+            body=image ? images.payload(raw,this.model,req.url,item.imageMode,this.imageSize?.(item))
+                :payload(raw,this.model,this.legacyID,one && vision(item));
+        } catch {return fail(res,400,image?'图片参数无效':'请检查模型和对话内容');}
         active();
-        this.waiting.push({body,res,job});
+        this.waiting.push({item,body,res,job,route:image ? req.url:undefined});
         void this.pump();
     }
     async pump() {
@@ -532,12 +788,19 @@ class LANShare {
         this.busy=true;
         try {
             while (!this.closed && this.waiting.length && this.validNetwork()) {
-                const {body,res,job}=this.waiting.shift();
+                const {item,body,res,job,route}=this.waiting.shift();
                 if (job.signal.aborted) continue;
-                try {await forward(this.#gateway,body,res,job.signal,this.onUsage);}
-                catch {if (!job.signal.aborted) fail(res,502,'本机模型服务不可用。');}
+                try {
+                    const gateway=await this.activate(job.signal,item);
+                    job.signal.throwIfAborted();
+                    await forward(gateway,body,res,job.signal,count=>this.onUsage?.(count,item),route,
+                        this.snapshot || item.backend==='mistral.rs' ? this.model:undefined);
+                }
+                catch (e) {
+                    if (!job.signal.aborted) fail(res,e instanceof RequestError ? e.statusCode:502,'本机模型服务不可用。');
+                }
             }
         } finally {this.busy=false;}
     }
 }
-module.exports={LANShare,openLocal,network,onSubnet,NoticeError,generationIdleMs,alias,sharePort};
+module.exports={LANShare,openLocal,network,onSubnet,RequestError,NoticeError,generationIdleMs,alias,sharePort,multilineJSON};

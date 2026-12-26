@@ -23,13 +23,19 @@ async function fixture(t) {
     const engines=await discover(home,env);
     const launch=async plan=>{
         const track={port:32011,ctx:32768,signal:new AbortController().signal};
-        const env={Seppia_LISTEN:'0.0.0.0:3000',SEPPIA_API_KEY:'a',PYTHONPATH:home,HF_TOKEN:'secret',Path:'system'};
+        const env={Seppia_LISTEN:'0.0.0.0:3000',SEPPIA_API_KEY:'a',BASALT_ADA_HOME:home,BASALT_CONFIG:'custom.json',
+            PYTHONPATH:home,HF_TOKEN:'secret',Path:[path.join(home,'Models'),path.join(home,'Programs')].join(path.delimiter)};
         t.after(()=>{if (track.sessionDir) fs.rmSync(track.sessionDir,{recursive:true,force:true});});
         const args=await prepare(track,plan,env);
-        assert(!env.Seppia_LISTEN && !env.SEPPIA_API_KEY && !env.PYTHONPATH && !env.HF_TOKEN);
+        assert(!env.Seppia_LISTEN && !env.SEPPIA_API_KEY && !env.BASALT_ADA_HOME && !env.BASALT_CONFIG && !env.PYTHONPATH && !env.HF_TOKEN);
         assert.equal(env.HF_HUB_OFFLINE,'1');
         const arg=flag=>args.includes(flag)?args[args.indexOf(flag)+1]:null;
-        if (plan.backend!=='OpenVINO') {
+        if (plan.backend==='mistral.rs') {
+            assert.equal(arg('--host'),'127.0.0.1');
+            assert.equal(arg('-p'),'32011');
+            assert.equal(arg('--token-source'),'none');
+            assert(!track.sessionDir && !track.upstreamKey);
+        } else if (plan.backend!=='OpenVINO') {
             assert.equal(arg('--host'),'127.0.0.1');
             assert.equal(arg('--port'),'32011');
             assert.equal(fs.readFileSync(arg('--api-key-file'),'utf8').trim(),track.upstreamKey);
@@ -53,6 +59,25 @@ test('从安装目录、专用变量及 PATH 寻找程序，排除模型目录�
     assert(!(await discover(home,{SEPPIA_EXE:rogue})).Seppia);
     assert(!(await discover(home,{Path:path.dirname(rogue)})).Seppia);
     assert(!(await discover(home,{SEPPIA_EXE:engines.OpenVINO.exe})).Seppia);
+});
+
+test('mistral.rs 仅使用已安装的新版命令，优先显式指定位置和 Cargo',async t=>{
+    const {home,write}=await fixture(t);
+    const found=async env=>(await discover(home,env))['mistral.rs']?.exe;
+    const legacy=write('bin/mistralrs-server.exe','MZ');
+    const unsafe=write('Models/tools/mistralrs.exe','MZ');
+    assert(!await found({GLIMMER_MISTRALRS:unsafe,Path:path.dirname(legacy)}));
+    assert(!await found({GLIMMER_MISTRALRS:write('Downloads/mistralrs.exe','MZ')}));
+    write('archive/config.json','{}');
+    assert(!await found({GLIMMER_MISTRALRS:write('archive/bin/mistralrs.exe','MZ')}));
+    const regular=write('bin/mistralrs.exe','MZ');
+    const env={Path:path.dirname(regular)};
+    assert.equal(await found(env),regular);
+    const cargo=write('.cargo/bin/mistralrs.exe','MZ');
+    assert.equal(await found(env),cargo);
+    const configured=write('custom/bin/mistralrs.exe','MZ');
+    assert.equal(await found({CARGO_HOME:path.join(home,'custom')}),configured);
+    assert.equal(await found({...env,GLIMMER_MISTRALRS:configured}),configured);
 });
 
 function pack(write,seppia=false) {
@@ -106,6 +131,55 @@ test('检查 v3 分片的顺序、归属、长度及上下文，忽略不完整�
     assert(!await read(write('Models/bad.basalt','BASALTMF')));
 });
 
+test('Basalt-Ada 和 Basalt 可分别加载同一分片包，重验时不切换引擎或使用已有配置',async t=>{
+    const {home,env,write,launch}=await fixture(t);
+    const dir='Programs/basalt-v0.11.0-ada.3-windows-x64/';
+    const exe=write(dir+'bin/basalt.exe','MZ');
+    write(dir+'serve/server.py','# server');
+    write(dir+'basalt_config.json','{"server":{"host":"0.0.0.0","port":80}}');
+    const engines=await discover(home,env);
+    assert.equal(engines['Basalt-Ada'].exe,exe);
+    assert.notEqual(engines.Basalt.exe,exe);
+    const [file,other]=pack(write);
+    const read=installed=>inspect(file,installed,null,()=>true,'Basalt-Ada');
+    const plan=await read(engines);
+    assert.equal(plan.backend,'Basalt-Ada');
+    assert.equal(plan.exe,exe);
+    assert.equal(plan.quant,'NVFP4');
+    assert.equal((await inspect(file,engines)).backend,'Basalt');
+    assert(!await read({Basalt:engines.Basalt}));
+    const {arg,args,env:child}=await launch(plan);
+    assert.equal(child.Path,env.ProgramFiles);
+    assert.equal(args[0],'serve');
+    assert.equal(arg('--model'),file);
+    assert.equal(arg('--alias'),'Qwen4-35B-A3B');
+    assert.equal(arg('--max-context'),'16384');
+    assert(!args.includes('--config'));
+    fs.rmSync(other);
+    assert(!await read(engines));
+});
+
+test('只在可信安装目录识别 Basalt-Ada，兼容指定路径和重命名的官方包',async t=>{
+    const {home,write}=await fixture(t);
+    const exe=write('Custom/bin/basalt.exe','MZ');
+    const Path=path.dirname(exe),root=path.dirname(Path);
+    assert(!(await discover(home,{BASALT_ADA_EXE:exe}))['Basalt-Ada']);
+    write('Custom/serve/server.py','# server');
+    for (const env of [{BASALT_ADA_EXE:exe,Path},{BASALT_ADA_HOME:root,BASALT_EXE:exe}]) {
+        const found=await discover(home,env);
+        assert(!found.Basalt);
+        assert.equal(found['Basalt-Ada'].exe,exe);
+    }
+    write('Custom/README.md','**Basalt-Ada** is the NVIDIA Ada Lovelace fork of Basalt.');
+    const renamed=await discover(home,{Path});
+    assert(!renamed.Basalt);
+    assert.equal(renamed['Basalt-Ada'].exe,exe);
+    const rogue=write('Models/Basalt-Ada/bin/basalt.exe','MZ');
+    write('Models/Basalt-Ada/serve/server.py','# server');
+    const found=await discover(home,{BASALT_ADA_EXE:rogue,Path:path.dirname(rogue)});
+    assert(!found.Basalt && !found['Basalt-Ada']);
+});
+
 test('仅把受支持的已验证 GGUF 交给 Seppia',async t=>{
     const {write,engines,launch}=await fixture(t);
     const read=async(name,active)=>{
@@ -125,17 +199,18 @@ test('仅把受支持的已验证 GGUF 交给 Seppia',async t=>{
     assert.equal(arg('--cors-origin'),'off');
 });
 
+function tensor(name,dtype='F32') {
+    const meta=Buffer.from(JSON.stringify({[name]:{data_offsets:[0,4],dtype,shape:[dtype==='F32'?1:dtype==='U8'?4:2]}}));
+    const raw=Buffer.alloc(12+meta.length);raw.writeBigUInt64LE(BigInt(meta.length));meta.copy(raw,8);
+    return raw;
+}
+
 test('解析 Hugging Face 快照中的 Safetensors，拒绝越界索引、缺片和截断文件',async t=>{
     const {read,write,launch}=await fixture(t);
     const dir='hub/models--Qwen--Qwen3.6-35B-A3B/snapshots/abcd/';
     const file=write(dir+'config.json',JSON.stringify({model_type:'qwen3_5_moe',text_config:{max_position_embeddings:40960}}));
     write(dir+'tokenizer.json','{}');
     const index=second=>write(dir+'model.safetensors.index.json',JSON.stringify({weight_map:{a:'model-01.safetensors',b:second}}));
-    const tensor=name=>{
-        const meta=Buffer.from(JSON.stringify({[name]:{data_offsets:[0,4],dtype:'F32',shape:[1]}}));
-        const raw=Buffer.alloc(12+meta.length);raw.writeBigUInt64LE(BigInt(meta.length));meta.copy(raw,8);
-        return raw;
-    };
     write(dir+'model-01.safetensors',tensor('a'));
     index('model-02.safetensors');
     assert(!await read(file));
@@ -162,6 +237,69 @@ test('解析 Hugging Face 快照中的 Safetensors，拒绝越界索引、缺片
     write(dir+'../other.safetensors',tensor('b'));
     index('../other.safetensors');
     assert(!await read(file));
+});
+
+test('mistral.rs 核对架构、模板、视觉处理器、原始浮点权重和分片完整性',async t=>{
+    const {home,env,write,launch}=await fixture(t);
+    write('.cargo/bin/mistralrs.exe','MZ');
+    const engines=await discover(home,env);
+    const dir='hub/models--mistralai--Mixtral-8x7B-Instruct-v0.1/snapshots/fedcba/';
+    const config=info=>write(dir+'config.json',JSON.stringify(info));
+    const mixtral={architectures:['MixtralForCausalLM'],model_type:'mixtral',max_position_embeddings:32768};
+    const file=config(mixtral), read=()=>inspect(file,engines);
+    const tokenizer=write(dir+'tokenizer.json','{}');
+    const first=write(dir+'model-00001-of-00002.safetensors',tensor('a','BF16'));
+    write(dir+'model.safetensors.index.json',JSON.stringify({weight_map:{
+        a:path.basename(first),b:'model-00002-of-00002.safetensors'}}));
+    assert(!await read());
+    const last=write(dir+'model-00002-of-00002.safetensors',tensor('b','F16'));
+    write(dir+'tokenizer_config.json','{}');
+    assert(!await read(),'缺少对话模板');
+    const template=write(dir+'chat_template.jinja','{{ messages }} {{ tools }} {{ tool_calls }}');
+    const plan=await read();
+    assert.equal(plan.backend,'mistral.rs');
+    assert.equal(plan.name,'Mixtral-8x7B-Instruct-v0.1');
+    assert.equal(plan.maxContext,32768);
+    assert.deepEqual(plan.capabilities,['文本','工具']);
+    const {arg}=await launch(plan);
+    assert.equal(arg('-m'),path.dirname(file));
+    assert.equal(arg('--max-model-len'),'32768');
+    assert.equal(plan.size,fs.statSync(first).size+fs.statSync(last).size);
+    assert(!await inspect(file,engines,null,()=>false));
+    assert(!await inspect(file,engines,null,()=>true,'Seppia'));
+    assert(!await inspect(file,{Seppia:engines.Seppia}));
+    fs.rmSync(template);
+    write(dir+'tokenizer_config.json',JSON.stringify({chat_template:'{{ messages }}'}));
+    for (const patch of [{architectures:['MistralForSequenceClassification']},{architectures:['Qwen2ForCausalLM']},
+        {auto_map:{AutoModel:'custom.model'}},{quantization_config:{quant_method:'awq'}},{quantization:{bits:4}}]) {
+        config({...mixtral,...patch});
+        assert(!await read());
+    }
+    const vision={architectures:['Mistral3ForConditionalGeneration'],model_type:'mistral3',
+        text_config:{max_position_embeddings:131072},vision_config:{model_type:'pixtral'}};
+    config(vision);
+    assert(!await read(),'缺少视觉处理器');
+    write(dir+'preprocessor_config.json','{}');
+    assert(!await read(),'视觉处理器为空');
+    write(dir+'preprocessor_config.json','{"image_processor_type":"PixtralImageProcessor"}');
+    assert.deepEqual((await read()).capabilities,['文本','视觉']);
+    assert.equal((await read()).maxContext,131072);
+    config({...vision,text_config:{quantization_config:{bits:4}}});
+    assert(!await read());
+    config({...vision,vision_config:[]});
+    assert(!await read());
+    config(mixtral);
+    fs.writeFileSync(last,tensor('b','U8'));
+    assert(!await read(),'没有声明量化配置的整数权重');
+    fs.writeFileSync(last,tensor('b'));
+    assert(await read());
+    fs.truncateSync(last,fs.statSync(last).size-1);
+    assert(!await read());
+    fs.rmSync(last);
+    assert(!await read());
+    fs.writeFileSync(last,tensor('b'));
+    fs.rmSync(tokenizer);
+    assert(!await read());
 });
 
 test('只将完整的 OpenVINO IR 交给本机 OVMS，以内存图启动，不执行目录中的部署配置',async t=>{

@@ -50,18 +50,27 @@ extension Delegate {
             }
             precondition(widths[1]>widths[0])
             func pause() async {try? await Task.sleep(nanoseconds:350_000_000)}
-            @MainActor func mouse(_ type:NSEvent.EventType, _ x:CGFloat,_ y:CGFloat,in target:NSView?=nil){
+            @MainActor func mouse(_ type:NSEvent.EventType, _ x:CGFloat,_ y:CGFloat,in target:NSView?=nil,queuedClick:Int?=nil){
                 let panel=target ?? w.mainPanel
                 let point=panel.convert(NSPoint(x:x,y:panel.bounds.height-y),to:nil)
-                let event=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
-                w.sendEvent(event)
+                let event=NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:queuedClick ?? 1,clickCount:queuedClick ?? 1,pressure:type == .leftMouseUp ? 0:1)!
+                if queuedClick != nil {NSApp.postEvent(event,atStart:false)}
+                else {w.sendEvent(event)}
             }
             @MainActor func click(_ x:CGFloat,_ y:CGFloat,in target:NSView?=nil){
                 mouse(.leftMouseDown,x,y,in:target)
                 mouse(.leftMouseUp,x,y,in:target)
             }
-            @MainActor func escape(){
-                let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:false,keyCode:53)!
+            @MainActor func hold(_ x:CGFloat,_ y:CGFloat,in target:NSView?=nil,during change:()->Void) async {
+                mouse(.leftMouseDown,x,y,in:target,queuedClick:1)
+                try? await Task.sleep(for:.milliseconds(60))
+                change()
+                try? await Task.sleep(for:.milliseconds(70))
+                mouse(.leftMouseUp,x,y,in:target,queuedClick:1)
+                try? await Task.sleep(for:.milliseconds(100))
+            }
+            @MainActor func escape(repeated:Bool=false){
+                let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",isARepeat:repeated,keyCode:53)!
                 NSApp.sendEvent(event)
             }
             @MainActor func scrollView(in view:NSView,height:CGFloat?=nil)->NSScrollView? {
@@ -70,6 +79,26 @@ extension Delegate {
                     if let scroll=scrollView(in:child,height:height){return scroll}
                 }
                 return nil
+            }
+            @MainActor func verifyPartialScroll(_ scroll:NSScrollView) async {
+                let clip=scroll.contentView
+                let origin=clip.bounds.minY
+                let direction:Int32=origin>0 ? 1:-1
+                // End a short trackpad gesture between rows, then reverse to the original position.
+                for sign in [direction,-direction] {
+                    let target=clip.bounds.minY-31*CGFloat(sign)
+                    for (delta,phase) in [(4,1),(9,2),(9,2),(9,2),(0,4)] {
+                        let wheel=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,
+                                          wheel1:sign*Int32(delta),wheel2:0,wheel3:0)!
+                        wheel.setIntegerValueField(.scrollWheelEventScrollPhase,value:Int64(phase))
+                        scroll.scrollWheel(with:NSEvent(cgEvent:wheel)!)
+                        try? await Task.sleep(for:.milliseconds(22))
+                    }
+                    for _ in 0..<6 {
+                        try? await Task.sleep(for:.milliseconds(80))
+                        precondition(abs(clip.bounds.minY-target)<1,"滚动结束后不应自动补齐整行")
+                    }
+                }
             }
             @MainActor func messageView(in view:NSView,text:String)->NSTextView? {
                 if let label=view as? NSTextView,!label.isEditable,label.string==text {return label}
@@ -97,6 +126,184 @@ extension Delegate {
             await pause()
             while m.scanning {await pause()}
             if let test=ProcessInfo.processInfo.environment["CHAT_TEST"],!test.isEmpty {
+                if test=="image" {
+                    let initial=w.frame
+                    let photo=LocalModel(backend:.image,name:"Qwen-Image",capabilities:["文生图","图生图","图像编辑"],modelFormat:"DIFFUSERS")
+                    let flux=LocalModel(backend:.image,name:"FLUX.2-Klein-4B",capabilities:["文生图","图像编辑"],modelFormat:"MFLUX")
+                    m.selected=photo
+                    m.models=[photo,LocalModel(backend:.ollama,name:"qwen4:35b",capabilities:["文本","视觉"]),flux]
+                    m.browsing=true;await pause()
+                    guard let list=scrollView(in:w.mainPanel,height:202) else{fatalError("模型列表高度错误")}
+                    precondition(abs((list.documentView?.frame.height ?? 0)-202)<1,"三个模型必须完整显示")
+                    snapshot("ImagePicker")
+                    m.models.append(LocalModel(backend:.gguf,name:"test-4"))
+                    await pause()
+                    precondition((list.documentView?.frame.height ?? 0)>202,"第四个模型应可滚动查看")
+                    m.phase = .ready
+                    m.folders=["/Models"]
+                    await pause()
+                    snapshot("ImagePickerRunning")
+                    precondition(list.contentSize.height==202 && w.frame==initial)
+                    click(72,341);await pause()
+                    guard let managed=scrollView(in:w.mainPanel,height:202)?.documentView else{fatalError("目录列表不可见")}
+                    precondition(managed.frame.height>0 && managed.frame.height<100,"运行时应能进入管理目录")
+                    snapshot("ImagePickerFolders")
+                    click(320,49);await pause()
+                    precondition(m.browsing && (scrollView(in:w.mainPanel,height:202)?.documentView?.frame.height ?? 0)>202,"右上角返回应恢复模型卡片")
+                    m.folders=[]
+                    m.phase = .off
+                    escape();await pause()
+                    let h3=LocalModel(backend:.image,name:ImageCatalog.h3ID,capabilities:["文生图","图像编辑"],modelFormat:"MLX")
+                    precondition(ImageOptions.sizes.allSatisfy{ImageOptions.validSize($0)})
+                    precondition(ImageOptions.h3Sizes.allSatisfy{ImageOptions.validSize($0,h3:true)})
+                    // Exercise the strength-only layout with a fixed-step test fixture.
+                    var strengthOnly=h3
+                    strengthOnly.capabilities=["图像编辑","图生图"]
+                    for (model,height,offset,last) in [(photo,154,82,"1536x1024"),(flux,210,0,"1536x1024"),
+                                                       (strengthOnly,210,73,"2048x1152"),(h3,266,92,"2048x1152")] {
+                        m.selected=model
+                        m.imageSize="1024x1024"
+                        m.choosingContext=true;await pause()
+                        guard let sizes=scrollView(in:w.mainPanel,height:CGFloat(height)) else{fatalError("尺寸列表高度不符")}
+                        precondition(sizes.documentView?.frame.height==CGFloat(height+offset))
+                        if offset>0 {await verifyPartialScroll(sizes)}
+                        if height==210 {snapshot(offset==0 ? "ImageStepsOnly":"ImageStrengthOnly")}
+                        sizes.contentView.scroll(to:NSPoint(x:0,y:CGFloat(offset)))
+                        sizes.reflectScrolledClipView(sizes.contentView)
+                        await pause()
+                        click(306,80+CGFloat(height)-32);await pause()
+                        precondition(m.imageSize==last && w.frame==initial)
+                        m.choosingContext=false;await pause()
+                        m.choosingContext=true;await pause()
+                        precondition(scrollView(in:w.mainPanel)?.contentView.bounds.minY==CGFloat(offset),"重新打开应显示选中的尺寸")
+                        m.choosingContext=false;await pause()
+                    }
+                    m.selected=photo
+                    m.imageSize="1024x1024"
+                    click(300,222);await pause()
+                    precondition(m.choosingContext && w.frame==initial)
+                    snapshot("ImageOptions")
+                    click(75,119);await pause()
+                    precondition(m.imageSize=="512x512")
+                    escape();await pause()
+                    precondition(!m.choosingContext)
+                    snapshot("ImageIdle")
+                    m.selected=LocalModel(backend:.compatible,name:"Managed",maxContext:1048576)
+                    await pause();snapshot("ManagedContext")
+                    m.selected=photo
+                    await pause()
+                    m.phase = .loading
+                    await pause();await pause();snapshot("ImageLoading")
+                    m.phase = .ready
+                    try? await Task.sleep(for:.milliseconds(95));snapshot("ImageTransition")
+                    await pause();snapshot("ImageReady")
+                    m.choosingContext=true;await pause()
+                    m.generating=true;await pause()
+                    precondition(!m.choosingContext,"对话生成时应退出无法继续调整的尺寸页")
+                    m.generating=false;await pause()
+                    m.browsing=true;await pause()
+                    m.generating=true;await pause()
+                    precondition(!m.browsing,"对话生成时应退出无法继续选择的模型列表")
+                    m.generating=false
+                    m.pending=(photo,nil)
+                    m.phase = .stopping
+                    try? await Task.sleep(for:.milliseconds(95));snapshot("ImageSwitch")
+                    m.phase = .off
+                    m.pending=nil
+                    m.phase = .starting
+                    m.phase = .ready
+                    await pause()
+                    click(240,323);await pause()
+                    guard let chat=w.chatPanel,let editor=w.firstResponder as? ImagePasteCell.Editor else{fatalError("图片编辑器未获得焦点")}
+                    snapshot("ImagePrompt")
+                    let paste=NSPasteboard.withUniqueName()
+                    let file=Bundle.main.url(forResource:"icon_128x128",withExtension:"png")!
+                    let bytes=try! Data(contentsOf:file)
+                    paste.setData(Data([1,2,3]),forType:.png)
+                    precondition(editor.readSelection(from:paste) && m.imageInputs.isEmpty && m.notice != nil)
+                    paste.clearContents()
+                    m.notice=nil
+                    paste.setData(bytes,forType:.png)
+                    precondition(editor.readSelection(from:paste) && m.imageInputs==[bytes])
+                    paste.clearContents()
+                    paste.setString("更换背景",forType:.string)
+                    precondition(editor.readSelection(from:paste))
+                    paste.releaseGlobally()
+                    await pause()
+                    precondition(m.draft=="更换背景")
+                    ChatAttachment.attach([bytes,bytes],to:m)
+                    precondition(m.imageInputs==[bytes] && m.notice != nil,"单图引擎不能静默丢图")
+                    m.notice=nil
+                    let store=m.imageStore(photo)
+                    var multi=photo
+                    multi.imagePipeline="QwenImage21Pipeline"
+                    m.selected=multi
+                    for n in [9,10] {
+                        ChatAttachment.attach(Array(repeating:bytes,count:n-m.imageInputs.count),to:m)
+                        precondition(m.imageInputs.count==n)
+                        let group=try! store.references(m.imageInputs)
+                        m.turns=[group,["role":"user","content":"生成一张海报"]]
+                        await pause();snapshot("ImageChatGrid\(n)")
+                        store.discard(group)
+                    }
+                    m.selected=photo
+                    m.imageInputs=[bytes]
+                    let history=[try! store.references([bytes]),["role":"user","content":"生成一个光环图标"],try! store.result(bytes)]
+                    m.turns=history
+                    await pause();snapshot("ImageChat")
+                    click(42,chat.frame.height-43,in:chat);await pause()
+                    precondition(m.imageInputs.isEmpty && m.draft=="更换背景")
+                    m.chat=false;m.phase = .off
+                    try? await Task.sleep(for:.milliseconds(95));snapshot("ImageStop")
+                    await pause()
+                    precondition(w.frame==initial)
+                    m.apply(flux)
+                    precondition(m.turns.isEmpty)
+                    m.apply(photo)
+                    precondition(m.turns==history && m.imageSize=="512x512")
+                    await pause()
+                    click(240,323);await pause()
+                    precondition(m.chat && m.phase == .off && w.chatPanel != nil)
+                    let expanded=w.frame
+                    // The glass padding to the left of the trash symbol is also clickable.
+                    click(308,31,in:w.chatPanel!);await pause()
+                    guard let popup=NSApp.windows.first(where:{$0.isVisible && $0.accessibilityRole()?.rawValue=="AXPopover"})
+                    else{fatalError("清空确认应附着在对话按钮上")}
+                    precondition(w.attachedSheet==nil && w.frame==expanded)
+                    snapshot("ImageClear")
+                    let capture=try! Data(contentsOf:URL(fileURLWithPath:NSTemporaryDirectory()+"ImageClear.png"))
+                    let bitmap=NSBitmapImageRep(data:capture)!
+                    let middle=bitmap.pixelsHigh*373/Int(expanded.height)
+                    precondition(bitmap.colorAt(x:bitmap.pixelsWide/2,y:middle)!.alphaComponent==0,"对话间隔必须保持透明")
+                    @MainActor func confirm(_ view:AnyObject)->Bool {
+                        if view.accessibilityRole?()?.rawValue=="AXButton",view.accessibilityLabel?()=="清空" {
+                            return view.accessibilityPerformPress?()==true
+                        }
+                        return (view.accessibilityChildren?() ?? []).contains{confirm($0 as AnyObject)}
+                    }
+                    precondition(confirm(popup))
+                    await pause()
+                    precondition(!m.hasChatContent && !fm.fileExists(atPath:store.directory.path) && w.frame==expanded)
+                    m.chat=false
+                    m.page = .usage
+                    let sd=LocalModel(backend:.image,name:"SDXL",modelFormat:"SD.CPP")
+                    for (name,model,count) in [
+                        ("Tokens",photo,UsageCount(calls:1,reported:1,input:44,output:4096,timedTokens:4096,seconds:5,estimated:true,images:1,imageSeconds:5,estimatedImageTokens:true)),
+                        ("Prompt",flux,UsageCount(calls:1,reported:1,input:44,images:1,imageSeconds:5)),
+                        ("NoTokens",sd,UsageCount(calls:1,images:1,imageSeconds:5))
+                    ] {
+                        m.selected=model
+                        m.usage.record(count,model:model)
+                        m.usage.record(count,model:model)
+                        m.usage.record(count,model:model,lan:true)
+                        await pause()
+                        precondition(w.frame==initial)
+                        snapshot("ImageUsage"+name)
+                    }
+                    print("Image settings, three cards, text/image paste, history and attachment removal OK")
+                    NSApp.terminate(nil)
+                    return
+                }
                 if test=="share" {
                     let height=w.frame.height
                     m.testingHost=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0")
@@ -116,15 +323,17 @@ extension Delegate {
                     precondition(m.displayPhase == .off && w.frame.height==height)
                     expectMenu("启动模型")
                     m.phase = .starting
+                    precondition(!status.menu!.items[1].isEnabled)
                     await pause()
                     expectMenu("正在加载")
+                    precondition(status.menu!.items[1].isEnabled)
                     precondition(m.displayPhase == .loading)
                     await pause();snapshot("HaloStarting")
                     m.phase = .loading
                     expectMenu("正在加载")
                     await pause();snapshot("HaloLoading")
                     m.phase = .stopping
-                    precondition(m.displayPhase == .loading)
+                    precondition(m.displayPhase == .loading && !status.menu!.items[1].isEnabled)
                     m.phase = .off
                     await pause()
                     expectMenu("启动模型")
@@ -143,7 +352,7 @@ extension Delegate {
                     mouse(.leftMouseDragged,291,110);await pause();snapshot("HaloStretchRight")
                     precondition(!m.shareEnabled && m.access==nil)
                     mouse(.leftMouseUp,291,110);await pause()
-                    precondition(m.shareEnabled && m.access==nil)
+                    precondition(m.shareEnabled && m.access != nil)
                     mouse(.leftMouseDown,252,110)
                     mouse(.leftMouseDragged,243,110);await pause();snapshot("HaloHalfOff")
                     mouse(.leftMouseDragged,191,110);await pause();snapshot("HaloStretchLeft")
@@ -156,15 +365,16 @@ extension Delegate {
                     mouse(.leftMouseUp,239,110);await pause()
                     precondition(!m.shareEnabled)
                     click(245,110);await pause()
-                    precondition(m.shareEnabled && m.access==nil)
+                    precondition(m.shareEnabled && m.access != nil)
                     m.phase = .loading
                     await pause()
                     expectMenu("正在加载")
-                    precondition(m.shareEnabled && m.access==nil && m.phase.rawValue=="加载中")
+                    precondition(m.shareEnabled && m.access != nil && m.phase.rawValue=="加载中")
+                    precondition(m.showSharedModelLoading)
                     precondition(m.readySince==nil && ModelRuntime.label(3661)=="01:01:01")
                     m.phase = .ready
                     guard let start=m.readySince else {fatalError("就绪后未开始计时")}
-                    precondition(m.showSharedModelLoading)
+                    precondition(!m.showSharedModelLoading)
                     await pause()
                     guard let first=m.access else {fatalError("共享开关未开启 " + m.shareError)}
                     precondition(first.url.hasPrefix("http://127.0.0.1:") && status.menu!.items[2].state == .on)
@@ -175,7 +385,7 @@ extension Delegate {
                     status.menu!.performActionForItem(at:2)
                     await pause()
                     m.phase = .stopping
-                    precondition(m.shareEnabled && m.access==nil && status.menu!.items[2].state == .off)
+                    precondition(m.shareEnabled && m.access != nil && status.menu!.items[2].state == .on)
                     precondition(m.displayPhase == .ready)
                     await pause()
                     expectMenu("正在停止")
@@ -244,14 +454,16 @@ extension Delegate {
                 let screen=w.screen!.visibleFrame
                 let size=w.frame.size
                 precondition(size==NSSize(width:390,height:367))
-                let origin=NSPoint(x:w.frame.minX,y:floor(min(screen.maxY-size.height,screen.minY+330)))
+                let chatHeight:CGFloat=350
+                let extensionHeight=chatHeight+12
+                let origin=NSPoint(x:w.frame.minX,y:floor(min(screen.maxY-size.height,screen.minY+extensionHeight+18)))
                 w.setFrameOrigin(origin);await pause()
                 let mainFrame=w.frame
                 @MainActor func attachedChat()->NSView {
                     guard m.chat,let chat=w.chatPanel,chat.window===w,w.isVisible,w.isKeyWindow else {fatalError("对话和主界面必须共用活动窗口")}
-                    precondition(w.frame.size==NSSize(width:size.width,height:679))
-                    precondition(w.mainPanel.frame==NSRect(x:0,y:312,width:size.width,height:size.height))
-                    precondition(chat.frame==NSRect(x:0,y:0,width:size.width,height:300))
+                    precondition(w.frame.size==NSSize(width:size.width,height:size.height+extensionHeight))
+                    precondition(w.mainPanel.frame==NSRect(x:0,y:extensionHeight,width:size.width,height:size.height))
+                    precondition(chat.frame==NSRect(x:0,y:0,width:size.width,height:chatHeight))
                     return chat
                 }
                 click(328,323);await pause()
@@ -262,6 +474,7 @@ extension Delegate {
                 click(240,323);await pause()
                 let first=attachedChat()
                 precondition(w.convertToScreen(w.mainPanel.frame)==mainFrame && w.firstResponder is NSTextView)
+                snapshot("ChatPrompt")
                 w.makeFirstResponder(nil);await pause()
                 click(90,first.frame.height-29,in:first);await pause()
                 guard let field=w.firstResponder as? NSTextView else {
@@ -343,6 +556,14 @@ extension Delegate {
                     m.turns=[["role":"user","content":"你好"],["role":"assistant","content":"Glimmer"]]
                     await pause()
                     snapshot("ChatMessages")
+                    let other=NSWindow(contentRect:NSRect(x:0,y:0,width:50,height:50),styleMask:.titled,backing:.buffered,defer:false)
+                    other.alphaValue=0
+                    other.orderBack(nil)
+                    other.makeKey();await pause()
+                    precondition(!w.isKeyWindow && other.isKeyWindow && m.draft==question+"？")
+                    snapshot("ChatInactive")
+                    w.makeKey();other.orderOut(nil);await pause()
+                    precondition(attachedChat()===chat && messages.contentSize.height==215)
                     checkTint(in:messages,text:"你好")
                     checkTint(in:messages,text:"Glimmer")
                     let initial=messages.documentView!.frame.size
@@ -369,7 +590,7 @@ extension Delegate {
                     for offset:CGFloat in [222,110,0] {
                         let point=NSPoint(x:origin.x+28,y:screen.minY+offset+size.height)
                         w.setFrameTopLeftPoint(point);await pause()
-                        precondition(attachedChat()===chat && w.frame.minY==screen.minY+offset-312)
+                        precondition(attachedChat()===chat && w.frame.minY==screen.minY+offset-extensionHeight)
                         precondition(w.frame.minX==point.x && w.frame.maxY==point.y)
                         precondition(w.firstResponder===reply && reply.selectedRange()==selection)
                         checkBottom()
@@ -392,11 +613,34 @@ extension Delegate {
                     w.setFrameOrigin(NSPoint(x:origin.x,y:screen.minY));await pause()
                     let low=w.frame
                     click(240,323);await pause()
-                    precondition(attachedChat().frame.height==300 && w.frame.maxY==low.maxY)
+                    precondition(attachedChat().frame.height==chatHeight && w.frame.maxY==low.maxY)
                     click(240,323);await pause()
                     precondition(!m.chat && w.frame==low)
                     w.setFrameOrigin(origin);await pause()
                     print("Shared focus, fixed offscreen placement, hide, reopen and close OK")
+                    // An edit-only fixture rejects accidental sends before any network access.
+                    let edit=LocalModel(backend:.image,name:"edit-only",capabilities:["图像编辑"])
+                    let second=LocalModel(backend:.gguf,name:"second")
+                    m.selected=edit
+                    m.notice=nil
+                    m.chat=true
+                    m.generating=true
+                    await pause()
+                    let pane=attachedChat()
+                    await hold(345,307,in:pane){m.generating=false}
+                    precondition(m.notice==nil && m.draft==question+"？","停止按钮不能误发下一条草稿")
+                    await hold(318,31,in:pane){m.selected=second;m.draft="第二份草稿"}
+                    precondition(m.draft=="第二份草稿" && m.turns.count==2,"切换模型后不能清空新会话")
+                    await hold(345,307,in:pane){m.selected=edit}
+                    precondition(m.notice==nil && m.draft=="第二份草稿","不能向新的模型发送旧会话输入")
+                    await hold(120,324){m.selected=second}
+                    precondition(m.phase == .ready,"切换期间松手不能停止新模型")
+                    m.phase = .loading
+                    await pause()
+                    await hold(120,324){m.phase = .ready}
+                    precondition(m.phase == .ready,"取消加载时松手不能停止已经就绪的模型")
+                    m.chat=false
+                    await pause()
                     m.turns=[]
                     m.phase = .off
                     m.models=(0..<48).map {LocalModel(backend:.ollama,name:"test-\($0)",maxContext:8192)}
@@ -442,6 +686,24 @@ extension Delegate {
             precondition(ModelBadges.visibleIndices([42,51,30,10],width:175,gap:7)==[0,1])
             precondition(ModelBadges.visibleIndices([42,400,30,25],width:308,gap:7)==[0,2])
             let initialSharing=m.shareEnabled
+            // Direct window dispatch bypasses the missed third click in the app event queue.
+            @MainActor func clickPage(_ x:CGFloat,_ y:CGFloat,_ expected:Model.Page?,count:Int=1) async {
+                mouse(.leftMouseDown,x,y,queuedClick:count)
+                mouse(.leftMouseUp,x,y,queuedClick:count)
+                try? await Task.sleep(for:.milliseconds(115))
+                precondition(m.page == expected && w.frame==initialWindow,"第 \(count) 次点击 (\(x), \(y)) 未正常切换")
+            }
+            for count in 1...6 {
+                await clickPage(46,60,count.isMultiple(of:2) ? nil:.navigation,count:count)
+            }
+            await clickPage(46,60,.navigation)
+            await clickPage(290,155,.sharing)
+            await clickPage(354,52,nil)
+            await clickPage(46,60,.navigation)
+            await clickPage(84,270,.usage)
+            await clickPage(354,52,nil)
+            await clickPage(46,60,.navigation)
+            await clickPage(46,60,nil)
             click(46,60)
             try? await Task.sleep(for:.milliseconds(65));snapshot("GlimmerPagesOpen")
             await pause();snapshot("GlimmerPages")
@@ -458,6 +720,8 @@ extension Delegate {
             snapshot("GlimmerTea")
             escape();await pause()
             precondition(m.page == .about && w.frame==initialWindow)
+            escape(repeated:true);await pause()
+            precondition(m.page == .about,"长按 Esc 只应退出一层")
             click(313,306);await pause()
             click(354,52);await pause()
             precondition(m.page == .about && w.frame==initialWindow)
@@ -495,6 +759,11 @@ extension Delegate {
             @MainActor func rowY(_ index:Int)->CGFloat {
                 settingsTop+28+CGFloat(index)*66-settings.contentView.bounds.minY
             }
+            @MainActor func scrollSettings(_ y:CGFloat) async {
+                settings.contentView.scroll(to:NSPoint(x:0,y:y))
+                settings.reflectScrolledClipView(settings.contentView)
+                await pause()
+            }
             @MainActor func expectIcons(menuHidden:Bool,dockHidden:Bool) {
                 precondition(m.hideMenuBarIcon==menuHidden && m.hideDockIcon==dockHidden)
                 precondition(status.isVisible == !menuHidden && NSApp.activationPolicy() == (dockHidden ? .accessory:.regular))
@@ -502,34 +771,37 @@ extension Delegate {
                 precondition(NSApp.isActive && w.isKeyWindow,"Changing icon visibility lost keyboard focus")
             }
             expectIcons(menuHidden:false,dockHidden:false)
-            click(130,rowY(2));await pause()
+            await scrollSettings(66)
+            click(130,rowY(3));await pause()
             expectIcons(menuHidden:true,dockHidden:false)
-            click(332,rowY(3));await pause()
+            click(332,rowY(4));await pause()
             expectIcons(menuHidden:false,dockHidden:true)
             w.performClose(nil);await pause()
             precondition(!w.isVisible && status.isVisible)
             status.menu!.performActionForItem(at:0);await pause()
             expectIcons(menuHidden:false,dockHidden:true)
-            click(332,rowY(2));await pause()
+            click(332,rowY(3));await pause()
             expectIcons(menuHidden:true,dockHidden:false)
-            click(130,rowY(2));await pause()
-            expectIcons(menuHidden:false,dockHidden:false)
             click(130,rowY(3));await pause()
+            expectIcons(menuHidden:false,dockHidden:false)
+            click(130,rowY(4));await pause()
             expectIcons(menuHidden:false,dockHidden:true)
-            click(130,rowY(3));await pause()
+            click(130,rowY(4));await pause()
             expectIcons(menuHidden:false,dockHidden:false)
-            settings.contentView.scroll(to:NSPoint(x:0,y:198))
-            settings.reflectScrolledClipView(settings.contentView)
-            await pause()
+            precondition(settings.documentView?.frame.height==518)
+            await scrollSettings(264)
+            snapshot("GlimmerSettingsMore")
             var checks=0
             m.checkUpdates={checks+=1}
             precondition(m.autoCheckUpdates)
-            click(130,rowY(4));await pause()
+            click(130,rowY(7));await pause()
             precondition(!m.autoCheckUpdates && w.frame==initialWindow)
             click(318,52);await pause()
+            precondition(checks==0)
+            click(287,rowY(7));await pause()
             precondition(checks==1 && !m.autoCheckUpdates)
-            click(130,rowY(4));await pause()
-            precondition(m.autoCheckUpdates && w.frame==initialWindow)
+            click(332,rowY(7));await pause()
+            precondition(checks==1 && m.autoCheckUpdates && w.frame==initialWindow)
             precondition(!m.idleEnabled && m.idleMinutes==15 && !m.unifiedAccess)
             let offset=settings.contentView.bounds.minY
             let idleY=rowY(5)
@@ -555,17 +827,18 @@ extension Delegate {
             precondition(m.page == .settings && m.idleEnabled && m.idleMinutes==15 && settings.contentView.bounds.minY==offset)
             click(332,idleY);await pause()
             precondition(!m.idleEnabled && m.idleMinutes==15 && settings.contentView.bounds.minY==offset)
-            let unifiedY=rowY(6)
+            await scrollSettings(0)
+            let unifiedY=rowY(2)
             snapshot("GlimmerUnifiedOff")
             click(130,unifiedY);await pause()
-            precondition(m.unifiedAccess && m.unifiedPort==nil && m.page == .settings && w.frame==initialWindow)
+            precondition(m.unifiedAccess && m.unifiedPort==m.port && m.page == .settings && w.frame==initialWindow)
             precondition(m.oneSharing.access==nil && m.shareEnabled==initialSharing)
             snapshot("GlimmerUnifiedPending")
             click(332,unifiedY);await pause()
-            precondition(!m.unifiedAccess && settings.contentView.bounds.minY==offset)
+            precondition(!m.unifiedAccess && settings.contentView.bounds.minY==0)
             m.phase = .ready
             click(58,unifiedY);await pause()
-            precondition(m.unifiedAccess && m.unifiedPort==m.port && settings.contentView.bounds.minY==offset)
+            precondition(m.unifiedAccess && m.unifiedPort==m.port && settings.contentView.bounds.minY==0)
             click(354,52);await pause()
             precondition(m.page == .navigation && w.frame==initialWindow)
             click(46,60);await pause()
@@ -668,6 +941,7 @@ extension Delegate {
             guard let grid=scrollView(in:w.contentView!,height:232) else{fatalError("Missing context grid")}
             let top=w.frame.height-grid.convert(grid.bounds,to:nil).maxY
             precondition(!w.isMovableByWindowBackground && grid.contentView.bounds.minY==120)
+            await verifyPartialScroll(grid)
             // The last cell, both gaps, the margin and the cut-off corner are all empty.
             for (x,y) in [(313,top+170),(135,top+52),(195,top+116),(135,top+116),(12,top+45),(24,top+1)] {
                 // sendEvent alone bypasses the system's choice of which window gets the click.

@@ -13,11 +13,14 @@ function generationSeconds(obj,output) {
     if (!valid(output) || !output) return 0;
     const t=obj.timings;
     if (t?.predicted_n!=null && t.predicted_n!==output) return 0;
-    const rate=t?.predicted_per_second ?? obj.stats?.tokens_per_second;
+    // mistral.rs reports separate prompt and completion timings.
+    const usage=obj.usage ?? obj.response?.usage;
+    const rate=t?.predicted_per_second ?? obj.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
     // llama.cpp can return a 1 µs placeholder and a zero rate for a single end token.
     if (output===1 && rate===0 && !positive(obj.eval_duration)) return 0;
     const seconds=positive(obj.eval_duration) ? obj.eval_duration/1e9 :
-        positive(t?.predicted_ms) ? t.predicted_ms/1000 : positive(rate) ? output/rate:0;
+        positive(t?.predicted_ms) ? t.predicted_ms/1000 :
+        positive(usage?.total_completion_time_sec) ? usage.total_completion_time_sec : positive(rate) ? output/rate:0;
     return seconds<86400 ? seconds:0;
 }
 function responseCounts(obj) {
@@ -29,9 +32,21 @@ function responseCounts(obj) {
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
-    counts=null;
-    matches(prompt,output) {
-        return this.counts?.output===output && this.counts.input+this.counts.cache===prompt;
+    get counts() {
+        const t=this.breakdown;
+        if (this.prompt==null && this.output==null && this.total==null) return t ?? null;
+        // Timings can fill gaps only when their complete breakdown agrees with the reply.
+        const match=t && (this.prompt==null || this.prompt===t.input+t.cache) &&
+            (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
+        const prompt=this.prompt ?? (match ? t.input+t.cache:null), output=this.output ?? (match ? t.output:null);
+        const cache=this.hits ?? (match ? t.cache:0);
+        const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
+        if (prompt==null) c.missingInput=1;
+        if (output==null) c.missingOutput=1;
+        // A total is not evidence of how tokens were split.
+        const known=c.input+c.output+c.cache;
+        if (this.total>known) c.unassigned=this.total-known;
+        return c;
     }
     static failed(obj) {
         const errors=['failed','cancelled','canceled','error'];
@@ -49,31 +64,33 @@ class ReplyUsage {
             this.last=now;
         }
         const usage=obj?.usage ?? obj?.response?.usage;
-        const prompt=usage?.prompt_tokens ?? usage?.input_tokens ?? obj?.prompt_eval_count;
-        const output=usage?.completion_tokens ?? usage?.output_tokens ?? obj?.eval_count;
-        const explicit=valid(prompt) && valid(output);
+        const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
+        const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
+        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens);
         if (explicit) {
-            const hits=usage?.prompt_tokens_details?.cached_tokens ?? usage?.input_tokens_details?.cached_tokens ?? obj.prompt_eval_cached_count;
-            // A repeated totals-only frame must not erase the matching cache breakdown.
-            if (valid(hits) || !this.matches(prompt,output)) {
-                this.explicitCache=valid(hits);
-                const cache=this.explicitCache ? Math.min(hits,prompt):0;
-                this.counts={...empty(),calls:1,reported:1,input:prompt-cache,output,cache};
-            }
-            this.explicit=true;
+            if ((this.prompt!=null && prompt!=null && this.prompt!==prompt) ||
+                (this.output!=null && output!=null && this.output!==output)) this.total=undefined;
+            if (prompt!=null && prompt!==this.prompt) this.hits=undefined;
+            this.prompt=prompt ?? this.prompt;
+            this.output=output ?? this.output;
+            if (valid(usage?.total_tokens)) this.total=usage.total_tokens;
+            const hits=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,
+                obj.prompt_eval_cached_count].find(valid);
+            if (hits<=this.prompt) this.hits=hits;
         }
         // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
         const {prompt_n:fresh,predicted_n:predicted,cache_n:cache=0}=obj?.timings ?? {};
         const breakdown=valid(fresh) && valid(predicted) && valid(cache);
-        if (breakdown && (!this.explicit || (!this.explicitCache && cache>0 && this.matches(fresh+cache,predicted)))) {
-            this.counts={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
-        }
-        const tokens=predicted ?? (explicit ? output:null);
+        if (breakdown && (this.output==null || this.output===predicted))
+            this.breakdown={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
+        const tokens=predicted ?? output;
         if (tokens==null) {
             const duration=obj?.eval_duration,ms=obj?.timings?.predicted_ms;
-            const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second;
-            if (positive(duration) || positive(ms) || positive(rate))
-                this.extra={eval_duration:duration,timings:{predicted_ms:ms,predicted_per_second:rate}};
+            const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
+            const seconds=usage?.total_completion_time_sec;
+            if (positive(duration) || positive(ms) || positive(rate) || positive(seconds))
+                this.extra={eval_duration:duration,timings:{predicted_ms:ms,predicted_per_second:rate},
+                    usage:{total_completion_time_sec:seconds}};
         } else if (valid(tokens)) {
             // A late partial timing must not displace a duration for the final token count.
             const final=this.counts?.output;
@@ -98,8 +115,16 @@ class ReplyUsage {
         return c;
     }
 }
+const tokenFields=Object.keys(empty());
+const partialFields=['missingInput','missingOutput','unassigned'];
 function add(target,values) {
-    for (const key of Object.keys(target)) target[key]+=values[key];
+    for (const key of tokenFields) target[key]+=values[key];
+    for (const key of partialFields) if (values[key]) target[key]=(target[key] ?? 0)+values[key];
+    if (values.images) {
+        target.images=(target.images || 0)+values.images;
+        target.imageSeconds=(target.imageSeconds || 0)+values.imageSeconds;
+        if (values.imageEstimate) target.imageEstimate=true;
+    }
 }
 function dateKey(date) {
     return [date.getFullYear(),date.getMonth()+1,date.getDate()].map(n=>String(n).padStart(2,'0')).join('-');
@@ -163,8 +188,12 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
 
 if (!isMainThread && workerData?.usageQuery) parentPort.postMessage(openCodeRows(workerData));
 
-const validTotals=values=>Number.isFinite(values?.seconds) && values.seconds>=0 &&
+const validTotals=values=>Number.isFinite(values?.seconds) &&
+    (values.images===undefined || (Number.isSafeInteger(values.images) && values.images>=0 && values.images<=values.calls &&
+        Number.isFinite(values.imageSeconds) && values.imageSeconds>=0)) && values.seconds>=0 &&
     ['calls','reported','input','output','cache','timedTokens'].every(k=>Number.isSafeInteger(values[k]) && values[k]>=0) &&
+    partialFields.every(k=>values[k]===undefined || (Number.isSafeInteger(values[k]) && values[k]>=0 &&
+        (k==='unassigned' || values[k]<=values.reported))) &&
     values.calls>=values.reported && values.output>=values.timedTokens;
 const validDay=value=>typeof value==='string' && /^\d{4}-\d\d-\d\d$/.test(value);
 const bucket=(day,modelID,source)=>day+':'+modelID+':'+source;
@@ -172,21 +201,36 @@ const bucket=(day,modelID,source)=>day+':'+modelID+':'+source;
 class UsageBook {
     constructor(dataDir,home,env,notify) {
         this.file=path.join(dataDir,'usage.sqlite');
+        this.legacyFile=path.join(dataDir,'usage.json');
         this.db=env.OPENCODE_DB || path.join(env.XDG_DATA_HOME || path.join(home,'.local/share'),'opencode/opencode.db');
         this.notify=notify;
         this.queries=new Set();
         this.rows=[];
         this.daily=new Map();
         this.pending=new Set();
-        // Keep the previous version's records read-only. New totals never include the baseline.
-        try {
-            const rows=JSON.parse(fs.readFileSync(path.join(dataDir,'usage.json'),'utf8'));
-            if (!Array.isArray(rows)) throw Error();
-            this.rows=rows.filter(r=>validDay(r?.day) && typeof r.model==='string' &&
-                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) && validTotals(r.values));
-            if (this.rows.length!==rows.length) this.corrupt=true;
-        } catch(e) {if (e.code!=='ENOENT') this.corrupt=true;}
+        // Check the reset marker before importing anything, including on a locked database retry.
         if (fs.existsSync(this.file)) this.flush();
+        else this.readLegacy();
+    }
+    readLegacy() {
+        this.includeLegacy=true;
+        try {
+            if (!fs.lstatSync(this.legacyFile).isFile()) throw Error();
+            const signature=stamp(this.legacyFile);
+            const rows=JSON.parse(fs.readFileSync(this.legacyFile,'utf8'));
+            if (!Array.isArray(rows)) throw Error();
+            const valid=rows.filter(r=>validDay(r?.day) && typeof r.model==='string' &&
+                (r.modelID===undefined || typeof r.modelID==='string') && ['chat','lan'].includes(r.source) && validTotals(r.values));
+            if (valid.length!==rows.length) this.corrupt=true;
+            else {
+                const keys=['day','model','modelID','source','values','estimated'],totals=empty();
+                if (valid.length && valid.every(row=>
+                    (row.estimated===undefined || typeof row.estimated==='boolean') &&
+                    Object.keys(row).every(k=>keys.includes(k)) &&
+                    Object.keys(row.values).every(k=>Object.hasOwn(totals,k)))) this.legacySignature=signature;
+            }
+            this.rows=valid.concat(this.rows);
+        } catch(e) {if (e.code!=='ENOENT') this.corrupt=true;}
     }
     accumulate(day,modelID,source,count) {
         const key=bucket(day,modelID,source);
@@ -205,9 +249,13 @@ class UsageBook {
         const {DatabaseSync}=require('node:sqlite');
         fs.mkdirSync(path.dirname(this.file),{recursive:true});
         if (!fs.existsSync(this.file)) fs.closeSync(fs.openSync(this.file,'wx',0o600));
+        const info=fs.lstatSync(this.file);
+        if (!info.isFile() || info.nlink!==1) throw Error('Invalid usage database');
         const store=new DatabaseSync(this.file);
         try {
             store.exec('PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+            store.exec('CREATE TABLE IF NOT EXISTS usage_flags(name TEXT PRIMARY KEY) WITHOUT ROWID');
+            const reset=store.prepare("SELECT 1 FROM usage_flags WHERE name='reset'").get();
             const recovery=new Set(),blocked=new Set(),rows=[];
             const read=(table,backup)=>{
                 store.exec('CREATE TABLE IF NOT EXISTS '+table+'(day TEXT,modelID TEXT,source TEXT,totals TEXT NOT NULL,'+
@@ -240,12 +288,27 @@ class UsageBook {
                 (recovery.has(key) ? repair:daily).run(day,modelID,source,JSON.stringify({...row.values,estimated:row.estimated}));
             };
             // Merge only after both reads succeed, so retrying a locked database cannot double count.
+            if (reset) this.includeLegacy=false;
+            else if (!this.includeLegacy) this.readLegacy();
             for (const r of rows) {
                 if (!r.backup && recovery.has(bucket(r.day,r.modelID,r.source))) this.rows.push(r);
                 else this.accumulate(r.day,r.modelID,r.source,r.values);
             }
             this.store=store;
             this.save=save;
+            this.clearStore=()=>{
+                store.exec('BEGIN IMMEDIATE');
+                try {
+                    store.exec('DELETE FROM daily');
+                    if (repair) store.exec('DELETE FROM daily_recovery');
+                    store.exec("INSERT OR IGNORE INTO usage_flags(name) VALUES('reset'); COMMIT");
+                } catch(e) {
+                    if (store.isTransaction) store.exec('ROLLBACK');
+                    throw e;
+                }
+                recovery.clear();
+                blocked.clear();
+            };
         } catch (e) {store.close();throw e;}
     }
     flush() {
@@ -269,6 +332,28 @@ class UsageBook {
         this.cache=null;
         this.notify('usageChanged');
     }
+    reset() {
+        // Only discard pending writes and cached reads after the durable reset commits.
+        if (!this.store) this.openStore();
+        this.clearStore();
+        this.includeLegacy=false;
+        // Delete only an unchanged Glimmer v1 file. The marker also protects locked or restored files.
+        if (this.legacySignature) {
+            try {
+                const info=fs.lstatSync(this.legacyFile);
+                if (info.isFile() && info.nlink===1 && stamp(this.legacyFile)===this.legacySignature)
+                    fs.unlinkSync(this.legacyFile);
+            } catch {}
+            this.legacySignature=null;
+        }
+        this.cancelQueries(true);
+        this.external=this.cache=null;
+        this.rows=[];
+        this.daily.clear();
+        this.pending.clear();
+        this.failed=this.corrupt=false;
+        this.notify('usageChanged');
+    }
     cancelQueries(all=false) {
         for (const query of this.queries) if (all || query.auto) {
             if (this.external===query) this.external=null;
@@ -276,6 +361,7 @@ class UsageBook {
         }
     }
     readExternal(model,refresh) {
+        if (!this.includeLegacy) return;
         const last=this.external?.model===model ? this.external:null;
         if (!refresh || this.queries.has(last)) return last?.data;
         if (!path.isAbsolute(this.db) || /^[\\/]{2}/.test(this.db)) return;
@@ -316,6 +402,7 @@ class UsageBook {
         return request.data;
     }
     snapshot(item,unique,external) {
+        if (!this.includeLegacy) external=null; // A pre-reset query may have just resolved.
         const now=new Date(),day=dateKey(now),cached=this.cache;
         if (cached && cached.item===item && cached.unique===unique && cached.external===external && cached.day===day)
             return cached.data;

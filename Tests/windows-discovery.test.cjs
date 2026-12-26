@@ -12,6 +12,25 @@ function fixture(t) {
     return home;
 }
 
+test('PolyStrata 改名目录只核对服务入口、解释器或紧随的模型配置',async()=>{
+    const ports=require('../Windows/ports.cjs');
+    await ports.listeners('C:\\Windows',async (_,args)=>{
+        const script=args.at(-1);
+        const rules=[...script.matchAll(/\$cmd -match '([^']+\(\?<control>[^']+)'/g)].map(m=>new RegExp(m[1],'i'));
+        const candidate=line=>rules.map(r=>r.exec(line)?.groups.control).find(Boolean)?.replace(/^"/,'');
+        assert.equal(candidate('python "D:\\AI Tools\\改名\\terminal\\serve\\server.py" --engine strata'),'D:\\AI Tools\\改名\\terminal');
+        assert.equal(candidate('"C:/My AI/terminal/.venv/Scripts/python.exe" -m serve.server --engine=strata'),'C:/My AI/terminal');
+        assert.equal(candidate('python -m serve.server --engine strata --config D:/tools/terminal/strata-qwen.json'),'D:/tools/terminal');
+        assert.equal(candidate('python -m serve.server --engine strata --prompt D:/tools/terminal/strata-qwen.json'),undefined);
+        assert.equal(candidate('python -m serve.server --engine strata --config local.json --config D:/tools/terminal/strata-qwen.json'),undefined);
+        assert.equal(candidate('python "\\\\remote\\tools\\terminal\\serve\\server.py" --engine strata'),undefined);
+        assert.equal(candidate('python -c "D:/tools/terminal/serve/server.py --engine strata"'),undefined);
+        assert.match(script,/\$env:POLYSTRATA_HOME/);
+        assert.match(script,/File\]::Exists\(.*polystrata\.py/);
+        return '';
+    });
+});
+
 test('PowerShell 不可用时只读取本地挂载的盘符，不轮询盘符或展开挂载目录',async()=>{
     const calls=[];
     const drives=await indexed('C:\\Windows',async(file,args)=>{
@@ -48,14 +67,14 @@ test('无需 Windows 索引即可找到 Strata 默认库和自定义数据目录
     assert(!roots.includes(root));
 });
 
-test('Windows 索引和常用目录仅按模型特征文件匹配 Basalt、Seppia 和 OpenVINO',async t=>{
+test('Windows 索引和常用目录匹配引擎特征以及待校验的图片权重',async t=>{
     const home=fixture(t);
     const at=name=>path.join(home,name);
     const hits=['a/model.safetensors','a/model.safetensors.index.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia',
-        'd/config.json','e/notes.xml','f/arbitrary.safetensors','OneDrive/cloud.basalt'];
+        'd/config.json','e/notes.xml','f/arbitrary.safetensors','g/model_index.json','OneDrive/cloud.basalt'];
     await indexed('C:\\Windows',async(_file,args)=>{
         const query=args.at(-1);
-        for (const marker of ['.basalt','.seppia','openvino_model.xml','model.safetensors','model.safetensors.index.json'])
+        for (const marker of ['.basalt','.seppia','openvino_model.xml','model_index.json','.safetensors','model.safetensors','model.safetensors.index.json'])
             assert(query.includes("'"+marker+"'"),marker);
         assert(!query.includes("'config.json'"));
         return 'C:\\\r\n';
@@ -63,7 +82,7 @@ test('Windows 索引和常用目录仅按模型特征文件匹配 Basalt、Seppi
     fs.mkdirSync(at('Downloads/本地权重'),{recursive:true});
     fs.writeFileSync(at('Downloads/本地权重/model.safetensors'),'');
     const {roots,files}=await locations(home,{},()=>true,()=>hits.map(at));
-    assert.deepEqual(files.sort(),['a/config.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia','Downloads/本地权重/config.json'].map(at).sort());
+    assert.deepEqual(files.sort(),['a/config.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia','f/arbitrary.safetensors','g/model_index.json','Downloads/本地权重/config.json'].map(at).sort());
     for (const dir of ['a','b','c','Downloads/本地权重']) assert(!roots.includes(at(dir)));
 });
 
@@ -131,11 +150,12 @@ test('Windows 用户目录占位符、引号及带 BOM 的设置仍可发现模�
     fs.mkdirSync(info);
     fs.writeFileSync(path.join(info,'settings.json'),'\uFEFF'+JSON.stringify({downloadsFolder:'%userprofile%/离线库'}));
     const {roots,files}=await locations(home,{
-        OLLAMA_MODELS:'  "%USERPROFILE%/自定义 仓库" ',LLAMA_ARG_MODEL:'"~/单文件/甲.gguf"',
+        OLLAMA_MODELS:'  "%USERPROFILE%/自定义 仓库" ',LLAMA_ARG_MODEL:'"~/单文件/甲.gguf"',GLIMMER_IMAGE_MODELS:'~/绘图/图库',
         MODELSCOPE_CACHE:'%USERPROFILE%/OneDrive/库',HF_HOME:'\\\\server\\share'
     },()=>true,()=>[]);
     assert(roots.includes(path.join(home,'离线库')));
     assert(roots.includes(path.join(home,'自定义 仓库')));
+    assert(roots.includes(path.join(home,'绘图/图库')));
     assert.deepEqual(files,[path.join(home,'单文件/甲.gguf')]);
     assert(!roots.some(dir=>dir.includes('OneDrive') || dir.includes('server')));
 });

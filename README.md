@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>适用于 macOS 和 Windows 的本地模型启动器</strong><br>
-  发现并启动本机模型，在窗口里对话，或让编辑器和局域网设备调用。<br>Glimmer One 让本机客户端跟随你切换模型。打开网络共享后，局域网设备也能使用。
+  发现并启动本机模型，在窗口里对话，或让编辑器和局域网设备调用。<br>Glimmer One 可根据本机和已授权局域网设备的请求，自动切换对话、视觉和图片模型。
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.10/Glimmer-v1.0.10-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.0.10/Glimmer-v1.0.10-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.0.10">v1.0.10 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.0/Glimmer-v1.1.0-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.0/Glimmer-v1.1.0-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.0">v1.1.0 发布说明</a>
 </p>
 
 <p align="center">
@@ -20,6 +20,12 @@
 <p align="center">
   <a href="#快速上手">快速上手</a>&emsp;·&emsp;<a href="#功能截图">功能截图</a>&emsp;·&emsp;<a href="使用说明.md">使用说明</a>&emsp;·&emsp;<a href="版本更新.md">更新记录</a>
 </p>
+
+## 1.1.0 新功能
+
+- **生成与编辑图片**　在「对话」中发送描述或参考图，也可以通过 [OpenCode](使用说明.md#在-opencode-中生成图片) 和 [图像 API](使用说明.md#图像-api) 调用。支持 Diffusers、sd-cli，以及 Mac 上的 MFLUX 和 h3-image-mlx。需自行准备[图像引擎和模型](使用说明.md#准备引擎和模型)。
+- **按任务切换模型**　Glimmer One 可在文本对话、读图和生成图片之间切换。本机和已授权的局域网客户端可沿用各自的地址和同一个模型 ID。
+- **更多本地引擎**　新增 [mistral.rs](使用说明.md#使用-mistral-模型)、PolyStrata、Project Maya、InferSSD 和 Windows 版 Basalt-Ada 支持。可复用已运行的兼容服务。[查看运行条件](使用说明.md#新增引擎的接入方式) · [了解接管范围](使用说明.md#接管已运行的模型)
 
 ## 快速上手
 
@@ -42,7 +48,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 </details>
 
 1. **选择模型**　首次打开时，Glimmer 会查找本机模型、匹配引擎并读取已运行的本机服务。点击模型名或「选择本机模型」，按名称、格式或能力搜索。
-2. **设置上下文**　先保留默认档位。内存紧张时，在模型停止后点击上下文数字调低一档。显示「引擎管理」时，沿用服务端设置。
+2. **设置上下文**　首次使用默认选择最高档，之后按模型记住你的选择。内存紧张时，在模型停止后点击上下文数字调低档位。显示「引擎管理」时，沿用服务端设置。
 3. **启动并对话**　点击「启动模型」，等状态变为「运行中」，打开「对话」即可发送消息。要换模型，等回复结束后再点模型名。
 
 <details>
@@ -56,7 +62,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 | 独立 MLX 模型 | Mac 版会匹配本机已有的 MLX-LM 环境，包括 uv 虚拟环境。也可使用兼容的本机服务。[指定 MLX 环境](使用说明.md#使用独立-mlx-模型) |
 | Strata | 先通过 Strata 安装模型，保留配置、运行组件和整套权重。刷新后选择带有 `STRATA` 标签的模型。 |
 | Basalt、Splash、Seppia、OpenVINO | 安装对应引擎并准备完整模型后，Mac 可直接启动 Basalt 和 Splash，Windows 可直接启动 Basalt、Seppia 和 OpenVINO Model Server。[查看运行条件](使用说明.md#直接启动-basaltseppiaopenvino-和-splash) |
-| 其他本机 API | 将本机服务地址（例如 `http://127.0.0.1:8000/v1`）粘贴到模型搜索框，点击「接入本机」。仅连接可信、免密的兼容服务。[查看接口要求](使用说明.md#接入其他本机引擎) |
+| 其他本机 API | 将可信本机服务地址（例如 `http://127.0.0.1:8000/v1`）粘贴到模型搜索框，点击「接入本机」。[查看接口与鉴权要求](使用说明.md#接入其他本机引擎) |
 
 </details>
 
@@ -85,7 +91,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 <details>
 <summary>为什么有些调用没有计入用量？</summary>
 
-内置对话和经过 Glimmer 本机或共享地址的请求会在完成后更新用量，客户端不限于 OpenCode。直接访问另一引擎的端口会绕过统计。引擎未返回 Token 数时，只记录成功调用次数。
+内置对话和经过 Glimmer 本机或共享地址的请求会在完成后更新用量，客户端不限于 OpenCode。直接访问另一引擎的端口会绕过统计。图片模型优先显示 Token 用量，没有可用数据时显示图片张数和每秒生成张数。
 
 用量记录保存在本机，不包含对话正文、访问密钥或设备地址。详见[统计口径及旧版 OpenCode 记录](使用说明.md#查看用量统计)。
 
@@ -95,12 +101,15 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 
 打开「功能 → 网络共享」，本机客户端复制「本机 API」，局域网设备复制「网络 API」。两个地址都已包含 `/v1`。点击模型 ID 或密钥圆点可复制完整内容。主界面「本地服务」提供不带 `/v1` 的本机地址。
 
-| 模式 | 开启方式 | 客户端使用的模型 ID |
-| --- | --- | --- |
-| 单独使用某个模型 | 关闭 Glimmer One，按需在「网络共享」中开启共享 | 当前模型的原始 ID |
-| 跟随启动器切换模型 | 打开「功能 → 设置 → Glimmer One」 | `Glimmer One` |
+**按需启动**　Glimmer 在后台运行时，本机软件可通过 `GET /v1/models` 查询模型，直接发送生成请求即可启动、唤醒或切换模型。退出软件后停止监听。[查看接入说明](使用说明.md#本机软件)
 
-**切换 Glimmer One 不会改变「启用共享」的开关状态。** 共享关闭时，只有本机能使用当前模式。共享开启时，局域网客户端也使用该模式的模型 ID。两种模式的网络地址和密钥各自独立，请在同一个「网络共享」页面查看和复制。
+| 本机请求 | 填写的模型 ID | Glimmer 的处理方式 |
+| --- | --- | --- |
+| 跟随启动器 | `Glimmer One` | 自动打开 Glimmer One，优先使用当前模型 |
+| 指定模型 | 目标模型的原始 ID | 切换到该模型。若临时关闭了 Glimmer One，模型停止后自动恢复 |
+| [生成或编辑图片](使用说明.md#图像-api) | 图片模型的原始 ID、`Glimmer One` 或省略 `model` | 自动选择兼容的本机模型，使用 `image_model` 可保留统一 ID 并指定图片模型 |
+
+**本机请求不会自动打开「启用共享」。** 普通共享仅开放当前模型。One 共享允许已授权设备按任务切换模型，网络请求的 `model` 始终填 `Glimmer One`。两种模式的网络地址和密钥各自独立，请在「网络共享」页面查看和复制。
 
 从 1.0.8 的「统一接入」升级后，请在设置中开启 Glimmer One，并把客户端的模型 ID 从 `Glimmer Current` 改为 `Glimmer One`。如果只供本机使用，请先关闭「启用共享」。
 
@@ -111,13 +120,13 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 </p>
 
 > [!IMPORTANT]
-> 网络共享默认关闭。Glimmer One 模式下，已开启的共享会跟随你切换模型。切换到私人模型前请先关闭「启用共享」。共享使用明文 HTTP，请仅在可信局域网中开启。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
+> 网络共享默认关闭。One 密钥可触发主机加载未单独共享的模型。如需限制为一个模型，请使用普通共享。共享使用明文 HTTP，请仅在可信局域网中开启。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
 
-[使用原始模型 ID](使用说明.md#本机软件) · [端口与 OpenCode 同步](使用说明.md#端口与-opencode-同步) · [局域网连接及限制](使用说明.md#局域网设备)
+[使用原始模型 ID](使用说明.md#本机软件) · [在 OpenCode 中生成图片](使用说明.md#在-opencode-中生成图片) · [端口与 OpenCode 同步](使用说明.md#端口与-opencode-同步) · [局域网连接及限制](使用说明.md#局域网设备)
 
 ### 启动设置与智能休眠
 
-点击「功能」或左上角的应用图标，再点齿轮打开设置。可分别控制登录后启动 Glimmer、启动后自动连接上次选择的模型，以及自动检查更新。
+点击「功能」或左上角的应用图标，再点齿轮打开设置。可分别控制登录后启动 Glimmer、启动后自动连接上次选择的模型，以及自动检查更新。向下滚动可重置所有模型的用量统计，或点击「自动检查更新」开关左侧的圆箭头立即检查更新。
 
 - **图标显隐**　Mac 可隐藏菜单栏或程序坞图标，Windows 可隐藏托盘或任务栏图标。两个隐藏选项互斥，也可都保留。关闭窗口后，仍能从保留的图标重新打开。
 - **智能休眠**　选择空闲 5、15、30 或 60 分钟后卸载由 Glimmer 加载的模型。对话和接入地址保留，下次生成请求会自动唤醒模型。只连接到其他软件已加载的模型时，不会将它卸载。
@@ -147,7 +156,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 | :--- | :--- |
 | [macOS](macOS) | SwiftUI 与 AppKit 界面、模型管理、共享服务和 DMG 布局 |
 | [Windows](Windows) | Electron 界面、Node.js 后端和 NSIS 安装程序 |
-| [Resources](Resources) | 跨平台模型命名规则、字体、图标与插图 |
+| [Resources](Resources) | 跨平台模型命名规则、图像引擎适配脚本、字体、图标与插图 |
 | [Tests](Tests) · [BuildTools](BuildTools) | 回归测试、依赖清单及校验工具 |
 
 克隆后可进行类型检查和多项测试。制作完整离线安装包需要按[构建说明](构建说明.md)准备外部运行组件。

@@ -36,3 +36,18 @@ test('模型快照只刷新有变动的搜索条目，保留同名模型和原�
     assert.equal(display.search('视觉').length,0);
     assert.deepEqual(display.search('  ').map(r=>r.model.id),[b.id]);
 });
+
+test('按引擎名搜索，同名服务不会改变本机地址和调用 ID',()=>{
+    const display=createModelDisplay(rules);
+    const items=['PolyStrata','ProjectMaya','Basalt-Ada','InferSSD'].map((owner,i)=>
+        readMetadata({...entry('本机 API','opaque'),owner,servicePort:30000+i},{display_name:'glm-5.3-flash'}));
+    display.update(items);
+    for (const [i,query] of ['poly strata','Project Maya','BasaltAda','infer_ssd'].entries()) {
+        const matches=display.search(query);
+        assert.equal(matches.length,1);
+        assert.equal(matches[0].title,'GLM-5.3-Flash');
+        assert.equal(matches[0].model.servicePort,30000+i);
+        assert.equal(matches[0].model.name,'opaque');
+        assert.equal(matches[0].model.apiEngine,undefined);
+    }
+});

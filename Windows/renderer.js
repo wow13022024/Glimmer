@@ -10,6 +10,24 @@ const contextLabel = k => k%1024===0 ? k/1024+'M' : Number.isInteger(k) ? k+'K' 
 let state = {phase:'off', models:[], folders:[], turns:[], endpoint:'http://127.0.0.1:11434'};
 let folders = false, feedback, revision = 0;
 
+// Pointer and Space activate on release. Cancel a held press if its action or target changed.
+function guardPress(...ids) {
+  let pointer,space;
+  for (const id of ids) {
+    const button=$(id);
+    button.addEventListener('pointerdown',()=>{pointer=button.disabled ? null : button;});
+    button.addEventListener('click',e=>{
+      if (e.detail && pointer!==button) e.stopImmediatePropagation();
+    });
+    button.addEventListener('keydown',e=>{if (e.key===' ' && !e.repeat) space=button;});
+    button.addEventListener('keyup',e=>{if (e.key===' ' && space!==button) e.preventDefault();});
+  }
+  return ()=>{pointer=space=null;};
+}
+const cancelTogglePress=guardPress('toggle');
+const cancelChatPress=guardPress('clear','send');
+const cancelSharePress=guardPress('shareToggle','shareReset','shareLocalURL','shareURL','shareModel','shareKeyMask');
+
 function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
@@ -29,80 +47,6 @@ function trackInput(field) {
 function setInput(field,text) {
   field.value=text;
   trackInput(field);
-}
-function setChatText(el,text) {
-  // Append streaming text in place so incoming tokens don't clear a selection being copied.
-  const old=el.textContent;
-  if (old===text) return;
-  let from=text.startsWith(old) ? old.length : 0;
-  if (!from) el.replaceChildren();
-  const append=chunk=>{
-    if (!chunk) return;
-    if (el.lastChild?.nodeType===Node.TEXT_NODE) el.lastChild.appendData(chunk);
-    else el.append(chunk);
-  };
-  // Match from the incoming offset, including spaces continued from a previous token.
-  const spaces=/(?:^|(?<= )) +/gm;
-  spaces.lastIndex=from;
-  let match;
-  while ((match=spaces.exec(text))) {
-    append(text.slice(from,match.index));
-    if (el.lastChild?.classList?.contains('indent')) el.lastChild.firstChild.appendData(match[0]);
-    else el.append(node('span','indent',match[0]));
-    from=spaces.lastIndex;
-  }
-  append(text.slice(from));
-}
-// Only measure words that can be seen. A streaming response can span thousands of lines.
-function visibleOffset(range,node,y) {
-  // DOM ranges use character offsets in text and child indices in elements.
-  let lo=0, hi=node.length ?? node.childNodes.length;
-  while (lo<hi) {
-    const mid=(lo+hi)>>>1;
-    range.setStart(node,mid);
-    range.setEnd(node,mid+1);
-    if (range.getBoundingClientRect().bottom<y) lo=mid+1;
-    else hi=mid;
-  }
-  return lo;
-}
-let wrapFrame;
-function queueWrapCheck() {
-  if (wrapFrame) return;
-  wrapFrame=requestAnimationFrame(()=>{
-    wrapFrame=null;
-    const viewport=$('turns'), range=document.createRange(), wrapped=new Highlight();
-    const top=viewport.scrollTop, bottom=top+viewport.clientHeight;
-    for (const row of $('messages').children) {
-      if (row.offsetTop>=bottom) break;
-      if (row.offsetTop+row.offsetHeight<=top) continue;
-      // Large code blocks have a separate node at every indentation.
-      const el=row.lastElementChild, parts=el.childNodes;
-      const first=parts.length>16 ? visibleOffset(range,el,0) : 0;
-      const lastPart=parts.length>16 ? visibleOffset(range,el,innerHeight) : parts.length-1;
-      for (let i=first;i<=lastPart && i<parts.length;i++) {
-        const text=parts[i];
-        if (text.nodeType!==Node.TEXT_NODE || text.length<2) continue;
-        const start=text.length>1024 ? visibleOffset(range,text,0) : 0;
-        const end=text.length>1024 ? visibleOffset(range,text,innerHeight) : text.length;
-        const data=text.data, tokens=/[\p{Script=Latin}\p{N}_@#~./\\+-][\p{Script=Latin}\p{M}\p{N}_@#~./\\+?&%=:'-]*/gu;
-        let match;
-        while ((match=tokens.exec(data)) && match.index<=end) {
-          if (tokens.lastIndex<=start || !/[\p{Script=Latin}\p{N}_]/u.test(match[0])) continue;
-          // Trim terminal punctuation separately to avoid backtracking on long separators.
-          let last=tokens.lastIndex;
-          while (last>match.index && /[@#.+?&=:'-]/.test(data[last-1])) last--;
-          if (last-match.index<2) continue;
-          range.setStart(text,match.index);
-          range.setEnd(text,last);
-          const rects=range.getClientRects();
-          if (rects.length>1 && rects[0].top!==rects[rects.length-1].top) wrapped.add(range.cloneRange());
-        }
-      }
-    }
-    // Native highlights leave text, selection, clipboard contents and wrapping untouched.
-    CSS.highlights.set('wrapped',wrapped);
-  });
 }
 function setAttr(el,name,value) {
   if (el.getAttribute(name) !== value) el.setAttribute(name,value);
@@ -126,11 +70,23 @@ function use(el,id) {
   if (child.getAttribute('href') !== '#i-'+id) child.setAttribute('href','#i-'+id);
 }
 const notice = $('notice');
-let noticeTimer, noticeUntil, remaining, noticeSource;
+const memoryWarning='系统可用内存不足 请先释放内存';
+let noticeTimer, noticeUntil, remaining, noticeSource, memoryWarned=false;
+function checkMemoryWarning() {
+  if (state.memoryPressure==='normal') memoryWarned=false;
+  if (state.memoryPressure!=='low' || state.phase==='off' || state.phase==='stopping' || (state.sleeping && !state.waking)) {
+    if (noticeSource===memoryWarning) dismissNotice();
+    return;
+  }
+  if (memoryWarned || document.hidden || !notice.hidden || $('updateDialog').open) return;
+  memoryWarned=true;
+  showNotice(memoryWarning);
+}
 function dismissNotice() {
   clearTimeout(noticeTimer);
   noticeSource = '';
   if (!notice.hidden) notice.hidden = true;
+  if (!memoryWarned && state.memoryPressure==='low') queueMicrotask(checkMemoryWarning);
 }
 function resumeNotice() {
   clearTimeout(noticeTimer);
@@ -229,11 +185,205 @@ for (const button of document.querySelectorAll('#copy, [data-copy]')) {
   };
 }
 const drafts = new Map();
+const attachments=new Map();
+const imageModel=()=>!!state.selected?.imageMode;
+const canChat=()=>state.phase==='ready' || (state.phase==='off' && state.imageHistory===true);
+const imageLimit=()=>state.selected?.imageLimit ?? 1;
+let readingImages=false;
+function showAttachment() {
+  const sources=state.generating ? null : attachments.get(conversationId(state.selected));
+  const count=sources?.length ?? 0;
+  const disabled=readingImages || state.generating || state.phase!=='ready';
+  $('attach').toggleAttribute('hidden',!imageModel());
+  $('attach').toggleAttribute('disabled',disabled);
+  setAttr($('attach'),'title',count>1 ? '已添加 '+count+' 张 点击移除最后一张' : count ? '移除参考图片':'添加参考图片');
+  setAttr($('attach'),'aria-label',$('attach').title);
+  $('attach').querySelector('svg').toggleAttribute('hidden',!!count);
+  $('sourceImage').toggleAttribute('hidden',!count);
+  if (!count) $('sourceImage').removeAttribute('src');
+  else setAttr($('sourceImage'),'src',sources.at(-1));
+  $('sourceCount').toggleAttribute('hidden',count<2);
+  setText($('sourceCount'),count>1 ? String(count) : '');
+  $('addImage').toggleAttribute('hidden',!count || count>=imageLimit());
+  $('addImage').toggleAttribute('disabled',disabled);
+  syncDraft();
+}
+function canAddImages(count) {
+  const limit=imageLimit();
+  if (count<=limit) return true;
+  showNotice(limit===1 ? '当前模型仅支持一张参考图':'当前模型最多支持 '+limit+' 张参考图');
+  return false;
+}
+function imageBytes(src) {
+  return (src.length-src.indexOf(',')-1)*3/4-(src.endsWith('==') ? 2 : src.endsWith('=') ? 1 : 0);
+}
+function validImageBytes(sources,extra=0) {
+  if (sources.reduce((n,src)=>n+imageBytes(src),extra)<=64*1024**2) return true;
+  showNotice('参考图片总大小不能超过 64 MiB');
+  return false;
+}
+async function attach(files) {
+  if (!files.length || !imageModel() || state.generating || readingImages || sending || clearing || state.phase!=='ready') return;
+  const id=conversationId(state.selected),reply=state.replyId;
+  const sources=[...(attachments.get(id) || [])];
+  if (!canAddImages(sources.length+files.length) || !validImageBytes(sources,files.reduce((n,f)=>n+f.size,0))) return;
+  const stale=()=>conversationId(state.selected)!==id || state.generating || state.phase!=='ready' || reply!==state.replyId || clearing;
+  readingImages=true;
+  showAttachment();
+  try {
+    // Decode one at a time; reject the entire selection rather than silently dropping files.
+    for (const file of files) {
+      if (!['image/png','image/jpeg'].includes(file.type) || file.size>10*1024**2) throw Error();
+      const src=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result);
+        reader.onerror=reject;
+        reader.readAsDataURL(file);
+      });
+      const image=new Image();
+      image.src=src;
+      await image.decode();
+      if (stale()) return;
+      if (image.naturalWidth>4096 || image.naturalHeight>4096) throw Error();
+      sources.push(src);
+    }
+    attachments.set(id,sources);
+    focusMessage();
+  } catch {
+    if (!stale()) showNotice('请选择 10 MiB 以内且边长不超过 4096 的 PNG 或 JPG');
+  } finally {
+    readingImages=false;
+    showAttachment();
+  }
+}
+// A file chooser can outlive the model that opened it.
+let pickerTarget;
+$('imageFile').onclick=()=>{pickerTarget={id:conversationId(state.selected),reply:state.replyId};};
+$('imageFile').oncancel=()=>{pickerTarget=null;};
+$('imageFile').onchange=e=>{
+  if (!pickerTarget || (pickerTarget.id===conversationId(state.selected) && pickerTarget.reply===state.replyId))
+    attach([...e.target.files]);
+  pickerTarget=null;
+  e.target.value='';
+};
+$('addImage').onclick=()=>$('imageFile').click();
+$('attach').onclick=()=>{
+  const id=conversationId(state.selected),sources=attachments.get(id);
+  if (!sources) return $('imageFile').click();
+  if (sources.length>1) attachments.set(id,sources.slice(0,-1));
+  else attachments.delete(id);
+  showAttachment();
+  focusMessage();
+};
+$('chat').onpaste=e=>{
+  if (imageModel() && e.clipboardData.files.length) {e.preventDefault();attach([...e.clipboardData.files]);}
+};
+$('chat').ondragover=e=>{if (imageModel()) e.preventDefault();};
+$('chat').ondrop=e=>{e.preventDefault();attach([...e.dataTransfer.files]);};
+
+let previewID,previewRequest=0;
+function closePreview() {
+  previewRequest++;
+  if (!previewID) return;
+  previewID=null;
+  $('preview').hidden=true;
+  $('previewImage').removeAttribute('src');
+  $('chat').hidden=!chatOpen;
+  if (chatOpen) focusMessage();
+}
+async function previewImage(id) {
+  if (!id) return;
+  const request=++previewRequest;
+  const src=await invoke('readImage',id);
+  if (request!==previewRequest || !chatOpen || !inHistory(id)) return;
+  if (typeof src!=='string') return showNotice('无法读取图片');
+  previewID=id;
+  $('previewImage').src=src;
+  $('chat').hidden=true;
+  $('preview').hidden=false;
+  $('closeImage').focus();
+}
+function inHistory(id) {
+  return state.turns.some(turn=>turn.imageID===id || turn.imageIDs?.includes(id));
+}
+$('closeImage').onclick=closePreview;
+$('editImage').onclick=()=>{
+  if (!previewID || !imageModel() || state.phase!=='ready' || state.generating || readingImages) return;
+  const id=conversationId(state.selected),sources=attachments.get(id) || [];
+  if (!canAddImages(sources.length+1) || !validImageBytes(sources,imageBytes($('previewImage').src))) return;
+  attachments.set(id,[...sources,$('previewImage').src]);
+  showAttachment();
+  closePreview();
+};
+$('saveImage').onclick=async()=>{
+  const id=previewID;
+  const ok=await invoke('saveImage',id);
+  if (id===previewID && typeof ok==='boolean') showNotice(ok?'图片已保存':'图片保存失败 请检查目录权限');
+};
+const nearbyThumbnails=new WeakSet(), pendingThumbnails=new WeakSet();
+function releaseThumbnail(image) {
+  nearbyThumbnails.delete(image);
+  if (!image.hasAttribute('src')) return;
+  image.style.opacity='0';
+  image.removeAttribute('src');
+}
+async function loadThumbnail(image) {
+  nearbyThumbnails.add(image);
+  if (image.hasAttribute('src') || pendingThumbnails.has(image)) return;
+  pendingThumbnails.add(image);
+  const reply=state.replyId;
+  const src=await invoke('thumbnail',image.dataset.id);
+  pendingThumbnails.delete(image);
+  if (!image.isConnected || !nearbyThumbnails.has(image)) return;
+  if (typeof src==='string' && src) image.src=src;
+  else if (reply!==state.replyId) loadThumbnail(image);
+}
+const thumbnails=new IntersectionObserver(entries=>{
+  // Opening a full-size preview temporarily hides the entire scroll area.
+  if (!chatOpen || previewID) return;
+  for (const {target,isIntersecting} of entries) {
+    if (!target.isConnected) continue;
+    if (isIntersecting) loadThumbnail(target);
+    else releaseThumbnail(target);
+  }
+},{root:$('turns'),rootMargin:'180px 0px'});
+function imageBubble(bubble,turn) {
+  const ids=turn.imageIDs || [turn.imageID];
+  bubble.classList.add('imageBubble');
+  bubble.classList.toggle('imageGrid',ids.length>1);
+  for (const [index,id] of ids.slice(0,9).entries()) {
+    const button=node('button','imageResult');
+    button.onclick=()=>previewImage(id);
+    const image=new Image();
+    image.draggable=false;
+    image.alt=turn.imageIDs ? '预览参考图 '+(index+1)+' / '+ids.length:'预览生成图片';
+    image.dataset.id=id;
+    image.style.opacity='0';
+    image.onload=()=>{
+      if (!image.naturalWidth) return;
+      // Single reference images use their natural width. Keep it while unloaded.
+      if (turn.imageIDs && ids.length===1) image.style.aspectRatio=image.naturalWidth+'/'+image.naturalHeight;
+      image.style.opacity='';
+    };
+    image.onerror=()=>image.removeAttribute('src');
+    button.append(image);
+    thumbnails.observe(image);
+    if (index===8 && ids.length>9) button.classList.add('moreImages');
+    bubble.append(button);
+  }
+}
+
 // A verified Ollama digest can identify the same conversation through a service or a disk scan.
 const conversationId=selected=>selected?.conversationId ?? selected?.id;
+const transcript=chatWindow ? createChatTranscript({
+  viewport:$('turns'),log:$('messages'),node,imageBubble,thumbnails,trackScrollEntries
+}) : null;
 let hasDraft = false;
 function syncDraft() {
-  const next = $('message').value.length>0 || drafts.size>0;
+  const typing=$('message').value.length>0;
+  const empty=!state.turns.length && !state.imageHistory && !typing && !attachments.has(conversationId(state.selected));
+  $('clear').toggleAttribute('disabled',state.generating || empty);
+  const next = typing || drafts.size>0 || attachments.size>0;
   if (next===hasDraft) return;
   hasDraft=next;
   command('chatDraft',next);
@@ -241,50 +391,28 @@ function syncDraft() {
 function updateChat(old) {
   const previous=conversationId(old.selected), current=conversationId(state.selected);
   if (previous!==current || old.selected?.id!==state.selected?.id || old.replyId!==state.replyId ||
-      old.generating!==state.generating || old.phase!==state.phase) pointerAction=null;
+      old.generating!==state.generating || old.phase!==state.phase) cancelChatPress();
   if (previous!==current) {
     const field=$('message');
     if (previous && field.value) drafts.set(previous,field.value);
     const draft=drafts.get(current) ?? '';
     drafts.delete(current);
     setInput(field,draft);
-    $('messages').replaceChildren();
+    closePreview();
+    transcript.clear();
     dismissNotice();
-  }
+  } else if (previewID && !inHistory(previewID)) closePreview();
   renderChat();
   if (old.phase!=='ready' && state.phase==='ready') focusMessage();
   if (chatOpen && (old.generating || sending) && !state.generating && state.error && state.error!==old.error) showNotice(state.error);
 }
 function renderChat() {
-  const log = $('messages'), viewport = $('turns');
   if (!chatOpen) return;
-  const {turns} = state;
-  const count = log.childElementCount;
-  // Completed turns are immutable. Only the last reply can grow during streaming.
-  if (count !== turns.length || (count && log.lastElementChild.textContent !== (turns.at(-1).content || '正在生成…'))) {
-    const stick = count < turns.length || viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 24;
-    while (log.childElementCount > turns.length) log.lastElementChild.remove();
-    for (let i = Math.max(0,count - 1); i < turns.length; i++) {
-      const turn = turns[i];
-      if (!log.children[i]) {
-        const mine = turn.role==='user', row = node('div','turn');
-        const avatar = new Image(32,32);
-        avatar.src = mine ? 'UserAvatar.svg' : 'Icon.png';
-        avatar.alt = mine ? '我' : 'Glimmer';
-        avatar.draggable = false;
-        row.append(avatar,node('div',mine ? 'bubble user' : 'bubble'));
-        log.append(row);
-      }
-      setChatText(log.children[i].lastElementChild,turn.content || '正在生成…');
-    }
-    if (stick) {
-      viewport.scrollTop = viewport.scrollHeight;
-      trackScrollEntries(viewport);
-    }
-    queueWrapCheck();
-  }
+  setAttr($('message'),'placeholder',imageModel()?'输入提示词':'输入消息');
+  showAttachment();
+  transcript.render(state.turns);
+  $('editImage').toggleAttribute('disabled',state.phase!=='ready' || state.generating);
   $('message').toggleAttribute('disabled',state.phase !== 'ready');
-  $('clear').toggleAttribute('disabled',state.generating || !turns.length);
   $('send').toggleAttribute('disabled',state.phase !== 'ready');
   setAttr($('send'),'aria-label',state.generating ? '停止生成' : '发送');
   use($('send'),state.generating ? 'stop' : 'send');
@@ -307,7 +435,20 @@ function showRuntime(start) {
   tick();
 }
 let stopTimer, retryTimer;
+function renderActivity() {
+  const status=$('status');
+  const active=state.phase==='ready' && !state.sleeping && !state.waking &&
+    Boolean(state.generating || state.apiGenerating);
+  if (status.hasAttribute('data-active')===active) return;
+  // Hand the current brightness back to the next state, even halfway through a pulse.
+  const opacity=getComputedStyle(status,'::before').opacity;
+  status.toggleAttribute('data-active',active);
+  if (Number(opacity)<1) status.animate([{opacity,offset:0}],{
+    pseudoElement:'::before',duration:300,easing:'ease-in-out'
+  });
+}
 function renderPhase(retry = false) {
+  renderActivity();
   const phase = displayPhase(state.phase);
   const toggle = $('toggle');
   const pending = phase === 'loading' && (retry || retryTimer != null);
@@ -390,7 +531,7 @@ function fitName(el,name) {
   return left.replace(/[\s_/:·–—.-]+$/u,'')+'…'+right.replace(/^[\s_/:·–—.-]+/u,'');
 }
 function fitPanelNames() {
-  const labels=document.querySelectorAll('#items .details .title, #usageRows .usageRow[title] .usageName');
+  const labels=document.querySelectorAll('#items .details .title, #usageRows .usageName[aria-label]');
   const shown=Array.from(labels,el=>fitName(el,el.getAttribute('aria-label')));
   labels.forEach((el,i)=>{if (el.lastChild.data!==shown[i]) el.lastChild.data=shown[i];});
 }
@@ -425,6 +566,10 @@ function update(next) {
   const off = phase === 'off';
   const ready = phase === 'ready';
   const changed = old.selected?.id !== selected?.id;
+  if (changed || displayPhase(old.phase)!==displayPhase(phase) || !!old.borrowed!==!!borrowed)
+    cancelTogglePress();
+  if (changed || old.unifiedAccess!==state.unifiedAccess || old.shareEnabled!==state.shareEnabled ||
+      old.oneShareEnabled!==state.oneShareEnabled) cancelSharePress();
   renderPhase(!changed && old.phase === 'off' && !!old.error);
   $('model').toggleAttribute('disabled',!selectable());
   setAttr($('model'),'title',selected ? (selected.modelName || selected.name)+' · 选择模型' : '选择模型');
@@ -440,42 +585,45 @@ function update(next) {
     button.toggleAttribute('data-searching',!!state.scanning && !selected);
     setAttr(button,'aria-busy',String(!!state.scanning));
   }
-  const engineContext=['本机 API','OpenVINO'].includes(selected?.backend);
+  const engineContext=state.controlled || ['本机 API','OpenVINO'].includes(selected?.backend);
   $('contextControl').toggleAttribute('hidden',Boolean(engineContext || borrowed || (actualContext && actualContext !== context*1024)));
-  $('contextControl').toggleAttribute('disabled',!off || !selected);
-  setAttr($('contextControl'),'aria-label','选择上下文，当前 '+contextLabel(context));
+  const allowContext=!$('contextControl').hidden && !generating && (off || (imageModel() && ready));
+  const contextText=!selected ? '—':imageModel()?state.imageSettings.size.replace('x',' × '):contextLabel(context);
+  $('contextControl').classList.toggle('imageSize',imageModel());
+  $('contextControl').toggleAttribute('disabled',!allowContext || !selected);
+  setAttr($('contextControl'),'aria-label',selected ? '选择上下文，当前 '+contextText:'尚未选择模型');
   if (!$('contextPicker').hidden) {
-    if (!off || changed) closeContext();
+    if (!allowContext || changed) closeContext();
     else if (old.selected?.maxContext !== selected?.maxContext || old.context !== context) openContext();
   }
-  setContextValue($('contextText'),contextLabel(context));
+  setContextValue($('contextText'),contextText);
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
-  setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) : engineContext ? '引擎管理' : '已有服务');
+  $('actual').classList.toggle('engineManaged',Boolean(engineContext && !actualContext));
+  setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) :
+    !engineContext ? '已有服务' : selected?.maxContext ? '引擎管理 · 最高 '+contextLabel(selected.maxContext/1024) : '引擎管理');
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
   if (state.unifiedAccess && state.oneShareError && state.oneShareError !== old.oneShareError) showNotice(state.oneShareError);
   else if (!state.unifiedAccess && state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
   else if (state.error && state.error !== old.error && !(chatOpen && old.generating)) showNotice(state.error);
-  else if (changed && selected && state.memoryHint) showNotice(state.memoryHint);
-  else if (changed || (ready && old.phase!==phase) ||
+  else if (changed || (ready && old.phase!==phase && noticeSource!==memoryWarning) ||
            (old.shareError && !state.shareError && noticeSource===old.shareError) ||
            (old.oneShareError && !state.oneShareError && noticeSource===old.oneShareError)) dismissNotice();
-  $('chatToggle').toggleAttribute('disabled',!ready && !chatOpen);
+  checkMemoryWarning();
+  $('chatToggle').toggleAttribute('disabled',!canChat() && !chatOpen);
   const usageChanged=changed || old.selected?.usageID!==selected?.usageID || old.selected?.modelName!==selected?.modelName;
-  if (usageChanged) {
-    usageTicket++;
-    usageData=null;
-    usageWarning='';
-    $('refreshUsage').disabled=false;
-  }
+  if (usageChanged) invalidateUsage();
   if (usageVisible() && (usageChanged || old.scanning && !state.scanning)) {
     if (usageChanged) renderUsage();
     loadUsage();
   }
+  // A named model may change while the previous model's copy buttons are still visible.
+  if (changed && !state.unifiedAccess) displayedShareMode=undefined;
   if (!$('sharePanel').hidden) renderShare();
   if (!$('settingsPanel').hidden) renderSettings();
   if (changed || ['phase','endpoint','unifiedAccess','unifiedPort','shareURL','oneShareURL','shareModel','shareError','oneShareError']
       .some(key=>state[key]!==old[key])) refreshShareInfo();
   if (!$('picker').hidden) {
+    $('add').disabled=!!state.scanning;
     if (!selectable()) closePicker();
     else if (changed || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB || old.borrowed!==state.borrowed || listChanged || phase!==old.phase || JSON.stringify(state.folders)!==JSON.stringify(old.folders)) renderPicker();
     else if (old.scanning!==state.scanning) {
@@ -485,6 +633,7 @@ function update(next) {
   }
 }
 function renderPicker() {
+  const focusedModel=document.activeElement?.modelId;
   folders = folders && state.folders.length > 0;
   const off = state.phase === 'off';
   setText($('pickerTitle'),folders ? '模型目录' : '选择模型');
@@ -493,20 +642,20 @@ function renderPicker() {
   $('foldersHelp').hidden = !folders;
   $('searchRow').hidden = folders;
   $('erase').hidden = !$('search').value;
-  $('add').hidden = !off;
-  $('manage').hidden = !off || !state.folders.length;
-  setText($('manage'),folders ? '返回列表' : '管理目录');
-  $('footer').querySelector('.refresh').hidden = !off;
-  const hint = state.borrowed ? '切换时会断开连接，原模型继续运行' : '选择其他模型将停止当前模型并切换';
-  const showHardware = off && !state.folders.length;
-  setText($('infoText'), off ? (showHardware ? state.hardware || '' : '') : hint);
-  setText($('infoMemory'), showHardware && state.memoryGB ? (state.hardware ? ' · ' : '') + state.memoryGB + ' GB' : '');
-  $('info').title = $('info').textContent;
+  $('add').disabled=!!state.scanning;
+  $('manage').hidden = folders || !state.folders.length;
+  $('folderBack').hidden = !folders;
+  setText($('infoText'),state.hardware || '');
+  setText($('infoMemory'),state.memoryGB ? (state.hardware ? ' · ' : '')+state.memoryGB+' GB' : '');
+  $('info').title=$('info').textContent;
+  $('footer').querySelector('.refresh').title=off ? '刷新本机模型':'停止模型后可刷新全部目录';
   if (folders) {
     $('items').replaceChildren(...state.folders.map(path => {
       const row = node('div','folder');
       const remove = node('button','','移除');
       row.title = path;
+      remove.disabled=!off;
+      remove.title=off ? '从列表移除':'停止模型后可移除目录';
       remove.onclick = () => invoke('removeFolder',path);
       row.append(node('span','path',path),remove);
       return row;
@@ -546,14 +695,17 @@ function renderPicker() {
     $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
   }
   fitPanelNames();
-  $('list').scrollTop = 0;
+  if (focusedModel) {
+    const row=[...$('items').children].find(item=>item.modelId===focusedModel);
+    (row || $('search')).focus();
+  } else $('list').scrollTop = 0;
   trackScrollEntries($('list'));
 }
 function modelRow({model:m,title:name,features,inputs}) {
   const current = m.id === state.selected?.id;
   const row = node('button',current ? 'entry current' : 'entry');
+  row.modelId=m.id;
   row.setAttribute('aria-pressed',String(current));
-  row.title = m.path && m.backend!=='Strata' ? (m.modelName || m.name)+' · '+m.path:m.name;
   const box = node('span','cube');
   box.append(icon('cube'));
   const detail = node('span','details');
@@ -566,7 +718,8 @@ function modelRow({model:m,title:name,features,inputs}) {
   row.onclick = () => {
     if (!selectable()) return;
     closePicker();
-    if (!current || state.autoConnect) invoke('select',m.id);
+    // A stopped selection can now have an engine running outside Glimmer.
+    if (!current || state.autoConnect || state.phase==='off') invoke('select',m.id);
   };
   return row;
 }
@@ -587,18 +740,20 @@ function closePicker() {
   $('list').onscroll=null;
   $('picker').hidden = true;
   $('main').inert = false;
-  $('model').focus({preventScroll:true});
+  returnHome($('model'));
 }
 function focusMessage() {
   if (chatOpen && !$('message').disabled) $('message').focus({preventScroll:true});
 }
-function returnHome() {
-  $('appIcon').focus({preventScroll:true});
+function returnHome(target=$('appIcon')) {
+  (target.hidden || target.disabled ? $('appIcon') : target).focus({preventScroll:true});
 }
+let aboutRequest;
 function setShortcuts(open) {
   if (!open && !$('settingsPanel').hidden) closeSettings(false);
   if (!open && !$('aboutPanel').hidden) closeAbout(false);
   if ($('shortcuts').hidden===!open) return;
+  aboutRequest=null;
   $('status').hidden=open;
   $('shortcuts').hidden=$('dismissShortcuts').hidden=$('showSettings').hidden=$('showAbout').hidden=!open;
   $('appIcon').setAttribute('aria-expanded',String(open));
@@ -615,8 +770,9 @@ $('appIcon').onclick=$('settings').onclick=$('dismissShortcuts').onclick=toggleS
 $('showShare').onclick=openShare;
 $('showUsage').onclick=openUsage;
 $('showAbout').onclick=async()=>{
-  const info=await command('about');
-  if (!info || $('shortcuts').hidden) return;
+  const request=aboutRequest=command('about');
+  const info=await request;
+  if (!info || aboutRequest!==request || updateDialog.open) return;
   setText($('aboutVersion'),info.version ? '版本 '+info.version:'开发版');
   setText($('projectAddress').querySelector('span'),info.project.replace(/^https:\/\//,''));
   $('projectAddress').title=$('openProject').title=info.project;
@@ -648,9 +804,6 @@ function closeAbout(back=true) {
 $('dismissAbout').onclick=()=>closeAbout();
 $('projectAddress').onclick=$('openProject').onclick=()=>command('openProject');
 const mailButton=$('openFeedback');
-mailButton.onkeydown=e=>{
-  if (e.key==='Enter' && e.repeat) e.preventDefault();
-};
 mailButton.onclick=async e=>{
   if (e.detail>1 || mailButton.ariaBusy==='true') return;
   mailButton.ariaBusy='true';
@@ -717,7 +870,7 @@ $('showIdle').onclick=()=>{
   finishSwitchDrag(false);
   clearFeedback();
   settingsTop=$('settingRows').scrollTop;
-  $('settingRows').hidden=$('checkUpdates').hidden=true;
+  $('settingRows').hidden=true;
   idleOptions.hidden=false;
   setText($('settingsTitle'),$('idleTitle').textContent);
   setAttr($('dismissSettings'),'aria-label','返回设置');
@@ -739,7 +892,7 @@ function closeSettings(back=true) {
   clearFeedback();
   if (!idleOptions.hidden) {
     idleOptions.hidden=true;
-    $('settingRows').hidden=$('checkUpdates').hidden=false;
+    $('settingRows').hidden=false;
     setText($('settingsTitle'),'设置');
     setAttr($('dismissSettings'),'aria-label','返回功能');
     if (back) {
@@ -757,7 +910,7 @@ function closeSettings(back=true) {
 }
 $('dismissSettings').onclick = () => closeSettings();
 const updateDialog=$('updateDialog');
-let deferredUpdate;
+let deferredUpdate, deferredPanel;
 function renderUpdate(data) {
   const {phase,version,progress,message}=data;
   deferredUpdate=null;
@@ -766,6 +919,8 @@ function renderUpdate(data) {
   if (phase==='checking') return;
   if (!['available','downloading','installing'].includes(phase)) {
     updateDialog.close();
+    deferredPanel?.();
+    deferredPanel=null;
     if (phase==='current') showNotice(message || '已是最新版本');
     if (phase==='error') showNotice(message || '更新失败 请稍后重试');
     return;
@@ -790,6 +945,18 @@ function renderUpdate(data) {
 document.addEventListener('focusout',()=>{
   if (deferredUpdate) requestAnimationFrame(()=>{if (deferredUpdate) renderUpdate(deferredUpdate);});
 });
+$('resetUsage').onclick=async ({currentTarget:button})=>{
+  if (button.disabled) return;
+  button.disabled=true;
+  try {
+    const result=await invoke('resetUsage');
+    if (!result) return;
+    if (!result.usageReset) return showNotice('重置失败 请稍后重试');
+    invalidateUsage();
+    if (usageVisible()) loadUsage();
+    showNotice('统计数据已重置');
+  } finally { button.disabled=false; }
+};
 $('checkUpdates').onclick=event=>{
   dismissNotice();
   spinRefresh(event.currentTarget);
@@ -811,6 +978,7 @@ function shareStatus(enabled,active) {
   if (state.phase==='ready' && devices>0) return '当前连接 '+devices+' 台设备';
   if (!enabled) return '开启后可供局域网设备访问';
   if (displayPhase(state.phase) === 'loading') return '正在启动模型';
+  if (state.phase==='off' && active) return '收到请求自动唤醒模型';
   if (state.phase !== 'ready') return '等待模型启动';
   if (!active) return (one ? state.oneShareError : state.shareError) ? '共享已暂停' : '正在开启共享';
   if (state.waking) return '正在唤醒模型';
@@ -854,7 +1022,7 @@ function renderShare() {
   setAttr(shareToggle,'aria-description',one ? '关闭后仍可在本机使用 Glimmer One' : '仅共享选中的模型');
   const enabled = shareIntent?.one===one ? shareIntent.enabled : shareEnabled();
   const busy = one ? state.oneShareBusy : state.shareBusy;
-  const active = enabled && state.phase === 'ready' && (one ? state.oneSharing : state.sharing) && !busy;
+  const active = enabled && (one ? state.oneSharing : state.sharing) && !busy;
   shareToggle.toggleAttribute('disabled',(!one && !state.selected) || (busy && shareIntent === null));
   if (switchDrag?.button === shareToggle && (shareToggle.disabled || switchDrag.model !== state.selected?.id ||
       switchDrag.enabled !== shareEnabled())) finishSwitchDrag(false);
@@ -872,7 +1040,7 @@ const compactCalls=new Intl.NumberFormat('zh-CN',{...precision,notation:'compact
 const scientific=new Intl.NumberFormat('zh-CN',{...precision,notation:'scientific'});
 const quantity=new Intl.NumberFormat('zh-CN',precision);
 const display=n=>number.format(n);
-const sum=v=>v.input+v.output+v.cache;
+const sum=v=>v.input+v.output+v.cache+(v.unassigned ?? 0);
 
 function setContextValue(el,text) {
   if (/[KM]$/.test(text)) {
@@ -884,24 +1052,27 @@ function setContextValue(el,text) {
 }
 function tokenValue(el,count,key) {
   const n=key ? count[key] : sum(count);
-  const unknown=count.calls && !count.reported;
+  const missing=key==='output'?count.missingOutput:count.missingInput;
+  const unknown=count.calls && (!count.reported || (key && missing===count.reported));
   // Promote before rounding would show 1,000.00 M/B or six integer digits in T.
   const [unit,divisor]=n>=999_995_000_000 ? ['T',1e12] : n>=999_995_000 ? ['B',1e9] : ['M',1e6];
+  const small=(imageModel() || count.missingInput || count.missingOutput) && n>0 && n<10000;
   const value=n/divisor;
-  const text=(value>=99_999.995 ? scientific:quantity).format(value);
+  const approximate=count.imageEstimate && n>0 && !unknown;
+  const text=small ? String(n):(value>=99_999.995 ? scientific:quantity).format(value);
   const headline=el.id==='tokenSum';
-  if (headline) setText($('tokenUnit'),unit+' Token');
-  const exact=unknown ? '未返回 Token 数':display(n)+' Token';
-  setAttr(el,'title',exact);
+  if (headline) setText($('tokenUnit'),small?'Token':unit+' Token');
+  const exact=unknown ? '未返回 Token 数':(approximate?'约 ':'')+display(n)+' Token';
   setAttr(el,'aria-description',exact);
-  if (headline || unknown) setText(el,unknown ? '—':text);
-  else if (el.textContent!==text+' '+unit) el.replaceChildren(text,node('i','usageUnit',' '+unit));
+  const label=small?'Token':unit;
+  if (headline || unknown) setText(el,unknown?'—':text);
+  else if (el.textContent!==text+' '+label) el.replaceChildren(text,node('i','usageUnit',' '+label));
   return el;
 }
 function renderUsageRing(total) {
   const tokens=sum(total);
   const perimeter=67*Math.PI, unit=100/perimeter, minimum=7+3;
-  const parts=['input','output','cache'].map(key=>tokens ? perimeter*total[key]/tokens : 0);
+  const parts=['input','output','cache','unassigned'].map(key=>tokens ? perimeter*(total[key] ?? 0)/tokens : 0);
   const multiple=parts.filter(n=>n>0).length>1;
   // Borrow only from the largest arc so that even adjacent tiny dots stay separate.
   if (multiple) {
@@ -914,7 +1085,7 @@ function renderUsageRing(total) {
     }
   }
   let start=0;
-  parts.forEach((length,i)=>{
+  parts.slice(0,3).forEach((length,i)=>{
     const arc=$('usageRing').children[i];
     // A zero-length dash with round caps is a dot exactly as wide as the stroke.
     const dash=Math.max(0,length-minimum);
@@ -930,14 +1101,29 @@ function renderUsage() {
   if (!periodPress) positionPeriod(usagePeriod);
   const empty={input:0,output:0,cache:0,calls:0};
   const {total=empty,local=empty,lan=empty,openCode=empty}=usageData?.periods[usagePeriod] ?? {};
-  tokenValue($('tokenSum'),total);
+  const pictures=imageModel() && total.images>0 && !total.reported;
+  if (pictures) {
+    setText($('tokenSum'),total.images>=1e6?compactCalls.format(total.images):display(total.images));
+    setText($('tokenUnit'),'Picture');
+    setAttr($('tokenSum'),'aria-description',display(total.images)+' 张');
+  } else tokenValue($('tokenSum'),total);
   setAttr($('usageDial'),'aria-label','用量分布，'+display(total.calls)+' 次调用');
   renderUsageRing(total);
   const estimate=openCode.timedTokens>0 || usageData?.periods[usagePeriod]?.estimated===true;
-  setText($('speedMark'),total.seconds ? (estimate?'≈':''):'—');
-  const speed=total.seconds ? total.timedTokens/total.seconds:null;
-  setText($('usageSpeed'),speed===null ? '' : speed>=1e10 ? scientific.format(speed):speed.toFixed(1));
-  $('usageSpeed').parentElement.title=estimate ? '平均生成速度，含按流式输出时间估算的结果':'平均生成速度，仅统计有生成时长的请求';
+  const duration=pictures ? total.imageSeconds:total.seconds;
+  const amount=pictures ? total.images:total.timedTokens;
+  const speed=duration && amount ? amount/duration:null;
+  const speedValue=$('usageSpeed'),speedRow=speedValue.parentElement;
+  setText($('speedMark'),speed===null?'—':'');
+  setText(speedValue.nextElementSibling,pictures?'Picture / s':'Token / s');
+  setAttr(speedRow,'aria-label',pictures?'每秒生成图片数':'平均生成速度');
+  const digits=pictures && speed ? Math.min(6,Math.max(2,1-Math.floor(Math.log10(speed)))):1;
+  setText(speedValue,speed===null ? '' : speed>=1e10 ? scientific.format(speed):speed.toFixed(digits));
+  const speedHint=pictures?'生成总张数除以累计耗时':imageModel() ?
+    (speed===null?'未提供图像输出 Token':estimate || total.imageEstimate ?
+      '按图像输出 Token 和累计生成耗时估算':'图像输出 Token 除以累计生成耗时'):
+    (estimate?'平均生成速度，含按流式输出时间估算的结果':'平均生成速度，仅统计有生成时长的请求');
+  setAttr(speedRow,'aria-description',speedHint);
   for (const key of ['input','output','cache']) tokenValue($(key+'Sum'),total,key);
   const list=document.createDocumentFragment();
   function row(symbol,title,count) {
@@ -950,13 +1136,15 @@ function renderUsage() {
     label.append(image,document.createTextNode(title));
     const n=count.calls;
     const calls=node('span','',n<1e8 ? display(n).padStart(2,'0'):(n>=1e15 ? scientific:compactCalls).format(n));
-    calls.title=display(n)+' 次调用';
-    calls.setAttribute('aria-label',calls.title);
-    el.append(label,calls,tokenValue(node('span',''),count));
+    calls.setAttribute('aria-label',display(n)+' 次调用');
+    const picturesUsed=count.images || 0;
+    const amount=pictures || (picturesUsed && !count.reported) ? node('span','',(picturesUsed>=1e6?compactCalls.format(picturesUsed):display(picturesUsed))+' 张'):
+      tokenValue(node('span',''),count);
+    el.append(label,calls,amount);
     list.append(el);
     return el;
   }
-  if (total.reported<total.calls) {
+  if (!pictures && total.reported<total.calls) {
     const missing=total.calls-total.reported;
     list.append(node('div','usageNotice','有 '+(missing>=1e15 ? scientific.format(missing):display(missing))+' 次调用未返回 Token 数'));
   }
@@ -966,12 +1154,18 @@ function renderUsage() {
   if (state.selected) {
     const name=modelDisplay.displayTitle(state.selected);
     const entry=row('box',name,total);
-    entry.title=state.selected.modelName || state.selected.name;
     entry.firstChild.setAttribute('aria-label',name);
+    entry.firstChild.setAttribute('aria-description',state.selected.modelName || state.selected.name);
   }
   else list.append(node('div','usageEmpty','未选择模型'));
   $('usageRows').replaceChildren(list);
   fitPanelNames();
+}
+function invalidateUsage() {
+  usageTicket++;
+  usageData=null;
+  usageWarning='';
+  $('refreshUsage').disabled=false;
 }
 async function loadUsage(force=false) {
   const ticket=++usageTicket;
@@ -1209,20 +1403,32 @@ $('shareReset').onclick = async ({currentTarget:button}) => {
   }
   finally { button.disabled = false; }
 };
-let sending = false;
+let sending = false, clearing = false;
 async function submit() {
-  if (state.phase !== 'ready' || state.generating || sending) return;
+  if (state.phase !== 'ready' || state.generating || sending || clearing) return;
+  if (readingImages) return showNotice('请等待参考图片读取完成');
   const field = $('message'), draft = field.value, text = draft.trim();
   if (!text) return;
-  const model = conversationId(state.selected), count = state.turns.length;
+  const model = conversationId(state.selected);
+  const sources=attachments.get(model),useImage=imageModel();
+  if (useImage && state.selected.imageMode==='edit' && !sources) return showNotice('请先添加参考图片');
+  if (sources && !canAddImages(sources.length)) return;
+  if (useImage && [...text].length>4096) return showNotice('提示词请控制在 4096 字以内');
   setInput(field,'');
   sending = true;
   try {
-    const result=await invoke('send',text);
-    // A model switch can arrive before a rejected or cancelled send returns.
-    if (conversationId(state.selected)===model) {
-      if (!field.value && (state.turns.length===count || result?.chatStale || result?.chatRolledBack)) setInput(field,draft);
-    } else if (model && !drafts.has(model) && (result?.chatStale || result?.chatRolledBack)) {
+    const payload={prompt:text};
+    if (sources?.length===1) payload.image=sources[0];
+    else if (sources) payload.images=sources;
+    const result=await invoke('send',useImage ? payload : text);
+    if (result && !result.chatStale && !result.chatRolledBack) {
+      if (sources && attachments.get(model)===sources) {
+        attachments.delete(model);
+        showAttachment();
+      }
+    } else if (conversationId(state.selected)===model) {
+      if (!field.value) setInput(field,draft);
+    } else if (model && !drafts.has(model)) {
       drafts.set(model,draft);
       syncDraft();
     }
@@ -1234,7 +1440,11 @@ $('dismiss').onclick = closePicker;
 for (const field of [$('message'),$('search')]) field.addEventListener('input',()=>trackInput(field));
 $('search').oninput = renderPicker;
 $('erase').onclick = () => { setInput($('search'),''); renderPicker(); $('search').focus(); };
-$('manage').onclick = () => { folders = !folders; renderPicker(); };
+$('manage').onclick = $('folderBack').onclick = () => {
+  folders = !folders;
+  renderPicker();
+  $(folders ? 'folderBack' : 'manage').focus({preventScroll:true});
+};
 $('add').onclick = async () => {
   const path = await command('folder');
   if (!path) return;
@@ -1243,9 +1453,15 @@ $('add').onclick = async () => {
   if (!$('picker').hidden) renderPicker();
 };
 document.addEventListener('keydown',e => {
-  if (e.isComposing || e.keyCode === 229 || updateDialog.open) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  // A page change may focus a different control before the key is released.
+  if (e.repeat && (e.key==='Escape' || (e.key==='Enter' && !(e.shiftKey && e.target===$('message'))))) {
+    e.preventDefault();
+    return;
+  }
+  if (updateDialog.open) return;
   if (chatWindow) {
-    if (e.key==='Escape') { e.preventDefault(); command('chat',false); }
+    if (e.key==='Escape') { e.preventDefault(); previewID ? closePreview():command('chat',false); }
     return;
   }
   if (!$('usagePanel').hidden) {
@@ -1265,7 +1481,8 @@ document.addEventListener('keydown',e => {
   const sizes = !$('contextPicker').hidden, shortcuts = !$('shortcuts').hidden;
   if (!sizes && !shortcuts && $('picker').hidden) return;
   if (e.key === 'Escape') { e.preventDefault(); shortcuts ? toggleShortcuts() : sizes ? closeContext() : closePicker(); return; }
-  const rows = [...document.querySelectorAll(shortcuts ? '#shortcuts button' : sizes ? '#sizes button' : '#list .entry')];
+  if (e.target.type==='range') return;
+  const rows = [...document.querySelectorAll(shortcuts ? '#shortcuts button' : sizes ? (imageModel()?'#imageSizes button':'#sizes button') : '#list .entry')];
   if (e.key === 'Enter' && e.target === $('search') && rows.length===1) rows[0].click();
   const horizontal = sizes && ['ArrowLeft','ArrowRight'].includes(e.key);
   if (rows.length && (horizontal || ['ArrowUp','ArrowDown'].includes(e.key))) {
@@ -1294,14 +1511,56 @@ document.addEventListener('keydown',e => {
 $('minimize').onclick = () => command('minimize');
 $('close').onclick = () => command('close');
 function closeContext() {
+  $('sizes').onscroll=$('imageSizes').onscroll=null;
   $('contextPicker').hidden = true;
   $('main').inert = false;
-  $('contextControl').focus({preventScroll:true});
+  returnHome($('contextControl'));
 }
 $('dismissContext').onclick = closeContext;
 $('contextControl').onclick = openContext;
+function openImageOptions() {
+  const settings={...state.imageSettings,id:state.selected.id};
+  $('main').inert=true;
+  $('contextLimit').hidden=true;
+  $('contextPicker').hidden=false;
+  const check=icon('ok','check');
+  $('imageSizes').replaceChildren(...imageSizeChoices.map(size=>{
+    const button=node('button','glass',size.replace('x',' × '));
+    const [width,height]=size.split('x').map(Number),scale=30/Math.max(width,height);
+    const shape=document.createElement('i');
+    shape.style.width=width*scale+'px';
+    shape.style.height=height*scale+'px';
+    button.prepend(shape);
+    button.setAttribute('aria-pressed',String(size===settings.size));
+    if (size===settings.size) button.append(check);
+    button.onclick=()=>{
+      settings.size=size;
+      button.append(check);
+      for (const option of $('imageSizes').children) option.setAttribute('aria-pressed',String(option===button));
+      invoke('imageSettings',settings);
+    };
+    return button;
+  }));
+  $('imageSteps').parentElement.hidden=!Number.isInteger(settings.steps);
+  $('imageStrength').parentElement.hidden=state.selected.imageMode!=='strength';
+  for (const [id,key,factor] of [['imageSteps','steps',1],['imageStrength','strength',100]]) {
+    const range=$(id);
+    if (range.parentElement.hidden) continue;
+    range.value=Math.round(settings[key]*factor);
+    range.oninput=()=>{
+      settings[key]=Number(range.value)/factor;
+      range.nextElementSibling.value=key==='steps' ? range.value.padStart(2,'0'):range.value+'%';
+    };
+    range.oninput();
+    range.onchange=()=>invoke('imageSettings',settings);
+  }
+  positionContextGrid($('imageSizes'));
+}
 function openContext() {
-  if (state.phase !== 'off' || !state.selected) return;
+  if ($('contextControl').disabled || !state.selected) return;
+  $('imageOptions').hidden=!imageModel();
+  $('sizes').hidden=imageModel();
+  if (imageModel()) return openImageOptions();
   const options = state.contextOptions;
   const captions = ['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位'];
   const limit=state.selected.maxContext;
@@ -1336,10 +1595,15 @@ function openContext() {
   }));
   $('main').inert = true;
   $('contextPicker').hidden = false;
-  $('sizes').scrollTop=0;
-  const current=$('sizes').querySelector('[aria-pressed="true"]');
+  positionContextGrid($('sizes'),$('contextGrid'));
+}
+function positionContextGrid(grid,list=grid) {
+  grid.scrollTop=0;
+  const current=grid.querySelector('[aria-pressed="true"]');
   current?.focus({preventScroll:true});
   current?.scrollIntoView({block:'nearest'});
+  // The scroll stops wherever the user leaves it. Only fade newly visible cards.
+  trackScrollEntries(grid,list,true);
 }
 function showPageEntries(grid,list=grid,top=0) {
   // A rapid return can reuse rows still animating from the previous scroll.
@@ -1349,7 +1613,7 @@ function showPageEntries(grid,list=grid,top=0) {
   grid.scrollTop=top;
   trackScrollEntries(grid,list);
 }
-function trackScrollEntries(grid,list=grid.firstElementChild) {
+function trackScrollEntries(grid,list=grid.firstElementChild,fadeOnly=false) {
   // Sample only after the selected row has been positioned. Layout offsets ignore the animation itself.
   let y=grid.scrollTop, at=0, speed=0;
   grid.onscroll=()=>{
@@ -1370,8 +1634,10 @@ function trackScrollEntries(grid,list=grid.firstElementChild) {
         for (const motion of card.getAnimations()) motion.cancel();
       } else if (bottom<=previous || top>=previous+height) {
         const frames=fast ? [{opacity:.8},{opacity:1,offset:.35},{opacity:1}] :
+          fadeOnly ? [{opacity:.45},{opacity:1}] :
           [{opacity:0,transform:y>previous ? 'translateY(16px)' : 'translateY(-16px)'},{opacity:1,transform:'none'}];
-        card.animate(frames,{id:'scroll-entry',duration:fast ? 100:300,easing:'ease-out',fill:'backwards'});
+        const duration=fast ? 100:fadeOnly ? 220:300;
+        card.animate(frames,{id:'scroll-entry',duration,easing:'ease-out',fill:'backwards'});
       } else if (fast) {
         for (const motion of card.getAnimations()) {
           if (motion.effect.getTiming().duration>100) motion.updatePlaybackRate(10);
@@ -1395,37 +1661,53 @@ function setChatOpen(visible) {
   chatOpen=visible;
   if (!chatWindow) {
     setAttr($('chatToggle'),'aria-expanded',String(visible));
-    $('chatToggle').toggleAttribute('disabled',!visible && state.phase !== 'ready');
+    $('chatToggle').toggleAttribute('disabled',!visible && !canChat());
     setText($('chatToggle').querySelector('span'),visible ? '收起' : '对话');
     return;
   }
-  $('chat').hidden=!visible;
+  if (!visible) closePreview();
+  $('chat').hidden=!visible || !!previewID;
   if (visible) {
     renderChat();
+    for (const thumb of $('messages').querySelectorAll('.imageResult img:not([src])')) thumbnails.observe(thumb);
     focusMessage();
     showPageEntries($('turns'),$('messages'),$('turns').scrollHeight);
-    queueWrapCheck();
-  } else $('turns').onscroll=null;
+    transcript.refresh();
+  } else {
+    transcript.suspend();
+    for (const thumb of $('messages').querySelectorAll('.imageResult img')) releaseThumbnail(thumb);
+  }
 }
 $('chatToggle').onclick = () => command('chat',!chatOpen);
 $('dismissChat').onclick = () => command('chat',false);
 $('composer').onclick = e => {
   if (e.target === $('composer')) focusMessage();
 };
-// Capture the intent before a response can change the button under a pressed pointer.
-let pointerAction;
-$('clear').onpointerdown = () => { pointerAction='clear'; };
-$('clear').onclick = e => {
-  if (e.detail && pointerAction!=='clear') return;
+$('clear').onclick = async () => {
+  if (sending || clearing) return;
   focusMessage();
-  invoke('clear');
+  const model=conversationId(state.selected);
+  clearing=true;
+  try {
+    const result=await invoke('clear');
+    if (!result?.chatCleared) {
+      if (!result?.chatStale && result?.error) showNotice(result.error);
+      return;
+    }
+    drafts.delete(model);
+    attachments.delete(model);
+    if (conversationId(state.selected)!==model) return syncDraft();
+    closePreview();
+    transcript.clear();
+    setInput($('message'),'');
+    showAttachment();
+    focusMessage();
+  } finally { clearing=false; }
 };
-$('send').onpointerdown = () => { pointerAction = state.generating ? 'cancel' : 'send'; };
 $('send').onclick = e => {
   focusMessage();
-  const action = state.generating ? 'cancel' : 'send';
-  if (e.detail > 1 || (e.detail && action !== pointerAction)) return;
-  if (action === 'cancel') invoke('cancel');
+  if (e.detail > 1) return;
+  if (state.generating) invoke('cancel');
   else submit();
 };
 $('message').onkeydown = e => {
@@ -1444,6 +1726,16 @@ function receive(event,data) {
   if (event === 'chatFailed') showNotice('对话窗口未能打开 请重试');
   if (event === 'update') renderUpdate(data);
   if (event === 'state') { revision++; update(data); }
+  if (!chatWindow && event === 'memoryPressure') {
+    revision++;
+    state.memoryPressure=data;
+    checkMemoryWarning();
+  }
+  if (!chatWindow && event === 'apiGenerating') {
+    revision++;
+    state.apiGenerating=data;
+    renderActivity();
+  }
   if (event === (state.unifiedAccess ? 'oneShareDevices' : 'shareDevices')) {
     revision++;
     state[event]=data;
@@ -1453,15 +1745,17 @@ function receive(event,data) {
     const turn = state.turns.at(-1);
     if (turn?.role !== 'assistant') return;
     // An intervening state snapshot can already contain part of the pending text.
-    const seen = turn.content.length - data.offset;
+    const from=turn.content.length, seen=from-data.offset;
     if (seen < 0 || seen >= data.text.length) return;
     turn.content += data.text.slice(seen);
     revision++;
-    renderChat();
+    if (chatOpen) transcript.append(state.turns,from);
   }
-  if (event === 'browse') openPicker();
-  if (event === 'sharePanel') openShare();
-  if (event === 'usagePanel') openUsage();
+  const panel=event==='browse' ? openPicker : event==='sharePanel' ? openShare : event==='usagePanel' ? openUsage : null;
+  if (panel) {
+    if (updateDialog.open) deferredPanel=panel;
+    else panel();
+  }
   if (event === 'usageChanged' && usageVisible()) loadUsage();
 }
 let modelDisplay;
@@ -1470,16 +1764,15 @@ if (chatWindow) {
   $('titlebar').hidden=$('homeViewport').hidden=true;
   const viewport=$('turns');
   let oldHeight=0;
-  viewport.addEventListener('scroll',queueWrapCheck);
   new ResizeObserver(()=>{
     if (chatOpen && oldHeight && viewport.scrollTop+oldHeight>=viewport.scrollHeight-1) {
       viewport.scrollTop=viewport.scrollHeight;
       trackScrollEntries(viewport);
     }
     oldHeight=viewport.clientHeight;
-    queueWrapCheck();
+    if (chatOpen) transcript.refresh();
   }).observe(viewport);
-  document.fonts.ready.then(queueWrapCheck);
+  document.fonts.ready.then(()=>{if (chatOpen) transcript.refresh();});
   setChatOpen(true);
   api.on(receive);
   invoke('state');
@@ -1488,6 +1781,8 @@ if (chatWindow) {
   document.fonts.ready.then(refitNames);
   document.addEventListener('visibilitychange',refreshShareInfo);
   document.addEventListener('visibilitychange',watchUsage);
+  document.addEventListener('visibilitychange',checkMemoryWarning);
+  updateDialog.addEventListener('close',checkMemoryWarning);
   const rulesReady=api.window('modelRules').then(rules=>{
     modelDisplay=createModelDisplay(rules);
   });

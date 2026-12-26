@@ -1,4 +1,4 @@
-// cat macOS/Catalog.swift macOS/Strata.swift Tests/ModelLocations.swift | swift -
+// cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/ModelLocations.swift | swift -
 // 56-byte safetensors header and one U8 weight.
 private let mlxWeightFixture="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
 // GGUF v3 fixture with short text fields and optional uint16 split metadata.
@@ -136,6 +136,10 @@ func checkModelLocations() throws {
     let split=scan().first{$0.name=="draft-00001-of-00002"}!
     precondition(split.size==Int64(ggufFixture().utf8.count)*2 && Catalog.validGGUF(split))
     precondition(split.title=="draft")
+    let headers=Catalog.SwitchHeaders()
+    precondition(Catalog.inspectedGGUF(split,headers:headers) != nil)
+    try write(first,ggufFixture("qwen3"))
+    precondition(Catalog.inspectedGGUF(split,headers:headers)==nil && !Catalog.validGGUF(split))
     try write(first,ggufFixture(split:(0,2)))
     try write(second,ggufFixture("",split:(1,2)))
     let verified=scan().first{$0.id==split.id}!
@@ -186,7 +190,51 @@ func checkModelLocations() throws {
 }
 try checkModelLocations()
 
-// Optional live check on an indexed Mac: cat macOS/Catalog.swift macOS/Strata.swift Tests/ModelLocations.swift | GLIMMER_TEST_SPOTLIGHT=1 swift -
+func checkForkKeys() throws {
+    let user=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {try? fm.removeItem(at:user)}
+    for backend in [Backend.polyStrata,.projectMaya] {
+        let poly=backend == .polyStrata,prefix=poly ? "strata-":"maya-"
+        let root=user.appendingPathComponent(poly ? "PolyStrata/terminal":"project-maya")
+        func put(_ file:String,_ text:String="test")throws {
+            let path=root.appendingPathComponent(file)
+            try fm.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data(text.utf8).write(to:path)
+        }
+        func key(_ port:Int=8080,_ env:[String:String]=[:])->String? {
+            StrataProfile.configuredKey(backend,port:port,environment:env,userHome:user)
+        }
+        let file=prefix+"demo.json",extra=prefix+"second.json"
+        try put(file,#"{"api_key":" first,second","port":8080,"host":"0.0.0.0"}"#)
+        precondition(key()==nil)
+        try put("serve/server.py")
+        try put(".venv/bin/python")
+        try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:root.appendingPathComponent(".venv/bin/python").path)
+        try put(prefix+"demo.shared-settings.json",#"{"api_key":"unused"}"#)
+        try put(extra,#"{"api_key":"other","host":"192.0.2.1"}"#)
+        precondition(key()=="first" && key(8081)==nil)
+        try put(extra,#"{"api_key":"other"}"#)
+        precondition(key()==nil)
+        try put(extra,#"{"port":8080}"#)
+        precondition(key()==nil)
+        try put(extra,#"{"port":8082,"api_key":["a,b","c"]}"#)
+        precondition(key(8082)=="a,b")
+        try put(file,#"{"api_key":"bad\r\nheader"}"#)
+        precondition(key()==nil)
+        if poly {
+            try put(file,#"{"api_key":"none"}"#)
+            precondition(key()==nil)
+        }
+        let moved=user.appendingPathComponent("Models/"+prefix+"fork")
+        try fm.createDirectory(at:moved.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try fm.moveItem(at:poly ? root.deletingLastPathComponent():root,to:moved)
+        precondition(key(8082,[poly ? "POLYSTRATA_HOME":"PROJECT_MAYA_HOME":moved.path])==nil)
+    }
+    print("PolyStrata and Maya local key isolation and port conflicts OK")
+}
+try checkForkKeys()
+
+// Optional live check on an indexed Mac: cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/ModelLocations.swift | GLIMMER_TEST_SPOTLIGHT=1 swift -
 func checkSpotlightLocations() throws {
     let dir=URL(fileURLWithPath:"/Users/Shared").appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
