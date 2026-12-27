@@ -258,8 +258,9 @@ enum ImageCatalog {
             }
             let sizes=videoSizes(metadata)
             guard !sizes.isEmpty else{return nil}
-            let model=LocalModel(backend:.image,name:name,path:location.path,size:bytes,
+            var model=LocalModel(backend:.image,name:name,path:location.path,size:bytes,
                                  capabilities:["文生视频","图生视频"],modelFormat:"MLX",imagePipeline:runtime.kind,videoSizes:sizes)
+            for info in metadata where model.detectedTags==nil {model.detectImagePrecision(info)}
             return (model,runtime)
         }
         if !single,regularSize(location.appendingPathComponent("diffusion_models/"+h3Denoiser)) != nil {
@@ -373,8 +374,14 @@ enum ImageCatalog {
         if strength {caps.append("图生图")}
         if editable {caps.append("图像编辑")}
         let format=single ? "SD.CPP":diffusers ? "DIFFUSERS":"MFLUX"
-        let model=LocalModel(backend:.image,name:name,path:location.path,size:bytes,capabilities:caps,modelFormat:format,
+        var model=LocalModel(backend:.image,name:name,path:location.path,size:bytes,capabilities:caps,modelFormat:format,
                              imagePipeline:diffusers ? type:kind)
+        if !single,LocalModel.quantization(name)==nil {
+            let file=location.appendingPathComponent(index?["unet"] != nil ? "unet/config.json":"transformer/config.json")
+            if Catalog.localItem(file.resolvingSymlinksInPath()),let size=regularSize(file),size<=1024*1024,let config=dict(file) {
+                model.detectImagePrecision(config)
+            }
+        }
         return (model,runtime)
     }
 }

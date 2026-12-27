@@ -91,7 +91,8 @@ struct OpenCodeEndpoint {
     static func match(_ entries:[Self],_ model:LocalModel,catalog:[LocalModel]=[])->Self? {
         guard model.separateService != true else{return nil}
         let kind:Backend=model.backend == .ollama ? .external:model.backend
-        let ids=kind == .external ? [model.name,model.name.hasSuffix(":latest") ? String(model.name.dropLast(7)):model.name+":latest"]:[model.name]
+        var ids=[model.name]
+        if kind == .external,let alternate=ollamaAlternate(model.name) {ids.append(alternate)}
         let found=entries.filter{($0.backend==nil || $0.backend==kind) && $0.models.contains(where:ids.contains)}
         guard found.count==1,!catalog.contains(where:{$0.id != model.id && ids.contains($0.name)}) else{return nil}
         return found[0]
@@ -264,10 +265,11 @@ struct LocalPorts {
         return ""
     }
     static func listeners()->LocalPorts {
-        let names=["ollama","LM Studio","llmster","/^python/i"]+native.keys
-        let options=["-nP","+c","0","-a","-iTCP","-sTCP:LISTEN"]+names.flatMap{["-c",$0]}+["-Fpcn"]
+        // Keep unknown listener names here. A second process can own the same loopback
+        // port as a wildcard listener and must veto automatic engine identification.
+        let options=["-nP","+c","0","-iTCP","-sTCP:LISTEN","-Fpcn"]
         let deadline=DispatchTime.now()+5
-        return parseListeners(output("/usr/sbin/lsof",options,deadline:deadline)) { pid in
+        return parseListeners(output("/usr/sbin/lsof",options,deadline:deadline,limit:4*1024*1024)) { pid in
             // Inspect only a listening Python process. Do not store command lines or read its environment.
             let command=output("/bin/ps",["-ww","-p",String(pid),"-o","command="],deadline:deadline)
             return pythonEngine(command) {
@@ -417,7 +419,10 @@ struct LocalPorts {
             guard line.hasPrefix("n127.0.0.1:") || line.hasPrefix("n*:"),
                   let split=line.firstIndex(of:":"),let port=Int(line[line.index(after:split)...]),
                   OpenCodeEndpoint.valid(port) else{continue}
-            if let owner {result.owners[port,default:[]].insert(owner)}
+            if let owner {
+                result.owners[port,default:[]].insert(owner)
+                if result.owners[port]?.count != 1 {conflicts.insert(port);continue}
+            }
             let backend:Backend
             switch command {
             case "ollama":backend = .external
@@ -449,14 +454,16 @@ struct LocalPorts {
         var seen=Set<Int>()
         func candidates(_ hints:[Int],explicit:[Int]=[])->[Int] {
             let live=found[kind] ?? []
-            let ports=explicit+hints+live
-            var selected=Array(ports.filter{OpenCodeEndpoint.valid($0) && seen.insert($0).inserted}.prefix(12))
-            // Keep one observed listener visible even if every cached port is stale.
-            if selected.count==12,!selected.allSatisfy(explicit.contains),
-               !live.contains(where:selected.contains),let first=live.first(where:OpenCodeEndpoint.valid) {
-                selected[11]=first
+            let ports=(explicit+hints+live).filter{OpenCodeEndpoint.valid($0) && seen.insert($0).inserted}
+            guard ports.count>12 else{return ports}
+            // Protect manual ports and the first client hint, then prefer live listeners
+            // over stale aliases without changing the order of the retained candidates.
+            var keep=Set<Int>()
+            for port in explicit+Array(hints.prefix(1))+live+ports where OpenCodeEndpoint.valid(port) {
+                keep.insert(port)
+                if keep.count==12 {break}
             }
-            return selected
+            return ports.filter(keep.contains)
         }
         if kind == .compatible {
             let configured=(env["GLIMMER_API_PORTS"] ?? "").split(separator:",").compactMap{Int($0.trimmingCharacters(in:.whitespaces))}

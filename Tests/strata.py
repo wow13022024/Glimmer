@@ -99,18 +99,29 @@ class Control(BaseHTTPRequestHandler):
             Path('loading').touch()
             if status == 'unloaded':
                 Path('ready').touch()
-        multiple = False
+        multiple = conflict = False
         if external_test and external_state.exists():
             status = external_state.read_text()
             if status == 'multiple':
                 multiple, status = True, 'loaded'
+            if status == 'conflict':
+                conflict, status = True, 'loaded'
         models = [
             {'id': name, 'owned_by': 'strata', 'context_length': 8192 if managed else 16384,
              'status': {'value': status}},
             {'id': 'trunk40', 'alias_of': name},
         ]
+        if external_test:
+            if status == 'nested-idle':
+                models[0].pop('status')
+                models[0]['state'] = {'value': 'unloaded'}
+            elif status == 'loaded':
+                models[0]['alias_of'] = None
+                models[0]['state'] = models[0].pop('status')
         if multiple:
             models.append({'id': 'second-model', 'status': 'loaded'})
+        if conflict:
+            models.append({'id': name, 'status': 'unloaded', 'owned_by': 'strata'})
         self.respond({'data': models})
 
     def do_POST(self):

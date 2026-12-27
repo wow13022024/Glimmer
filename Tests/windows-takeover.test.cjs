@@ -54,9 +54,22 @@ async function fixture(t,[engine,variable,owner],loaded=true) {
         }
         const status={value:state.loaded?'loaded':'unloaded'};
         const item={id:model,object:'model',owned_by:owner,status,context_length:8192};
+        if (state.nested) {
+            item.alias_of=null;
+            item.state=status;
+            delete item.status;
+        }
         if (req.url==='/v1/models') {
+            if (state.replaceOnUnload && state.replaced) state.probedReplacement=true;
             if (state.replaceDuringProbe) state.replaced=true;
-            return json({object:'list',data:[item]});
+            if (state.flags) Object.assign(item,state.flags);
+            if (state.readyOnly) {
+                delete item.status;
+                item.is_ready=state.loaded;
+                if (!state.loaded) item.is_loaded=false;
+            }
+            const rows=state.conflict ? [item,{...item,status:'unloaded'}]:[item];
+            return json({object:'list',data:rows});
         }
         if (req.url==='/v1/models/current' && engine==='basalt-ada') return json(item);
         if (req.url==='/props' && engine==='inferssd') return json({default_generation_settings:{n_ctx:8192}});
@@ -64,6 +77,8 @@ async function fixture(t,[engine,variable,owner],loaded=true) {
             return json({choices:[{message:{role:'assistant',content:'ok'}}],
                 usage:{prompt_tokens:8,completion_tokens:3,total_tokens:11,prompt_tokens_details:{cached_tokens:2}}});
         if (req.url===unload && req.method==='POST' && body?.model===model) {
+            if (state.replaceOnUnload) state.replaced=true;
+            if (state.changeOnUnload) state.flags={state:'reloading'};
             if (state.unsupported) return json({error:'unsupported'},404);
             if (state.busy) return json({error:{code:'busy',message:'model is busy'}},409);
             if (!state.keepLoaded) state.loaded=false;
@@ -120,6 +135,75 @@ async function chat(endpoint,token) {
     assert.equal((await res.json()).choices[0].message.content,'ok');
 }
 
+test('识别嵌套状态和空别名，未加载时不接管，卸载后重新检查状态',async t=>{
+    const {b,state}=await fixture(t,engines[1],false);
+    state.nested=true;
+    await b.observeRunning();
+    assert.equal(b.s.phase,'off');
+    state.loaded=true;
+    await b.observeRunning();
+    assert.equal(b.s.phase,'ready');
+    state.keepLoaded=true;
+    await b.invoke('stop');
+    assert.equal(b.s.phase,'ready');
+    state.keepLoaded=false;
+    await b.invoke('stop');
+    assert.equal(b.s.phase,'off');
+    assert.equal(state.loaded,false);
+});
+
+test('区分首次加载、重新加载、惰性加载和无状态单模型服务',()=>{
+    const {serviceActivity}=require('../Windows/service-control.cjs');
+    for (const value of ['loading','reloading','starting','initializing']) {
+        assert.equal(serviceActivity({state:{value},is_ready:true}),'pending');
+    }
+    assert.equal(serviceActivity({is_ready:false}),'pending');
+    assert.equal(serviceActivity({status:'loaded',is_ready:false}),'pending');
+    assert.equal(serviceActivity({is_loaded:false,is_ready:false}),'unloaded');
+    assert.equal(serviceActivity({state:{value:'unloaded'},is_ready:false}),'unloaded');
+    assert.equal(serviceActivity({status:null}),'unreported');
+    assert.equal(serviceActivity({is_ready:true}),'active');
+    assert.equal(serviceActivity({is_ready:true,status:'unloaded'}),'invalid');
+});
+
+test('接管只接受真实布尔值，忽略矛盾状态和无效的就绪标志',async t=>{
+    const {b,state}=await fixture(t,engines[1],false);
+    state.loaded=true;
+    for (const flags of [{is_ready:'false'},{is_loaded:1},{status:''},{state:{value:'unloaded'}},{is_ready:false}]) {
+        state.flags=flags;
+        await b.observeRunning();
+        assert.equal(b.s.phase,'off',JSON.stringify(flags));
+    }
+    state.flags={is_loaded:true,is_ready:true,state:{value:'active'}};
+    await b.observeRunning();
+    assert.equal(b.s.phase,'ready');
+});
+
+test('卸载确认后模型仍报告就绪时保留运行状态',async t=>{
+    const {b,state}=await fixture(t,engines[1],false);
+    state.loaded=state.readyOnly=true;
+    await b.observeRunning();
+    assert.equal(b.s.phase,'ready');
+    state.keepLoaded=true;
+    const refused=await b.invoke('stop');
+    assert.equal(refused.phase,'ready');
+    assert.match(refused.error,/卸载/);
+    state.keepLoaded=false;
+    assert.equal((await b.invoke('stop')).phase,'off');
+});
+
+test('同一服务对一个 ID 返回冲突状态时保留列表项，但不自动接管',async t=>{
+    const {b,state}=await fixture(t,engines[1],false);
+    state.loaded=state.conflict=true;
+    await b.observeRunning();
+    assert.equal(b.s.models.filter(m=>m.name===model).length,1);
+    assert.equal(b.s.phase,'off');
+    assert.equal(state.posts.length,0);
+    state.conflict=false;
+    await b.observeRunning();
+    assert.equal(b.s.phase,'ready');
+});
+
 test('监听进程被替换时不向新进程发送卸载请求',async t=>{
     const {b,state,unload}=await fixture(t,engines[0]);
     for (let n=0;n<300 && b.s.phase!=='ready';n++) await delay(10);
@@ -130,6 +214,42 @@ test('监听进程被替换时不向新进程发送卸载请求',async t=>{
     assert.match(stopped.error,/变化/);
     assert(!state.posts.some(p=>p.route===unload));
     assert.equal(state.releases.length,0);
+});
+
+test('停止前和 InferSSD 受控退出前均复查状态，加载中和状态冲突不卸载',async t=>{
+    const {b,state,unload}=await fixture(t,engines[2],false);
+    state.loaded=true;
+    await b.observeRunning();
+    assert.equal(b.s.phase,'ready');
+    state.unsupported=true;
+    for (const flags of [{state:'reloading'},{is_ready:false},{is_ready:'true'},{state:'unloaded'}]) {
+        state.flags=flags;
+        assert.equal((await b.invoke('stop')).phase,'ready');
+        assert(!state.posts.some(p=>p.route===unload));
+        assert.deepEqual(state.releases,[]);
+    }
+    state.flags=null;
+    state.changeOnUnload=true;
+    assert.equal((await b.invoke('stop')).phase,'ready');
+    assert.equal(state.posts.filter(p=>p.route===unload).length,1);
+    assert.deepEqual(state.releases,[]);
+    state.flags=null;
+    state.changeOnUnload=false;
+    assert.equal((await b.invoke('stop')).phase,'off');
+    assert.equal(state.releases.length,1);
+});
+
+test('InferSSD 卸载期间进程被替换时不再发起带密钥的复查',async t=>{
+    const {b,state}=await fixture(t,engines[2],false);
+    state.loaded=true;
+    await b.observeRunning();
+    assert.equal(b.s.phase,'ready');
+    state.unsupported=state.replaceOnUnload=true;
+    const stopped=await b.invoke('stop');
+    assert.equal(stopped.phase,'off');
+    assert.match(stopped.error,/变化/);
+    assert(state.replaced && !state.probedReplacement);
+    assert.deepEqual(state.releases,[]);
 });
 
 test('仅独占的 InferSSD worker 在无卸载接口时走受控退出',async t=>{

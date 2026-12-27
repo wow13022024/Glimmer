@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // Run against a tiny, disposable GGUF and loopback-only listeners. No system keychain.
 @main struct IdleTests {
@@ -86,6 +87,9 @@ import Foundation
         precondition(!legacy.unifiedAccess && legacy.unifiedPort==nil)
         precondition(legacy.localAPIURL==legacy.endpoint+"/v1" && legacy.port != 11485)
         defaults.removeObject(forKey:"unifiedPort")
+        // Cancellation releases the One port briefly. Isolate it from installed
+        // clients and parallel backends that also try 11434...11524.
+        defaults.set(try freePort(0),forKey:"enginePort")
         precondition(Model.idleChoices==[5,15,30,60])
         for legacy in [0,1,-5,5,15,30,60] {
             defaults.set(legacy,forKey:"idleMinutes")
@@ -208,7 +212,15 @@ import Foundation
         model.setIdleEnabled(false)
         try await Task.sleep(for:.milliseconds(350))
         precondition(!model.sleeping && original.isRunning && model.idleMinutes==5)
+        // An editor can preconnect without sending a request. This must not keep the worker resident.
+        let standby=NWConnection(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:UInt16(port))!,using:.tcp)
+        standby.start(queue:.global())
+        defer {standby.cancel()}
+        try await wait("preconnected socket"){model.updateBusy}
         model.setIdleEnabled(true)
+        for _ in 0..<100 where !model.sleeping {try await Task.sleep(for:.milliseconds(20))}
+        guard model.sleeping else{throw Issue("Preconnected client prevented idle sleep")}
+        standby.cancel()
         try await wait("idle"){model.sleeping && model.process==nil}
         precondition(model.readySince==nil)
         let asleep=try await ids()

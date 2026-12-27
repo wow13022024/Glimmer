@@ -6,7 +6,11 @@ func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions]
                     localName:String?=nil,maxContext:Int?=nil)->Object {
     let generate=images.contains{!$0.isVideo && !$0.requiresInput},edit=images.contains{!$0.isVideo && $0.referenceLimit>0}
     let video=images.contains{$0.isVideo}
-    let input=vision || images.contains(where:{$0.referenceLimit>0}) ? ["text","image"]:["text"]
+    var input=vision || images.contains(where:{$0.referenceLimit>0}) ? ["text","image"]:["text"]
+    if localName != nil {
+        if chat?.contains("音频")==true {input.append("audio")}
+        if chat?.contains("视频")==true {input.append("video")}
+    }
     let output=(chat==nil ? []:["text"])+(generate || edit ? ["image"]:[])+(video ? ["video"]:[])
     let tools=chat?.contains("工具")==true
     let architecture=["input_modalities":input,"output_modalities":output]
@@ -20,6 +24,7 @@ func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions]
         row["name"]=localName
         // Reference images for edits do not imply a vision-capable chat model.
         capabilities["chat_vision"]=vision
+        if chat?.contains("思考")==true {capabilities["reasoning"]=true}
         if let maxContext,maxContext>0,maxContext<=Int32.max {row["max_context"]=maxContext}
     }
     row["capabilities"]=capabilities
@@ -54,13 +59,17 @@ func localAgentInfo(baseURL:String,models:[Object],routed:Bool)->Object {
 struct LocalRouting {
     let current:LocalModel
     let choices:[LocalModel]
+    let nativeChoices:[LocalModel]
+    private let byName:[String:[Int]]
     private let imageModels:[LocalModel]
-    private let ambiguousText:Set<String>
+    private let ambiguous:[String:Set<String>]
+    private let ambiguousNative:Set<String>
     private let recent:[String]
     var images=[String:ImageOptions]()
     let prepare:@MainActor (String,Bool,Bool) async -> EngineRoute?
     let record:(UsageCount,LocalModel)->Void
 
+    private static func modality(_ item:LocalModel)->String {item.isVideo ? "video":item.isImage ? "image":"text"}
     init(current:LocalModel,models:[LocalModel],preferences:UserDefaults,
          prepare:@escaping @MainActor (String,Bool,Bool) async -> EngineRoute?,
          record:@escaping (UsageCount,LocalModel)->Void) {
@@ -69,13 +78,22 @@ struct LocalRouting {
         self.record=record
         recent=preferences.stringArray(forKey:"recentEngines") ?? []
         // Each endpoint resolves names within its own output modality.
-        func modality(_ item:LocalModel)->String {item.isVideo ? "video":item.isImage ? "image":"text"}
-        let grouped=Dictionary(grouping:models,by:modality).mapValues{Dictionary(grouping:$0,by:\.name)}
-        ambiguousText=Set(grouped["text"]?.compactMap{$0.value.count>1 ? $0.key:nil} ?? [])
-        choices=[current]+models.filter {item in
+        let grouped=Dictionary(grouping:models,by:Self.modality).mapValues{Dictionary(grouping:$0,by:\.name)}
+        ambiguous=grouped.mapValues{Set($0.compactMap{$0.value.count>1 ? $0.key:nil})}
+        let accepted=[current]+models.filter {item in
             !item.name.isEmpty && item.name != LANAccess.alias &&
-                (item.name != current.name || modality(item) != modality(current)) &&
-                grouped[modality(item)]?[item.name]?.count==1
+                (item.name != current.name || Self.modality(item) != Self.modality(current)) &&
+                grouped[Self.modality(item)]?[item.name]?.count==1
+        }
+        choices=accepted
+        byName=Dictionary(grouping:accepted.indices,by:{accepted[$0].name})
+        // Resolve names within the protocol: GGUF and MLX cannot serve /api/ requests.
+        let native=models.filter(Self.ollama)
+        let conflicts=Set(Dictionary(grouping:native,by:\.name).compactMap{$0.value.count>1 ? $0.key:nil})
+        ambiguousNative=conflicts
+        let selected=Self.ollama(current)
+        nativeChoices=(selected ? [current]:[])+native.filter {
+            !$0.name.isEmpty && $0.name != LANAccess.alias && (!selected || $0.name != current.name) && !conflicts.contains($0.name)
         }
         imageModels=(current.isImage ? [current]:[])+models.filter {
             $0.isImage && !$0.name.isEmpty && $0.id != current.id && $0.name != LANAccess.alias
@@ -86,27 +104,37 @@ struct LocalRouting {
     }
 
     static func ollama(_ model:LocalModel)->Bool {model.backend == .ollama || model.backend == .external}
+    private func named(_ id:String)->[LocalModel] {
+        (byName[id] ?? []).map{choices[$0]}
+    }
     func listing(_ ids:[String],local:Bool=false)->[Object] {
-        // Resolve detail requests without materializing every other catalog row.
-        let groups=ids.count>1 ? Dictionary(grouping:choices,by:\.name):nil
+        // The same immutable index serves discovery, details and exact requests.
         return ids.compactMap {id in
-            let items:[LocalModel]
-            if id==LANAccess.alias {items=choices}
-            else if let groups {items=groups[id] ?? []}
-            else {items=choices.filter{$0.name==id}}
+            let items=id==LANAccess.alias ? choices:named(id)
             guard !items.isEmpty else{return nil}
-            let text=items.first{!$0.isImage && $0.capabilityLabels.contains("工具")} ?? items.first{!$0.isImage}
-            let vision=items.contains{!$0.isImage && $0.capabilityLabels.contains("视觉")}
-            var name=local ? id:nil
-            if local,id != LANAccess.alias,let item=text ?? items.first {
-                // Engine metadata sometimes contains a checkpoint path instead of a title.
-                let title=item.title
-                if !title.isEmpty,title.firstMatch(of:#/(?i)^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//#)==nil {
-                    name=title
+            // One may draw tools, reasoning and vision from different chat models.
+            let text=items.first{!$0.isImage}
+            var chat=Set<String>()
+            for item in items where !item.isImage {chat.formUnion(item.capabilityLabels)}
+            var row=publishedModel(id,chat:text==nil ? nil:Array(chat),vision:chat.contains("视觉"),images:items.compactMap{images[$0.id]},
+                                   localName:local ? id:nil,maxContext:id==LANAccess.alias ? nil:text?.maxContext)
+            if local,id != LANAccess.alias {
+                // A name can be shared across output types. Publish only routable
+                // entries and keep the actual file, API host and credentials local.
+                let variants:[Object]=items.map { item in
+                    let output=Self.modality(item),labels=item.badges,title=item.displayTitle(labels)
+                    let name=title.isEmpty || title.firstMatch(of:#/(?i)^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//#) != nil ? id:title
+                    var entry:Object=["name":name,"output":output,"features":item.agentFeatures(labels)]
+                    if ambiguous[output]?.contains(id)==true {entry["requires_selection"]=true}
+                    else {entry["selector"]=output+"_model"}
+                    return entry
                 }
+                // The selected engine comes first internally. Publish a stable name across switches.
+                let ordered=["text","image","video"].compactMap { output in variants.first{$0["output"] as? String==output} }
+                row["name"]=ordered.first?["name"]
+                row["variants"]=ordered
             }
-            return publishedModel(id,chat:text?.capabilityLabels,vision:vision,images:items.compactMap{images[$0.id]},
-                                  localName:name,maxContext:id==LANAccess.alias ? nil:text?.maxContext)
+            return row
         }
     }
 
@@ -121,26 +149,43 @@ struct LocalRouting {
         }==true
     }
 
-    private static func hasImage(_ body:Object,route:String)->Bool {
+    private static let inputLabels:Set<String>=["文本","视觉","音频","视频"]
+
+    // Chat inputs are independent from image and video generation.
+    private static func chatInputs(_ body:Object,route:String)->Set<String> {
         func nonempty(_ value:Any?)->Bool {
             (value as? String)?.contains(where:{!$0.isWhitespace})==true
         }
         func references(_ item:Object)->Bool {
             (item["images"] as? [Any])?.contains(where:nonempty)==true
         }
-        if route=="/api/generate" {return references(body)}
-        if route=="/api/chat" {return containsObject(body["messages"],matching:references)}
-        guard route=="/v1/chat/completions" || route=="/v1/responses" else{return false}
-        func picture(_ item:Object)->Bool {
-            guard item["type"] as? String=="image_url" || item["type"] as? String=="input_image" else{return false}
-            let image=item["image_url"]
-            return nonempty((image as? Object)?["url"] ?? image) || nonempty(item["file_id"])
-        }
+        if route=="/api/generate" {return references(body) ? ["视觉"]:[]}
+        if route=="/api/chat" {return containsObject(body["messages"],matching:references) ? ["视觉"]:[]}
         let responses=route=="/v1/responses"
-        return containsObject(body[responses ? "input":"messages"]) { item in
-            picture(item) || containsObject(item["content"],matching:picture) ||
-                (responses && toolOutput(item["type"] as? String) && containsObject(item["output"],matching:picture))
+        guard responses || route=="/v1/chat/completions" else{return []}
+        var required=Set<String>()
+        func url(_ value:Any?)->Bool {nonempty((value as? Object)?["url"] ?? value)}
+        func inspect(_ item:Object) {
+            switch item["type"] as? String {
+            case "image_url","input_image":
+                if url(item["image_url"]) || nonempty(item["file_id"]) {required.insert("视觉")}
+            case "audio_url","input_audio":
+                if nonempty((item["input_audio"] as? Object)?["data"]) || url(item["audio_url"]) || nonempty(item["file_id"]) {
+                    required.insert("音频")
+                }
+            case "video_url","input_video":
+                if url(item["video_url"]) || nonempty(item["file_id"]) {required.insert("视频")}
+            default:break
+            }
         }
+        for case let item as Object in body[responses ? "input":"messages"] as? [Any] ?? [] {
+            inspect(item)
+            for case let part as Object in item["content"] as? [Any] ?? [] {inspect(part)}
+            if responses && toolOutput(item["type"] as? String) {
+                for case let part as Object in item["output"] as? [Any] ?? [] {inspect(part)}
+            }
+        }
+        return required
     }
 
     private static func firstValue(_ values:Any?...)->Any? {
@@ -148,8 +193,14 @@ struct LocalRouting {
     }
 
     private static func usesTools(_ body:Object)->Bool {
-        if firstValue(body["tool_choice"],body["function_call"]) as? String=="none" {return false}
-        if containsObject(body["tools"]) || containsObject(body["functions"]) {return true}
+        let choice=firstValue(body["tool_choice"],body["function_call"])
+        if choice as? String=="none" {return false}
+        if choice as? String=="required" || containsObject(body["tools"]) || containsObject(body["functions"]) {return true}
+        // Agents can repeat a named tool choice without its declaration list.
+        if let fields=choice as? Object,
+           firstValue(body["tool_choice"])==nil || fields["type"] as? String=="function" || fields["type"] as? String=="custom",
+           let name=firstValue((fields["function"] as? Object)?["name"],fields["name"]) as? String,
+           !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {return true}
         // A follow-up may only supply tool results, without repeating the declarations.
         return containsObject(firstValue(body["messages"],body["input"])) { message in
             let role=message["role"] as? String,type=message["type"] as? String
@@ -164,8 +215,16 @@ struct LocalRouting {
         let effort=firstValue(body["reasoning_effort"],reasoning?["effort"],body["think"],
                               body["enable_thinking"],template?["enable_thinking"],template?["reasoning_effort"])
         if let level=effort as? String {return ["minimal","low","medium","high","xhigh"].contains(level)}
-        guard let flag=(effort ?? firstValue(body["thinking"],reasoning?["enabled"])) as? NSNumber else{return false}
-        return CFGetTypeID(flag)==CFBooleanGetTypeID() && flag.boolValue
+        if effort==nil,let type=(body["thinking"] as? Object)?["type"] as? String {
+            return type=="enabled" || type=="adaptive"
+        }
+        if let value=effort ?? firstValue(body["thinking"],reasoning?["enabled"]) {
+            guard let flag=value as? NSNumber else{return false}
+            return CFGetTypeID(flag)==CFBooleanGetTypeID() && flag.boolValue
+        }
+        let value=firstValue(body["reasoning_budget_tokens"],body["thinking_token_budget"],body["thinking_budget"],body["thinking_budget_tokens"])
+        guard let number=value as? NSNumber,CFGetTypeID(number) != CFBooleanGetTypeID(),let budget=Int32(exactly:number) else{return false}
+        return budget>0
     }
 
     func target(_ id:String?,route:String,body:Object)throws->LocalModel {
@@ -175,10 +234,12 @@ struct LocalRouting {
             guard route=="/v1/chat/completions",id==LANAccess.alias,body["image_model"]==nil,
                   let name=requested as? String,name != LANAccess.alias,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
             else{throw Rejection.bad}
-            guard !ambiguousText.contains(name),let item=choices.first(where:{!$0.isImage && $0.name==name})
+            guard ambiguous["text"]?.contains(name) != true,let item=named(name).first(where:{!$0.isImage})
             else{throw Rejection.route}
-            if Self.hasImage(body,route:route),item.capabilityLabels.contains("文本"),!item.capabilityLabels.contains("视觉") {
-                throw Rejection.route
+            let inputs=Self.chatInputs(body,route:route)
+            if !inputs.isEmpty {
+                let caps=item.capabilityLabels
+                guard inputs.isSubset(of:caps) || Self.inputLabels.isDisjoint(with:caps) else{throw Rejection.route}
             }
             return item
         }
@@ -190,27 +251,27 @@ struct LocalRouting {
             guard images[item.id]?.supports(body,route:route)==true else{throw Rejection.bad}
             return item
         }
+        let native=route.hasPrefix("/api/")
+        let candidates=native ? nativeChoices:choices
         if id==LANAccess.alias || (image && id==nil) {
-            let native=route.hasPrefix("/api/")
             func accepts(_ item:LocalModel)->Bool {
                 if image {return images[item.id]?.supports(body,route:route)==true}
                 return !item.isImage && (!native || Self.ollama(item))
             }
-            let visualInput = !image && Self.hasImage(body,route:route)
+            let inputs=image ? Set<String>():Self.chatInputs(body,route:route)
             let tools = !image && Self.usesTools(body),reason = !image && Self.usesReasoning(body)
             // Prefer the current model without walking the catalog for every request.
             if accepts(current) {
-                if !visualInput && !tools && !reason {return current}
+                if inputs.isEmpty && !tools && !reason {return current}
                 let caps=current.capabilityLabels
-                if (!visualInput || caps.contains("视觉")) && (!tools || caps.contains("工具")) &&
+                if inputs.isSubset(of:caps) && (!tools || caps.contains("工具")) &&
                     (!reason || caps.contains("思考")) {return current}
             }
-            var matches=choices.filter(accepts)
-            if visualInput {
-                // Some local services publish no input capabilities. Keep those as a last
-                // resort, but never wake a known text-only model for a One vision request.
-                let visual=matches.filter{$0.capabilityLabels.contains("视觉")}
-                matches=visual.isEmpty ? matches.filter{!$0.capabilityLabels.contains("文本")}:visual
+            var matches=candidates.filter(accepts)
+            if !inputs.isEmpty {
+                // A service without input declarations is a last resort. Partial support is insufficient.
+                let known=matches.filter{inputs.isSubset(of:$0.capabilityLabels)}
+                matches=known.isEmpty ? matches.filter{Self.inputLabels.isDisjoint(with:$0.capabilityLabels)}:known
             }
             if tools {
                 let capable=matches.filter{$0.capabilityLabels.contains("工具")}
@@ -230,18 +291,18 @@ struct LocalRouting {
         guard let id else{return current}
         guard !id.isEmpty else{throw Rejection.route}
         if image {return try namedImage(id,video:video)}
-        if let exact=choices.first(where:{$0.name==id && !$0.isImage}) {return exact}
+        if let exact=(native ? nativeChoices:named(id)).first(where:{$0.name==id && !$0.isImage}) {return exact}
         // A duplicate exact ID needs a manual selection, not a different Ollama model.
-        guard !ambiguousText.contains(id) else{throw Rejection.route}
-        let aliases=choices.filter{Self.ollama($0) && (id+":latest"==$0.name || $0.name+":latest"==id)}
-        guard aliases.count==1 else{throw Rejection.route}
-        return aliases[0]
+        guard !(native ? ambiguousNative.contains(id):ambiguous["text"]?.contains(id)==true),
+              let alternate=ollamaAlternate(id),let match=candidates.first(where:{Self.ollama($0) && $0.name==alternate})
+        else{throw Rejection.route}
+        return match
     }
 
     private func namedImage(_ id:String,video:Bool,unique:Bool=false)throws->LocalModel {
         guard id.utf8.count<=1024,!id.hasPrefix("/"),!id.contains("|") else{throw Rejection.route}
-        if let exact=choices.first(where:{$0.name==id && $0.isImage && $0.isVideo==video}) {
-            guard !unique || imageModels.filter({$0.isVideo==video && $0.name==id}).count==1 else{throw Rejection.route}
+        if let exact=named(id).first(where:{$0.isImage && $0.isVideo==video}) {
+            guard !unique || ambiguous[Self.modality(exact)]?.contains(id) != true else{throw Rejection.route}
             return exact
         }
         let key=LocalModel.imageKey(id)

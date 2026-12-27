@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.2/Glimmer-v1.1.2-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.2/Glimmer-v1.1.2-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.2">v1.1.2 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.3/Glimmer-v1.1.3-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.3/Glimmer-v1.1.3-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.3">v1.1.3 发布说明</a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   <a href="#快速上手">快速上手</a>&emsp;·&emsp;<a href="#功能截图">功能截图</a>&emsp;·&emsp;<a href="#glimmer-one">Glimmer One</a>&emsp;·&emsp;<a href="使用说明.md">使用说明</a>&emsp;·&emsp;<a href="版本更新.md">更新记录</a>
 </p>
 
-**v1.1.2 改进本机 Agent 接入。** 配置助手可以读取本机地址和模型能力，把 Glimmer One 与具体模型放在同一分组。对话时也能沿用统一 ID，指定要使用的文字模型。[接入方法](使用说明.md#agent-连接检查) · [本次更新](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.2)
+**v1.1.3 改进模型识别和自动选模。** Glimmer 会从权重文件和引擎配置中补充模型特性。你可以按名称、量化规格和能力组合搜索，也可以让 Glimmer One 根据请求内容选择模型。[本次更新](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.3)
 
 ## 快速上手
 
@@ -50,7 +50,7 @@ Glimmer 可识别 Ollama、GGUF、Strata、LM Studio、独立 MLX 目录和兼�
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.2)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.2/SHA256SUMS.txt)。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.3)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.3/SHA256SUMS.txt)。
 
 1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
@@ -105,14 +105,14 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 | 任务 | 在 Base URL 后追加 | 模型选择 |
 | :--- | :--- | :--- |
-| 对话、读图与工具调用 | `/chat/completions` | 按图片输入、工具调用等需求选择对话模型，可用 `text_model` 指定 |
+| 对话、读图与工具调用 | `/chat/completions` | 优先匹配输入类型，再考虑工具与思考能力，可用 `text_model` 指定 |
 | 生成图片 | `/images/generations` | 自动选择文生图模型，可用 `image_model` 指定 |
 | 编辑图片 | `/images/edits` | 根据编辑能力和参考图数量筛选 |
 | 生成短视频 | `/videos/generations` | 自动选择视频模型，可用 `video_model` 指定 |
 
 客户端需要实际调用相应接口。在普通聊天中写「生成视频」仍会发送文本请求。
 
-**本机接入**　Glimmer 在后台运行时，生成请求可自动启动或唤醒模型。通过 `GET /v1/models` 查询可用模型及其能力。
+**本机接入**　Glimmer 在后台运行时，生成请求可自动启动或唤醒模型。通过 `GET /v1/models` 查询可用模型及其能力。同一 ID 对应多类模型时，可从 `variants` 读取各自的名称、特性和选模参数。[配置 OpenCode 等客户端](使用说明.md#agent-连接检查)
 
 **局域网共享**　开启「启用共享」后，其他设备可通过「网络 API」和访问密钥连接。只想共享一个模型时，关闭 Glimmer One，改用该模型的原始 ID。两种模式的网络地址和密钥相互独立。
 
@@ -146,7 +146,7 @@ Glimmer 支持开机自启、自动加载上次选择的模型和自动检查更
 在「功能」中管理网络共享和查看用量。「关于软件」提供版本信息、项目地址、意见反馈和「请我喝茶」入口。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.2，包含项目地址、意见反馈和请我喝茶">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.3，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发

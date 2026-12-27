@@ -256,6 +256,12 @@ import ServiceManagement
             }
         }
         precondition(index.matches("",selectedID:a.id).map(\.id)==[a.id,b.id])
+        var updated=a
+        updated.notes=["AWQ_4BIT"]
+        index.prepare([b,a])
+        index.prepare([b,updated])
+        precondition(index.matches("",selectedID:nil).map(\.id)==[b.id,a.id])
+        precondition(index.matches("ＡＷＱ 4 bit",selectedID:nil).map(\.id)==[a.id])
         index.prepare([b])
         await Task.yield()
         precondition(index.matches("",selectedID:a.id).map(\.id)==[b.id])

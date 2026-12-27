@@ -31,7 +31,7 @@ extension UsageCount {
     }
 }
 
-private struct UsagePeriodPicker:View {
+struct UsagePeriodPicker:View {
     @Binding var period:Int
     @State private var anchor:Int?
     @State private var delta:CGFloat=0
@@ -61,7 +61,9 @@ private struct UsagePeriodPicker:View {
             delta=0
         case .drag(let dx):
             if abs(dx)>=6 || delta != 0 {delta=dx}
-        case .tap,.release,.cancel:
+        case .cancel:
+            settle()
+        case .tap,.release:
             guard anchor != nil else{return}
             if case .release(let dx)=event,abs(dx)>=6 || delta != 0 {delta=dx}
             period=nearest(center(delta))

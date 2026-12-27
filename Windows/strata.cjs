@@ -6,10 +6,38 @@ const os=require('node:os');
 const {isDeepStrictEqual}=require('node:util');
 const {randomBytes}=require('node:crypto');
 const {localPath,strataRoot}=require('./discovery.cjs');
+const {nameQuant,exactQuant}=require('./model-metadata.cjs');
 
 // A prepared trunk is only part of an installation. Never launch a program or
 // shortcut from a model folder. Resolve the official Control runtime afresh.
 const prepared=/[\\/]prepared[\\/][^\\/]+[\\/]trunk\d+\.gguf$/i;
+
+// Read only model-level precision fields. KV, vision, PLE and draft data can use unrelated formats.
+function profileQuant(cfg,file) {
+    const tier=/(?:^|-)(sq-\d+|compact|balanced|ultra)$/i;
+    function exact(value) {
+        if (typeof value!=='string' || value.length>40) return;
+        const label=value.trim();
+        return /^(?:sq-\d+|compact|balanced|ultra)$/i.test(label) ? label.toUpperCase():exactQuant(label);
+    }
+    for (const value of [cfg.installer?.quant,cfg.quantization_level,cfg.quant,cfg.quantization?.name,cfg.quantization]) {
+        const label=exact(value);
+        if (label) return label;
+    }
+    return cfg.model_name.match(tier)?.[1].toUpperCase() || nameQuant(cfg.model_name) ||
+        (file ? nameQuant(file) || (prepared.test(file) ? exact(path.basename(path.dirname(file))):undefined):undefined);
+}
+
+// gguf.cjs uses the prepared-file filter above. Resolve the reader only after both modules load.
+function headerQuant(header,size,volumes) {
+    // The launch profile already determines modalities. Do not derive them from a tokenizer template.
+    const model={name:'',capabilities:['文本']};
+    return require('./gguf.cjs').readGGUF(header,size,model,0,volumes) ? model.ggufQuant:undefined;
+}
+// Only use validated MTP inputs. Speculative settings and draft paths alone do not identify a method.
+function mtpEnabled(value) {
+    return local(value) || /^\d+$/.test(value) && Number(value)>0 || /^(?:on|true)$/i.test(value);
+}
 const same=(a,b)=>localPath(a) && localPath(b) && path.relative(a,b)==='';
 async function exists(file,dir=false) {
     if (!localPath(file)) return false;
@@ -205,12 +233,15 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target,explicit) {
     if (!local(cfg.tokenizer)) return;
     for (const token of ['vocab.json','merges.txt','token_type.json'])
         if (!await exists(path.join(cfg.tokenizer,token))) return;
-    let size=0;
+    let size=0,quant=profileQuant(cfg,real);
     for (const weight of paths) {
         const stat=await fs.stat(weight);
         if (!stat.isFile() || !stat.size) return;
         if (/\.gguf$/i.test(weight)) {
-            if (!await ggufHeader(weight,24)) return;
+            const inspect=!quant && key(weight)===primary;
+            const header=await ggufHeader(weight,inspect ? undefined:24);
+            if (!header) return;
+            if (inspect) quant=headerQuant(header,stat.size,split ? Number(split[2]):1);
         } else if (!/\.strata$/i.test(weight) || !await nativeHeader(weight,stat.size)) return;
         size+=stat.size;
     }
@@ -225,9 +256,10 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target,explicit) {
         local(vision.mmproj) && await exists(vision.exe) && await exists(vision.mmproj) && same(file,vision.model) &&
         await inside(store,vision.exe)) config.vision={exe:vision.exe,mmproj:vision.mmproj,model:file,elastic:true};
     if (!config.vision && !arg('--vision')) config.args=args.filter(v=>v!=='--vision');
-    const quant=name.match(/(?:^|-)((?:ud-|gsq-rco-)?i?q[1-8][\w]*|sq-\d+|compact|balanced|ultra|nvfp4|fp8)$/i)?.[1]?.toUpperCase();
     const plan={...control,store,config,file,name,size,quant,contextFlag,maxContext,port:cfg.port,
         vision:!!(config.vision || arg('--vision') || arg('--vision-shard'))};
+    if (args.includes('--mtp') && (!mtp || mtpEnabled(mtp)) && !args.includes('--no-draft') &&
+        Number(arg('--draft-tokens'))!==0) plan.detectedTags=['mtp'];
     const previous=plans.get(primary);
     if (previous===null) plans.set(primary,plan);
     else if (!isDeepStrictEqual(previous,plan)) plans.set(primary,false);
@@ -287,4 +319,4 @@ async function prepare(track,plan,env) {
         '--offline','--owner-fd','0','--shutdown-timeout','3'];
 }
 
-module.exports={prepared,profile,prepare,catalog,nativeHeader};
+module.exports={prepared,profile,prepare,catalog,nativeHeader,profileQuant,headerQuant,mtpEnabled};

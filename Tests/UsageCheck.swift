@@ -64,7 +64,34 @@ func checkSplitCacheHits() {
     precondition(result([hits])==nil)
     let partial:Object=["usage":["completion_tokens":8,"total_tokens":20]]
     precondition(result([hits,partial])==UsageCount.response(partial))
+    let split:Object=["completion_tokens":8,"total_tokens":20,"prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2]
+    precondition(result([["usage":split],["usage":split]])==expected)
+    precondition(result([["response":["usage":split]]])==expected)
+    let mismatch:Object=["completion_tokens":8,"prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2,
+                         "prompt_tokens_details":["cached_tokens":0]]
+    precondition(result([["usage":mismatch]])==UsageCount.response(["usage":["completion_tokens":8]]))
+    let hit:Object=["usage":["prompt_cache_hit_tokens":10]],miss:Object=["usage":["prompt_cache_miss_tokens":2]]
+    for frames in [[hit,miss],[miss,hit,hit],[["usage":["prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2]]]] {
+        let input=UsageCount(calls:1,reported:1,input:2,cache:10,missingOutput:1)
+        precondition(result(frames)==input)
+        var withTotal=input
+        withTotal.unassigned=8
+        precondition(result(frames+[["usage":["total_tokens":20]]])==withTotal)
+    }
+    precondition(result([hit,miss,["usage":["total_tokens":5]]])?.missingInput==1)
+    precondition(result([miss])==nil && result([hit,["usage":["prompt_cache_miss_tokens":2147483647]]])==nil)
+    for frames in [[hit,miss,partial],[partial,miss,hit],[miss,partial,hit,miss,hit]] {
+        precondition(result(frames)==expected)
+    }
+    precondition(result([hit,miss,["usage":["prompt_cache_hit_tokens":9]],partial])==UsageCount.response(partial))
+    precondition(result([partial,hit,miss,["usage":["prompt_cache_miss_tokens":1]]])==UsageCount.response(partial))
+    for invalid:Any in [3,-1,true,2.5,"2",2147483647] {
+        var bad=split
+        bad["prompt_cache_miss_tokens"]=invalid
+        precondition(result([["usage":bad]])==UsageCount.response(partial))
+    }
     for frame:Object in [hits,["response":["usage":["input_tokens_details":["cached_tokens":10]]]],
+                         ["usage":["prompt_cache_hit_tokens":10]],["response":["usage":["prompt_cache_hit_tokens":10]]],
                          ["prompt_eval_cached_count":10]] {
         for frames in [[frame,counts],[counts,frame],[frame,partial,counts,frame,counts]] {
             precondition(result(frames)==expected)
@@ -75,6 +102,9 @@ func checkSplitCacheHits() {
         precondition(result(frames)==UsageCount.response(counts))
     }
     let changed:Object=["usage":["prompt_tokens":15,"completion_tokens":8]]
+    let both:Object=["prompt_tokens":12,"completion_tokens":8,"prompt_cache_hit_tokens":10,"prompt_tokens_details":["cached_tokens":0]]
+    precondition(result([["usage":both]])==UsageCount.response(counts))
+    precondition(result([counts,["usage":["prompt_cache_hit_tokens":13]]])==UsageCount.response(counts))
     precondition(result([counts,hits,changed])==UsageCount.response(changed))
     precondition(result([counts,hits,["usage":["completion_tokens":9]]])?.cache==10)
     for invalid:Any in [13,-1,true,3.5,"4"] {
@@ -95,6 +125,31 @@ func checkSplitCacheHits() {
     }
 }
 checkSplitCacheHits()
+do {
+    let partial:Object=["usage":["completion_tokens":5]],final:Object=["usage":["completion_tokens":10]]
+    let old:Object=["timings":["predicted_ms":200]],latest:Object=["timings":["predicted_ms":500]]
+    for frames in [[partial,old],[old,partial],[partial.merging(old){_,new in new}]] {
+        var meter=ReplyUsage()
+        for frame in frames {meter.update(frame)}
+        precondition(meter.result?.seconds==0.2)
+        meter.update(final)
+        precondition(meter.result?.timedTokens==0)
+        meter.update(latest)
+        meter.update(final)
+        meter.update(["usage":["completion_tokens":10],"timings":["predicted_ms":86400000]])
+        precondition(meter.result?.timedTokens==10 && meter.result?.seconds==0.5)
+    }
+    for obj:Object in [["status":"cancelled","response":["status":"completed"]],
+                       ["status":"completed","response":["status":"failed"]],
+                       ["done_reason":"error","choices":[["finish_reason":"stop"]]],
+                       ["choices":[["finish_reason":"stop"],["finish_reason":"error"]]]] {
+        precondition(ReplyUsage.failed(obj))
+        var meter=ReplyMeter()
+        _=meter.receive(try JSONSerialization.data(withJSONObject:obj))
+        precondition(meter.finish().usage==nil)
+    }
+    precondition(!ReplyUsage.failed(["error":NSNull(),"choices":[["finish_reason":"stop"],["finish_reason":"length"]]]))
+}
 func checkReplyUsage() throws {
     let counts:Object=["usage":["prompt_tokens":30,"completion_tokens":15,"prompt_tokens_details":["cached_tokens":18]]]
     let times:Object=["timings":["prompt_n":14,"cache_n":16,"predicted_n":15,"predicted_ms":250]]
@@ -142,6 +197,14 @@ func checkReplyUsage() throws {
     meter.update(counts,now:5)
     let estimate=try JSONDecoder().decode(UsageCount.self,from:JSONEncoder().encode(meter.result))
     precondition(estimate.estimated==true && estimate.speed==56 && estimate.output==15)
+    for delta:Object in [["content":"ok"],["function_call":["arguments":"{}"]],
+                          ["tool_calls":[["id":"a"],["function":["arguments":"{}"]]] as [Object]]] {
+        var multiple=ReplyUsage()
+        multiple.update(["choices":[["delta":["tool_calls":[["id":"x"]]]]]],now:0)
+        for t in [2.0,2.25] {multiple.update(["choices":[["delta":[:]],["delta":delta]] as [Object]],now:t)}
+        multiple.update(counts,now:5)
+        precondition(multiple.result==estimate)
+    }
     var total=exact
     total.add(estimate)
     precondition(total.estimated==true && total.calls==2 && total.speed==58)
@@ -238,6 +301,44 @@ func checkPrivateID() throws {
     }
 }
 try checkPrivateID()
+for one in [false,true] {
+    var meter=ReplyMeter(streaming:true)
+    meter.shared=true
+    if one {meter.publicID="Glimmer One"}
+    let first="\u{feff}data: {\"choices\":[{\"delta\":{\"content\":\"开头\"}}],\"usage\":{\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+    let failure="\u{feff}event: error\ndata: {\"message\":\"private-path\"}\n\n"
+    var wire=Data()
+    for byte in (one ? first:failure).utf8 {wire+=meter.receive(Data([byte]))}
+    let result=String(decoding:wire,as:UTF8.self)
+    precondition(meter.streamEnded && !result.contains("private-path") && result.contains(one ? "开头":"event: error"))
+    precondition(meter.finish().usage?.total==(one ? 2:nil))
+}
+for one in [false,true] {
+    var meter=ReplyMeter(streaming:true)
+    if one {meter.publicID="Glimmer One"}
+    let text="data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}],\"usage\":{\"completion_tokens\":8}}\n\n" +
+        "event: error\r\ndata: {\"message\":\"private-path\"}\r\n\r\ndata: [DONE]\n\n"
+    var wire=Data()
+    for byte in text.utf8 {wire+=meter.receive(Data([byte]))}
+    precondition(meter.streamEnded && meter.finish().usage==nil)
+    if one {precondition(!String(decoding:wire,as:UTF8.self).contains("private-path"))}
+}
+for stream in [true,false] {
+    for one in [false,true] {
+        var meter=ReplyMeter(streaming:stream,native:true)
+        if one {meter.publicID="Glimmer One"}
+        let error=Data("{\"error\":\"private-path\",\"eval_count\":8}\n".utf8)
+        let wire=String(decoding:meter.receive(error),as:UTF8.self)
+        precondition(meter.streamEnded && wire.contains("error") && (one != wire.contains("private-path")))
+        precondition(meter.terminalUsage==nil && meter.finish().usage==nil)
+    }
+}
+for kind in ["completed","incomplete","failed","cancelled"] {
+    var meter=ReplyMeter(streaming:true,responses:true)
+    let event=Data("event: response.\(kind)\r\ndata: {\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}}\r\n\r\n".utf8)
+    precondition(meter.receive(event)==event && meter.streamEnded)
+    precondition(meter.terminalUsage?.total==(["completed","incomplete"].contains(kind) ? 9:nil))
+}
 // Hold only bounded chat replies. Never lose a prefix or charge the event twice.
 for stream in [false,true] {
     for one in [false,true] {
@@ -295,6 +396,11 @@ for stream in [false,true] {
     }
     add(#"{"input":10,"output":3,"cache":{"read":4}}"#)
     add(#"{"input":2,"output":1}"#)
+    for time in [#""firstToken":"bad","streamed":5"#,#""firstToken":0,"streamed":true"#,
+                 #""firstToken":-1,"streamed":3"#,#""firstToken":0,"streamed":86400000"#] {
+        let data=#"{"model":{"id":"local","providerID":"ollama"},"tokens":{"input":1,"output":2},"time":{\#(time)}}"#
+        precondition(sqlite3_exec(db,"INSERT INTO session_message VALUES ('assistant',\(cutoff-1),'\(data)')",nil,nil,nil)==SQLITE_OK)
+    }
     add(#"{"input":20,"output":30}"#,at:cutoff)
     add(#"{"input":-1,"output":3}"#)
     add(#"{"input":3,"output":-1}"#)
@@ -303,7 +409,7 @@ for stream in [false,true] {
     }
     add("{broken")
     let rows=try OpenCodeUsage.read("local",path:path,before:cutoff)
-    precondition(rows.map(\.values)==[UsageCount(calls:2,reported:2,input:12,output:4,cache:4,timedTokens:2,seconds:0.20025)])
+    precondition(rows.map(\.values)==[UsageCount(calls:6,reported:6,input:16,output:12,cache:4,timedTokens:2,seconds:0.20025)])
 
     let domain="local.mooebing.glimmer.usage-import."+UUID().uuidString
     let prefs=UserDefaults(suiteName:domain)!

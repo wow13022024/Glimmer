@@ -237,6 +237,7 @@ struct ImageResult {
     static let maxVideoResponse=4*((maxVideo+2)/3)+16_384
     let bytes:Data
     let usage:UsageCount
+    private let explicitZeroCache:Bool,explicitTotal:Bool
     init?(_ data:Data,elapsed:TimeInterval,video:Bool=false) {
         guard data.count<=(video ? Self.maxVideoResponse:Self.maxResponse),let result=(try? JSONSerialization.jsonObject(with:data)) as? Object,
               !ReplyUsage.failed(result),let outputs=result["data"] as? [Object],outputs.count==1,
@@ -247,7 +248,11 @@ struct ImageResult {
         let seconds=metric.flatMap{CFGetTypeID($0)==CFBooleanGetTypeID() ? nil:$0.doubleValue} ?? 0
         let measured=seconds>0 && seconds<86400
         let duration=measured ? seconds:(elapsed>0 && elapsed<86400 ? elapsed:0)
-        var count=UsageCount.response(result) ?? UsageCount(calls:1)
+        var meter=ReplyUsage()
+        meter.update(result)
+        var count=meter.result ?? UsageCount(calls:1)
+        explicitZeroCache=meter.explicitZeroCache
+        explicitTotal=meter.explicitTotal==count.total
         count.images=1
         count.imageSeconds=duration
         count.estimatedImageTokens=count.reported>0 && source?["estimated"] as? Bool == true
@@ -259,6 +264,33 @@ struct ImageResult {
         if count.timedTokens>0 && count.estimatedImageTokens==true {count.estimated=true}
         usage=count
         self.bytes=bytes
+    }
+
+    // Match the Windows API. Never forward worker paths, embedded diagnostics or extra fields.
+    func publicResponse()throws->Data {
+        var metrics:Object=["generation_seconds":usage.imageSeconds ?? 0,"estimated":usage.estimatedImageTokens==true]
+        if usage.reported>0 {
+            if usage.missingInput==nil {
+                metrics["prompt_tokens"]=usage.input+usage.cache
+                if usage.cache>0 || explicitZeroCache {metrics["prompt_tokens_details"]=["cached_tokens":usage.cache]}
+            }
+            if usage.missingOutput==nil {metrics["completion_tokens"]=usage.output}
+            if usage.missingInput==nil && usage.missingOutput==nil || usage.unassigned != nil || explicitTotal {
+                metrics["total_tokens"]=usage.total
+            }
+        }
+        // A 32 MiB clip expands to nearly 43 MiB. Encode complete triples straight into
+        // the response in small blocks instead of allocating another full-size string.
+        var data=Data(capacity:4*((bytes.count+2)/3)+512)
+        data.append(contentsOf:#"{"created":\#(Int(Date().timeIntervalSince1970)),"data":[{"b64_json":""#.utf8)
+        let block=3*65536
+        for start in stride(from:0,to:bytes.count,by:block) {
+            data.append(bytes[start..<min(start+block,bytes.count)].base64EncodedData())
+        }
+        data.append(contentsOf:#""}],"usage":"#.utf8)
+        data.append(try JSONSerialization.data(withJSONObject:metrics))
+        data.append(125)
+        return data
     }
     // The worker produces ordinary, bounded MP4 files. Reject truncated boxes
     // and incomplete encodes before recording usage or committing the turn.

@@ -4,6 +4,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -34,7 +35,31 @@ class Backend(BaseHTTPRequestHandler):
         else:
             self.reply({}, 404)
 
+    def wait_for_disconnect(self):
+        self.wfile.flush()
+        self.connection.settimeout(5)
+        try:
+            self.connection.recv(1)
+        except ConnectionResetError:
+            pass
+        except socket.timeout:
+            self.server.failures.append('upstream generation not cancelled')
+
     def do_POST(self):
+        if self.path in ('/v1/responses', '/api/generate'):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            responses = self.path == '/v1/responses'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream' if responses else body['prompt'])
+            self.end_headers()
+            if responses and body['input'].startswith('event-'):
+                self.wfile.write(b'event: response.' + body['input'][6:].encode() + b'\r\n')
+                self.wfile.write(b'data: {"response":{"usage":{"input_tokens":7,"output_tokens":2}}}\r\n\r\n')
+            else:
+                self.wfile.write(b'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":2}}}\n\n'
+                                 if responses else b'{"done":true,"prompt_eval_count":7,"eval_count":2,"response":"ok"}\n')
+            self.wait_for_disconnect()
+            return
         if self.path != '/v1/chat/completions':
             self.server.failures.append('unexpected upstream route')
             self.reply({}, 404)
@@ -58,6 +83,24 @@ class Backend(BaseHTTPRequestHandler):
             self.server.failures.append('wrong upstream Authorization')
         if data.get('reasoning_effort') != ('off' if prompt == '你好' else None):
             self.server.failures.append('unexpected reasoning effort')
+        if prompt == 'engine-error':
+            error = {'error': {'message': 'private-path'}, 'choices': [], 'usage': {'completion_tokens': 8}}
+            if not data.get('stream'):
+                return self.reply(error)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(b'data: ' + json.dumps(error).encode() + b'\n\n')
+            self.wait_for_disconnect()
+            return
+        if prompt == 'blocked-reader':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            row = b'data: {"choices":[{"delta":{"content":"' + b'x' * 32768 + b'"}}]}\n\n'
+            self.wfile.write(row * 64)
+            self.wait_for_disconnect()
+            return
         if prompt == '你好' and data.get('tools') != [{'type': 'function', 'function': {'name': 'get_time'}}]:
             self.server.failures.append('tool description missing')
         if limited:
@@ -102,6 +145,10 @@ class Backend(BaseHTTPRequestHandler):
                 self.send_header('X-Backend-Auth', expected)
             self.end_headers()
             if prompt == 'strata':
+                self.wfile.write(b'\xef')
+                self.wfile.flush()
+                time.sleep(.01)
+                self.wfile.write(b'\xbb\xbf')
                 self.wfile.write(b'event: message\r\nid: 12\r\ndata: {"model":"fixture-a",\r\n'
                                  b': heartbeat\r\ndata: "choices":[{"delta":{"content":"ok"}}]}\r\n\r\n'
                                  b'data: {"choices":[{"finish_reason":"stop"}],"timings":{"predicted_n":15,"predicted_ms":250}}\n\n'
@@ -111,14 +158,7 @@ class Backend(BaseHTTPRequestHandler):
             if prompt in ('cancel', 'cancel-pair', 'early-close'):
                 self.wfile.write(b': waiting\n\n' if prompt != 'early-close' else
                     b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
-                self.wfile.flush()
-                self.connection.settimeout(5)
-                try:
-                    self.connection.recv(1)
-                except ConnectionResetError:
-                    pass
-                except socket.timeout:
-                    self.server.failures.append('upstream generation not cancelled')
+                self.wait_for_disconnect()
                 return
             self.wfile.write(b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n')
             self.wfile.flush()

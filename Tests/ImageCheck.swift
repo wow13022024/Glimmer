@@ -15,6 +15,37 @@ import ImageIO
             return bytes as Data
         }
         let png=reference("public.png"),jpg=reference("public.jpeg")
+        // Exercise every padding length at the relay's base64 block boundary.
+        for tail in 0...2 {
+            let size=3*65536+tail
+            var clip=Data(repeating:0,count:size)
+            for (offset,tag,length) in [(0,"ftyp",16),(16,"moov",16),(32,"mdat",size-32)] {
+                clip.replaceSubrange(offset..<offset+4,with:withUnsafeBytes(of:UInt32(length).bigEndian){Data($0)})
+                clip.replaceSubrange(offset+4..<offset+8,with:tag.utf8)
+            }
+            let payload=try JSONSerialization.data(withJSONObject:["data":[["b64_json":clip.base64EncodedString()]]])
+            let wire=try ImageResult(payload,elapsed:0.5,video:true)!.publicResponse()
+            precondition(ImageResult(wire,elapsed:0,video:true)?.bytes==clip)
+        }
+        let item=["b64_json":png.base64EncodedString(),"path":"/private/worker"]
+        for invalid:Object in [["status":"cancelled"],["error":["message":"failed"]],["data":[item,item]]] {
+            let data=try JSONSerialization.data(withJSONObject:invalid.merging(["data":[item]]){first,_ in first})
+            precondition(ImageResult(data,elapsed:1)==nil)
+        }
+        for fields:Object in [[:],["prompt_tokens":7],["completion_tokens":9],["total_tokens":17],
+                              ["prompt_tokens":7,"total_tokens":9,"prompt_tokens_details":["cached_tokens":0]],
+                              ["prompt_tokens":7,"completion_tokens":10,"total_tokens":17,"prompt_tokens_details":["cached_tokens":3]]] {
+            let stats=fields.merging(["path":"/private/worker","generation_seconds":2.0,"estimated":false]){first,_ in first}
+            let raw:Object=["model":"/private/worker","data":[item],"usage":stats]
+            let result=ImageResult(try JSONSerialization.data(withJSONObject:raw),elapsed:1)!
+            let wire=try result.publicResponse()
+            precondition(!String(decoding:wire,as:UTF8.self).contains("private"))
+            let expected=fields.merging(["generation_seconds":2.0,"estimated":false]){first,_ in first}
+            let body=try JSONSerialization.jsonObject(with:wire) as! Object
+            precondition((body["usage"] as? NSDictionary)?.isEqual(to:expected)==true)
+            let parsed=ImageResult(wire,elapsed:3)!
+            precondition(parsed.bytes==png && parsed.usage==result.usage)
+        }
         let boundary="----GlimmerBoundary_A-7"
         let contentType="multipart/form-data; boundary=\"\(boundary)\""
         func part(_ name:String,_ data:Data,_ file:String="",_ type:String="")->Data {
@@ -497,6 +528,13 @@ import ImageIO
             try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:launcher.path)
             m.portEnvironment["VIRTUAL_ENV"]=stale.deletingLastPathComponent().path
             precondition(ImageRuntime.find("qwen21-turbo",env:m.portEnvironment,user:root)?.command==cli)
+            try Data(#"{"quantization":{"bits":4}}"#.utf8).write(to:qwen.appendingPathComponent("text_encoder/config.json"))
+            let original=ImageCatalog.inspect(qwen,env:m.portEnvironment,user:root)!.0
+            precondition(!original.techniques.contains("4BIT"))
+            try Data(#"{"quantization":{"bits":8}}"#.utf8).write(to:qwen.appendingPathComponent("transformer/config.json"))
+            let detected=ImageCatalog.inspect(qwen,env:m.portEnvironment,user:root)!.0
+            precondition(detected.techniques.contains("8BIT") && !detected.techniques.contains("4BIT"))
+            precondition(detected.id==original.id && detected.title==original.title && detected.capabilities==original.capabilities)
             let folder=qwen.appendingPathComponent("vae")
             let weight=folder.appendingPathComponent("model.safetensors")
             let first=folder.appendingPathComponent("model-00001-of-00002.safetensors")

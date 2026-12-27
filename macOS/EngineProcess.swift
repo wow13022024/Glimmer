@@ -48,6 +48,34 @@ enum MemoryCondition {
     }
 }
 
+// The deadline follows the last completed generation on either listener. Poll
+// only if an engine request is still in progress when that deadline arrives.
+@MainActor final class EngineIdleTimer {
+    private var timer:Task<Void,Never>?
+    deinit {timer?.cancel()}
+    func cancel() {timer?.cancel();timer=nil}
+    func start(interval:Duration,servers:[LANServer],busy:@escaping ()->Bool,park:@escaping ()->Void) {
+        cancel()
+        let since=ContinuousClock.now
+        timer=Task {
+            var delay=interval
+            while !Task.isCancelled {
+                do {try await Task.sleep(for:delay)} catch {return}
+                guard !Task.isCancelled else{return}
+                if busy() || servers.contains(where:{$0.hasEngineRequests}) {
+                    delay=min(.seconds(1),interval)
+                    continue
+                }
+                let last=servers.reduce(since){max($0,$1.lastActivity ?? since)}
+                delay=ContinuousClock.now.duration(to:last+interval)
+                if delay > .zero {continue}
+                park()
+                return
+            }
+        }
+    }
+}
+
 // Only processes spawned here have an owner pipe, exit continuation or private
 // process group. Attached services remain outside this lifecycle.
 @MainActor final class EngineProcess {

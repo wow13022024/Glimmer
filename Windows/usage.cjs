@@ -9,20 +9,10 @@ const modelKey=item=>createHash('sha256').update(item.usageID || item.id).digest
 const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seconds:0});
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
 const positive=n=>Number.isFinite(n) && n>0;
-function generationSeconds(obj,output) {
-    if (!valid(output) || !output) return 0;
-    const t=obj.timings;
-    if (t?.predicted_n!=null && t.predicted_n!==output) return 0;
-    // mistral.rs reports separate prompt and completion timings.
-    const usage=obj.usage ?? obj.response?.usage;
-    const rate=t?.predicted_per_second ?? obj.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
-    // llama.cpp can return a 1 µs placeholder and a zero rate for a single end token.
-    if (output===1 && rate===0 && !positive(obj.eval_duration)) return 0;
-    const seconds=positive(obj.eval_duration) ? obj.eval_duration/1e9 :
-        positive(t?.predicted_ms) ? t.predicted_ms/1000 :
-        positive(usage?.total_completion_time_sec) ? usage.total_completion_time_sec : positive(rate) ? output/rate:0;
-    return seconds<86400 ? seconds:0;
-}
+const text=value=>typeof value==='string' && value.length>0;
+const hasDelta=delta=>delta && (text(delta.content) || text(delta.reasoning_content) || text(delta.reasoning) ||
+    text(delta.thinking) || text(delta.function_call?.arguments) ||
+    (Array.isArray(delta.tool_calls) && delta.tool_calls.some(call=>text(call?.function?.arguments))));
 function responseCounts(obj) {
     const meter=new ReplyUsage();
     meter.update(obj);
@@ -32,15 +22,21 @@ function responseCounts(obj) {
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
-    // Expose a reported zero to the media gateway only with a known prompt.
-    get hits() {return this.cacheDetail<=this.prompt ? this.cacheDetail:undefined;}
+    // Distinguish a reported zero from a missing cache breakdown.
+    get explicitZeroCache() {return this.cacheDetail===0;}
     get counts() {
         const t=this.breakdown;
-        if (!t && this.prompt==null && this.output==null && this.total==null) return null;
         // Timings can fill gaps only when their complete breakdown agrees with the reply.
         const match=t && (this.prompt==null || this.prompt===t.input+t.cache) &&
             (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
-        const prompt=this.prompt ?? (match ? t.input+t.cache:null), output=this.output ?? (match ? t.output:null);
+        let prompt=this.prompt ?? (match ? t.input+t.cache:null);
+        const output=this.output ?? (match ? t.output:null);
+        // A complete cache hit/miss pair describes the input even when the output is unknown.
+        if (prompt==null && this.cacheMiss!=null && this.cacheDetail!=null) {
+            const paired=this.cacheMiss+this.cacheDetail;
+            if (valid(paired) && (this.total==null || (output==null ? this.total>=paired:this.total===paired+output))) prompt=paired;
+        }
+        if (prompt==null && output==null && this.total==null) return null;
         const cache=prompt!=null && this.cacheDetail<=prompt ? this.cacheDetail:(match ? t.cache:0);
         const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
         if (prompt==null) c.missingInput=1;
@@ -50,18 +46,19 @@ class ReplyUsage {
         if (this.total>known) c.unassigned=this.total-known;
         return c;
     }
+    static failureEvent(type) {
+        return ['response.failed','response.cancelled','response.canceled','error'].includes(type);
+    }
     static failed(obj) {
         const errors=['failed','cancelled','canceled','error'];
-        return !!(obj.error || obj.response?.error || errors.includes(obj.response?.status ?? obj.status) ||
-            errors.includes(obj.choices?.[0]?.finish_reason ?? obj.done_reason) ||
-            ['response.failed','response.cancelled','response.canceled','error'].includes(obj.type));
+        return !!(obj.error || obj.response?.error || errors.includes(obj.status) || errors.includes(obj.response?.status) ||
+            errors.includes(obj.done_reason) || (Array.isArray(obj.choices) && obj.choices.some(c=>errors.includes(c?.finish_reason))) ||
+            ReplyUsage.failureEvent(obj.type));
     }
     update(obj,now=performance.now()) {
-        const choice=obj?.choices?.[0], delta=choice?.delta ?? obj?.message;
-        const text=[delta?.content,delta?.reasoning_content,delta?.reasoning,delta?.thinking,
-            delta?.tool_calls?.[0]?.function?.arguments,choice?.text,obj?.response,
-            /^response\.(?:output_text|reasoning_text|function_call_arguments)\.delta$/.test(obj?.type) && obj.delta];
-        if (text.some(value=>typeof value==='string' && value.length)) {
+        if (text(obj?.response) || hasDelta(obj?.message) ||
+            (Array.isArray(obj?.choices) && obj.choices.some(c=>text(c?.text) || hasDelta(c?.delta))) ||
+            (text(obj?.delta) && /^response\.(?:output_text|reasoning_text|function_call_arguments)\.delta$/.test(obj.type))) {
             this.first??=now;
             this.last=now;
         }
@@ -70,8 +67,9 @@ class ReplyUsage {
         const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
         // Identify cache-only events for stream filtering even when a count is invalid.
         const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,
-            obj?.prompt_eval_cached_count];
-        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || details.some(n=>n!==undefined);
+            obj?.prompt_eval_cached_count,usage?.prompt_cache_hit_tokens];
+        const miss=usage?.prompt_cache_miss_tokens;
+        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || details.some(n=>n!==undefined);
         if (explicit) {
             // A cache-only frame can precede the first prompt, but not carry across a revision.
             if (this.prompt!=null && prompt!=null && this.prompt!==prompt) {
@@ -83,6 +81,15 @@ class ReplyUsage {
             this.output=output ?? this.output;
             if (valid(usage?.total_tokens)) this.total=usage.total_tokens;
             const hits=details.find(valid);
+            // Pair split cache fields without mixing different revisions of the prompt.
+            if (this.prompt==null) {
+                if (hits!=null && this.cacheDetail!=null && this.cacheDetail!==hits) this.cacheMiss=undefined;
+                if (usage?.prompt_cache_hit_tokens!=null && hits!==usage.prompt_cache_hit_tokens) this.cacheMiss=undefined;
+                else if (valid(miss)) {
+                    if (this.cacheMiss!=null && this.cacheMiss!==miss) this.cacheDetail=undefined;
+                    this.cacheMiss=miss;
+                }
+            }
             if (hits!=null && (this.prompt==null || hits<=this.prompt)) this.cacheDetail=hits;
         }
         // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
@@ -90,30 +97,29 @@ class ReplyUsage {
         const breakdown=valid(fresh) && valid(predicted) && valid(cache);
         if (breakdown && (this.output==null || this.output===predicted))
             this.breakdown={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
-        const tokens=predicted ?? output;
-        if (tokens==null) {
+        const tokens=predicted ?? output, current=this.output ?? this.breakdown?.output;
+        // Bind an unnumbered duration once. A later output revision needs a new duration.
+        if (current && this.timing && this.timing.tokens==null) this.timing.tokens=current;
+        if (current && this.timing?.tokens===current && tokens!==current) return explicit || breakdown;
+        if (tokens==null || valid(tokens)) {
             const duration=obj?.eval_duration,ms=obj?.timings?.predicted_ms;
             const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
-            const seconds=usage?.total_completion_time_sec;
-            if (positive(duration) || positive(ms) || positive(rate) || positive(seconds))
-                this.extra={eval_duration:duration,timings:{predicted_ms:ms,predicted_per_second:rate},
-                    usage:{total_completion_time_sec:seconds}};
-        } else if (valid(tokens)) {
-            // A late partial timing must not displace a duration for the final token count.
-            const final=this.counts?.output;
-            if (final!=null && this.timing?.timedTokens===final && tokens!==final) return explicit || breakdown;
-            const seconds=generationSeconds(obj,tokens);
-            if (seconds) this.timing={timedTokens:tokens,seconds};
+            const seconds=positive(duration) ? duration/1e9 : positive(ms) ? ms/1000 :
+                positive(usage?.total_completion_time_sec) ? usage.total_completion_time_sec:0;
+            if (seconds<86400 && (seconds || positive(rate))) {
+                this.timing={tokens:tokens ?? current,seconds,rate:!positive(duration) && Number.isFinite(rate) ? rate:undefined};
+            }
         }
         return explicit || breakdown;
     }
     result() {
         const c=this.counts;
         if (!c) return c;
-        if (this.timing?.timedTokens===c.output) return {...c,...this.timing};
-        if (!this.timing && this.extra) {
-            const duration=generationSeconds(this.extra,c.output);
-            if (duration) return {...c,timedTokens:c.output,seconds:duration};
+        if (c.output && this.timing?.tokens===c.output) {
+            // llama.cpp can return a placeholder duration and a zero rate for a single end token.
+            if (c.output===1 && this.timing.rate===0) return c;
+            const seconds=this.timing.seconds || (positive(this.timing.rate) ? c.output/this.timing.rate:0);
+            if (seconds>0 && seconds<86400) return {...c,timedTokens:c.output,seconds};
         }
         // Exclude time to first token. Reject buffered bursts and trailing usage-only events.
         const seconds=(this.last-this.first)/1000;
@@ -172,7 +178,10 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
                 SELECT date(time_created/1000,'unixepoch','localtime') day,json_extract(data,'$.model.id') model,
                     json_extract(data,'$.tokens.input') prompt,json_extract(data,'$.tokens.output') generated,
                     coalesce(json_extract(data,'$.tokens.cache.read'),0) cached,
-                    json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
+                    CASE WHEN json_type(data,'$.time.firstToken') IN ('integer','real')
+                        AND json_type(data,'$.time.streamed') IN ('integer','real')
+                        AND json_extract(data,'$.time.firstToken')>=0
+                        THEN json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') END ms
                 FROM session_message
                 WHERE type IN ('assistant','compaction') AND time_created<? AND check_active() AND json_valid(data)
                   AND json_extract(data,'$.model.providerID')='ollama' AND json_extract(data,'$.model.id')=?
@@ -180,8 +189,8 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
                   AND coalesce(json_type(data,'$.tokens.cache.read'),'null') IN ('integer','null')
             )
             SELECT day,model,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
-                sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
-                sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
+                sum(CASE WHEN generated>1 AND ms>=1 AND ms<86400000 THEN generated-1 ELSE 0 END) timedTokens,
+                sum(CASE WHEN generated>1 AND ms>=1 AND ms<86400000 THEN ms ELSE 0 END) elapsed
             FROM samples
             WHERE prompt BETWEEN 0 AND 2147483647 AND generated BETWEEN 0 AND 2147483647
               AND cached BETWEEN 0 AND 2147483647 AND prompt+generated+cached>0

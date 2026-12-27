@@ -1,8 +1,9 @@
 'use strict';
 
 const images=require('./images.cjs');
-const {OL,LIVE,rules,validLimit}=require('./model-metadata.cjs');
-const {displayTitle}=require('./model-display.js').createModelDisplay(rules);
+const {OL,LIVE,LM,GG,API,managed,apiLabels,rules,validLimit,nameQuant}=require('./model-metadata.cjs');
+const {displayTitle,featureLabels,capabilityLabel}=require('./model-display.js').createModelDisplay(rules);
+const {ollamaAlternate}=require('./ports.cjs');
 
 class Invalid extends Error {}
 function requireValid(ok) {if (!ok) throw new Invalid();}
@@ -11,18 +12,25 @@ function requireValid(ok) {if (!ok) throw new Invalid();}
 // sharing stays pinned to its selected engine.
 const alias='Glimmer One';
 const ollama=item=>item?.backend===OL || item?.backend===LIVE;
-function localChoices({selected,models}) {
+const modality=m=>images.video(m) ? 'video':images.enabled(m) ? 'image':'text';
+const routeKey=m=>modality(m)+':'+m.name;
+function localChoices({selected,models},native=false,ambiguous) {
     if (!selected) return [];
     const unique=new Map();
     // The API route disambiguates same-named text, image and video models.
-    const key=m=>(images.video(m) ? 'video:':images.enabled(m) ? 'image:':'text:')+m.name;
     for (const m of models) {
-        const id=key(m);
-        unique.set(id,unique.has(id) ? null:m);
+        // Non-Ollama engines cannot conflict on a native /api/ route.
+        if (native && !ollama(m)) continue;
+        const id=routeKey(m),duplicate=unique.has(id);
+        if (duplicate) ambiguous?.add(id);
+        unique.set(id,duplicate ? null:m);
     }
     // An already selected entry disambiguates duplicate file/service IDs.
-    unique.delete(key(selected));
-    return [selected,...Array.from(unique.values()).filter(m=>m && m.name!==alias)];
+    const current=!native || ollama(selected);
+    if (current) unique.delete(routeKey(selected));
+    const choices=Array.from(unique.values()).filter(m=>m && m.name!==alias);
+    if (current) choices.unshift(selected);
+    return choices;
 }
 function preferred(state,choices) {
     if (choices.length<2) return choices[0];
@@ -33,13 +41,24 @@ function preferred(state,choices) {
     }
     return choices[0];
 }
-const vision=m=>!images.enabled(m) && m.capabilities?.includes('视觉');
-const toolModel=m=>!images.enabled(m) && m.capabilities?.includes('工具')===true;
+// Older catalogs may store capability aliases instead of the picker's labels.
+const supports=(m,label)=>!images.enabled(m) && Array.isArray(m.capabilities) &&
+    m.capabilities.some(value=>value===label || typeof value==='string' && capabilityLabel(value)===label);
+const unreportedInputs=m=>!['文本','视觉','音频','视频'].some(label=>supports(m,label));
+const vision=m=>supports(m,'视觉');
+const toolModel=m=>supports(m,'工具');
+const thinking=m=>supports(m,'思考');
 const toolOutput=type=>type==='function_call_output' || type==='custom_tool_call_output';
 const hasObjects=items=>Array.isArray(items) && items.some(v=>v && typeof v==='object' && !Array.isArray(v));
 function usesTools(body) {
-    if ((body.tool_choice ?? body.function_call)==='none') return false;
-    if (hasObjects(body.tools) || hasObjects(body.functions)) return true;
+    const choice=body.tool_choice ?? body.function_call;
+    if (choice==='none') return false;
+    if (choice==='required' || hasObjects(body.tools) || hasObjects(body.functions)) return true;
+    // An agent may repeat only its named choice, omitting the declaration list.
+    if (choice && (body.tool_choice==null || choice.type==='function' || choice.type==='custom')) {
+        const name=choice.function?.name ?? choice.name;
+        if (typeof name==='string' && name.trim()) return true;
+    }
     // A follow-up can contain just the result of the previous tool call.
     const history=body.messages ?? body.input;
     return Array.isArray(history) && history.some(m=>m?.role==='tool' || m?.role==='function' ||
@@ -51,28 +70,51 @@ function usesReasoning(body) {
     const template=body.chat_template_kwargs;
     const effort=body.reasoning_effort ?? body.reasoning?.effort ?? body.think ??
         body.enable_thinking ?? template?.enable_thinking ?? template?.reasoning_effort;
-    if (effort==null) return (body.thinking ?? body.reasoning?.enabled)===true;
-    return effort===true || ['minimal','low','medium','high','xhigh'].includes(effort);
+    if (effort!=null) return effort===true || ['minimal','low','medium','high','xhigh'].includes(effort);
+    if (typeof body.thinking?.type==='string') return ['enabled','adaptive'].includes(body.thinking.type);
+    const flag=body.thinking ?? body.reasoning?.enabled;
+    if (flag!=null) return flag===true;
+    return validLimit(body.reasoning_budget_tokens ?? body.thinking_token_budget ?? body.thinking_budget ?? body.thinking_budget_tokens);
 }
-function visualInput(route,body) {
-    const nonempty=v=>typeof v==='string' && !!v.trim();
+// These are chat inputs, not requests to start a media generator.
+function chatInputs(route,body) {
+    const nonempty=v=>typeof v==='string' && /\S/u.test(v);
     const references=v=>Array.isArray(v) && v.some(nonempty);
-    if (route==='/api/generate') return references(body.images);
-    if (route==='/api/chat') return Array.isArray(body.messages) && body.messages.some(m=>references(m?.images));
+    if (route==='/api/generate') return references(body.images) ? ['视觉']:[];
+    if (route==='/api/chat') return Array.isArray(body.messages) && body.messages.some(m=>references(m?.images)) ? ['视觉']:[];
     const parts=route==='/v1/responses' ? body.input:route==='/v1/chat/completions' ? body.messages:null;
-    const picture=p=>['input_image','image_url'].includes(p?.type) &&
-        (nonempty(p.image_url?.url ?? p.image_url) || nonempty(p.file_id));
-    const hasPicture=v=>Array.isArray(v) && v.some(picture);
-    return Array.isArray(parts) && parts.some(m=>picture(m) || hasPicture(m?.content) ||
-        route==='/v1/responses' && toolOutput(m?.type) && hasPicture(m.output));
+    if (!Array.isArray(parts)) return [];
+    const required=new Set();
+    const url=v=>nonempty(v?.url ?? v);
+    function inspect(p) {
+        switch (p?.type) {
+            case 'input_image': case 'image_url':
+                if (url(p.image_url) || nonempty(p.file_id)) required.add('视觉');
+                break;
+            case 'input_audio': case 'audio_url':
+                if (nonempty(p.input_audio?.data) || url(p.audio_url) || nonempty(p.file_id)) required.add('音频');
+                break;
+            case 'input_video': case 'video_url':
+                if (url(p.video_url) || nonempty(p.file_id)) required.add('视频');
+                break;
+        }
+    }
+    for (const item of parts) {
+        inspect(item);
+        if (Array.isArray(item?.content)) item.content.forEach(inspect);
+        if (route==='/v1/responses' && toolOutput(item?.type) && Array.isArray(item.output)) item.output.forEach(inspect);
+    }
+    return [...required];
 }
-function modelInfo(id,choices,chat,remote=false) {
+function modelInfo(id,choices,chat,remote=false,agent=false) {
     const video=choices.some(images.video);
     const pictures=choices.filter(m=>images.enabled(m) && m.imageMode && !images.video(m));
     const image_edit=pictures.length>0,image_generation=pictures.some(m=>m.imageMode!=='edit');
     const tools=choices.some(toolModel);
     const input=['text'],output=chat ? ['text']:[];
     if (video || image_edit || !remote && choices.some(vision)) input.push('image');
+    if (agent && choices.some(m=>supports(m,'音频'))) input.push('audio');
+    if (agent && choices.some(m=>supports(m,'视频'))) input.push('video');
     if (image_edit) output.push('image');
     if (video) output.push('video');
     const architecture={input_modalities:input,output_modalities:output};
@@ -80,18 +122,36 @@ function modelInfo(id,choices,chat,remote=false) {
         architecture,supported_parameters:tools ? ['tools']:[],capabilities:{input,output,tools,image_generation,image_edit,
             ...(video && {video_generation:true})}};
 }
+// Badges may originate in a private engine's free-form metadata. Publish
+// only recognized formats, engines and variant/quantization labels.
+const agentLabels=new Set(featureLabels([OL,LIVE,LM,GG,API,...managed,...apiLabels.values(),
+    'Diffusers','SD.cpp','SAFETENSORS','ONNX','MLX','DFlash2',...(rules.variantBadges || []).map(([label])=>label),
+    ...rules.ggufTypes.filter(Boolean)]));
+function agentVariant(m,id,ambiguous) {
+    const title=displayTitle(m),output=modality(m);
+    const name=!title || /^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//i.test(title) ? id:title;
+    const features=featureLabels([m.backend,...(m.badges || [])].filter(v=>typeof v==='string'))
+        .filter(v=>agentLabels.has(v) || nameQuant(v)?.toUpperCase()===v);
+    return {name,output,features,...(ambiguous.has(routeKey(m)) ? {requires_selection:true}:{selector:output+'_model'})};
+}
 function localCatalog(state,native=false,requested,{agent=false}={}) {
-    const choices=localChoices(state).filter(m=>!native || ollama(m));
+    const ambiguous=agent && requested!==alias ? new Set():undefined;
+    const choices=localChoices(state,native,ambiguous);
     if (!choices.length) return [];
     function row(id,items) {
         if (native) return {name:id,model:id};
         const text=items.find(m=>!images.enabled(m));
-        const info=modelInfo(id,items,!!text);
+        const info=modelInfo(id,items,!!text,false,agent);
         if (!agent) return info;
-        // The engine's optional display name may contain a private file path.
-        const title=id===alias ? id:displayTitle(text || items[0]);
-        info.name=!title || /^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//i.test(title) ? id:title;
+        info.name=id;
+        if (id!==alias) {
+            const variants=items.map(m=>agentVariant(m,id,ambiguous));
+            // The selected engine comes first internally. Publish a stable name across switches.
+            info.variants=variants.sort((a,b)=>info.output_modalities.indexOf(a.output)-info.output_modalities.indexOf(b.output));
+            info.name=variants[0].name;
+        }
         info.capabilities.chat_vision=items.some(vision);
+        if (items.some(thinking)) info.capabilities.reasoning=true;
         if (id!==alias && validLimit(text?.maxContext)) info.max_context=text.maxContext;
         return info;
     }
@@ -115,7 +175,7 @@ function localTarget(state,route,body) {
     const {selected,one,instance,ready}=state;
     const native=route.startsWith('/api/'),image=images.routes.includes(route);
     const video=route===images.videoRoute;
-    const compatible=m=>image===images.enabled(m) && video===images.video(m);
+    const compatible=m=>(!native || ollama(m)) && image===images.enabled(m) && video===images.video(m);
     const id=Object.hasOwn(body,'model') ? body.model:body.name;
     // OpenCode converts aspect ratios to multiples of 16. Align
     // One requests without expanding the supported range.
@@ -136,9 +196,9 @@ function localTarget(state,route,body) {
             typeof name==='string' && name.trim() && name!==alias);
         // A saved client choice must not depend on which duplicate is currently selected.
         const matches=state.models.filter(m=>m.name===name && compatible(m));
-        if (matches.length!==1 || !localChoices(state).includes(matches[0])) return;
+        if (!selected || matches.length!==1 || selected.name===name && compatible(selected) && selected!==matches[0]) return;
         const item=matches[0];
-        if (visualInput(route,body) && item.capabilities?.includes('文本') && !vision(item)) return;
+        if (chatInputs(route,body).some(label=>!supports(item,label)) && !unreportedInputs(item)) return;
         return item;
     }
     if (Object.hasOwn(body,hint)) {
@@ -155,24 +215,24 @@ function localTarget(state,route,body) {
         if (id===alias && route!=='/api/show' && body.model!==alias) return;
         const accepts=m=>{
             if (!compatible(m)) return false;
-            if (!image) return !native || ollama(m);
+            if (!image) return true;
             if (video) return body.size===undefined || !m.videoSizes || m.videoSizes.includes(body.size);
             if (route===images.routes[0]) return m.imageMode!=='edit';
             return (body.strength===undefined || m.imageMode==='strength') &&
                 (!Array.isArray(body.images) || body.images.length<=m.imageLimit);
         };
-        const visual=!image && visualInput(route,body),tools=!image && usesTools(body),reason=!image && usesReasoning(body);
-        const thinking=m=>m.capabilities?.includes('思考');
+        const inputs=image ? []:chatInputs(route,body),tools=!image && usesTools(body),reason=!image && usesReasoning(body);
+        const supportsInputs=m=>inputs.every(label=>supports(m,label));
         // The current selection already resolves duplicate names and has first priority.
-        if (selected && accepts(selected) && (!visual || vision(selected)) &&
+        if (selected && accepts(selected) && supportsInputs(selected) &&
             (!tools || toolModel(selected)) && (!reason || thinking(selected))) return selected;
-        let candidates=localChoices(state).filter(accepts);
-        if (visual) {
-            const known=candidates.filter(vision);
-            // A local service may omit input modalities. Only try it when no known vision model exists.
-            candidates=known.length ? known:candidates.filter(m=>!m.capabilities?.includes('文本'));
+        let candidates=localChoices(state,native).filter(accepts);
+        if (inputs.length) {
+            const known=candidates.filter(supportsInputs);
+            // A service with no input declarations is a last resort. Partial support is insufficient.
+            candidates=known.length ? known:candidates.filter(unreportedInputs);
         }
-        // Keep vision and tool constraints ahead of an optional reasoning preference.
+        // Keep input and tool constraints ahead of an optional reasoning preference.
         if (tools && candidates.some(toolModel)) candidates=candidates.filter(toolModel);
         if (reason && candidates.some(thinking)) candidates=candidates.filter(thinking);
         return preferred(state,candidates);
@@ -180,22 +240,22 @@ function localTarget(state,route,body) {
     if (id===undefined) {
         if (one) return;
         if (!ready) throw new Invalid();
-        return selected;
+        return compatible(selected) ? selected:undefined;
     }
     if (body.model===undefined && route!=='/api/show' && (!ready || id!==selected?.name)) throw new Invalid();
-    if (typeof id!=='string' || !id) return;
+    if (typeof id!=='string' || !id || !selected) return;
     if (id===selected?.name && compatible(selected)) return selected;
-    const choices=localChoices(state).filter(compatible);
-    const direct=choices.find(m=>m.name===id);
-    if (direct) return direct;
-    if (state.models.some(m=>m.name===id && compatible(m))) return;
+    // Match direct calls without building the full agent catalogue every time.
+    // Duplicate exact matches must never fall through to a different alias.
+    const matches=state.models.filter(m=>m.name===id && compatible(m));
+    if (matches.length) return matches.length===1 ? matches[0]:undefined;
     if (image) {
         const target=images.aliasTarget(state.models.filter(compatible),id);
-        return choices.includes(target) ? target:undefined;
+        return target && localChoices(state).includes(target) ? target:undefined;
     }
-    if (ready && id===instance && selected?.backend!=='mistral.rs') return selected;
-    const matches=choices.filter(m=>ollama(m) && (id+':latest'===m.name || m.name+':latest'===id));
-    if (matches.length===1) return matches[0];
+    if (ready && id===instance && selected?.backend!=='mistral.rs' && compatible(selected)) return selected;
+    const alternate=ollamaAlternate(id);
+    if (alternate) return localChoices(state,native).find(m=>ollama(m) && m.name===alternate);
 }
 
 module.exports={alias,ollama,vision,modelInfo,localCatalog,localTarget,Invalid,requireValid};

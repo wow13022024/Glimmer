@@ -3,7 +3,7 @@
 private let mlxWeightFixture="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
 // GGUF v3 fixture with short text fields and optional uint16 split metadata.
 private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)?=nil,tensors:Int=1,format:Int?=nil,
-                         type:Int=0,elements:Int=1,alignment:Int=32,start:Int=0,payload:Int=4,contexts:[(String,Int)]=[])->String {
+                         type:Int=0,elements:Int=1,alignment:Int=32,start:Int=0,payload:Int=4,contexts:[(String,Int)]=[],tags:[String]=[])->String {
     func number(_ n:Int,_ width:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:width-1)}
     func string(_ value:String)->String {number(value.utf8.count)+value}
     var fields=[String]()
@@ -11,6 +11,10 @@ private func ggufFixture(_ arch:String="llama",title:String?=nil,split:(Int,Int)
     if !arch.isEmpty {fields.append(string("general.architecture")+number(8,4)+string(arch))}
     if let title {fields.append(string("general.name")+number(8,4)+string(title))}
     if let format {fields.append(string("general.file_type")+number(4,4)+number(format,4))}
+    if !tags.isEmpty {
+        let array=number(8,4)+number(tags.count)+tags.map(string).joined()
+        fields.append(string("general.tags")+number(9,4)+array)
+    }
     if alignment != 32 {fields.append(string("general.alignment")+number(4,4)+number(alignment,4))}
     if let (part,total)=split {
         fields.append(string("split.no")+number(2,4)+number(part,2))
@@ -62,6 +66,9 @@ func checkModelLocations() throws {
     try write(probe,ggufFixture(contexts:[("llama",96),("vision",64)]))
     let lateArch=LocalModel(backend:.gguf,name:"probe",path:probe.path)
     precondition(Catalog.inspectedGGUF(lateArch)?.maxContext==96)
+    try write(probe,ggufFixture(title:"Qwen4 35B Uncensored",format:15))
+    let variant=Catalog.inspectedGGUF(.init(backend:.gguf,name:"qwen4-35b-a3b-abliterated",path:probe.path))!
+    precondition(variant.title=="Qwen4 35B-A3B" && variant.badges==["GGUF","Q4_K_M","去审查"])
     try write(probe,ggufFixture(contexts:[("vision",64)]))
     precondition(Catalog.inspectedGGUF(lateArch)?.maxContext==nil)
     let studio=base.appendingPathComponent("custom path/organization/llama")
@@ -126,9 +133,10 @@ func checkModelLocations() throws {
     let original=try Data(contentsOf:db)
     let hash=String(repeating:"a",count:64)
     let weight=ollama.appendingPathComponent("blobs/sha256-"+hash)
-    try write(weight)
+    let shared=ggufFixture(format:15,contexts:[("llama",96)],tags:["uncensored","user/Q8_0","trial NVFP4"])
+    try write(weight,shared)
     try write(ollama.appendingPathComponent("manifests/registry.ollama.ai/library/test/latest"),
-              #"{"layers":[{"mediaType":"application/vnd.ollama.image.model","size":\#(ggufFixture().utf8.count),"digest":"sha256:\#(hash)"}]}"#)
+              #"{"layers":[{"mediaType":"application/vnd.ollama.image.model","size":\#(shared.utf8.count),"digest":"sha256:\#(hash)"}]}"#)
     let env=["HF_HOME":base.appendingPathComponent("hub-cache").path,"LLAMA_ARG_MODEL":llama.path,"MODELSCOPE_CACHE":cloud.path]
     func scan()->[LocalModel] {Catalog.files([],environment:env,userHome:user,useIndex:false)}
     let models=scan()
@@ -141,9 +149,24 @@ func checkModelLocations() throws {
     let manifests=ollama.appendingPathComponent("manifests").path
     precondition(Catalog.excluding(ollama.path,from:[cached],keeping:[manifests])==[cached])
     precondition(Catalog.excluding(manifests,from:[cached]).isEmpty)
-    try write(weight,String(repeating:"X",count:ggufFixture().utf8.count))
+    // Aliases share GGUF metadata, never the manifest's capabilities or launch identity.
+    let tags=ollama.appendingPathComponent("manifests/registry.ollama.ai/library/alias")
+    let config=String(repeating:"b",count:64)
+    try write(ollama.appendingPathComponent("blobs/sha256-"+config),#"{"capabilities":["completion","vision"]}"#)
+    for i in 0...8 {
+        let bytes=shared.utf8.count+(i==8 ? 1:0)
+        try write(tags.appendingPathComponent("vision\(i)"),
+                  #"{"config":{"digest":"sha256:\#(config)"},"layers":[{"mediaType":"application/vnd.ollama.image.model","size":\#(bytes),"digest":"sha256:\#(hash)"}]}"#)
+    }
+    let aliases=manual(ollama)
+    precondition(aliases.count==9 && Set(aliases.map(\.id)).count==9)
+    precondition(aliases.allSatisfy{$0.maxContext==96})
+    precondition(aliases.allSatisfy{$0.badges==["Ollama","GGUF","Q4_K_M","去审查"]})
+    precondition(aliases.allSatisfy{($0.capabilities?.contains("视觉")==true)==($0.name != "test:latest")})
+    try write(weight,String(repeating:"X",count:shared.utf8.count))
     precondition(cached.verifiedRepository()==nil && !scan().contains{$0.backend == .ollama})
-    try write(weight)
+    try fm.removeItem(at:tags)
+    try write(weight,shared)
     try fm.removeItem(at:db)
     try write(db.deletingLastPathComponent().appendingPathComponent("config.json"),#"{"settings":{"Models":"\#(ollama.path)"}}"#)
     precondition(scan().contains{$0.id==cached.id})

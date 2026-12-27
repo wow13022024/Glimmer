@@ -4,7 +4,7 @@ const fsp=require('node:fs/promises');
 const path=require('node:path');
 const strata=require('./strata.cjs');
 const {localPath}=require('./discovery.cjs');
-const {GG,readMetadata,rules:{ggufTypes},entry,cleanName,key,validLimit}=require('./model-metadata.cjs');
+const {GG,OL,readMetadata,detectTags,rules:{ggufTypes},entry,cleanName,key,validLimit}=require('./model-metadata.cjs');
 
 // Only inspect a bounded GGUF header. Skip strings and arrays, including tokenizer data.
 async function ggufHeader(file,limit=1024*1024,metadataOnly=false) {
@@ -105,7 +105,13 @@ function readGGUF(buf,size,m,part=0,parts=1) {
             }
             if (type===9) {type=u32();length=u64();}
             if (type===8) {
-                for (let j=0;j<length;j++) {const n=u64();offset+=n;}
+                const tags=part===0 && key==='general.tags' ? []:null;
+                for (let j=0;j<length;j++) {
+                    const n=u64();
+                    if (tags && j<64 && n<=32 && offset+n<=buf.length) tags.push(buf.toString('utf8',offset,offset+n));
+                    offset+=n;
+                }
+                if (tags?.length) detectTags(m,{tags});
             } else if (widths[type]) offset+=widths[type]*length;
             else return false;
             if (offset>buf.length) throw new RangeError();
@@ -137,6 +143,28 @@ function readGGUF(buf,size,m,part=0,parts=1) {
     }
 }
 
+// Tags can share weights but not identity or config. Only discovery supplies a cache;
+// launch verification always reopens the file and never mutates the catalog entry.
+async function inspectOllamaWeight(file,stat,item,headers) {
+    const stamp=[stat.dev,stat.ino,stat.size,stat.ctimeMs,stat.mtimeMs].join(':');
+    let meta=headers?.get(file);
+    if (meta?.stamp!==stamp) {
+        const header=await ggufHeader(file).catch(()=>null);
+        meta={stamp,backend:OL,name:'',capabilities:[]};
+        if (!header || !readGGUF(header,stat.size,meta)) return false;
+        if (headers && headers.size<256 && (meta.ggufArch?.length ?? 0)<=256) headers.set(file,meta);
+    }
+    if (item) {
+        if (!item.capabilities.length) item.capabilities=meta.capabilities.slice();
+        if (meta.maxContext) item.maxContext=meta.maxContext;
+        item.format ||= 'GGUF';
+        if (meta.detectedTags) item.detectedTags=meta.detectedTags;
+        if (meta.ggufQuant) item.ggufQuant=meta.ggufQuant;
+        if (meta.ggufArch) Object.defineProperty(item,'ggufArch',{value:meta.ggufArch,configurable:true});
+    }
+    return true;
+}
+
 const ggufTitle=file=>path.win32.basename(file).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,'');
 const nonChatName=/^(?:text[-_]embedding|nomic[-_]embed[-_]text|bge[-_](?:m3|reranker|large|small|base)|qwen3[-_](?:embedding|reranker)|jina[-_](?:embeddings|reranker)|all[-_]minilm|mxbai[-_]embed)(?:$|[-_.: ])/i;
 const auxiliary=/mmproj|dflash2-draft|(?:^|[-_. ])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$/i;
@@ -165,4 +193,4 @@ async function inspectGGUF(file,active=()=>true) {
     return readMetadata(model);
 }
 
-module.exports={ggufHeader,readGGUF,inspectGGUF,ggufTitle,nonChatName,auxiliary};
+module.exports={ggufHeader,readGGUF,inspectGGUF,inspectOllamaWeight,ggufTitle,nonChatName,auxiliary};

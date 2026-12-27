@@ -4,7 +4,7 @@ enum EngineTimeout {
     static let generation: TimeInterval = 20 * 60
     static let video: TimeInterval = 31 * 60
     static let control: TimeInterval = 300
-    static let mediaWrite:TimeInterval = 240
+    static let writeIdle:TimeInterval = 240
     static let maxJobs=4
     // Three jobs ahead in this relay and one owner on the other listener.
     static let queue:TimeInterval=Double(maxJobs)*(video+10)
@@ -14,7 +14,11 @@ enum EngineTimeout {
 // Each listener retains its own sockets, bounded uploads and credentials.
 final class EngineScheduler {
     let queueLifetime:TimeInterval
-    init(queueLifetime:TimeInterval=EngineTimeout.queue) {self.queueLifetime=queueLifetime}
+    let writeIdle:TimeInterval
+    init(queueLifetime:TimeInterval=EngineTimeout.queue,writeIdle:TimeInterval=EngineTimeout.writeIdle) {
+        self.queueLifetime=queueLifetime
+        self.writeIdle=writeIdle
+    }
 
     private struct Job {
         let id:UUID

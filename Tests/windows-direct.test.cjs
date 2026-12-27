@@ -334,8 +334,10 @@ test('通用目录优先使用配置中的展示名，保留 OpenVINO 启动 ID 
     const dir=path.join(home,'extra','weights');
     fs.cpSync(path.dirname(models.find(m=>m.backend==='OpenVINO').path),dir,{recursive:true});
     fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({model_type:'qwen3',_name_or_path:'org/qwen3-8b-int4'}));
+    fs.writeFileSync(path.join(dir,'chat_template.jinja'),'{{ tools }} {{ tool_calls }} {{ enable_thinking }}');
     const added=await b.invoke('addFolder',dir);
     const item=added.models.find(m=>m.name==='weights');
+    assert.deepEqual(item.capabilities,['文本','工具','思考']);
     assert.equal(item.modelName,'qwen3-8b-int4');
     assert.deepEqual(item.badges,['OpenVINO','INT4']);
     const cached=new Backend(opts);

@@ -6,11 +6,12 @@ const os=require('node:os');
 const path=require('node:path');
 const {Backend}=require('../Windows/backend.cjs');
 
-function gguf(rows,bytes,alignment=32,contexts={}) {
+function gguf(rows,bytes,alignment=32,contexts={},tags=[]) {
     const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
     const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
     const str=s=>Buffer.concat([u64(s.length),Buffer.from(s)]);
-    const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(rows.length),u64(2+Object.keys(contexts).length),
+    const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(rows.length),u64(2+Object.keys(contexts).length+(tags.length ? 2:0)),
+        ...tags.length ? [str('general.file_type'),u32(4),u32(15),str('general.tags'),u32(9),u32(8),u64(tags.length),...tags.map(str)]:[],
         ...Object.entries(contexts).flatMap(([arch,n])=>[str(arch+'.context_length'),u32(4),u32(n)]),
         str('general.architecture'),u32(8),str('llama'),str('general.alignment'),u32(4),u32(alignment),
         ...rows.flatMap(([type,start,...dims],i)=>[str('w'+i),u32(dims.length),...dims.map(u64),u32(type),u64(start)])]);
@@ -50,6 +51,49 @@ test('GGUF 核对每卷数据范围，保留乱序、量化、自定义对齐及
     const {models}=await b.invoke('addFolder',folder);
     assert.equal(models.find(m=>m.name==='late').maxContext,98000);
     assert(!models.find(m=>m.name==='unrelated').maxContext);
+});
+
+test('同次扫描只读取一次 Ollama 共享权重头，保留各标签的身份、能力和大小验证',async t=>{
+    const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-alias-')));
+    const b=new Backend({home,env:{},dataDir:path.join(home,'prefs'),resourcesDir:home});
+    b.listenWhileIdle=async()=>{};
+    t.after(async()=>{await b.invoke('quit');fs.rmSync(home,{recursive:true,force:true});});
+    const write=(leaf,data)=>{
+        const file=path.join(home,leaf);
+        fs.mkdirSync(path.dirname(file),{recursive:true});
+        fs.writeFileSync(file,data,{mode:0o755});
+        return file;
+    };
+    write('Engine/ollama.exe','MZ');
+    const weight=gguf([[0,0,1]],4,32,{llama:8192},['uncensored','user/Q8_0','trial NVFP4']),digest='a'.repeat(64);
+    const blob=write('repo/blobs/sha256-'+digest,weight);
+    const tag='repo/manifests/registry.ollama.ai/library/test/';
+    const alias={layers:[{mediaType:'application/vnd.ollama.image.model',size:weight.length,digest:'sha256:'+digest}]};
+    write(tag+'latest',JSON.stringify(alias));
+    const info=JSON.stringify({capabilities:['completion','vision']});
+    write('repo/blobs/sha256-'+'b'.repeat(64),info);
+    alias.config={digest:'sha256:'+'b'.repeat(64),size:info.length};
+    for (let i=0;i<8;i++) write(tag+'vision'+i,JSON.stringify(alias));
+    alias.layers[0].size++;
+    write(tag+'bad-size',JSON.stringify(alias));
+    const open=fs.promises.open;
+    let reads=0;
+    t.mock.method(fs.promises,'open',(file,...args)=>{
+        if (file===blob) reads++;
+        return open(file,...args);
+    });
+    const scan=async()=>(await b.invoke('addFolder',path.join(home,'repo'))).models;
+    const aliases=await scan();
+    assert.equal(aliases.length,9);
+    assert.equal(new Set(aliases.map(m=>m.id)).size,9);
+    for (const m of aliases) {
+        assert.equal(m.maxContext,8192);
+        assert.deepEqual(m.badges,['Ollama','GGUF','Q4_K_M','去审查']);
+        assert.equal(m.capabilities.includes('视觉'),m.name!=='test:latest');
+    }
+    assert.equal(reads,1);
+    fs.writeFileSync(blob,Buffer.alloc(weight.length));
+    assert.equal((await scan()).length,0);
 });
 
 test('Safetensors 按偏移校验分卷，支持乱序，拒绝重叠、空洞和声明长度不符',async t=>{

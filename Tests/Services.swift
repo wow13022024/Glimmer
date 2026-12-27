@@ -97,6 +97,7 @@ import SQLite3
         precondition(merged.first{$0.backend == .studio}?.badges == ["LM Studio","Q4_K_M"])
         precondition(merged.first{$0.backend == .studio}?.capabilities == ["文本","视觉","工具","思考"])
         let variants:[Object]=[
+            ["key":"gemma-4-26b-a4b","type":"embedding"],
             ["key":"gemma-4-26b-a4b","type":"llm","format":"gguf","quantization":["name":"unknown"],"selected_variant":"google/gemma-4-26b-a4b@q4_k_m"],
             ["key":"qwen3.5-9b","type":"llm","format":"mlx","quantization":["name":"4bit"]]]
         let studioModels=Catalog.serviceModels(.studio,["models":variants])
@@ -107,7 +108,8 @@ import SQLite3
             ["id":"audio","task":"automatic-speech-recognition"],["id":"embed","capabilities":["embedding"]],
             ["id":"BAAI/bge-m3"],["id":"Qwen/Qwen3-Embedding-8B"],["id":"nomic-embed-text-v1.5"],
             ["id":"bge-reranker-v2-m3"],["id":"text-embedding-3-small"],["id":"gemma","task":"text_to_speech"],
-            ["id":"vision","output_modalities":["image"]],["id":"bad\nid"],["id":"broken","status":"FAILED"]]
+            ["id":"vision","output_modalities":["image"]],["id":"bad\nid"],["id":"broken","status":"FAILED"],
+            ["id":"broken-nested","state":["value":" FAILED "]]]
         let filtered=Catalog.serviceModels(.compatible,["models":mixed.map{$0.merging(["servicePort":14211]){a,_ in a}}])
         precondition(filtered.count==1 && filtered[0].maxContext==131072 && filtered[0].serviceContext==4096)
         precondition(filtered[0].capabilities==["文本","视觉"] && filtered[0].badges.contains("AWQ"))
@@ -181,6 +183,11 @@ import SQLite3
         let studios=Catalog.merge([],nil,["models":[15101,15102].map{["key":"same","type":"llm","servicePort":$0] as Object}])
         precondition(studios.count==2 && Set(studios.map(\.id)).count==2)
         let cloud:Object=["name":"cloud:cloud","servicePort":13000]
+        let byModel:Object=["model":file.name,"servicePort":15101,"size":file.size,"digest":fingerprint,
+                            "remote_host":NSNull(),"capabilities":["COMPLETION"]]
+        let mixedTags=Catalog.merge([file],["models":[byModel,["model":"remote","remote_model":"x","size":file.size],
+                              ["model":"embed","size":file.size,"capabilities":["embedding"]]] as [Object]],nil)
+        precondition(mixedTags.count==1 && mixedTags.first?.usageID==file.usageID && mixedTags.first?.name==file.name)
         let otherAPI:Object=["models":[["id":"cloud","servicePort":13000],["id":"embed","type":"embedding","servicePort":13001]]]
         precondition(Catalog.merge([],["models":[cloud]],nil,otherAPI).isEmpty)
         let apiModels:[Object]=[15101,15102].map{["id":"local","servicePort":$0,"owned_by":"engine"]}
@@ -200,6 +207,24 @@ import SQLite3
         let manual=Catalog.merge([],nil,nil,["models":apiModels])
         precondition(manual[0].id != manual[1].id && manual.allSatisfy{$0.apiEngine==nil})
         let slug="qwen4-35b-a3b-ud-q4_k_xl"
+        let activeRow:Object=["id":slug,"servicePort":15101,"status":"loaded"]
+        func adopted(_ overrides:Object)->Bool {
+            let item=activeRow.merging(overrides){_,new in new}
+            return !ServiceCatalog.runningAPIs([],listing:["models":[item]],engines:[15101:.projectMaya],matches:[:]).isEmpty
+        }
+        let invalid:[Object]=[["is_ready":"false"],["is_loaded":1],["status":""],["is_ready":false],["state":["value":"unloaded"]]]
+        precondition(!invalid.contains(where:adopted))
+        for flags in invalid+[["state":"reloading"]] {
+            let item=activeRow.merging(flags){_,new in new}
+            precondition((try? ServiceCatalog.requiresUnload(item))==nil)
+        }
+        precondition((try? ServiceCatalog.requiresUnload(activeRow))==true)
+        precondition((try? ServiceCatalog.requiresUnload(["status":"unloaded"]))==false)
+        precondition(adopted(["state":["value":"active"],"is_ready":true,"is_loaded":true]))
+        precondition(ServiceCatalog.activity(["is_ready":true]) == .active)
+        precondition(ServiceCatalog.activity(["is_ready":false]) == .pending)
+        precondition(ServiceCatalog.activity(["is_ready":false,"is_loaded":false]) == .unloaded)
+        precondition(ServiceCatalog.activity(["state":["value":"reloading"],"is_ready":true]) == .pending)
         let strata:[Object]=[
             ["id":slug,"servicePort":15101,"architecture":["input_modalities":["text","image"],"output_modalities":["text"]]],
             ["id":"trunk40","servicePort":15101,"alias_of":slug],
@@ -232,10 +257,17 @@ import SQLite3
         precondition(ports.byKind == [.external:[15101],.studio:[15102]])
         let collision=LocalPorts.parseListeners("p7\ncollama\nn*:12001\np8\ncinferssd-server\nn127.0.0.1:12001\np9\ncvllm\nn*:12002\np10\ncsglang\nn*:12002\np11\ncvllm\nn*:12003\n")
         precondition(collision.engines==[12003:.vllm])
+        let owners=LocalPorts.parseListeners("p4\ncinferssd-server\nn*:12101\np5\ncinferssd-server\nn127.0.0.1:12101\np6\ncinferssd-server\nn*:12102\np7\ncOther\nn127.0.0.1:12102\np8\ncinferssd-server\nn*:12103\nn127.0.0.1:12103\n")
+        precondition(owners.engines==[12103:.inferSSD] && owners.byKind[.compatible]==[12103])
         let pinned=Array(12100...12111)
         precondition(LocalPorts.candidates(.compatible,env:[:],entries:[],found:[.compatible:[12003]],cached:pinned)==pinned)
         let saturated=LocalPorts.candidates(.external,env:[:],entries:[],found:[.external:[12003]],cached:pinned)
         precondition(saturated.count==12 && saturated.contains(12003))
+        let active=[12003,12004,12005]
+        let crowded=LocalPorts.candidates(.external,env:["OLLAMA_HOST":"127.0.0.1:13001"],entries:[],
+                                          found:[.external:active],cached:pinned)
+        precondition(crowded.count==12 && crowded.first==13001 && crowded.contains(11434) &&
+                     active.allSatisfy(crowded.contains))
         let detected=LocalPorts.parseListeners("p4\ncPython\nn127.0.0.1:15104\np5\ncPython3.12\nn*:15105\np6\ncllama-server\nn*:15106\np7\ncPython\nn192.168.0.2:15107\n") {pid in
             precondition(pid==4 || pid==5)
             return LocalPorts.pythonEngine(pid==4 ? "/opt/bin/python3 -u -m mlx_lm.server --model x":"python -m http.server")
@@ -432,7 +464,7 @@ import SQLite3
         try Data(initial.utf8).write(to:config)
         let m=Model()
         m.portHome=home
-        let (_,_,listing)=await m.serviceCatalog([],[],[ports[0]])
+        let (_,_,listing)=await m.probes.scan([],[],[ports[0]])
         m.models=Catalog.serviceModels(.compatible,listing)
         precondition(m.models.count==1)
         let selected=m.models[0]
@@ -512,12 +544,12 @@ import SQLite3
         let studioTests=CommandLine.arguments.dropFirst(6).compactMap{Int($0)}
         try await checkAPIRoutes(signals,ports:studioTests)
         let studioProbe=Model()
-        let known=[studioTests[3],studioTests[4],studioTests.last!]
-        let (tags,_,ollamaCompat)=await studioProbe.serviceCatalog(studioTests,[],known)
+        let known=[studioTests[3],studioTests[4],studioTests[5],studioTests[7],studioTests.last!]
+        let (tags,_,ollamaCompat)=await studioProbe.probes.scan(studioTests,[],known)
         let replacements=Catalog.merge([],tags,nil,ollamaCompat)
         precondition(replacements.count==3 && replacements.allSatisfy{$0.backend == .compatible && $0.name=="other-model"})
         precondition(Set(replacements.compactMap(\.servicePort))==Set(studioTests.prefix(3)))
-        let (_,native,compat)=await studioProbe.serviceCatalog([],studioTests,known)
+        let (_,native,compat)=await studioProbe.probes.scan([],studioTests,known)
         let fallback=Catalog.merge([],nil,native,compat)
         precondition(fallback.count==3 && fallback.allSatisfy{$0.backend == .compatible && $0.name=="other-model"})
         precondition(Set(fallback.compactMap(\.servicePort))==Set(studioTests.prefix(3)))

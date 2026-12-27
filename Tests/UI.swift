@@ -1,6 +1,29 @@
 import AppKit
 import SwiftUI
 
+@MainActor private func checkPeriodTracking() {
+    var period=0
+    let picker=UsagePeriodPicker(period:Binding(get:{period},set:{period=$0}))
+    let host=NSHostingView(rootView:picker)
+    let window=NSWindow(contentRect:NSRect(x:0,y:0,width:135,height:28),styleMask:[],backing:.buffered,defer:false)
+    window.contentView=host
+    func firstSurface(_ view:NSView)->PressTracking.Surface? {
+        if let surface=view as? PressTracking.Surface {return surface}
+        for child in view.subviews {if let result=firstSurface(child) {return result}}
+        return nil
+    }
+    host.layoutSubtreeIfNeeded()
+    guard let surface=firstSurface(host) else {fatalError("统计周期未挂载")}
+    surface.handle?(.press(22))
+    surface.handle?(.drag(88))
+    surface.handle?(.cancel)
+    precondition(period==0,"取消拖动不能提交预览周期")
+    surface.handle?(.press(22))
+    surface.handle?(.drag(88))
+    surface.handle?(.release(88))
+    precondition(period==2,"取消后可正常拖动选择周期")
+}
+
 @MainActor private func checkPanelRecovery() {
     let primary=NSRect(x:0,y:0,width:1280,height:720)
     let side=NSRect(x:-1600,y:-50,width:1600,height:960)
@@ -50,6 +73,7 @@ extension Delegate {
         setbuf(stdout,nil)
         Task { [self] in
             checkPanelRecovery()
+            checkPeriodTracking()
             checkPanelEdges()
             let w=window!
             precondition(w.mainPanel.layer?.cornerCurve == .continuous && w.mainPanel.layer?.masksToBounds==true)
@@ -808,6 +832,9 @@ extension Delegate {
                     search.insertText("3",replacementRange:NSRange(location:NSNotFound,length:0))
                     await pause()
                     precondition(search.string=="23" && w.firstResponder===search)
+                    click(348,91);await pause()
+                    let cleared=w.firstResponder as? NSTextView
+                    precondition(cleared?.string=="","清空搜索后应能直接继续输入")
                 }
                 expectMenu("启动模型")
                 precondition(showingActiveRing && button.image?.tiffRepresentation==idle.tiffRepresentation)
@@ -835,6 +862,16 @@ extension Delegate {
             precondition(ModelBadges.visibleIndices([42,51,30,10],width:176,gap:7)==[0,1,2])
             precondition(ModelBadges.visibleIndices([42,51,30,10],width:175,gap:7)==[0,1])
             precondition(ModelBadges.visibleIndices([42,400,30,25],width:308,gap:7)==[0,2])
+            let strata=LocalModel(backend:.strata,name:"qwen4-35b-a3b-abliterated-ud-q4-k-xl")
+            let fullTags=strata.badges.map{$0.uppercased()}
+            for scale in [CGFloat(1),2] {
+                // At 210 pt the three captions fit only if the quantization is measured in short form.
+                let tags=ModelBadges(labels:fullTags,width:210,scale:scale)
+                precondition(tags.captions==["STRATA","UD-4BIT","去审查"] && tags.visibleLabels==fullTags)
+                precondition(strata.displayTitle(tags.visibleLabels)=="Qwen4 35B-A3B")
+                let narrow=ModelBadges(labels:fullTags,width:190,scale:scale)
+                precondition(strata.displayTitle(narrow.visibleLabels)=="Qwen4 35B-A3B-Abliterated")
+            }
             let initialSharing=m.shareEnabled
             // Direct window dispatch bypasses the missed third click in the app event queue.
             @MainActor func clickPage(_ x:CGFloat,_ y:CGFloat,_ expected:Model.Page?,count:Int=1) async {

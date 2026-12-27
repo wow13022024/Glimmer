@@ -20,8 +20,8 @@ function file(root,rel,data) {
 }
 
 // These partial weights are valid enough to fool a generic GGUF scanner.
-function gguf() {
-    const b=Buffer.alloc(128);
+function gguf(type) {
+    const b=Buffer.alloc(type===undefined ? 128:256);
     b.write('GGUF');
     b.writeUInt32LE(3,4);
     b.writeBigUInt64LE(1n,8);
@@ -31,6 +31,18 @@ function gguf() {
     b.writeUInt32LE(8,52);
     b.writeBigUInt64LE(5n,56);
     b.write('qwen4',64);
+    if (type!==undefined) {
+        b.writeBigUInt64LE(3n,16);
+        b.writeBigUInt64LE(17n,69);
+        b.write('general.file_type',77);
+        b.writeUInt32LE(4,94);
+        b.writeUInt32LE(type,98);
+        b.writeBigUInt64LE(23n,102);
+        b.write('tokenizer.chat_template',110);
+        b.writeUInt32LE(8,133);
+        b.writeBigUInt64LE(6n,137);
+        b.write('Q8_0 !',145);
+    }
     return b;
 }
 
@@ -139,7 +151,7 @@ async function fixture(t,moveData=false) {
     const port=blank.address().port;
     const env={LOCALAPPDATA:local,USERPROFILE:home,PATH:path.dirname(process.execPath),TEMP:home,TMP:home};
     if (moveData) env.STRATA_DATA_DIR=data;
-    const opts={home,env,dataDir:path.join(home,'prefs'),resourcesDir:home,ports:{ollama:port,studio:port,internal:21525}};
+    const opts={home,env,dataDir:path.join(home,'prefs'),resourcesDir:home,ports:{ollama:port,studio:port,internal:0}};
     const app=new Backend(opts);
     t.after(async()=>{
         await app.invoke('quit');
@@ -149,6 +161,39 @@ async function fixture(t,moveData=false) {
     });
     return {app,root,cfg,original,marker,profile,opts,listeners,trunk};
 }
+
+test('Strata 在原名无量化信息时读取安装记录、预处理目录或主权重，忽略附属权重和 KV 精度',options,async t=>{
+    const {cfg,original,opts,trunk}=await fixture(t);
+    const {catalog}=require('../Windows/strata.cjs');
+    const {ggufHeader}=require('../Windows/gguf.cjs');
+    const name='qwen4-35b-a3b';
+    const read=async(primary,installer)=>{
+        fs.writeFileSync(original,JSON.stringify({...cfg,model_name:name,installer,args:cfg.args.map(x=>x===trunk?primary:x)}));
+        const reads=[];
+        const plans=await catalog(opts.home,opts.env,(file,limit)=>{
+            reads.push([path.basename(file),limit]);
+            return ggufHeader(file,limit);
+        });
+        const plan=[...plans.values()].find(Boolean);
+        assert.equal(plan.name,name);
+        assert.equal(plan.config.installer,undefined);
+        assert.equal(reads.length,2);
+        assert.equal(reads.find(([leaf])=>leaf!=='trunk40.gguf')[1],24);
+        return plan.quant;
+    };
+    assert.equal(await read(trunk),'UD-Q4_K_XL');
+    assert.equal(await read(trunk,{quant:'iq3-xxs'}),'IQ3_XXS');
+    const plain=file(path.dirname(path.dirname(trunk)),'default/trunk40.gguf',gguf(15));
+    fs.writeFileSync(cfg.args[cfg.args.indexOf('--ple-gguf')+1],gguf(7));
+    assert.equal(await read(plain,{quant:'unknown'}),'Q4_K_M');
+    fs.writeFileSync(plain,gguf());
+    assert.equal(await read(plain),undefined);
+    for (const [args,tags] of [[[],undefined],[['--mtp','2'],['mtp']],[['--mtp','0'],undefined],[['--mtp','--draft-tokens','0'],undefined]]) {
+        fs.writeFileSync(original,JSON.stringify({...cfg,args:[...cfg.args,...args]}));
+        const plans=await catalog(opts.home,opts.env,ggufHeader);
+        assert.deepEqual([...plans.values()].find(Boolean)?.detectedTags,tags);
+    }
+});
 
 test('首次搜索和添加目录只列出完整 Strata 模型，启动按所选上下文计量并保留原配置',options,async t=>{
     const {app,root,cfg,original,marker}=await fixture(t);
@@ -179,6 +224,43 @@ test('首次搜索和添加目录只列出完整 Strata 模型，启动按所选
     assert.equal((await app.invoke('stop')).phase,'off');
     assert(!fs.existsSync(fs.readFileSync(marker,'utf8')),'应在引擎退出后清理临时配置');
     assert.equal(fs.readFileSync(original,'utf8'),JSON.stringify(cfg));
+});
+
+test('Strata 首次扫描、启动与旧缓存重开使用相同的量化和特性，保留实际选择',options,async t=>{
+    const {app,opts,cfg,original,trunk}=await fixture(t);
+    const slug='qwen4-35b-a3b-abliterated-ud-q4-k-xl';
+    fs.writeFileSync(original,JSON.stringify({...cfg,model_name:slug}));
+    file(opts.home,'Models/alpha.gguf',gguf());
+    const initial=await app.invoke('initialize');
+    const {id,quant}=initial.models.find(m=>m.name===slug);
+    assert.equal(quant,'UD-Q4_K_XL');
+    const check=({selected})=>{
+        assert.equal(selected.id,id);
+        assert.equal(selected.name,slug);
+        assert.equal(selected.path,trunk);
+        assert.deepEqual(selected.badges,['Strata','UD-Q4_K_XL','去审查']);
+        assert.deepEqual(selected.capabilities,['文本']);
+    };
+    check(await app.invoke('select',id));
+    await app.invoke('context',8);
+    const run=await app.invoke('start');
+    assert.equal(run.phase,'ready',run.error);
+    check(run);
+    await app.invoke('stop');
+    const {catalog,catalogSlot}=app.preferences.read();
+    const item=catalog.find(m=>m.id===id);
+    item.badges=['Strata','UD-Q4'];
+    fs.unlinkSync(original); // A rescan could no longer find this profile.
+    for (const old of [undefined,'UD-Q4']) {
+        item.quant=old;
+        fs.writeFileSync(app.preferences.catalogFile(catalogSlot),JSON.stringify(catalog));
+        const reopen=new Backend(opts);
+        try {
+            const restored=await reopen.invoke('initialize');
+            check(restored);
+            assert.equal(restored.context,8);
+        } finally {await reopen.invoke('quit');}
+    }
 });
 
 test('Strata 延迟加载先等服务可用再预热 预热不计入用量',options,async t=>{
@@ -317,7 +399,8 @@ test('Strata 搬移数据目录后仍使用标准组件，显式指定组件时�
     const {app,root,opts}=await fixture(t,true);
     assert.equal((await app.invoke('initialize')).selected?.name,name);
     await app.invoke('context',8);
-    assert.equal((await app.invoke('start')).phase,'ready');
+    const initial=await app.invoke('start');
+    assert.equal(initial.phase,'ready',initial.error);
     await app.invoke('stop');
     const custom=opts.env.STRATA_COMPONENTS_DIR=path.join(opts.home,'单独的组件');
     assert.deepEqual((await app.invoke('scan')).models,[]);

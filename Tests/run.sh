@@ -12,7 +12,7 @@ cat macOS/EngineScheduler.swift Tests/Scheduler.swift | swift -
 cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift Tests/ModelLocations.swift Tests/InferCheck.swift | swift -
 cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 Tests/tiny.py "$d/Tiny.gguf"
-core=(macOS/{Catalog,Strata,ImageModels,InferSSD,Images,Ports,Usage,ModelLibrary,ModelRouting,EngineScheduler,LAN,ChatStream,EngineProcess,ServiceControl,Glimmer}.swift)
+core=(macOS/{Catalog,Strata,ImageModels,InferSSD,Images,Ports,Usage,ModelLibrary,ModelRouting,EngineScheduler,LAN,ChatStream,EngineProcess,ServiceControl,ServiceCatalog,Glimmer}.swift)
 python3 -B Tests/image-engine.py
 swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/ImageCheck.swift -o "$d/Images"
 "$d/Images"

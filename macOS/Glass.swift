@@ -242,6 +242,7 @@ func contextValue(_ k:Double,prefix:String="")->some View {
 
 struct ModelBadges: View {
     let labels: [String]
+    let captions:[String]
     let visible:[Int]
     private let gap:CGFloat=7
     var visibleLabels:[String] {visible.map{labels[$0]}}
@@ -260,8 +261,9 @@ struct ModelBadges: View {
 
     init(labels:[String],width:CGFloat,scale:CGFloat) {
         self.labels=labels
+        captions=labels.map(LocalModel.compactBadge)
         let font=NSFont.glimmer(11,600)
-        let sizes=labels.map {
+        let sizes=captions.map {
             let spacing=CGFloat($0.filter{!$0.isWhitespace}.count)*dataTracking
             return ceil((($0 as NSString).size(withAttributes:[.font:font]).width+spacing)*scale)/scale+18
         }
@@ -273,9 +275,10 @@ struct ModelBadges: View {
     var body: some View {
         HStack(spacing:gap) {
             ForEach(visible,id:\.self) { i in
-                spacedText(labels[i]).lineLimit(1).centeredText(.glimmer(11,600))
+                spacedText(captions[i]).lineLimit(1).centeredText(.glimmer(11,600))
                     .frame(width:sizes[i],height:23)
                     .foregroundStyle(accent).background(accent.opacity(0.09),in:HaloShape.badge)
+                    .accessibilityLabel(labels[i])
             }
             if visible.count < labels.count {
                 Text("···").tracking(1).centeredText(.glimmer(13,600),lift:2)

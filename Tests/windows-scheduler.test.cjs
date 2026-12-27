@@ -75,6 +75,24 @@ test('视频只让行一次，同模型对话可立即共用当前引擎，其�
     (await chat)();
 });
 
+test('视频只在连续的 One 请求中让行，不能改变切换单模型的顺序',async()=>{
+    for (const requests of [
+        [[clip,false],[text,true]],
+        [[clip,true],[text,false]],
+        [[clip,true],[image,false],[text,true]],
+    ]) {
+        const queue=new OneQueue(),finish=await enter(queue,image),order=[];
+        const jobs=requests.map(async ([item,one],index)=>{
+            const leave=await queue.enter(item,new AbortController().signal,undefined,one);
+            order.push(index);
+            leave();
+        });
+        finish();
+        await Promise.all(jobs);
+        assert.deepEqual(order,requests.map((_,index)=>index));
+    }
+});
+
 test('取消等待与加载后释放订阅，切换等到正在进行的准备结束',async()=>{
     const queue=new OneQueue(),gate=Promise.withResolvers();
     const client=new AbortController();

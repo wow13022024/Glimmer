@@ -92,7 +92,12 @@ const identifyEngine=[
 const script=[
     "$ErrorActionPreference='Stop'",
     "$sockets=Get-NetTCPConnection -State Listen | Where-Object { ($_.LocalAddress -in '127.0.0.1','0.0.0.0','::') -and $_.LocalPort -ge 1024 }",
-    'foreach ($group in ($sockets | Group-Object OwningProcess)) {',
+    // An unknown or same-engine process on a wildcard address can share a port.
+    // Check ownership before filtering names, not after identifying the engine.
+    '$unique=foreach ($portGroup in ($sockets | Group-Object LocalPort)) {',
+    '  if (@($portGroup.Group.OwningProcess | Sort-Object -Unique).Count -eq 1) { $portGroup.Group[0] }',
+    '}',
+    'foreach ($group in ($unique | Group-Object OwningProcess)) {',
     '  $owner=[int]$group.Name',
     '  $name=(Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName',
     identifyEngine,
@@ -135,9 +140,15 @@ async function listeners(root=process.platform==='win32' && process.env.SystemRo
             const rule=native.find(([,regex])=>regex.test(match[1]));
             if (rule) names.set(match[2],rule[0]);
         }
+        const owners=new Map();
         for (const line of (sockets || '').split(/\r?\n/)) {
             const match=line.match(/^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$/i);
-            const value=match && listener(names.get(match[2]),Number(match[1]));
+            if (!match) continue;
+            const port=Number(match[1]),pid=match[2];
+            owners.set(port,owners.has(port) && owners.get(port)!==pid ? null:pid);
+        }
+        for (const [port,pid] of owners) {
+            const value=listener(names.get(pid),port);
             if (value) found.add(value);
         }
     }
@@ -238,11 +249,13 @@ function candidates(kind,env,defaults,found,configured,limit=12) {
         else fallback.push(+port);
     }
     const hints=compatible ? configured:[...configured,defaults[kind]];
-    const selected=[...new Set([...explicit,...hints,...live,...fallback].filter(valid))].slice(0,limit);
-    // Keep one observed listener visible without displacing a manually added API.
-    if (selected.length===limit && limit>0 && live.length && !selected.every(p=>explicit.includes(p)) &&
-        !live.some(p=>selected.includes(p))) selected[limit-1]=live[0];
-    return selected;
+    const selected=[...new Set([...explicit,...hints,...live,...fallback].filter(valid))];
+    if (selected.length<=limit) return selected;
+    // Preserve explicit ports and one client hint before filling the remaining budget
+    // with live listeners. Keep their original order for service selection.
+    const priority=[...new Set([...explicit,hints[0],...live,...selected].filter(valid))];
+    const keep=new Set(priority.slice(0,limit));
+    return selected.filter(port=>keep.has(port));
 }
 function parse(text) {
     // Keep strings intact, including URLs and comment delimiters inside them.
@@ -315,10 +328,17 @@ function configs(home,env) {
     }
     return result.filter(entry=>definitions.get(entry.key)===1);
 }
+// A registry host may contain a port. Only the leaf has a model tag.
+function ollamaAlternate(name) {
+    const leaf=name.slice(name.lastIndexOf('/')+1);
+    if (!leaf.includes(':')) return leaf ? name+':latest':undefined;
+    if (/^[^:]+:latest$/.test(leaf)) return name.slice(0,-7);
+}
 function binding(entries,item,catalog=[]) {
     if (!item || item.scoped) return;
     const ollama=item.backend.startsWith('Ollama'),ids=[item.name];
-    if (ollama) ids.push(item.name.endsWith(':latest') ? item.name.slice(0,-7):item.name+':latest');
+    const alternate=ollama && ollamaAlternate(item.name);
+    if (alternate) ids.push(alternate);
     const options=entries.filter(e=>e.models.some(id=>ids.includes(id)) &&
         (!e.kind || (e.kind==='studio' ? item.backend==='LM Studio':ollama)));
     if (options.length!==1) return;
@@ -369,5 +389,5 @@ function sync(entry,port) {
     } catch {} finally {if (created) try {fs.unlinkSync(tmp);} catch {}}
     return false;
 }
-module.exports={valid,localPort,configs,configuredPorts,localAPIKey,binding,sync,dedicated,providerID,originalAPI,listeners,apiEngine,candidates,
+module.exports={valid,localPort,configs,configuredPorts,localAPIKey,binding,ollamaAlternate,sync,dedicated,providerID,originalAPI,listeners,apiEngine,candidates,
     acquireControl,verifyControl,releaseControl};

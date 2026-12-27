@@ -27,7 +27,7 @@ async function wait(fn) {
 
 // Only bind to loopback in tests. Simulate the private interface and peer
 // address at the socket boundary without requiring access to the host LAN.
-async function local(t, answer, autostart=true, owned) {
+async function local(t, answer, autostart=true, owned, preferredPort) {
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-local-'));
     const events=[],devices=[],activity=[],calls=[];
     let interfaces=wifi(), peer='192.168.45.89', base='', busy=false;
@@ -102,6 +102,7 @@ async function local(t, answer, autostart=true, owned) {
         return instance;
     };
     const b=make();
+    if (preferredPort) b.enginePort=preferredPort;
     t.after(async()=>{
         for (const instance of instances) await instance.invoke('quit');
         engine.closeAllConnections();engine.close();
@@ -204,13 +205,13 @@ test('本机按请求切换 One 与具体 ID，局域网仅接受共享 ID，统
 });
 
 test('One 只使用专用 OpenCode 提供商，关闭后恢复原模型配置与端口',async t=>{
-    const {b,dir}=await local(t);
+    // Both listeners are intentionally released and rebound. Keep their
+    // addresses outside the ephemeral pool used by parallel HTTP clients.
+    const {freePort}=require('../Windows/engine-host.cjs');
+    const first=20000+process.pid%8000;
+    const {b,dir}=await local(t,undefined,true,undefined,await freePort(first,first));
     const original=b.s.endpoint;
-    const reserved=http.createServer();
-    reserved.listen({host:'127.0.0.1',port:0});
-    await once(reserved,'listening');
-    const dedicated='http://127.0.0.1:'+reserved.address().port;
-    await new Promise(resolve=>reserved.close(resolve));
+    const dedicated='http://127.0.0.1:'+await freePort(first+100,first+100);
     await b.invoke('stop');
     const config=path.join(dir,'.config','opencode','opencode.jsonc');
     fs.mkdirSync(path.dirname(config),{recursive:true});
@@ -650,14 +651,17 @@ test('切换模式立即撤销原共享的流式请求，重置 Glimmer One 时�
         res.write('data: {"choices":[{"delta":{"content":"始"}}]}\n\n');
     });
     const {shareURL}=await b.invoke('share',true);
-    const key=b.shareKey();
+    const key=b.shareKey(),listener=b.lan.server;
     const ordinary=(await chat({stream:true},{url:shareURL})).body.getReader();
     await ordinary.read();
     const stopped=assert.rejects(ordinary.read());
     const {oneShareURL:url}=await b.invoke('unifiedAccess',true);
     await stopped;
     assert.equal(b.s.shareDevices,0);
-    await assert.rejects(send('/v1/models',{url:shareURL,token:key}));
+    // The OS may reuse a closed ephemeral loopback port for the simulated One NIC.
+    assert.equal(listener.listening,false);
+    assert.notEqual(shareURL,url);
+    assert.equal((await send('/v1/models',{url,token:key})).status,401);
     const one=(await chat({model:'Glimmer One',stream:true},{url,token:b.shareKey(true)})).body.getReader();
     await one.read();
     assert.equal(b.s.oneShareDevices,1);
@@ -1563,6 +1567,31 @@ test('本机 One 只替换对外模型 ID，保留正文、工具参数和实际
     assert.deepEqual([totals.calls,totals.input,totals.output],[4,20,8]);
 });
 
+test('拆分的 UTF-8 BOM 不丢首帧、不漏发错误路径，误标 JSON 时仍按流计量',async t=>{
+    const {b,chat}=await local(t,({messages},res)=>{
+        const kind=messages[0].content;
+        res.writeHead(200,{'Content-Type':kind==='probe'?'application/json':'text/event-stream'});
+        res.write(Buffer.from([0xef]));
+        setImmediate(()=>{
+            res.write(Buffer.from([0xbb,0xbf]));
+            if (kind==='fail') return res.end('event: error\ndata: {"message":"private-path"}\n\n');
+            res.end('data: {"choices":[{"delta":{"content":"开头"}}],"usage":{"prompt_tokens":8,"completion_tokens":2}}\n\ndata: [DONE]\n\n');
+        });
+    });
+    await b.invoke('share',true);
+    const body=content=>({messages:[{role:'user',content}],stream:true});
+    const failure=await (await chat(body('fail'))).text();
+    assert.doesNotMatch(failure,/private-path/);
+    assert.match(failure,/event: error/);
+    for(const kind of ['declared','probe']) {
+        const reply=await localPost(b.s.endpoint,'Glimmer One',body(kind));
+        assert.match(reply.headers.get('content-type'),/event-stream/);
+        assert.match(await reply.text(),/开头/);
+    }
+    const {local:here,lan}=(await b.usageReport(false)).periods[2];
+    assert.deepEqual([here.calls,here.input,here.output,lan.calls],[2,16,4,0]);
+});
+
 test('One 在本机与局域网逐事件解析多行 SSE，保留正文、元数据和独立用量',async t=>{
     const alias='Glimmer One';
     const {b,chat}=await local(t,({model},res)=>{
@@ -1803,7 +1832,7 @@ test('Responses API 普通和流式按实际终态计量，保留截断时返回
             {input_tokens:6,output_tokens:2,input_tokens_details:{cached_tokens:1}}:null};
         if (!stream) return res.end(JSON.stringify(response));
         res.writeHead(200,{'Content-Type':'text/event-stream'});
-        res.end('data: '+JSON.stringify({type:'response.'+input.status,response})+'\n\n');
+        res.end('data: '+JSON.stringify({type:'response.'+input.status,response})+'\n\ndata: [DONE]\n\n');
     });
     let calls=0,reported=0;
     for (const stream of [true,false]) for (const status of ['completed','incomplete','failed','cancelled','queued','in_progress']) {
@@ -1822,10 +1851,136 @@ test('Responses API 普通和流式按实际终态计量，保留截断时返回
     }
 });
 
+test('SSE 事件名标记的失败不能当成完成 请求中断也不计量',async t=>{
+    const {b,chat}=await local(t,(_,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('data: {"choices":[{"delta":{"content":"part"}}],"usage":{"completion_tokens":8}}\n\n');
+        res.end('event: error\r\ndata: {"message":"private-path"}\r\n\r\ndata: [DONE]\n\n');
+    });
+    await b.invoke('share',true);
+    const calls=[()=>chat({stream:true}),()=>localPost(b.s.endpoint,'local-a',{stream:true}),
+        ()=>localPost(b.s.endpoint,'Glimmer One',{stream:true})];
+    for (const [index,call] of calls.entries()) {
+        const text=await (await call()).text();
+        assert.match(text,/part/);
+        assert.match(text,/event: error/);
+        if (index!==1) assert.doesNotMatch(text,/private-path/);
+    }
+    assert.equal((await b.usageReport(false)).periods[2].total.calls,0);
+});
+
+test('上游仅返回错误对象时也释放队列，失败和残留用量不计量，共享不传引擎路径',async t=>{
+    const {b,chat}=await local(t,({stream,prompt},res)=>{
+        const failure='{"error":{"message":"private-path"},"choices":[],"usage":{"completion_tokens":8}}';
+        if (!stream) return res.end(failure);
+        res.writeHead(200,{'Content-Type':prompt || 'text/event-stream'});
+        res.write(prompt ? failure+'\n':'data: '+failure+'\n\n');
+        // No [DONE] or EOF. The next request should still be able to enter.
+    });
+    await b.invoke('share',true);
+    for (const stream of [false,true]) {
+        const response=await chat({stream},{signal:AbortSignal.timeout(2000)});
+        const text=await response.text();
+        assert.match(text,/"error"/);
+        assert.doesNotMatch(text,/private-path/);
+    }
+    for (const prompt of [undefined,'application/x-ndjson','application/json']) {
+        const request=prompt ? {prompt}:{messages:[{role:'user',content:'hello'}]};
+        const reply=await fetch(b.s.endpoint+(prompt?'/api/generate':'/v1/chat/completions'),{
+            method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(2000),
+            body:JSON.stringify({model:'local-a',stream:true,...request})});
+        assert.match(await reply.text(),/"error"/);
+    }
+    assert.equal((await b.usageReport(false)).periods[2].total.calls,0);
+});
+
+test('只用 SSE 事件名声明 Responses 完成也释放队列并准确计量',async t=>{
+    const {b}=await local(t,({input},res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('event: response.'+input+'\r\ndata: {"response":{"usage":{"input_tokens":7,"output_tokens":2}}}\r\n\r\n');
+    });
+    for (const input of ['completed','incomplete','failed','cancelled']) {
+        const reply=await fetch(b.s.endpoint+'/v1/responses',{
+            method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(2000),
+            body:JSON.stringify({model:'local-a',stream:true,input})});
+        assert.match(await reply.text(),new RegExp('event: response\\.'+input));
+    }
+    const {calls,input,output}=(await b.usageReport(false)).periods[2].local;
+    assert.deepEqual([calls,input,output],[2,14,4]);
+});
+
+test('只有结束标记的流不计入本机或网络调用',async t=>{
+    const {b,chat}=await local(t,(_,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.end(': keepalive\n\ndata: [DONE]\n\n');
+    });
+    await b.invoke('share',true);
+    for (const reply of [await chat({stream:true}),await localPost(b.s.endpoint,'local-a',{stream:true})]) {
+        assert.equal(reply.status,200);
+        assert.match(await reply.text(),/\[DONE\]/);
+    }
+    const {local:here,lan}=(await b.usageReport(false)).periods[2];
+    assert.deepEqual([here.calls,lan.calls],[0,0]);
+});
+
+for (const mime of ['text/event-stream','application/x-ndjson','application/json']) {
+    test('终态后上游保持连接仍能切换模型且只计一次 '+mime,async t=>{
+        const responses=mime==='text/event-stream';
+        const last=responses ? 'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":7,"output_tokens":2}}}\n\n'
+            :'{"done":true,"prompt_eval_count":7,"eval_count":2,"response":"ok"}\n';
+        const {b}=await local(t,({stream},res)=>{
+            if (!stream) return res.end('{"choices":[{"message":{"content":"next"}}]}');
+            res.writeHead(200,{'Content-Type':mime});
+            res.write(last);
+        });
+        const fields=responses ? {input:'hello'}:{prompt:'hello'};
+        const reply=await fetch(b.s.endpoint+(responses?'/v1/responses':'/api/generate'),{
+            method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(3000),
+            body:JSON.stringify({model:'local-a',stream:true,...fields})
+        });
+        assert.equal(reply.status,200);
+        assert.equal(await reply.text(),last);
+        const {calls,input,output}=(await b.usageReport(false)).periods[2].local;
+        assert.deepEqual([calls,input,output],[1,7,2]);
+        const next=await localPost(b.s.endpoint,'local-b');
+        assert.equal(next.status,200);
+        assert.match(await next.text(),/next/);
+    });
+}
+
 function localPost(base,model,fields={},route='/v1/chat/completions',headers={}) {
     return fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json',...headers},
         body:JSON.stringify({model,messages:[{role:'user',content:'hello'}],...fields})});
 }
+
+for (const shared of [false,true]) test((shared?'共享':'本机')+'流式对话只回收写入停滞的连接，保留等待首字的请求',{timeout:6000},async t=>{
+    let engine,downstream;
+    const {b,chat}=await local(t,(_,res)=>{
+        engine=res;
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.flushHeaders();
+    });
+    if (shared) await b.invoke('share',true);
+    const flush=http.ServerResponse.prototype.flushHeaders;
+    t.mock.method(http.ServerResponse.prototype,'flushHeaders',function(){
+        if (this.req.headers['x-test-stall']) downstream=this;
+        return flush.call(this);
+    });
+    const headers={'X-Test-Stall':'yes'};
+    const reply=await (shared ? chat({stream:true},{headers}):localPost(b.s.endpoint,'local-a',{stream:true},undefined,headers));
+    const reader=reply.body.getReader();
+    assert.equal(downstream.socket.timeout,240000);
+    downstream.emit('timeout');
+    assert(!downstream.destroyed);
+    engine.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
+    assert.match(Buffer.from((await reader.read()).value).toString(),/hello/);
+    // Simulate a blocked write without filling the platform-specific TCP send buffer.
+    Object.defineProperty(downstream,'writableNeedDrain',{value:true});
+    downstream.emit('timeout');
+    await assert.rejects(reader.read());
+    await wait(()=>engine.destroyed && !b.s.apiGenerating && !b.local.pending() && !b.lan?.busy);
+    assert.equal((await b.usageReport(false)).periods[2].total.calls,0);
+});
 
 for (const shared of [false,true]) test((shared?'共享':'本机')+'回复已发送但连接延迟关闭时可切换模型，计量仅一次',async t=>{
     const {b,chat,base}=await local(t);
@@ -2205,6 +2360,28 @@ test('本机流式回复即使漏报类型也要及时输出首帧，并正确�
     assert.equal((await b.usageReport(false)).periods[2].local.calls,1);
 });
 
+test('本机连接只接收一次生成请求，关闭前不启动无法返回的后续请求',{timeout:5000},async t=>{
+    const selected={id:'t',name:'text',backend:'Ollama'};
+    const gate=Promise.withResolvers();
+    let activations=0;
+    const close=await openLocal({port:0,snapshot:()=>({models:[selected],selected,one:false,ready:true}),
+        activate:async ()=>{activations++;await gate.promise;throw Error('probe');}});
+    const client=require('node:net').connect(close.port,'127.0.0.1');
+    t.after(()=>{gate.resolve();client.destroy();close();});
+    const body=JSON.stringify({model:selected.name,messages:[{role:'user',content:'hi'}]});
+    const message='POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: '+body.length+'\r\n\r\n'+body;
+    let reply='';
+    client.on('data',chunk=>reply+=chunk);
+    client.write(message.repeat(3));
+    await wait(()=>activations);
+    const ended=once(client,'close');
+    gate.resolve();
+    await ended;
+    assert.equal(reply.match(/HTTP\/1.1/g)?.length,1);
+    assert.equal(activations,1);
+    await wait(()=>!close.pending());
+});
+
 test('One 同一文本模型可并发，排队后失效的空请求不能切回旧模型',{timeout:6000},async t=>{
     const {alias,openLocal}=require('../Windows/lan.cjs');
     const text={id:'t',name:'text',backend:'Ollama'},film={id:'v',name:'clip',backend:'Diffusers',imageMode:'video'};
@@ -2309,6 +2486,35 @@ function selectMedia(b,video=false) {
     b.apply(item,false);
     return {item,base};
 }
+
+test('本机与共享的媒体回包只返回单个成功结果及规范用量',async t=>{
+    const route='/v1/images/generations';
+    const {b,send}=await local(t,({prompt},res)=>{
+        const image={b64_json:png,path:'/private/path'};
+        const data=prompt==='multiple' ? [image,image]:[image];
+        res.end(JSON.stringify({status:prompt,model:'/private/path',data,
+            usage:{path:'/private/path',prompt_tokens:5,prompt_tokens_details:{cached_tokens:2},completion_tokens:9}}));
+    });
+    const {item,base}=selectMedia(b);
+    await b.invoke('share',true);
+    for (const call of [prompt=>send(route,{body:{model:item.name,prompt}}),
+        prompt=>fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:item.name,prompt})})]) {
+        for (const prompt of ['failed','cancelled','multiple','completed']) {
+            const reply=await call(prompt),raw=await reply.text();
+            assert.doesNotMatch(raw,/private/);
+            assert.equal(reply.status,prompt==='completed'?200:502);
+            if (prompt==='completed') {
+                const output=JSON.parse(raw);
+                assert.deepEqual(output.data,[{b64_json:png}]);
+                assert.equal(output.usage.total_tokens,14);
+                assert.equal(output.usage.prompt_tokens_details.cached_tokens,2);
+            }
+        }
+    }
+    const {local:here,lan}=b.usage.snapshot(item).periods[2];
+    for (const count of [here,lan])
+        assert.deepEqual([count.calls,count.input,count.output,count.cache,count.images],[1,3,9,2,1]);
+});
 
 for (const video of [false,true]) test((video?'视频':'图片')+' 点名和 One 的本机、共享与内置请求共用单槽，取消和超额不计量',{timeout:8000},async t=>{
     const route=video?'/v1/videos/generations':'/v1/images/generations';

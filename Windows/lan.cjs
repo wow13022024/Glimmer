@@ -221,9 +221,10 @@ function sseData(lines) {
 }
 
 // Buffer at most one bounded SSE event or NDJSON row, never the whole stream.
-async function* meter(source,stream,include,onUsage,native=false,publicID,chatResponse) {
-    const usage=new ReplyUsage();
-    let complete=false,failed=false,overflow=false,done=false,saving,reply;
+async function* meter(source,stream,include,onUsage,native,publicID,chatResponse,responses,shared) {
+    const usage=new ReplyUsage(),protectErrors=shared || !!publicID;
+    let complete=false,failed=false,overflow=false,done=false,sawChoices=false,saving,reply;
+    let firstEvent=!native;
     // Clients may disconnect at [DONE] before the upstream HTTP stream closes.
     function record() {
         if (!failed && onUsage) saving=onUsage(usage.result());
@@ -231,23 +232,42 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
     }
     // Keep the requested One ID and hide managed mistral.rs paths without
     // rewriting generated text, tool arguments or other user data.
+    const backendError=JSON.stringify({error:{message:'本机模型服务不可用'}});
     function serialize(obj) {
-        if (!object(obj) || ReplyUsage.failed(obj)) return JSON.stringify({error:{message:'本机模型服务不可用'}});
+        if (!object(obj) || ReplyUsage.failed(obj)) return backendError;
         for (const row of [obj,obj.response]) if (object(row) && Object.hasOwn(row,'model')) row.model=publicID;
         return JSON.stringify(obj);
     }
     function frame(raw) {
+        // SSE ignores one initial UTF-8 BOM, including before an error event.
+        if (firstEvent) {
+            firstEvent=false;
+            if (raw.charCodeAt(0)===0xfeff) raw=raw.slice(1);
+        }
         const lines=native ? null:raw.split(/\r?\n/);
         const data=native ? raw.trim():sseData(lines);
         const meta=publicID && lines ? lines.filter(s=>/^(?:event|id|retry):[\w.\- ]*$/.test(s)).map(s=>s+'\n').join(''):'';
         if (!data) return native ? null:publicID ? meta:raw;
+        // Some workers declare the terminal state only in the SSE envelope.
+        const event=lines?.findLast(s=>s.startsWith('event:'))?.slice(6).trim();
+        if (ReplyUsage.failureEvent(event)) {
+            failed=done=true;
+            return protectErrors ? 'event: '+event+'\ndata: '+backendError+'\n':raw;
+        }
         if (!native && data==='[DONE]') {
-            done=true;record();
+            done=true;
+            // A bare marker is not a generation. Responses has its own terminal events.
+            if (!responses && (sawChoices || usage.counts)) record();
             return publicID ? meta+'data: [DONE]\n':raw;
         }
         let obj;
-        try {obj=JSON.parse(data);} catch {if (publicID) throw new Invalid();return raw;}
-        if (!consume(obj)) return null;
+        try {obj=JSON.parse(data);} catch {
+            if (!protectErrors) return raw;
+            failed=done=true;
+            return native ? backendError:'data: '+backendError+'\n';
+        }
+        if (!consume(obj,event)) return null;
+        if (shared && failed) return 'data: '+backendError+'\n';
         if (emptyLimit(obj)) return meta+'data: '+outputLimitError+'\n';
         return publicID ? (native ? serialize(obj):meta+'data: '+serialize(obj)+'\n'):raw;
     }
@@ -263,20 +283,24 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
         }
         return choice?.finish_reason==='length';
     }
-    function consume(obj) {
+    function consume(obj,event) {
         if (!object(obj)) return true;
-        if (native && typeof obj.done==='boolean') stream=true;
+        if (native && (typeof obj.done==='boolean' || ReplyUsage.failed(obj))) stream=true;
         const status=obj.response?.status ?? obj.status;
         if (ReplyUsage.failed(obj) || (obj.done===true && ['load','unload'].includes(obj.done_reason))) failed=true;
+        sawChoices ||= Array.isArray(obj.choices) && obj.choices.length>0;
         const counts=usage.update(obj);
-        // Responses can stop at the token limit without a separate [DONE] event.
-        if (status==='incomplete' || obj.type==='response.incomplete') {
+        const incomplete=status==='incomplete' || obj.type==='response.incomplete' || event==='response.incomplete';
+        const completed=status==='completed' || obj.type==='response.completed' || event==='response.completed';
+        // Release the engine on a protocol terminator, not finish_reason (usage may follow).
+        if (stream && (failed || native && obj.done===true || responses && (completed || incomplete))) done=true;
+        if (incomplete) {
             if (!usage.counts) failed=true;
             record();
         } else if (!stream) complete=status!=='queued' && status!=='in_progress';
-        else if (obj.done===true || status==='completed' || obj.type==='response.completed') record();
-        else if (obj.choices?.[0]?.finish_reason) complete=true;
-        return !counts || include || obj.choices?.length!==0;
+        else if (obj.done===true || completed) record();
+        else if (!responses && obj.choices?.[0]?.finish_reason) complete=true;
+        return failed || !counts || include || obj.choices?.length!==0;
     }
     if (stream) {
         let pending='',event='';
@@ -288,7 +312,7 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
             for (const line of lines) {
                 const end=native || line==='' || line==='\r';
                 if (overflow || event.length+line.length>262144) {
-                    if (publicID) throw new Invalid();
+                    if (protectErrors) throw new Invalid();
                     send+=event+line+'\n';
                     overflow=!end;
                 } else if (!end) {
@@ -306,7 +330,7 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
                 }
             }
             if (overflow || event.length+pending.length>262144) {
-                if (publicID) throw new Invalid();
+                if (protectErrors) throw new Invalid();
                 send+=event+pending;
                 event=pending='';overflow=true;
             }
@@ -329,7 +353,7 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
                 const text=decoder.decode(chunk,{stream:true});
                 pending+=text;
                 if ((size+=chunk.length)>4194304) {
-                    if (publicID) throw new Invalid();
+                    if (protectErrors) throw new Invalid();
                     pending='';overflow=true;
                 }
                 else if (document!==true && text.includes('\n')) {
@@ -341,6 +365,7 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
                         for (const line of lines) {
                             const value=frame(line);
                             if (publicID && value!==null) send+=value+'\n';
+                            if (done) break;
                         }
                     }
                 }
@@ -348,12 +373,13 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
             if (saving) {await saving;saving=null;}
             if (publicID) {
                 if (send) yield send;
-                continue;
+            } else {
+                if (reply) {yield reply;reply=null;}
+                // Some native services use a single JSON document without a newline.
+                if (!overflow && document===undefined && size===chunk.length) reply=chunk;
+                else yield chunk;
             }
-            if (reply) {yield reply;reply=null;}
-            // Some native services use a single JSON document without a newline.
-            if (!overflow && document===undefined && size===chunk.length) reply=chunk;
-            else yield chunk;
+            if (done) return;
         }
         if (overflow) complete=!stream;
         else if (pending.trim()) {
@@ -365,7 +391,7 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
         let size=0;
         for await (const chunk of source) {
             if ((size+=chunk.length)<=4194304) parts.push(chunk);
-            else if (publicID) throw new Invalid();
+            else if (protectErrors) throw new Invalid();
             else {
                 if (parts.length) {yield Buffer.concat(parts);parts.length=0;}
                 yield chunk;
@@ -376,14 +402,15 @@ async function* meter(source,stream,include,onUsage,native=false,publicID,chatRe
             let obj;
             reply=Buffer.concat(parts);
             try {obj=JSON.parse(reply.toString('utf8'));} catch {
-                yield publicID ? serialize(null):reply;
+                yield protectErrors ? backendError:reply;
                 return;
             }
             consume(obj);
             if (emptyLimit(obj)) {
                 chatResponse.statusCode=422;
                 reply=outputLimitError;
-            } else if (publicID) reply=serialize(obj);
+            } else if (shared && (failed || !object(obj))) reply=backendError;
+            else if (publicID) reply=serialize(obj);
         }
     }
     if (complete) record();
@@ -413,10 +440,11 @@ async function forward(gateway,body,res,signal,onUsage,localRoute,publicID) {
 // Inspect only the first non-whitespace byte, then return all bytes to the parser.
 async function looksLikeSSE(upstream) {
     const parts=[];
+    const decoder=new TextDecoder();
     let bytes=0;
     for await (const chunk of upstream.iterator({destroyOnReturn:false})) {
         parts.push(chunk);
-        const first=chunk.toString('utf8',0,512-bytes).trimStart()[0];
+        const first=decoder.decode(chunk.subarray(0,512-bytes),{stream:true}).trimStart()[0];
         bytes+=chunk.length;
         if (first || bytes>=512) {
             // Put bytes back before the iterator can observe EOF.
@@ -467,7 +495,14 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicI
         // Keep the slot through the final write so a mode switch cannot cut
         // off a download. A peer that stops reading must eventually let it go.
         res.setTimeout(controlIdleMs,()=>res.destroy());
-        return json(res,200,result.body);
+        // result() guarantees a single validated base64 value. Write it directly
+        // so serializing a video doesn't allocate a second 43 MiB string.
+        if (res.destroyed || res.writableEnded) return;
+        const {created,data,usage}=result.body;
+        res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','Connection':'close'});
+        res.write('{"created":'+created+',"data":[{"b64_json":"');
+        res.write(data[0].b64_json,'ascii');
+        return res.end('"}],"usage":'+JSON.stringify(usage)+'}');
     }
     if ((!localRoute || publicID) && upstream.statusCode!==200) {
         upstream.destroy();
@@ -484,11 +519,16 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicI
     res.setHeader('Connection','close');
     res.setHeader('Cache-Control','no-store');
     res.setHeader('X-Content-Type-Options','nosniff');
+    // A paused consumer can outlive the upstream socket. Do not time out a
+    // healthy model that is still thinking with no output waiting to be sent.
+    res.setTimeout(controlIdleMs,()=>{
+        if (res.writableNeedDrain || res.writableLength || res.writableEnded) res.destroy();
+    });
     if (stream) res.flushHeaders();
     if (!generating || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
     const ollamaJSON=!stream && (route==='/api/chat' || route==='/api/generate') && body.stream!==false;
     const chat=route==='/v1/chat/completions' && !(body.n>1) ? res:null;
-    await pipeline(upstream,source=>meter(source,stream,include,onUsage,native || ollamaJSON,publicID,chat),res,{signal});
+    await pipeline(upstream,source=>meter(source,stream,include,onUsage,native || ollamaJSON,publicID,chat,route==='/v1/responses',!localRoute),res,{signal});
 }
 
 const localRoutes=['/v1/chat/completions','/v1/completions','/v1/responses','/api/chat','/api/generate','/api/show',...images.routes];
@@ -635,6 +675,9 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
         } finally {active.delete(abort);}
     });
     server.maxConnections=16;
+    // Responses close the connection. Do not launch additional generations
+    // for pipelined requests whose replies could never reach that client.
+    server.maxRequestsPerSocket=1;
     server.requestTimeout=15000;
     await new Promise((resolve,reject)=>{
         server.once('error',reject);

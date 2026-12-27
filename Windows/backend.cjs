@@ -9,12 +9,12 @@ const os = require('node:os');
 const {randomBytes,createHash} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
-const {Activation,launchChild,stopChild,memoryPressure,waitForRelease}=require('./lifecycle.cjs');
+const {Activation,launchChild,stopChild,memoryPressure,waitForRelease,cancelIdle,resetIdle}=require('./lifecycle.cjs');
 const {OneQueue}=require('./scheduler.cjs');
 const {ViewState}=require('./view-state.cjs');
 const strata=require('./strata.cjs');
-const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,capabilityFlag,readMetadata,entry,cleanName,key,validLimit,contextLimit,rules:{ggufTypes}}=require('./model-metadata.cjs');
-const {ggufHeader,readGGUF,inspectGGUF,ggufTitle,nonChatName,auxiliary}=require('./gguf.cjs');
+const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,detectTags,exactQuant,entry,entryID,cleanName,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
+const {ggufHeader,inspectOllamaWeight,inspectGGUF,auxiliary}=require('./gguf.cjs');
 const images=require('./images.cjs');
 const direct=require('./engines.cjs');
 const {locations,localPath}=require('./discovery.cjs');
@@ -25,8 +25,7 @@ const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host
 const catalogVersion=6;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
-const profileEngines=new Map([[ST,strata],['PolyStrata',forks],['ProjectMaya',forks]]);
-const profileAPI=kind=>profileEngines.has(apiLabels.get(kind));
+const {profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,apiOwner,apiID,combine,listServices,mistralModels}=require('./service-catalog.cjs');
 const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
 const fileEngines=new Set(['InferSSD','Basalt-Ada','mistral.rs']);
@@ -34,26 +33,7 @@ const saveError = '未能保存模型偏好，请检查应用数据目录权限�
 const authVariables=new Map([['polystrata','STRATA_API_KEY'],['projectmaya','MAYA_API_KEY'],
     ['basalt-ada','BASALT_ADA_API_KEY'],['inferssd','LLAMA_API_KEY']]);
 const validServiceKey=value=>typeof value==='string' && /^[!-~]{1,4096}$/.test(value);
-const {serviceStatus,mistralModels,mistralOperation,unloadControlled}=require('./service-control.cjs');
-function loadedService(m) {
-    return localChat(m) && !m.alias_of && m.is_loaded!==false && m.is_ready!==false &&
-        ['','loaded','ready','running','active','serving'].includes(serviceStatus(m));
-}
-async function mistralControl({port,signal,item},{instance,observed}) {
-    const listing=await request(port,'/v1/models',null,{signal,timeout:2000});
-    const rows=mistralModels(listing.data);
-    if (rows.length!==1 || rows[0].id!==instance || !localPath(instance) ||
-        key(path.join(instance,'config.json'))!==key(path.normalize(item.path)))
-        throw new NoticeError('运行模型已变化 请刷新模型列表');
-    if (observed && !loadedService(rows[0])) throw new NoticeError('模型已停止运行');
-    if (serviceStatus(rows[0])!=='loaded' || !(await fsp.stat(item.path).catch(()=>null))?.isFile()) return;
-    const handle=await portsAPI.acquireControl(port,'mistralrs');
-    if (!handle) return;
-    const status=await mistralOperation(port,instance,signal).catch(()=>null);
-    if (observed && (status==='unloaded' || status==='reloading')) throw new NoticeError('模型已停止运行');
-    if (status==='loaded') return handle;
-}
-const modelOrder = new Intl.Collator('zh-CN',{numeric:true});
+const {serviceStatus,serviceActivity,loadedService,acquireService,unloadControlled}=require('./service-control.cjs');
 // Only display our own short messages, never file paths or raw service errors.
 const errorText = e => {
     if (e instanceof NoticeError) return e.message;
@@ -75,10 +55,10 @@ function processorModel() {
         .replace(/\s+/g,' ').trim();
 }
 
-async function readObject(file,manifest=false) {
+async function readObject(file,manifest=false,limit=32*1024*1024) {
     try {
         const stat = await fsp.stat(file);
-        if (!stat.isFile() || stat.size > 32 * 1024 * 1024) return null;
+        if (!stat.isFile() || stat.size > limit) return null;
         const raw=await fsp.readFile(file);
         const data=JSON.parse(raw.toString('utf8'));
         return manifest ? {data,digest:createHash('sha256').update(raw).digest('hex')}:data;
@@ -102,11 +82,14 @@ function directModel(plan,gguf) {
     if (plan.modelName) m.modelName=plan.modelName;
     m.maxContext=plan.maxContext;
     m.quant=plan.quant;
+    m.detectedTags=plan.detectedTags;
+    m.layerPrecisions=plan.layerPrecisions;
     m.capabilities=plan.capabilities?.length ? plan.capabilities:['文本'];
     if (plan.backend==='mistral.rs') m.format='SAFETENSORS';
     if (gguf) {
         m.format='GGUF';
         m.ggufQuant=gguf.ggufQuant;
+        m.detectedTags=gguf.detectedTags;
         m.modelName=gguf.modelName;
     }
     return readMetadata(m);
@@ -135,10 +118,11 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
         const m=entry(plan.backend,plan.name,plan.file,plan.size);
         m.maxContext=plan.maxContext;
         m.quant=plan.quant;
+        m.detectedTags=plan.detectedTags;
         entries.set(m.id,readMetadata(m,{type:'llm',capabilities:{vision:plan.vision}}));
     }
     let remaining=100000;
-    const imageRuntimes=new Map();
+    const imageRuntimes=new Map(),ollamaHeaders=new Map();
     const safetensors=installed.Seppia || installed['mistral.rs'];
     const headers={weights:2048,image:256,Basalt:256,Seppia:256,OpenVINO:256,safetensors:256};
     function candidate(name) {
@@ -178,6 +162,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
             m=entry(ST,plan.name,file,plan.size);
             m.maxContext=plan.maxContext;
             m.quant=plan.quant;
+            m.detectedTags=plan.detectedTags;
             readMetadata(m,{type:'llm',capabilities:{vision:plan.vision}});
         } else if (plan===null || strata.prepared.test(real) || /\.strata$/i.test(file)) {
             return incomplete();
@@ -248,18 +233,20 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
             const config=blob(manifest.config);
             const info=config ? await readObject(config):null;
             if ((config && !info) || /^mlx$/i.test(info?.runner) || info?.remote_host || info?.remote_model ||
-                (Array.isArray(info?.capabilities) && info.capabilities.length && !info.capabilities.includes('completion'))) continue;
+                !ollamaCompletion(info)) continue;
             // /api/tags includes the configuration blob in the total size.
             const bytes = manifest.layers.reduce((s,l)=>s+(Number(l?.size)||0), Number(manifest.config?.size)||0);
             const m = entry(OL, name, repo, bytes);
             m.manifest={file,digest:parsed.digest};
             const main=blob(manifest.layers.find(l=>l?.name==='config.json'));
-            const primary=main && await readObject(main);
+            const primary=main===config ? info:main && await readObject(main);
             if (primary) readMetadata(m,primary);
-            if (info) readMetadata(m,info);
+            const sidecar=blob(manifest.layers.find(l=>l?.name==='hf_quant_config.json'));
+            if (sidecar) detectTags(m,await readObject(sidecar,false,4*1024*1024) || {});
+            if (info && info!==primary) readMetadata(m,info);
             m.maxContext=contextLimit(primary) ?? contextLimit(info);
             if (/^gguf$/i.test(info?.model_format || manifest.format) && !ollamaWeights(manifest.layers)) continue;
-            if (!entries.has(m.id) && await localRepository(m,parsed,()=>active() && --remaining>=0)) entries.set(m.id,readMetadata(m));
+            if (!entries.has(m.id) && await localRepository(m,parsed,()=>active() && --remaining>=0,ollamaHeaders)) entries.set(m.id,readMetadata(m));
         }
     }
     // A full search includes weights registered outside indexed libraries. An
@@ -279,10 +266,6 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
     return [...entries.values()];
 }
 
-function digestOf(item) {
-    return typeof item.digest==='string' ? item.digest.toLowerCase().replace(/^sha256:/,''):undefined;
-}
-
 function conversationId(item) {
     const digest=item?.manifest?.digest;
     // Usage may also be linked by size. Sharing a private conversation requires the exact manifest.
@@ -292,14 +275,14 @@ function conversationId(item) {
 }
 
 // Only the exact manifest can authorize reusing another process or falling back to disk.
-async function localRepository(item,manifest,active=()=>true) {
+async function localRepository(item,manifest,active=()=>true,headers) {
     const {file,digest}=item.manifest || {};
     if (!localPath(file) || !digest) return;
     const pos=file.search(/[\\/]manifests(?:-v2)?[\\/]/i);
     if (pos<0) return;
     const root=path.parse(file).root;
     const repo=pos<root.length ? root:file.slice(0,pos);
-    if (entry(OL,item.name,repo).id!==(item.usageID || item.id)) return;
+    if (entryID(OL,item.name,repo)!==(item.usageID || item.id)) return;
     const parsed=manifest || await readObject(file,true);
     if (parsed?.digest!==digest || /^mlx$/i.test(parsed.data?.runner) ||
         !Array.isArray(parsed.data?.layers) || !parsed.data.layers.length || parsed.data.layers.length>20000) return;
@@ -312,139 +295,9 @@ async function localRepository(item,manifest,active=()=>true) {
         const blob=path.join(repo,'blobs',part.digest.replace(':','-'));
         const stat=await fsp.stat(blob).catch(()=>null);
         if (!stat?.isFile() || !stat.size || (part.size!=null && stat.size!==part.size)) return;
-        if (part===weights) {
-            const header=await ggufHeader(blob).catch(()=>null);
-            if (!header || !readGGUF(header,stat.size,manifest ? item:{...item})) return;
-        }
+        if (part===weights && !await inspectOllamaWeight(blob,stat,manifest ? item:null,headers)) return;
     }
     return repo;
-}
-
-function localChat(item) {
-    const output=[item?.architecture?.output_modalities,item?.output_modalities,item?.modalities?.output,item?.capabilities?.output]
-        .find(v=>Array.isArray(v) && v.length);
-    if (output && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
-    const excluded=/^(?:(?:text[-_])?embeddings?|feature[-_]extraction|decision|rerank(?:er|ing)?|tts|asr|speech[-_]to[-_]text|automatic[-_]speech[-_]recognition|text[-_]to[-_](?:speech|image|video)|image[-_]to[-_](?:image|video)|(?:image|video)[-_]generation|image[-_]edit(?:ing)?|transcription)$/i;
-    if (excluded.test(item?.type) || excluded.test(item?.task) ||
-        /^(?:failed|error)$/i.test(item?.status?.value ?? item?.status ?? item?.state)) return false;
-    if ((profileAPI(item?.apiEngine) || profileAPI(item?.owned_by)) && item.alias_of) return false;
-    const caps=item?.capabilities;
-    const active=Array.isArray(caps) ? caps:caps && typeof caps==='object' ?
-        Object.keys(caps).filter(k=>capabilityFlag(caps[k])===true):[];
-    // A text prompt or a vision input is not evidence that a media worker can answer chats.
-    if ((!output && active.some(c=>typeof c==='string' && excluded.test(c))) ||
-        (typeof item?.id==='string' && nonChatName.test(path.win32.basename(item.id)))) {
-        const hints=[item.type,item.task,...active];
-        if (!hints.some(v=>typeof v==='string' && /^(?:llm|text|chat|completion|chat[-_]completions?|text[-_]generation)$/i.test(v))) return false;
-    }
-    return item && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model &&
-        item.owned_by!=='glimmer' && (!item.object || item.object==='model');
-}
-function apiOwner(item) {
-    const owner=item.owned_by;
-    if (typeof owner!=='string' || !owner) return '';
-    return /^[\w.-]{1,64}$/.test(owner) ? owner:'#'+createHash('sha256').update(owner).digest('hex');
-}
-function apiID(item) {
-    // Manual endpoints remain pinned. A named engine can move only when its
-    // model ID and owner are unambiguous across the active instances.
-    const source=item.apiEngine ? [item.apiEngine,item.owner,item.scoped?item.servicePort:''].join(':'):item.servicePort;
-    return [API,source,item.name].join('|');
-}
-function combine(files, api, studio, compatible, previous=[]) {
-    const models = new Map(files.map(m=>[m.id, m]));
-    // Compatibility listings can omit the native endpoint's remote and embedding flags.
-    const nativePorts=new Set([...(api?.models || []),...(studio?.models || [])].map(m=>m.servicePort));
-    const ollama=(api?.models || []).filter(m=>cleanName(m.name) && !m.remote_host && !m.remote_model && m.size>0 &&
-        (!Array.isArray(m.capabilities) || !m.capabilities.length || m.capabilities.includes('completion')));
-    const lm=(studio?.models || []).filter(m=>m.type==='llm' && cleanName(m.key) && !m.remote_host && !m.remote_model);
-    const scoped=new Set(previous.filter(m=>m.scoped).map(m=>m.id));
-    const olByName=Map.groupBy(ollama,m=>m.name);
-    const lmByName=Map.groupBy(lm,m=>m.key);
-    function setService(m,item,multiple) {
-        m.servicePort=item.servicePort;
-        // Preserve a port-scoped identity if another server with the same name disappears.
-        const scopedID=[m.backend,item.servicePort,m.name].join('|');
-        if (multiple || scoped.has(scopedID)) {
-            m.scoped=true;
-            m.id=scopedID;
-        }
-    }
-    for (const item of ollama) {
-        const m = entry(LIVE, item.name, '', item.size);
-        setService(m,item,olByName.get(m.name).length>1);
-        m.digest=digestOf(item);
-        m.maxContext=contextLimit(item);
-        models.set(m.id,readMetadata(m,item));
-    }
-    // Also match a manually added folder against already discovered local services.
-    const disk=Map.groupBy(files.filter(m=>m.backend===OL),m=>m.name);
-    const live=Map.groupBy([...models.values()].filter(m=>m.backend===LIVE),m=>m.name);
-    for (const [name,services] of live) {
-        const copies=disk.get(name);
-        if (!copies) continue;
-        for (const m of services) {
-            const matches=copies.filter(d=>d.size===m.size && (!m.digest || d.manifest?.digest===m.digest));
-            if (matches.length!==1 || services.filter(s=>s.size===m.size &&
-                    (!s.digest || matches[0].manifest?.digest===s.digest)).length!==1) continue;
-            const [copy]=matches;
-            // A detached repository can be relinked only by an exact digest, never by size alone.
-            if (m.usageID && m.usageID!==copy.id && (m.manifest || !m.digest)) continue;
-            models.delete(copy.id);
-            m.usageID=copy.id;
-            if (m.digest) m.manifest=copy.manifest;
-            if (!m.capabilities.length) m.capabilities=copy.capabilities;
-            m.quant ||= copy.quant;
-            m.ggufQuant ||= copy.ggufQuant;
-            m.dflash ||= copy.dflash;
-            m.maxContext=copy.maxContext ?? m.maxContext;
-            readMetadata(m);
-        }
-    }
-    // /api/tags may omit details already fetched by /api/show. Never reuse disk links or identities.
-    for (const cached of previous) {
-        if (cached.backend!==LIVE || !cached.digest) continue;
-        const m=live.get(cached.name)?.find(item=>item.servicePort===cached.servicePort &&
-            item.size===cached.size && item.digest===cached.digest);
-        if (!m) continue;
-        if (!m.maxContext && validLimit(cached.maxContext)) m.maxContext=cached.maxContext;
-        if (!m.capabilities.length) m.capabilities=cached.capabilities;
-        if (!m.quant && cached.quant) m.quant=cached.quant;
-        if (!m.ggufQuant && cached.ggufQuant) m.ggufQuant=cached.ggufQuant;
-        if (m.dflash==null && cached.dflash===true) m.dflash=true;
-        readMetadata(m);
-    }
-    for (const item of lm) {
-        const m = entry(LM, item.key, '', item.size_bytes);
-        setService(m,item,lmByName.get(m.name).length>1);
-        m.maxContext=contextLimit(item);
-        models.set(m.id,readMetadata(m,item));
-    }
-    const apis=(compatible?.models || []).filter(item=>localChat(item) && !nativePorts.has(item.servicePort));
-    const installed=files.filter(m=>profileEngines.has(m.backend));
-    const profileKey=m=>m.apiEngine+'|'+m.id;
-    const strataPorts=Map.groupBy(apis.filter(item=>profileAPI(item.apiEngine)),profileKey);
-    const bySource=Map.groupBy(apis,item=>[item.apiEngine,apiOwner(item),item.id].join('|'));
-    for (const records of bySource.values()) for (const item of records) {
-        if (profileAPI(item.apiEngine) && strataPorts.get(profileKey(item))?.length===1 &&
-            installed.filter(m=>m.backend===apiLabels.get(item.apiEngine) && m.name===item.id).length===1) continue;
-        const m=entry(API,item.id);
-        if (path.win32.isAbsolute(item.id) || /\.gguf$/i.test(item.id)) {
-            const parts=item.id.split(/[\\/]+/).filter(Boolean);
-            const snapshot=parts.at(-2)==='snapshots' && parts.at(-3)?.startsWith('models--');
-            m.modelName=(snapshot && parts.at(-3).split('--').at(-1)) || ggufTitle(item.id) || undefined;
-        }
-        m.servicePort=item.servicePort;
-        m.owner=apiOwner(item);
-        if (item.apiEngine) {
-            m.apiEngine=item.apiEngine;
-            m.scoped=records.length>1 || scoped.has(apiID({...m,scoped:true}));
-        }
-        m.id=apiID(m);
-        m.maxContext=contextLimit(item);
-        models.set(m.id,readMetadata(m,item));
-    }
-    return [...models.values()].sort((a,b)=>modelOrder.compare(a.modelName || a.name,b.modelName || b.name) || a.backend.localeCompare(b.backend));
 }
 
 class Backend {
@@ -489,6 +342,9 @@ class Backend {
         this.revision=0;
         const catalog=Array.isArray(saved?.catalog) && saved.catalog.every(m=>m && cleanName(m.name) &&
             (m.modelName===undefined || ([GG,API,'Seppia','OpenVINO','InferSSD','mistral.rs'].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
+            (m.layerPrecisions===undefined || (Array.isArray(m.layerPrecisions) && m.layerPrecisions.length<=16 &&
+                m.layerPrecisions.every(v=>typeof v==='string' && v.length<=32 && exactQuant(v)))) &&
+            (m.detectedTags===undefined || (Array.isArray(m.detectedTags) && m.detectedTags.every(v=>typeof v==='string' && v.length<=32))) &&
             (m.ggufQuant===undefined || ggufTypes.includes(m.ggufQuant)) &&
             (!images.video(m) || (Array.isArray(m.videoSizes) && m.videoSizes.length>0 && m.videoSizes.length<=128 &&
                 m.videoSizes.every(size=>typeof size==='string' && /^[1-9]\d{2,3}x[1-9]\d{2,3}$/.test(size)))) &&
@@ -499,7 +355,14 @@ class Backend {
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
             Array.isArray(m.badges) && Array.isArray(m.capabilities))
             ? saved.catalog:null;
-        if (catalog) for (const item of catalog) readMetadata(item);
+        if (catalog) for (const item of catalog) {
+            // Older scanners could persist only the first part of a hyphenated label.
+            if (item.quant && (item.backend===ST || /\.(?:basalt|seppia)$/i.test(item.path))) {
+                const full=nameQuant(item.backend===ST ? item.name:item.path);
+                if (full?.startsWith(item.quant+'_')) item.quant=full;
+            }
+            readMetadata(item);
+        }
         // Keep explicitly added ports even when a manual refresh finds their service offline.
         const portsSaved=Array.isArray(saved?.apiPorts) ? saved.apiPorts :
             (catalog || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
@@ -845,42 +708,15 @@ class Backend {
         return request(port,'/props',null,{signal,timeout:1500,upstreamKey:await this.serviceKey(port,found,entries)});
     }
     async services(kind,found,entries,signal,singlePort,...skipPorts) {
-        const studio=kind==='studio', compatible=kind==='compatible';
         const candidates=singlePort ? [singlePort]:portsAPI.candidates(kind,this.env,this.ports,found,
             portsAPI.configuredPorts(kind,entries,this.apiRoutes));
         // Never rediscover the launcher itself as another model service, even when no model is loaded.
         const ports=candidates.filter(port=>port!==this.local?.port && !skipPorts.includes(port) &&
             !(this.track?.child && port===this.track.port) &&
             !(this.track?.closeLocal && port===this.track.clientPort));
-        const fallback=[],native=[],denied=[];
-        const groups=await Promise.all(ports.map(async port=>{
-            const upstreamKey=compatible ? await this.serviceKey(port,found,singlePort ? undefined:entries):undefined;
-            const listing=await request(port,compatible?'/v1/models':studio?'/api/v1/models':'/api/tags',null,{timeout:1500,signal,upstreamKey}).catch(error=>{
-                if (compatible && [401,403].includes(error.statusCode)) denied.push(port);
-                if (!compatible && [404,405,501].includes(error.statusCode)) fallback.push('compatible:'+port);
-                if (!compatible && [401,403].includes(error.statusCode)) native.push(port);
-            });
-            if (listing?.error) return [];
-            const items=compatible?listing?.data:listing?.models;
-            // Some compatible servers return a generic 200 response on unknown paths.
-            // Only an explicit port check may try /v1/models in that case.
-            if (!compatible && singlePort && listing && !Object.hasOwn(listing,'models')) fallback.push('compatible:'+port);
-            if (!Array.isArray(items)) return [];
-            // An empty native catalogue is authoritative, including when the port was also added by hand.
-            if (!compatible) native.push(port);
-            const apiEngine=compatible && !this.apiPorts.has(port) ? portsAPI.apiEngine(found,port):undefined;
-            if (apiEngine==='mistralrs') return mistralModels(items).map(m=>({...m,servicePort:port,apiEngine}));
-            // A manually connected server may omit its owner. Prefer its real ID over advertised aliases.
-            const ids=compatible && new Set(items.filter(m=>!m?.alias_of && localChat(m)).map(m=>m.id));
-            return items.filter(m=>m && typeof m==='object' && !(ids && m.alias_of && ids.has(m.alias_of)))
-                .map(m=>({...m,servicePort:port,apiEngine}));
-        }));
-        const byName=new Map();
-        for (const model of groups.flat()) {
-            const key=model.servicePort+'|'+(compatible?model.id:studio?model.key:model.name);
-            if (!byName.has(key)) byName.set(key,model);
-        }
-        return {models:[...byName.values()],fallback,native,denied};
+        return listServices(kind,ports,signal,singlePort,
+            port=>this.apiPorts.has(port) ? undefined:portsAPI.apiEngine(found,port),
+            port=>this.serviceKey(port,found,singlePort ? undefined:entries));
     }
     invalidateCatalog() {
         this.preferences.invalidate();
@@ -1192,7 +1028,10 @@ class Backend {
                 const model=ok.data.find(m=>m?.id===(track.instance || item.name) && !m.alias_of);
                 if (!model) throw new NoticeError('引擎返回的模型与所选模型不符');
                 if (!localChat(model)) throw new NoticeError('模型加载失败 请检查模型格式和可用内存');
-                if (/^(loading|reloading|starting|initializing)$/i.test(model.status?.value ?? model.status ?? model.state)) continue;
+                const activity=serviceActivity(model);
+                if (activity==='pending') continue;
+                if (activity==='unloaded' && item.backend==='mistral.rs') throw new NoticeError('引擎未加载所选模型');
+                if (activity==='invalid') throw new NoticeError('未确认引擎模型状态');
                 readMetadata(item,model);
                 track.actual=[model.context_length,model.meta?.n_ctx,model.max_model_len].find(validLimit) ||
                     (item.backend==='OpenVINO' ? null:ctx);
@@ -1201,10 +1040,11 @@ class Backend {
                 const model=ok.data.find(m=>m?.id===item.name && !m.alias_of);
                 if (!model) throw new NoticeError('引擎返回的模型与所选模型不符');
                 if (!localChat(model)) throw new NoticeError('模型加载失败 请检查模型配套文件');
-                const status=String(model.status?.value ?? model.status ?? model.state).toLowerCase();
-                if (['loading','starting','initializing'].includes(status)) continue;
+                const activity=serviceActivity(model);
+                if (activity==='pending') continue;
+                if (activity==='invalid') throw new NoticeError('未确认引擎模型状态');
                 // A lazy server lists the model before its weights have been loaded.
-                track.lazy=status==='unloaded';
+                track.lazy=activity==='unloaded';
                 readMetadata(item,model);
                 track.actual=[model.context_length,model.meta?.n_ctx].find(validLimit) || Math.min(ctx,plan.maxContext);
             }
@@ -1362,7 +1202,7 @@ class Backend {
         const matches=m=>{
             if (m.remote_host || m.remote_model) return false;
             if (studio) return m.key===item.name && m.type==='llm' && (!item.size || item.size===m.size_bytes);
-            if (m.name!==item.name || m.size!==item.size) return false;
+            if (m.name!==item.name || m.size!==item.size || !ollamaCompletion(m)) return false;
             const digest=disk ? item.manifest?.digest:item.digest;
             return digest ? digest===digestOf(m):!disk;
         };
@@ -1412,25 +1252,31 @@ class Backend {
         const live=lists.flatMap(r=>r.models);
         const services=combine([],null,null,{models:live},this.s.models);
         const candidates=[];
-        for (const {models} of lists) {
+        const byEndpoint=new Map(services.map(m=>[m.servicePort+'|'+m.name,m]));
+        const byID=new Map(this.s.models.map(m=>[m.id,m]));
+        const byKind=Map.groupBy(this.s.models,m=>m.backend);
+        const sources=Map.groupBy(live,m=>m.apiEngine+'|'+m.id);
+        for (const {models,ambiguous} of lists) {
             if (llamaAPI(models[0]?.apiEngine) || models[0]?.apiEngine==='mistralrs') {
                 // Only attach a verified disk file, never a guessed alias or a router's idle model.
-                if (models.length!==1 || !loadedService(models[0])) continue;
+                if (models.length!==1 || ambiguous.has(models[0]) || !loadedService(models[0])) continue;
                 const plan=await this.fileService(models,undefined,found);
                 if (!plan || !current()) continue;
                 const backend=models[0].apiEngine==='mistralrs' ? 'mistral.rs':GG;
-                const files=this.s.models.filter(m=>m.backend===backend && key(path.normalize(m.path))===plan.file);
+                const files=(byKind.get(backend) || []).filter(m=>key(path.normalize(m.path))===plan.file);
                 if (files.length===1 && (!only || only===files[0])) candidates.push({item:files[0],plan});
                 continue;
             }
-            for (const meta of models.filter(loadedService)) {
+            for (const meta of models) {
+                if (ambiguous.has(meta) || !loadedService(meta)) continue;
                 if (!serviceStatus(meta) && !meta.is_loaded && !meta.is_ready && models.length!==1) continue;
                 const port=meta.servicePort,kind=apiLabels.get(meta.apiEngine);
-                const service=services.find(m=>m.servicePort===port && m.name===meta.id);
+                const service=byEndpoint.get(port+'|'+meta.id);
                 if (!service) continue;
-                let item=this.s.models.find(m=>m.id===service.id && m.servicePort===port);
+                let item=byID.get(service.id);
+                if (item?.servicePort!==port) item=undefined;
                 let plan={port,meta};
-                const files=this.s.models.filter(m=>m.backend===kind);
+                const files=byKind.get(kind) || [];
                 if (fileEngines.has(kind) && files.length) {
                     const active=await this.fileService(models,undefined,found);
                     const matching=active && files.filter(m=>key(path.normalize(m.path))===active.file);
@@ -1438,7 +1284,7 @@ class Backend {
                         item=matching[0];
                         plan=active;
                     }
-                } else if (profileAPI(meta.apiEngine) && live.filter(m=>m.id===meta.id && m.apiEngine===meta.apiEngine).length===1) {
+                } else if (profileAPI(meta.apiEngine) && sources.get(meta.apiEngine+'|'+meta.id)?.length===1) {
                     const matching=files.filter(m=>m.name===meta.id);
                     if (matching.length===1) item=matching[0];
                 }
@@ -1449,7 +1295,7 @@ class Backend {
         if (!current()) return;
         // Restored catalogs may predate these listeners. Keep all choices when several are running.
         if (!only && candidates.length>1) {
-            const additions=candidates.filter(({item})=>item.backend===API && !this.s.models.some(m=>m.id===item.id));
+            const additions=candidates.filter(({item})=>item.backend===API && !byID.has(item.id));
             if (additions.length) {
                 this.s.models=this.s.models.concat(additions.map(c=>c.item));
                 this.save();
@@ -1471,11 +1317,11 @@ class Backend {
         signal.throwIfAborted();
         if (plan.fresh || profileEngines.has(item.backend) && plan.exe) {
             if (plan.fresh) {
-                const {modelName,quant,ggufQuant,capabilities,badges,size,maxContext,format}=plan.fresh;
-                Object.assign(item,{modelName,quant,ggufQuant,capabilities,badges,size,maxContext,format});
+                const {modelName,quant,ggufQuant,detectedTags,layerPrecisions,capabilities,badges,size,maxContext,format}=plan.fresh;
+                Object.assign(item,{modelName,quant,ggufQuant,detectedTags,layerPrecisions,capabilities,badges,size,maxContext,format});
                 if (images.enabled(item)) item.imageLimit=plan.fresh.imageLimit;
             } else {
-                Object.assign(item,{quant:plan.quant,size:plan.size,maxContext:plan.maxContext});
+                Object.assign(item,{quant:plan.quant,detectedTags:plan.detectedTags,size:plan.size,maxContext:plan.maxContext});
                 readMetadata(item,{type:'llm',capabilities:{vision:plan.vision}});
             }
             this.restoreContext(item);
@@ -1493,15 +1339,8 @@ class Backend {
                 if (plan.meta?.apiEngine && plan.meta.apiEngine!==engine)
                     throw new NoticeError('本机引擎已变化 请刷新模型列表');
                 track.upstreamKey=await this.serviceKey(track.port,found);
-                if (engine==='mistralrs' && item.backend==='mistral.rs') track.control=await mistralControl(track,plan);
-                else if (authVariables.has(engine)) {
-                    const id=plan.instance || item.name;
-                    const listing=await request(track.port,'/v1/models',null,{signal,timeout:2000,upstreamKey:track.upstreamKey});
-                    const rows=listing.data?.filter(m=>m.alias_of!==id);
-                    if (plan.observed && !rows?.some(m=>m.id===id && loadedService(m))) throw new NoticeError('模型已停止运行');
-                    if (rows?.filter(row=>row.id===id).length===1)
-                        track.control=await portsAPI.acquireControl(track.port,engine);
-                }
+                if (authVariables.has(engine) || (engine==='mistralrs' && item.backend==='mistral.rs'))
+                    track.control=await acquireService(track,plan,engine);
             }
             if (!waking && !this.local && this.s.unifiedPort) await freePort(this.ports.ollama,track.clientPort,true,track.port);
             if (item.backend===GG || fileEngines.has(item.backend)) track.instance=plan.instance;
@@ -1557,7 +1396,7 @@ class Backend {
         } else if (item.backend===OL || item.backend===LIVE) {
             const show=await query('/api/show',{model:name});
             if (show.remote_host || show.remote_model) throw new NoticeError('仅支持本机模型。');
-            if (Array.isArray(show.capabilities) && !show.capabilities.includes('completion'))
+            if (!ollamaCompletion(show,false))
                 throw new NoticeError('该模型不支持文字对话。');
             readMetadata(item,show);
             updateLimit(contextLimit(show.model_info));
@@ -1754,19 +1593,19 @@ class Backend {
             idle:()=>this.armIdle(track)
         };
     }
+    canSleep(track) {
+        return !!track && this.track===track && !this.closed && this.s.idleEnabled && this.s.phase==='ready' &&
+            !this.s.sleeping && !track.borrowed && !!(track.child || track.loaded);
+    }
     armIdle(track,retry=false) {
         if (!track) return;
-        clearTimeout(track.idle);
-        track.idle=null;
-        if (this.closed || this.track!==track || !this.s.idleEnabled || this.s.phase!=='ready' ||
-            this.s.sleeping || track.borrowed || !(track.child || track.loaded)) return;
-        track.idle=setTimeout(()=>this.sleep(track),retry ? 1000:this.s.idleMinutes*60000).unref();
+        if (!this.canSleep(track)) return cancelIdle(track);
+        resetIdle(track,retry ? 1000:this.s.idleMinutes*60000,()=>this.sleep(track));
     }
     sleep(track) {
-        if (this.track!==track || this.closed || !this.s.idleEnabled || this.s.phase!=='ready' ||
-            this.s.sleeping || track.borrowed || !(track.child || track.loaded)) return;
+        if (!this.canSleep(track)) return;
         if (this.preflight || this.updateBusy()) return this.armIdle(track,true);
-        clearTimeout(track.idle);
+        cancelIdle(track);
         const readySince=this.s.readySince;
         track.parking=this.unload(track).then(released=>{
             if (!released && !track.signal.aborted) {
@@ -1858,7 +1697,7 @@ class Backend {
             if (this.lan || this.s.shareError || this.s.oneShareError) this.closeShare(this.s.unifiedAccess);
         } else if (!failed && !keepOne) this.lan?.disconnectClients();
         if (!failed && !next?.request) this.local?.disconnect();
-        clearTimeout(track.idle);
+        cancelIdle(track);
         track.abort.abort();
         track.chat?.abort();
         this.push({phase:'stopping',sleeping:false,waking:false,apiGenerating:false});

@@ -24,6 +24,27 @@ async function waitForRelease(wanted,read=memoryPressure) {
     for (let i=0;i<6 && wanted() && read()==='low';i++) await delay(100);
 }
 
+// The idle deadline belongs to the current engine. Refresh the same timeout
+// after chat activity, but replace it for a different duration or a busy retry.
+function cancelIdle(track) {
+    clearTimeout(track.idle);
+    track.idle=null;
+    track.idleDelay=0;
+}
+
+function resetIdle(track,ms,park) {
+    if (track.idle && track.idleDelay===ms) {
+        track.idle.refresh();
+        return;
+    }
+    cancelIdle(track);
+    track.idleDelay=ms;
+    const timer=track.idle=setTimeout(()=>{
+        if (track.idle!==timer) return;
+        cancelIdle(track);
+        return park();
+    },ms).unref();
+}
 
 // Share one preflight/load, not one uninterruptible wait. A disconnected client
 // should release its request body even while other clients still need the engine.
@@ -108,4 +129,4 @@ async function stopChild(track,stopTree) {
     }
 }
 
-module.exports={memoryPressure,waitForRelease,Activation,waitForExit,launchChild,stopChild};
+module.exports={memoryPressure,waitForRelease,cancelIdle,resetIdle,Activation,waitForExit,launchChild,stopChild};

@@ -62,19 +62,27 @@ struct UsageCount: Codable, Equatable {
 // Strata and llama.cpp can send usage and timings in either order.
 // Keep only numeric snapshots for one request, never add overlapping totals.
 struct ReplyUsage {
-    private var prompt:Int?,generated:Int?,total:Int?,hits:Int?
+    private var prompt:Int?,generated:Int?,total:Int?,hits:Int?,misses:Int?
+    var explicitZeroCache:Bool {hits==0}
+    var explicitTotal:Int? {total}
     private var breakdown:UsageCount?
     private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
     private var first:TimeInterval?, last:TimeInterval?
 
     private var counts:UsageCount? {
-        guard prompt != nil || generated != nil || total != nil || breakdown != nil else{return nil}
         // A complete llama.cpp breakdown can fill gaps only when it agrees with the reply.
         var input=prompt,output=generated,cache=0
         if let t=breakdown,(prompt==nil || prompt==t.input+t.cache),(generated==nil || generated==t.output),
            (total==nil || total==t.total) {
             input=t.input+t.cache; output=t.output; cache=t.cache
         }
+        // A complete cache hit/miss pair describes the input even when the output is unknown.
+        if input==nil,let misses,let hits {
+            let paired=misses+hits
+            let fits=total.map { sum in output.map{paired+$0==sum} ?? (paired<=sum) } ?? true
+            if paired<=Int32.max,fits {input=paired}
+        }
+        guard input != nil || output != nil || total != nil else{return nil}
         if let hits,let input,hits<=input {cache=hits}
         var c=UsageCount(calls:1,reported:1,input:(input ?? 0)-cache,output:output ?? 0,cache:cache)
         if input==nil {c.missingInput=1}
@@ -83,29 +91,33 @@ struct ReplyUsage {
         return c
     }
 
+    static func failureEvent(_ event:String)->Bool {
+        ["response.failed","response.cancelled","response.canceled","error"].contains(event)
+    }
     static func failed(_ obj:Object)->Bool {
         func hasError(_ data:Object)->Bool {
             guard let error=data["error"] else{return false}
             return !(error is NSNull)
         }
-        let response=obj["response"] as? Object ?? obj
-        let choice=(obj["choices"] as? [Object])?.first
+        let response=obj["response"] as? Object ?? [:]
+        let choices=obj["choices"] as? [Object] ?? []
         let errors=["failed","cancelled","canceled","error"]
-        return hasError(obj) || hasError(response) || errors.contains(response["status"] as? String ?? "")
-            || errors.contains(choice?["finish_reason"] as? String ?? obj["done_reason"] as? String ?? "")
-            || ["response.failed","response.cancelled","response.canceled","error"].contains(obj["type"] as? String ?? "")
+        return hasError(obj) || hasError(response) || errors.contains(obj["status"] as? String ?? "")
+            || errors.contains(response["status"] as? String ?? "") || errors.contains(obj["done_reason"] as? String ?? "")
+            || choices.contains{errors.contains($0["finish_reason"] as? String ?? "")}
+            || failureEvent(obj["type"] as? String ?? "")
     }
 
     private func hasOutput(_ obj:Object)->Bool {
-        let choice=(obj["choices"] as? [Object])?.first
-        let delta=choice?["delta"] as? Object ?? obj["message"] as? Object
         func text(_ value:Any?)->Bool {(value as? String)?.isEmpty==false}
-        if text(choice?["text"]) || text(obj["response"]) {return true}
-        if let delta {
-            if ["content","reasoning_content","reasoning","thinking"].contains(where:{text(delta[$0])}) {return true}
-            let tool=(delta["tool_calls"] as? [Object])?.first?["function"] as? Object
-            if text(tool?["arguments"]) {return true}
+        func hasDelta(_ value:Any?)->Bool {
+            guard let delta=value as? Object else{return false}
+            if text(delta["content"]) || text(delta["reasoning_content"]) || text(delta["reasoning"]) ||
+                text(delta["thinking"]) || text((delta["function_call"] as? Object)?["arguments"]) {return true}
+            return (delta["tool_calls"] as? [Object])?.contains{text(($0["function"] as? Object)?["arguments"])}==true
         }
+        if text(obj["response"]) || hasDelta(obj["message"]) {return true}
+        if (obj["choices"] as? [Object])?.contains(where:{text($0["text"]) || hasDelta($0["delta"])})==true {return true}
         return text(obj["delta"]) && ["response.output_text.delta","response.reasoning_text.delta",
                                       "response.function_call_arguments.delta"].contains(obj["type"] as? String ?? "")
     }
@@ -134,14 +146,24 @@ struct ReplyUsage {
         // Identify cache-only events for stream filtering even when a count is invalid.
         let details=(usage?["prompt_tokens_details"] as? Object)?["cached_tokens"]
         let alternate=(usage?["input_tokens_details"] as? Object)?["cached_tokens"]
-        let native=obj["prompt_eval_cached_count"]
-        var reported=input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil
+        let native=obj["prompt_eval_cached_count"],direct=usage?["prompt_cache_hit_tokens"]
+        let miss=number(usage?["prompt_cache_miss_tokens"])
+        var reported=input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil || direct != nil || miss != nil
         if reported {
             // A cache-only frame can precede the first prompt, but not carry across a revision.
             if let input,let prompt,input != prompt {total=nil;hits=nil}
             if let output,let generated,output != generated {total=nil}
             prompt=input ?? prompt; generated=output ?? generated; total=sum ?? total
-            let cached=number(details) ?? number(alternate) ?? number(native)
+            let cached=number(details) ?? number(alternate) ?? number(native) ?? number(direct)
+            // Pair split cache fields without mixing different revisions of the prompt.
+            if prompt==nil {
+                if let cached,let hits,cached != hits {misses=nil}
+                if let direct,number(direct) != cached {misses=nil}
+                else if let miss {
+                    if let misses,misses != miss {hits=nil}
+                    misses=miss
+                }
+            }
             if let cached,cached<=(prompt ?? Int.max) {hits=cached}
         }
         if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
@@ -151,23 +173,27 @@ struct ReplyUsage {
             }
             reported=true
         }
-        let tokens=predicted ?? output
-        // A late partial timing must not displace a duration for the final token count.
-        if let predicted,let final=counts?.output,timing?.tokens==final,predicted != final {return reported}
-        if (times?["predicted_n"] == nil || predicted != nil), tokens != nil || timing?.tokens==nil {
+        let tokens=predicted ?? output,current=generated ?? breakdown?.output
+        // Bind an unnumbered duration once. A later output revision needs a new duration.
+        if let current,current>0 {
+            if timing?.tokens==nil {timing?.tokens=current}
+            if timing?.tokens==current,tokens != current {return reported}
+        }
+        if times?["predicted_n"] == nil || predicted != nil {
             let eval=metric(obj["eval_duration"]) ?? 0
             let ms=metric(times?["predicted_ms"]) ?? 0
             // mistral.rs reports prompt and completion timings separately.
             let seconds=eval>0 ? eval/1e9:ms>0 ? ms/1000:(metric(usage?["total_completion_time_sec"]) ?? 0)
             let rate=metric(times?["predicted_per_second"] ?? (obj["stats"] as? Object)?["tokens_per_second"] ??
                             usage?["avg_compl_tok_per_sec"])
-            if seconds>0 || (rate ?? 0)>0 {timing=(tokens,seconds,eval>0 ? nil:rate)}
+            if seconds<86400,seconds>0 || (rate ?? 0)>0 {timing=(tokens ?? current,seconds,eval>0 ? nil:rate)}
         }
         return reported
     }
 
     var result:UsageCount? {
-        guard var result=counts, result.output>0 else{return counts}
+        guard var result=counts else{return nil}
+        guard result.output>0 else{return result}
         if let timing,timing.tokens==nil || timing.tokens==result.output {
             // A single end token can have a placeholder duration and an explicit zero rate.
             if result.output==1 && timing.rate==0 {return result}
@@ -189,16 +215,21 @@ struct ReplyUsage {
 // Keep at most one bounded SSE event, NDJSON row or non-streaming JSON reply.
 // A client that didn't request usage must not receive an extra choices:[] event.
 struct ReplyMeter {
-    var streaming=false, includeUsage=false, native=false
+    static let utf8BOM=Data([0xef,0xbb,0xbf])
+    private var firstEvent=true
+    var streaming=false, includeUsage=false, native=false, responses=false
     var publicID:String?
+    var shared=false
+    private var protectErrors:Bool {shared || publicID != nil}
+    private static let backendError=Data(#"{"error":{"message":"本机模型服务不可用"}}"#.utf8)
     static let outputLimitMessage="输出上限不足 请提高上限或关闭思考"
     static let outputLimitError=Data(#"{"error":{"message":"\#(outputLimitMessage)","type":"invalid_request_error","code":"empty_output_limit"}}"#.utf8)
     var checkChatLimit=false
     private(set) var emptyLimit=false
-    var holdingJSON:Bool {checkChatLimit && !streaming && !overflow}
+    var holdingJSON:Bool {(checkChatLimit || shared) && !streaming && !overflow}
     private var buffer=Data(), overflow=false
     private var measured=ReplyUsage()
-    private var finished=false, failed=false, terminal=false
+    private var finished=false, failed=false, terminal=false, sawChoices=false
     private var usage:UsageCount? {finished && !failed ? measured.result ?? UsageCount(calls:1):nil}
     var terminalUsage:UsageCount? {terminal ? usage:nil}
     private var lineHasContent=false
@@ -209,7 +240,7 @@ struct ReplyMeter {
         var output=Data()
         if !streaming {
             // Pass large plain replies through before the pending HTTP write reaches its 4 MiB limit.
-            if holdingJSON && publicID==nil && buffer.count+data.count>limit/2 {
+            if holdingJSON && !protectErrors && buffer.count+data.count>limit/2 {
                 checkChatLimit=false
                 output=buffer
                 output.append(data)
@@ -224,7 +255,7 @@ struct ReplyMeter {
                         let line=buffer[..<end]
                         if !line.allSatisfy({$0==9 || $0==13 || $0==32}) {
                             guard let obj=(try? JSONSerialization.jsonObject(with:line)) as? Object,
-                                  obj["done"] is Bool else {
+                                  obj["done"] is Bool || ReplyUsage.failed(obj) else {
                                 native=false // Retain a pretty-printed document for finish().
                                 break
                             }
@@ -235,10 +266,11 @@ struct ReplyMeter {
                             }
                         }
                         buffer.removeFirst(end-buffer.startIndex+1)
+                        if streamEnded {break}
                     }
                 }
             }
-            return publicID==nil && !holdingJSON && output.isEmpty ? data:output
+            return !protectErrors && !holdingJSON && output.isEmpty ? data:output
         }
         var remaining=data[...]
         while !remaining.isEmpty {
@@ -249,8 +281,13 @@ struct ReplyMeter {
             let complete=end != nil && (native || !lineHasContent)
             if end != nil {lineHasContent=false}
             if overflow || buffer.count+part.count>limit {
-                if publicID==nil {output.append(buffer);output.append(part)}
-                else {failed=true}
+                if protectErrors {
+                    failed=true;streamEnded=true
+                    output.append(Data("data: ".utf8)+Self.backendError+Data([10,10]))
+                    buffer.removeAll()
+                    return output
+                }
+                output.append(buffer);output.append(part)
                 buffer.removeAll();overflow = !complete
             }else{
                 buffer.append(part)
@@ -274,24 +311,31 @@ struct ReplyMeter {
             obj["response"]=response
         }
         if !failed,let data=try? JSONSerialization.data(withJSONObject:obj,options:.withoutEscapingSlashes) {return data}
-        return Data(#"{"error":{"message":"本机模型服务不可用"}}"#.utf8)
+        return Self.backendError
     }
 
     private mutating func consumeFrame()->Data {
         var metadata=Data(),payload=Data()
+        var event=""
         if native {
             guard !buffer.allSatisfy({$0==9 || $0==10 || $0==13 || $0==32}) else{return Data()}
             payload=buffer
         }else{
+            // SSE ignores one initial UTF-8 BOM, including before an error event.
+            if firstEvent {
+                firstEvent=false
+                if buffer.starts(with:Self.utf8BOM) {buffer.removeFirst(Self.utf8BOM.count)}
+            }
             // Join data fields within one event. Preserve unmodified wire bytes for
             // named clients, and only safe event metadata when relabeling for One.
             for line in buffer.split(separator:10) {
                 if line.starts(with:"data:".utf8) {
                     if !payload.isEmpty {payload.append(10)}
                     payload.append(line.dropFirst(5))
-                }else if publicID != nil {
+                }else if publicID != nil || line.starts(with:"event:".utf8) {
                     let field=String(decoding:line,as:UTF8.self).trimmingCharacters(in:.newlines)
-                    if field.wholeMatch(of:#/(?:event|id|retry):[A-Za-z0-9_. \-]*/#) != nil {
+                    if field.hasPrefix("event:") {event=field.dropFirst(6).trimmingCharacters(in:.whitespaces)}
+                    if publicID != nil,field.wholeMatch(of:#/(?:event|id|retry):[A-Za-z0-9_. \-]*/#) != nil {
                         metadata.append(contentsOf:field.utf8)
                         metadata.append(10)
                     }
@@ -299,16 +343,26 @@ struct ReplyMeter {
             }
             let first=payload.first{$0 != 32 && $0 != 9 && $0 != 13 && $0 != 10}
             if first==nil {return publicID==nil ? buffer:metadata+Data([10])}
+            // Some workers declare the terminal state only in the SSE envelope.
+            if ReplyUsage.failureEvent(event) {
+                failed=true;streamEnded=true
+                guard protectErrors else{return buffer}
+                return Data("event: \(event)\ndata: ".utf8)+Self.backendError+Data([10,10])
+            }
             if first==91,String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
-                streamEnded=true;terminal=true;finished=true
+                streamEnded=true;terminal=true
+                // A marker alone is not a generation. Responses has its own terminal events.
+                if !responses {finished = finished || sawChoices || measured.result != nil}
                 return publicID==nil ? buffer:metadata+Data("data: [DONE]\n\n".utf8)
             }
         }
         guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? Object else{
-            if publicID != nil {failed=true;return Data()}
-            return buffer
+            guard protectErrors else{return buffer}
+            failed=true;streamEnded=true
+            return native ? Self.backendError+Data([10]):Data("data: ".utf8)+Self.backendError+Data([10,10])
         }
-        if consume(obj) {return Data()}
+        if consume(obj,event:event) {return Data()}
+        if shared,failed {return Data("data: ".utf8)+Self.backendError+Data([10,10])}
         if emptyLimit {
             emptyLimit=false
             return metadata+Data("data: ".utf8)+Self.outputLimitError+Data([10,10])
@@ -321,12 +375,13 @@ struct ReplyMeter {
         return metadata
     }
 
-    private mutating func consume(_ obj:[String:Any],now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
+    private mutating func consume(_ obj:[String:Any],event:String="",now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
         let response=obj["response"] as? [String:Any] ?? obj
         let status=response["status"] as? String ?? ""
-        let event=obj["type"] as? String ?? ""
+        let type=obj["type"] as? String ?? ""
         if ReplyUsage.failed(obj) {failed=true}
         let choices=obj["choices"] as? [[String:Any]]
+        if choices?.isEmpty==false {sawChoices=true}
         if checkChatLimit,let choices,let choice=choices.first {
             // A tool call, refusal or earlier visible delta can be the entire result.
             let msg=(choice["delta"] ?? choice["message"]) as? Object
@@ -340,7 +395,7 @@ struct ReplyMeter {
         }
         let hasCounts=measured.update(obj,now:now)
         // Responses can stop at the token limit without a separate [DONE] event.
-        if status=="incomplete" || event=="response.incomplete" {
+        if status=="incomplete" || type=="response.incomplete" || event=="response.incomplete" {
             if measured.result==nil {failed=true}
             terminal=true;finished=true
         }else if let done=obj["done"] as? Bool {
@@ -351,10 +406,14 @@ struct ReplyMeter {
             }
         }else if !streaming {
             finished=status != "queued" && status != "in_progress"
-        }else if status=="completed" || event=="response.completed" {
+        }else if status=="completed" || type=="response.completed" || event=="response.completed" {
             terminal=true;finished=true
-        }else if choices?.first?["finish_reason"] is String {finished=true}
-        return hasCounts && !includeUsage && choices?.isEmpty==true
+        }else if !responses,choices?.first?["finish_reason"] is String {finished=true}
+        // Chat usage may follow finish_reason. Only the actual protocol terminator ends delivery.
+        if (native && obj["done"] as? Bool==true) || (responses && streaming && terminal) || ((streaming || native) && failed) {
+            streamEnded=true
+        }
+        return !failed && hasCounts && !includeUsage && choices?.isEmpty==true
     }
 
     mutating func finish()->(tail:Data,usage:UsageCount?) {
@@ -366,6 +425,10 @@ struct ReplyMeter {
             let object=overflow ? nil : (try? JSONSerialization.jsonObject(with:buffer)) as? Object
             if let object {_=consume(object)} else {failed=true}
             tail=relabeled(object ?? [:],publicID)
+        }else if shared {
+            if !overflow,let object=(try? JSONSerialization.jsonObject(with:buffer)) as? Object {_=consume(object)}
+            else {failed=true}
+            if failed {tail=Self.backendError}
         }else if overflow {
             finished=true
         }else if let obj=(try? JSONSerialization.jsonObject(with:buffer)) as? [String:Any] {
@@ -645,7 +708,10 @@ actor OpenCodeUsage {
             SELECT date(time_created/1000,'unixepoch','localtime') day,
                 json_extract(data,'$.tokens.input') prompt,json_extract(data,'$.tokens.output') generated,
                 coalesce(json_extract(data,'$.tokens.cache.read'),0) cached,
-                json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') ms
+                CASE WHEN json_type(data,'$.time.firstToken') IN ('integer','real')
+                    AND json_type(data,'$.time.streamed') IN ('integer','real')
+                    AND json_extract(data,'$.time.firstToken')>=0
+                    THEN json_extract(data,'$.time.streamed')-json_extract(data,'$.time.firstToken') END ms
             FROM session_message
             WHERE type IN ('assistant','compaction') AND time_created<? AND json_valid(data)
               AND json_extract(data,'$.model.providerID')='ollama' AND json_extract(data,'$.model.id')=?
@@ -653,8 +719,8 @@ actor OpenCodeUsage {
               AND coalesce(json_type(data,'$.tokens.cache.read'),'null') IN ('integer','null')
         )
         SELECT day,count(*) calls,sum(prompt) input,sum(generated) output,sum(cached) cache,
-            sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN generated-1 ELSE 0 END) timedTokens,
-            sum(CASE WHEN generated>1 AND ms BETWEEN 1 AND 86400000 THEN ms ELSE 0 END) elapsed
+            sum(CASE WHEN generated>1 AND ms>=1 AND ms<86400000 THEN generated-1 ELSE 0 END) timedTokens,
+            sum(CASE WHEN generated>1 AND ms>=1 AND ms<86400000 THEN ms ELSE 0 END) elapsed
         FROM samples
         WHERE prompt BETWEEN 0 AND 2147483647 AND generated BETWEEN 0 AND 2147483647
           AND cached BETWEEN 0 AND 2147483647 AND prompt+generated+cached>0

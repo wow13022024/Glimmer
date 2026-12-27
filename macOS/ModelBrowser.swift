@@ -58,7 +58,7 @@ struct ModelBrowser:View {
             let ok=await m.addService(port)
             connecting=false
             guard m.browsing,!folders,pastedPort==port else{return}
-            if ok {search=""}else{m.showNotice("未找到模型，请检查本机 API 地址。")}
+            if ok {clearSearch()}else{m.showNotice("未找到模型，请检查本机 API 地址。")}
         }
     }
     @State private var folders=false
@@ -66,7 +66,7 @@ struct ModelBrowser:View {
         let stopped=m.phase == .off
         return HStack(spacing:10) {
             Button {
-                if m.manageFolder() {search="";folders=false}
+                if m.manageFolder() {folders=false;clearSearch()}
             } label:{
                 lucideIcon("folder-plus",size:19).frame(width:26,height:26).contentShape(Rectangle())
             }.buttonStyle(QuietButton()).foregroundStyle(accent)
@@ -130,7 +130,7 @@ struct ModelBrowser:View {
                                 Image(systemName:"folder").foregroundStyle(accent)
                                 spacedText(p).centeredBody().lineLimit(1).truncationMode(.middle).help(p)
                                 Spacer()
-                                Button{m.manageFolder(p);if m.folders.isEmpty{folders=false}}label:{
+                                Button{m.manageFolder(p);if m.folders.isEmpty{folders=false;filtering=true}}label:{
                                     Image(systemName:"minus.circle")
                                 }.buttonStyle(QuietButton()).disabled(m.phase != .off || m.scanning).help("从列表移除")
                             }.padding(12).haloSurface(HaloShape.row).scrollEntry()
@@ -148,7 +148,10 @@ struct ModelBrowser:View {
                             if matches.count==1,let first=matches.first {choose(first.model)}
                         }
                     }.offset(y:-0.5).help("搜索模型，或粘贴本机 API 地址")
-                    if !search.isEmpty {Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(QuietButton())}
+                    if !search.isEmpty {
+                        Button(action:clearSearch){Image(systemName:"xmark.circle.fill")}
+                            .buttonStyle(QuietButton()).accessibilityLabel("清空搜索")
+                    }
                 }.padding(.horizontal,12).frame(height:32).haloSurface(HaloShape.control)
                     .contentShape(Rectangle()).onTapGesture{filtering=true}
                 if let port=pastedPort {
@@ -178,9 +181,11 @@ struct ModelBrowser:View {
         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         .onExitCommand {close()}
     }
+    private func clearSearch(){search="";filtering=true}
     func close(){m.browsing=false}
     func choose(_ model:LocalModel){
-        guard m.selectable else{return}
-        m.select(model);close()
+        // Discovery can replace metadata or remove the row between mouse down and release.
+        guard m.selectable,let current=m.models.first(where:{$0.id==model.id}) else{return}
+        m.select(current);close()
     }
 }

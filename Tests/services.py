@@ -15,6 +15,7 @@ class Echo(BaseHTTPRequestHandler):
   if (signals/'folder-only').exists():(signals/'reprobed').touch()
   mode=self.server.studio_mode
   if mode and self.path in ('/api/v1/models','/api/tags'):
+   if mode=='error':return self.answer('{"error":"forbidden"}')
    if mode=='empty':return self.answer('{"models":[]}')
    if mode=='malformed':return self.answer('{"wrong":[]}')
    return self.answer('{"error":"not available"}',mode)
@@ -23,13 +24,19 @@ class Echo(BaseHTTPRequestHandler):
    self.server.shutdown()
    self.server.server_close()
    return self.answer('{}')
-  data={'/api/tags':{'models':[{'name':'qwen4:fixture','size':2000},{'name':'checking:fixture','size':100,'max_context_length':8192,'capabilities':['completion']}]},'/api/ps':{'models':[{'name':'qwen4:fixture','context_length':4096}]},'/api/v1/models':{'models':[{'key':'lm/fixture','type':'llm','max_context_length':4096,'loaded_instances':[]}]}}
+  data={'/api/tags':{'models':[{'model':'qwen4:fixture','size':2000,'remote_model':None,'capabilities':['COMPLETION']},
+                               {'name':'checking:fixture','size':100,'max_context_length':8192,'capabilities':['completion']},
+                               None,{'model':'remote','size':100,'remote_host':'example.invalid'},
+                               {'model':'other:cloud','size':100},{'model':'vectors','size':100,'capabilities':['embedding']}]},
+        '/api/ps':{'models':[{'model':'qwen4:fixture','context_length':4096}]},
+        '/api/v1/models':{'models':[{'key':'lm/fixture','type':'llm','max_context_length':4096,'loaded_instances':[]}]}}
   if self.path=='/api/tags':
    manifest=signals/'manifests/registry.ollama.ai/library/local/a'
    digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
    data['/api/tags']['models'].append({'name':'local:a','size':1409,'digest':'sha256:'+digest})
   data['/api/ps']['models'].append({'name':'local:a','context_length':2048})
-  data['/v1/models']={'data':[{'id':'other-model','object':'model','max_model_len':8192}]}
+  data['/v1/models']={'data':[None,{'id':'other-model','object':'group'},
+                              {'id':'other-model','object':'model','max_model_len':8192}]}
   self.answer(json.dumps(data[self.path]))
  def do_POST(self):
   body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -41,7 +48,7 @@ class Echo(BaseHTTPRequestHandler):
   elif self.path=='/api/show':
    if body['model']=='qwen4:fixture' and (signals/'refresh-requested').exists():
     pause('refresh')
-   try:self.answer('{"capabilities":["completion","tools","thinking","vision"],"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
+   try:self.answer('{"remote_host":null,"capabilities":["COMPLETION","tools","thinking","vision"],"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
    except (BrokenPipeError,ConnectionResetError):pass
   elif self.path=='/api/v1/models/load' and not (signals/'loading').exists():
    pause('loading')
@@ -86,7 +93,7 @@ class Echo(BaseHTTPRequestHandler):
   if msg.startswith((":","data:")):self.send_header("Content-Type","text/event-stream")
   self.end_headers();self.wfile.write(msg.encode())
 ports=[]
-for mode in [None,None,None,404,405,501,401,403,500,'malformed','empty']:
+for mode in [None,None,None,404,405,501,401,403,500,'malformed','error','empty']:
  server=ThreadingHTTPServer(('127.0.0.1',0),Echo)
  server.studio_mode=mode
  ports.append(str(server.server_port))

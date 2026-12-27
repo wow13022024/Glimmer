@@ -1,5 +1,9 @@
 // cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift | swift -
 func checkMLXCatalog() throws {
+    let badges=try JSONDecoder().decode([[String]].self,from:Data(contentsOf:URL(fileURLWithPath:"Tests/model-badges.json")))
+    for row in badges {
+        precondition(LocalModel.compactBadge(row[0])==row[1],row[0])
+    }
     for row in try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-titles.json"))) as! [[Any]] {
         let model=LocalModel(backend:.mlx,name:row[0] as! String)
         let title=model.displayTitle(row[1] as! [String])
@@ -36,6 +40,17 @@ func checkMLXCatalog() throws {
     precondition(endpoints.map(\.name)==["tools","vision","text"])
     precondition(endpoints.map(\.capabilities)==[["文本","视觉","工具"],["文本","视觉"],["文本"]])
     let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-capabilities.json"))) as! [String:[[Any]]]
+    for row in fixtures["metadata"]! {
+        var item=LocalModel(backend:.compatible,name:row[0] as! String)
+        item.readMetadata(row[1] as! Object)
+        precondition(item.capabilities==row[2] as? [String],item.name)
+    }
+    for row in fixtures["variants"]! {
+        var item=LocalModel(backend:.studio,name:row[0] as! String)
+        item.readMetadata(row[1] as! Object)
+        if item.badges.contains("ONNX") {precondition(item.agentFeatures(item.badges).contains("ONNX"))}
+        precondition(item.name==row[0] as! String && item.title==row[2] as! String && item.badges==row[3] as! [String],"\(item.name) -> \(item.title) / \(item.badges)")
+    }
     let services=fixtures["services"]!
     let rows=services.map{($0[1] as! Object).merging(["id":$0[0],"servicePort":14212]){a,_ in a}}
     let accepted=Catalog.serviceModels(.compatible,["models":rows]).map(\.name)
@@ -61,10 +76,43 @@ func checkMLXCatalog() throws {
     let filtered=ModelListItem.results(list,query:"QWEN4 35B A3B",selectedID:service.id)
     // The GGUF's original filename stays searchable even when its metadata overrides the title.
     precondition(filtered.map(\.id)==[service.id,quantized.id,abbreviated.id])
-    precondition(ModelListItem.results(list,query:"4bit",selectedID:nil).map(\.id)==[quantized.id])
+    precondition(ModelListItem.results(list,query:"4bit",selectedID:nil).map(\.id)==[quantized.id,abbreviated.id])
+    precondition(ModelListItem.results(list,query:"Q4_K_M",selectedID:nil).map(\.id)==[abbreviated.id])
     precondition(ModelListItem.results(list,query:"Qwen4 32B",selectedID:nil).map(\.id)==[abbreviated.id])
     precondition(ModelListItem.results(list,query:"   ",selectedID:nil).map(\.id)==list.map(\.id))
     precondition(quantized.displayTitle(["MLX"])=="Qwen4 35B-A3B-4bit" && quantized.title=="Qwen4 35B-A3B")
+    let slug="qwen4-35b-a3b-abliterated-ud-q4-k-xl"
+    let strata=LocalModel(backend:.strata,name:slug,capabilities:["文本","视觉"])
+    let restored=try JSONDecoder().decode(LocalModel.self,from:JSONEncoder().encode(strata))
+    precondition(restored.badges==["Strata","UD-Q4_K_XL","去审查"] && restored.title=="Qwen4 35B-A3B")
+    precondition(restored.displayTitle(["STRATA","UD-Q4_K_XL"])=="Qwen4 35B-A3B-Abliterated")
+    precondition(restored.name==slug && restored.id==strata.id && restored.capabilityLabels==["文本","视觉"])
+    let variants=[quantized,restored].map(ModelListItem.init)
+    precondition(variants[1].features=="STRATA · UD-Q4_K_XL · 去审查")
+    for query in [slug,"abliterated","去审查","UD-Q4_K_XL","UD-4BIT","ud 4bit"] {
+        precondition(ModelListItem.results(variants,query:query,selectedID:nil).map(\.id)==[strata.id])
+    }
+    precondition(ModelListItem.results(variants,query:"4bit",selectedID:nil).map(\.id)==[quantized.id,strata.id])
+    precondition(ModelListItem.results(variants,query:restored.title,selectedID:strata.id).map(\.id)==[strata.id,quantized.id])
+    let apiVariant=LocalModel(backend:.compatible,name:"alias",notes:["GSQ-RCO-IQ2-CH"],modelName:"hy4.1-flash_Uncensored")
+    precondition(apiVariant.badges==["本机 API","GSQ-RCO-IQ2_CH","去审查"] && apiVariant.title=="HY4.1-Flash")
+    var declared=LocalModel(backend:.compatible,name:"Orbit-7B-Q4-K-M-DFlash2")
+    declared.readMetadata(["capabilities":["text","uncensored","abliterated","tools","vision"]])
+    let apiRow=ModelListItem(declared)
+    precondition(apiRow.features=="本机 API · Q4_K_M · 去审查 · DFLASH2" && apiRow.inputs=="文本 · 视觉 · 工具")
+    precondition(LocalModel(backend:.mlx,name:"abliterated/test-notuncensored").badges==["MLX"])
+    precondition(!LocalModel(backend:.image,name:"flux-abliterated").badges.contains("去审查"))
+    for (suffix,labels) in [("(Abliterated) [UD-Q4_K_XL]",["UD-Q4_K_XL","去审查"]),
+                            ("（去审查）【UD-Q4-K-XL】",["UD-Q4_K_XL","去审查"]),
+                            ("(MLX) [NVFP4] 【DFlash2】",["MLX","NVFP4","DFlash2"]),
+                            ("UD-4BIT",["UD-4BIT"]),("UD-4-bit",["UD-4BIT"]),("UD_4BIT",["UD-4BIT"])] {
+        let item=LocalModel(backend:.compatible,name:"Orbit-7B "+suffix)
+        precondition(item.badges==["本机 API"]+labels && item.title=="Orbit 7B",suffix)
+    }
+    for suffix in ["DFlash20-NVFP4X","DFlash2.1-NVFP4.2","(Uncensored Plus)","[Trial NVFP4 Demo]"] {
+        let item=LocalModel(backend:.gguf,name:"Orbit-7B-"+suffix+"-Q4_K_M")
+        precondition(item.badges==["GGUF","Q4_K_M"],suffix)
+    }
     let root=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let folder=root.appendingPathComponent("中文 模型")
     try fm.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -98,6 +146,12 @@ func checkMLXCatalog() throws {
     try fm.removeItem(at:folder.appendingPathComponent("preprocessor_config.json"))
     try put("config.json",#"{"model_type":"llama","max_position_embeddings":8192}"#)
     let firstSize=try weights("model.safetensors",["a"])
+    try put("chat_template.jinja","{% if tools %}{{ tool_calls }}{% endif %}{{ enable_thinking }}")
+    precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具","思考"])
+    try put("tokenizer_config.json",#"{"chat_template":[{"name":"default","template":"{{ messages }}"},{"name":"tool_use","template":"{{ tools }} {{ tool_calls }}"}]}"#)
+    precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具"])
+    try fm.removeItem(at:folder.appendingPathComponent("chat_template.jinja"))
+    try fm.removeItem(at:folder.appendingPathComponent("tokenizer_config.json"))
     let models=Catalog.files([folder.path],defaults:false)
     precondition(models.count==1 && models[0].backend == .mlx && models[0].maxContext==8192)
     let generic=root.appendingPathComponent("model")
@@ -284,7 +338,7 @@ func checkMLXCatalog() throws {
     precondition(scan().count==1)
     try put("config.json",#"{"model_type":"llama","quantization_config":{"quant_method":"awq","bits":4}}"#)
     try weights("model.safetensors",["l.qweight","l.scales"])
-    precondition(scan().first?.badges==["MLX","AWQ"])
+    precondition(scan().first?.badges==["MLX","AWQ_4BIT"])
     _=try resolve()
     try weights("model.safetensors",["l.qweight","l.scales","l.g_idx"])
     precondition(scan().isEmpty)
@@ -356,6 +410,50 @@ func checkMLXCatalog() throws {
     print("Mixed Ollama and GGUF folders, missing weights, digest, shard sizes and aliases OK")
 }
 try checkMLXCatalog()
+
+do {
+    let fixture=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-search.json"))) as! Object
+    let rules=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Resources/ModelRules.json"))) as! Object
+    let precisions=Set((rules["ggufTypes"] as! [Any]).compactMap{$0 as? String}+(fixture["extraPrecisions"] as! [String]))
+    for stem in fixture["families"] as! [String] {
+        let title=LocalModel(backend:.studio,name:stem).title
+        for tag in precisions {
+            for name in [stem+"-"+tag,stem+"@"+tag.lowercased(),stem+" ["+tag+"]"] {
+                let row=ModelListItem(LocalModel(backend:.studio,name:name))
+                precondition(row.title==title && row.features=="LM STUDIO · "+tag && row.model.name==name,name)
+            }
+        }
+    }
+    let entries=(fixture["names"] as! [String]).enumerated().map { i,name in
+        ModelListItem(LocalModel(backend:i==0 ? .strata:.gguf,name:name,
+                                 capabilities:i==1 ? ["文本","视觉","工具"]:["文本"]))
+    }
+    for row in fixture["queries"] as! [[Any]] {
+        let query=row[0] as! String
+        let matches=ModelListItem.results(entries,query:query,selectedID:nil)
+        precondition(matches.map(\.id)==(row[1] as! [Int]).map{entries[$0].id},query)
+    }
+    let pinned=ModelListItem.results(entries,query:"Qwen4 4BIT",selectedID:entries[1].id)
+    precondition(pinned.map(\.id)==[entries[1].id,entries[0].id])
+    let named=(fixture["aliases"] as! [String]).map {
+        ModelListItem(LocalModel(backend:.compatible,name:"qwen3-8b-"+$0,modelName:"Qwen3 8B"))
+    }
+    for row in fixture["aliasQueries"] as! [[Any]] {
+        let query=row[0] as! String
+        precondition(ModelListItem.results(named,query:query,selectedID:nil).map(\.id)==(row[1] as! [Int]).map{named[$0].id},query)
+    }
+    let negative=["Uncensored/Orbit-7B","Orbit-未去审查版","Orbit-7B-AbliteratedPlus","Orbit-NVFP4x-DFlash20"]
+    let mixed=entries+negative.map{ModelListItem(LocalModel(backend:.gguf,name:$0))}
+    for term in ["uncensored","去审查","abliterated"] {
+        precondition(ModelListItem.results(mixed,query:term,selectedID:nil).map(\.id)==[entries[0].id],term)
+    }
+    for term in ["DFlash2","NVFP4"] {
+        precondition(ModelListItem.results(mixed,query:term,selectedID:nil).isEmpty,term)
+    }
+    for name in negative {
+        precondition(ModelListItem.results(mixed,query:name,selectedID:nil).first?.model.name==name,name)
+    }
+}
 
 do {
     let models=Catalog.serviceModels(.compatible,["models":["PolyStrata","ProjectMaya","Basalt-Ada","InferSSD"].enumerated().map {

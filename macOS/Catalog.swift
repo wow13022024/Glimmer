@@ -6,11 +6,12 @@ typealias Object = [String:Any]
 let home = FileManager.default.homeDirectoryForCurrentUser
 let fm = FileManager.default
 // stat follows Hugging Face snapshot links and excludes directories, devices and FIFOs.
-func regularSize(_ file:URL)->Int64? {
+private func regularInfo(_ file:URL)->stat? {
     var info=stat()
     guard stat(file.path,&info)==0,info.st_mode & S_IFMT == S_IFREG else{return nil}
-    return info.st_size
+    return info
 }
+func regularSize(_ file:URL)->Int64? {regularInfo(file)?.st_size}
 private func jsonData(_ file:URL)->Data? {
     guard let size=regularSize(file),size>0,size<=32*1024*1024 else{return nil}
     return try? Data(contentsOf:file)
@@ -50,7 +51,11 @@ private struct ModelRules:Decodable {
     let prefixes:[[String]]
     let capabilities:[[String]]
     let capabilityOrder:[String]
-    let quantization:String
+    let nonChatTasks:Set<String>?
+    let chatHints:Set<String>?
+    let variantBadges:[[String]]?
+    let precisionAliases:[String:String]?
+    let quantization:[String]
     let ggufTypes:[String?]
     let contextFields:[String]
     let inferSSDArchitectures:[String]?
@@ -66,16 +71,131 @@ private struct ModelRules:Decodable {
         guard let data=try? Data(contentsOf:file),let rules=try? JSONDecoder().decode(Self.self,from:data),
               rules.prefixes.allSatisfy({$0.count==2}),rules.capabilities.allSatisfy({$0.count==2}) else{
             // A damaged resource must not prevent startup or recognition by the original model ID.
-            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],quantization:"(?!)",ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
+            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,chatHints:nil,
+                        variantBadges:nil,precisionAliases:nil,quantization:[],ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
         }
         return rules
     }()
     static let names=shared.spellings.reduce(into:[String:String]()) {$0[$1.lowercased()]=$1}
+    // Compile once for all catalog entries. A decimal version such as Q4.1 is not Q4.
+    static let precision:NSRegularExpression? = {
+        guard !shared.quantization.isEmpty else{return nil}
+        let pattern="(?<![a-z0-9])(?:"+shared.quantization.joined(separator:"|")+")(?![a-z0-9]|[.][0-9])"
+        return try? NSRegularExpression(pattern:pattern,options:.caseInsensitive)
+    }()
+    // Shared display metadata. Runtime eligibility is validated independently by each engine.
+    static func quantizationLabel(_ config:Object)->String? {
+        let text=config["text_config"] as? Object
+        let value=config["quantization"] ?? config["quantization_config"] ?? text?["quantization"] ?? text?["quantization_config"]
+        let primary=quantSpec(value)
+        guard config["quantization"] != nil,let details=config["quantization_config"],
+              primary==nil || primary?.wholeMatch(of:#/[2-8]bit/#) != nil else{return primary}
+        let refined=LocalModel.precisionLabel(primary?.uppercased(),quantSpec(details))
+        return refined==primary?.uppercased() ? primary:refined
+    }
+    private static func quantSpec(_ value:Any?)->String? {
+        if let name=value as? String {return LocalModel.quantization(name,exact:true)}
+        guard let q=value as? Object else{return nil}
+        let settings=(q["quantization"] as? Object) ?? q
+        let mode=((settings["quant_algo"] ?? q["mode"] ?? q["quant_method"]) as? String)?.lowercased() ?? ""
+        if let format=(q["format"] as? String)?.lowercased(),["nvfp4-pack-quantized","mxfp4-pack-quantized"].contains(format) {
+            return String(format.prefix(5)).uppercased()
+        }
+        if mode=="compressed-tensors",let groups=q["config_groups"] as? Object {
+            // Only a common, explicit weight/activation format is a model-wide label.
+            guard groups.count<=64 else{return nil}
+            var result:String?
+            for group in groups.values {
+                guard let part=group as? Object,let weights=part["weights"] as? Object,weights["type"] as? String=="int",
+                      let width=weights["num_bits"] as? Int,[2,3,4,5,6,8].contains(width) else{return nil}
+                var label="INT\(width)"
+                if let input=part["input_activations"] as? Object,input["type"] as? String=="int",let a=input["num_bits"] as? Int {
+                    label="W\(width)A\(a)"
+                }
+                guard LocalModel.quantization(label,exact:true) != nil,result==nil || label==result else{return nil}
+                result=label
+            }
+            return result
+        }
+        let bits=(q["bits"] as? Int).flatMap{(2...8).contains($0) ? "\($0)bit":nil}
+        if mode=="bitsandbytes" || mode=="bnb" {
+            func enabled(_ value:Any?)->Bool? {
+                guard let n=value as? NSNumber,CFGetTypeID(n)==CFBooleanGetTypeID() else{return nil}
+                return n.boolValue
+            }
+            let load4=q["load_in_4bit"] ?? q["_load_in_4bit"]
+            if enabled(q["load_in_8bit"] ?? q["_load_in_8bit"])==true {return "BNB_8BIT"}
+            if enabled(load4)==false {return nil}
+            if load4==nil || enabled(load4)==true,let type=(q["bnb_4bit_quant_type"] as? String)?.uppercased(),
+               ["NF4","FP4"].contains(type) {return "BNB_"+type}
+            if enabled(load4)==true {return "BNB_4BIT"}
+            return bits.map{"BNB_"+$0.uppercased()}
+        }
+        if let bits,["awq","gptq","hqq"].contains(mode) {return (mode+"_"+bits).uppercased()}
+        return LocalModel.quantization(mode,exact:true) ?? bits
+    }
+
+    // A mixed export can use different formats for language and vision. Keep only language-layer declarations.
+    static func layerPrecisions(_ config:Object)->[String]? {
+        guard let q=MLXRuntime.quantization(config) else{return nil}
+        let settings=q["quantization"] as? Object ?? q
+        guard settings["quant_algo"] as? String=="MIXED_PRECISION",
+              let layers=settings["quantized_layers"] as? Object,layers.count<=65536 else{return nil}
+        var formats=Set<String>()
+        for (key,value) in layers {
+            guard key.utf8.count<=256,key.firstMatch(of:#/^(?:(?:model\.)?(?:language_model\.)?layers|transformer\.(?:h|blocks))\.[0-9]+\./#) != nil,
+                  let raw=(value as? Object)?["quant_algo"] as? String,raw.utf8.count<=32 else{continue}
+            formats.insert(raw=="W4A16_NVFP4" ? "NVFP4":raw)
+            if formats.count>16 {return nil}
+        }
+        let known=Set(formats.compactMap{LocalModel.quantization($0,exact:true)})
+        return known.isEmpty ? nil:known.sorted()
+    }
+
+    static let containers:Set<String>=["GGUF","MLX","SAFETENSORS","ONNX"]
+    static let aliasByPrecision=(shared.precisionAliases ?? [:]).reduce(into:[String:[String]]()) {$0[$1.value,default:[]].append($1.key)}
     static let aliases=shared.capabilities.reduce(into:["图像":"视觉"]) {$0[$1[0].uppercased()]=$1[1]}
+    // Do not extract a technical word from free text such as "[trial NVFP4]".
+    static func groupMarkers(_ group:Substring,known:(String)->Bool)->[String] {
+        let value=group.dropFirst().dropLast().trimmingCharacters(in:.whitespaces)
+        if known(value) {return [value]}
+        let parts=value.split(whereSeparator:{" ,，、·+|".contains($0)}).map(String.init)
+        return parts.count>1 && parts.allSatisfy(known) ? parts:[]
+    }
+    static func technical(_ word:String)->Bool {
+        containers.contains(word.uppercased()) || variantWords.contains(word.lowercased()) || LocalModel.quantization(word,exact:true) != nil
+    }
+    static let markerGroups = #/[-_.: ]?(\([^()]*\)|\[[^\[\]]*\]|（[^（）]*）|【[^【】]*】)/#
+    static func markerWords(_ leaf:String)->Set<String> {
+        var words=Set<String>()
+        let plain=leaf.lowercased().replacing(markerGroups) { match in
+            words.formUnion(groupMarkers(match.1,known:technical))
+            return " "
+        }
+        let normalized = plain.contains("dflash") || plain.contains("eagle") ?
+            plain.replacing(#/(^|[-_: .+])(dflash[-_]2|eagle[-_]3)(?![a-z0-9]|\.\d)/#) {
+                $0.1 + $0.2.filter{$0 != "-" && $0 != "_"}
+            }:plain
+        words.formUnion(normalized.split(separator:#/[-_: +]+|\.(?![0-9])/#).map(String.init))
+        return words
+    }
+    static let variants=(shared.variantBadges ?? []).compactMap{row -> (label:String,words:[String])? in
+        guard let label=row.first,!label.isEmpty,row.count>1 else{return nil}
+        return (label,row.dropFirst().map{$0.lowercased()})
+    }
+    static let variantWords=Set(variants.flatMap(\.words))
     static let replacements=shared.prefixes.compactMap{pair -> (NSRegularExpression,String)? in
         guard let regex=try? NSRegularExpression(pattern:pair[0],options:.caseInsensitive) else{return nil}
         return (regex,pair[1])
     }
+}
+
+// A registry host may contain a port. Only the leaf has a model tag.
+func ollamaAlternate(_ name:String)->String? {
+    let leaf=name.split(separator:"/",omittingEmptySubsequences:false).last ?? ""
+    guard !leaf.isEmpty else{return nil}
+    if !leaf.contains(":") {return name+":latest"}
+    return leaf.wholeMatch(of:#/[^:]+:latest/#) != nil ? String(name.dropLast(7)):nil
 }
 
 struct LocalModel:Identifiable,Equatable,Codable {
@@ -108,6 +228,8 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var modelFormat:String?
     var imagePipeline:String?
     var videoSizes:[String]?
+    var detectedTags:[String]?
+    var layerPrecisions:[String]?
     static let defaultVideoSizes=ModelRules.shared.videoSizes ?? ["512x320","704x448","768x512"]
     // Keep the original disk identity when discovery replaces a model with its live service.
     var usageID:String {diskUsageID ?? legacyAPIUsageID ?? Data(SHA256.hash(data:Data(id.utf8))).base64EncodedString()}
@@ -158,6 +280,9 @@ struct LocalModel:Identifiable,Equatable,Codable {
               Catalog.verifiedManifest(url,root:URL(fileURLWithPath:root),digest:manifestDigest) else{return nil}
         return root
     }
+}
+
+extension LocalModel {
     // Only presentation changes. Paths, service names, preference keys and usage IDs stay raw.
     private static let spellings=ModelRules.names
     private static let titleCache:NSCache<NSString,NSString>={
@@ -178,22 +303,82 @@ struct LocalModel:Identifiable,Equatable,Codable {
         Self.titleCache.setObject(result as NSString,forKey:key)
         return result
     }
-    private func formattedTitle(_ labels:[String])->String {
-        let name=modelName ?? self.name
-        let start=name.lastIndex(of:"/").map{name.index(after:$0)} ?? name.startIndex
-        let raw=String(name[start...]).replacingOccurrences(of:#"(?i):latest$"#,with:"",options:.regularExpression)
-        let tags=labels.filter{!$0.isEmpty}.map { label in
+    private static func variantParts(_ value:String)->(base:String,suffix:String) {
+        guard let at=value.lastIndex(of:"@"),at != value.startIndex else{return (value,"")}
+        let suffix=String(value[value.index(after:at)...])
+        let base=String(value[..<at])
+        if quantization(suffix,exact:true) != nil {return (base+":"+suffix,"")}
+        // Custom aliases are opaque. Format a structured model prefix only.
+        return base.contains(where:{"-_: ".contains($0)}) ? (base,String(value[at...])):("",value)
+    }
+    // Many different models have identical visible badges. Reuse their removal patterns.
+    private final class TitlePatterns {
+        let plain:NSRegularExpression,full:NSRegularExpression
+        init(_ tags:String) throws {
+            plain=try NSRegularExpression(pattern:"(?:^|[-_.: +])(?:"+tags+")(?=$|[-_: +]|[.](?![0-9]))",options:.caseInsensitive)
+            full=try NSRegularExpression(pattern:"^(?:"+tags+")$",options:.caseInsensitive)
+        }
+    }
+    private static let patternCache:NSCache<NSString,TitlePatterns> = {
+        let cache=NSCache<NSString,TitlePatterns>();cache.countLimit=128;return cache
+    }()
+    private static func titlePatterns(_ labels:[String])->TitlePatterns? {
+        guard !labels.isEmpty else{return nil}
+        let key=labels.map{"\($0.utf8.count):"+$0}.joined() as NSString
+        if let patterns=patternCache.object(forKey:key) {return patterns}
+        let words=labels.flatMap { label -> [String] in
+            if let size=label.wholeMatch(of:#/FP?(16|32)/#)?.1 {return ["F"+String(size),"FP"+String(size),"FLOAT"+String(size)]}
+            if let aliases=ModelRules.aliasByPrecision[label.uppercased()] {return [label]+aliases}
+            if let bits=label.wholeMatch(of:#/(?:(?:NV|MX)?FP|NF)(4|8)/#)?.1 {return [label,String(bits)+"BIT"]}
+            if label.wholeMatch(of:#/W[248]A(?:16|8|4)/#) != nil {return ["quantized."+label,label]}
+            if let pair=label.firstMatch(of:#/^(AWQ|GPTQ|BNB|HQQ|EXL2)_(.+)$/#) {
+                var parts=[label,"\(pair.2)_\(pair.1)",String(pair.1),String(pair.2)]
+                if let width=pair.2.wholeMatch(of:#/INT([2-8])|([2-8])BIT/#),let bits=width.1 ?? width.2 {
+                    parts+=["INT\(bits)","\(bits)BIT"]
+                }
+                return parts
+            }
+            let short=Self.compactBadge(label)
+            if short != label,short.hasSuffix("BIT") {return [label,short]}
+            return ModelRules.variants.first{$0.label.uppercased()==label.uppercased()}?.words ?? [label]
+        }
+        let tags=words.filter{!$0.isEmpty}.map { label in
             label.replacingOccurrences(of:#"(?i)^(poly|project|infer)(strata|maya|ssd)$"#,with:"$1-$2",options:.regularExpression)
-                .replacingOccurrences(of:#"(?i)^([2-8])bit$"#,with:"$1-bit",options:.regularExpression)
+                .replacingOccurrences(of:#"(?i)([2-8])bit(?=$|_)"#,with:"$1-bit",options:.regularExpression)
                 .split(whereSeparator:{"-_ ".contains($0)}).map{NSRegularExpression.escapedPattern(for:String($0))}
                 .joined(separator:#"[-_ ]?"#)
         }.filter{!$0.isEmpty}.joined(separator:"|")
-        var text=raw
-        if !tags.isEmpty {
-            text=text.replacingOccurrences(of:"(?i)(?:^|[-_.: ])(?:"+tags+")(?=$|[-_.: ])",with:"",options:.regularExpression)
-                .trimmingCharacters(in:CharacterSet(charactersIn:"-_.: "))
+        guard !tags.isEmpty,let patterns=try? TitlePatterns(tags) else{return nil}
+        patternCache.setObject(patterns,forKey:key)
+        return patterns
+    }
+    private func formattedTitle(_ labels:[String])->String {
+        let name=modelName ?? self.name
+        let start=name.lastIndex(of:"/").map{name.index(after:$0)} ?? name.startIndex
+        let (base,suffix)=Self.variantParts(String(name[start...]).replacingOccurrences(of:#"(?i):latest$"#,with:"",options:.regularExpression))
+        var raw=base
+        if let ext=base.firstMatch(of:#/(?i)\.(gguf|safetensors)$/#),labels.contains(ext.1.uppercased()) {
+            raw=base.replacing(#/(?i)(?:-\d{5}-of-\d{5})?\.[^.]+$/#,with:"")
         }
-        guard !text.isEmpty else{return name}
+        var text=raw
+        if let patterns=Self.titlePatterns(labels) {
+            func plain(_ part:Substring)->String {
+                let value=String(part)
+                return patterns.plain.stringByReplacingMatches(in:value,range:NSRange(value.startIndex...,in:value),withTemplate:"")
+            }
+            var start=raw.startIndex
+            text=""
+            for match in raw.matches(of:ModelRules.markerGroups) {
+                text+=plain(raw[start..<match.range.lowerBound])
+                let visible=ModelRules.groupMarkers(match.1){word in
+                    patterns.full.firstMatch(in:word,range:NSRange(word.startIndex...,in:word)) != nil
+                }
+                if visible.isEmpty {text+=match.0}
+                start=match.range.upperBound
+            }
+            text=(text+plain(raw[start...])).trimmingCharacters(in:CharacterSet(charactersIn:"-_.: "))
+        }
+        guard !text.isEmpty,suffix.isEmpty || text != raw else{return name}
         // A GGUF header can omit the active parameter count included in its filename.
         if modelName != nil,(backend == .gguf || modelFormat == "GGUF"),
            let active=self.name.firstMatch(of:#/(?i)^(.+\d[bmt])[-_: ]+(a\d+(?:\.\d+)?b)(?=$|[-_.: ])/#),
@@ -207,10 +392,14 @@ struct LocalModel:Identifiable,Equatable,Codable {
         }
         // Format unfamiliar model slugs, leaving free-form aliases and mixed-case brands alone.
         let structured=text.contains(where:{"-_:".contains($0) || $0.isNumber}) || (text.contains(" ") && text==text.lowercased())
+        let groups=text.matches(of:ModelRules.markerGroups)
+        var groupIndex=0
         text=text.replacing(#/(^|[-_: ]+)([a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)(?=$|[-_: ])/#) { match in
+            while groupIndex<groups.count,groups[groupIndex].range.upperBound<=match.range.lowerBound {groupIndex+=1}
+            if groupIndex<groups.count,groups[groupIndex].range.contains(match.range.lowerBound) {return String(match.0)}
             let word=String(match.2), key=word.lowercased()
             let sep=match.1.isEmpty ? "" : (match.1.first==" " ? " ":"-")
-            if key.wholeMatch(of:#/(?:\d+x)?\d+(?:\.\d+)?[bmt]/#) != nil {
+            if key.wholeMatch(of:#/(?:\d+x)?\d+(?:\.\d+)?[bmt]|e\d+b/#) != nil {
                 return (sep.isEmpty ? "":" ")+word.uppercased().replacingOccurrences(of:"X",with:"x")
             }
             if key.wholeMatch(of:#/[rvkm]?\d+(?:\.\d+)*/#) != nil {return sep+word.uppercased()}
@@ -226,7 +415,55 @@ struct LocalModel:Identifiable,Equatable,Codable {
             }
             return String(match.1)+word
         }
-        return String(name[..<start])+text
+        return String(name[..<start])+text+suffix
+    }
+    static func quantization(_ value:String,exact:Bool=false)->String? {
+        guard let precision=ModelRules.precision else{return nil}
+        var leaf=exact ? value:String(value.split(whereSeparator:{"/\\".contains($0)}).last ?? "")
+        if !exact,leaf.contains(where:{"([（【".contains($0)}) {
+            leaf=leaf.replacing(ModelRules.markerGroups) { match in
+                ModelRules.groupMarkers(match.1,known:ModelRules.technical).isEmpty ? " ":String(match.0)
+            }
+        }
+        let range=NSRange(leaf.startIndex...,in:leaf)
+        guard let result=precision.firstMatch(in:leaf,range:range),!exact || result.range==range,
+              let match=Range(result.range,in:leaf) else{return nil}
+        let raw=leaf[match].uppercased()
+        if let label=ModelRules.shared.precisionAliases?[raw] {return label}
+        if let m=raw.firstMatch(of:#/^(?:(UD|GSQ[-_]RCO)[-_])?(I?Q[1-8])[-_]?K(?:[-_]?(X{0,3}[SML]))?$/#) {
+            let prefix=m.1.map{$0.replacingOccurrences(of:"_",with:"-")+"-"} ?? ""
+            return prefix+String(m.2)+"_K"+(m.3.map{"_"+$0} ?? "")
+        }
+        if !raw.contains(where:{"- _".contains($0)}),raw.firstMatch(of:#/I?Q[1-8](?:X{1,3}[SML]|NL|CH)$/#)==nil {return raw}
+        return raw.replacingOccurrences(of:"[- ]",with:"_",options:.regularExpression)
+            .replacingOccurrences(of:"([2-8])_BIT(?=$|_)",with:"$1BIT",options:.regularExpression)
+            .replacingOccurrences(of:"^(.+)_(AWQ|GPTQ|EXL2|HQQ|BNB)$",with:"$2_$1",options:.regularExpression)
+            .replacingOccurrences(of:"(I?Q[1-8])(X{1,3}[SML]|NL|CH)$",with:"$1_$2",options:.regularExpression)
+            .replacingOccurrences(of:"^UD_",with:"UD-",options:.regularExpression)
+            .replacingOccurrences(of:"^GSQ_RCO_",with:"GSQ-RCO-",options:.regularExpression)
+    }
+    // Match the whole quantization so custom labels and engine names stay intact.
+    static func compactBadge(_ label:String)->String {
+        guard label.firstMatch(of:#/^(?:UD[-_]|GSQ[-_]RCO[-_])?[IT]?Q[1-8]/#) != nil,let quant=quantization(label,exact:true),
+              let family=quant.split(separator:"_").first else{return label}
+        return String(family).replacingOccurrences(of:#"(^|-)Q([1-8])$"#,with:"$1$2BIT",options:.regularExpression)
+    }
+    // Combine a method and an independent precision only for recognized pairs.
+    private static let methods:Set<String>=["AWQ","GPTQ","BNB","EXL2","HQQ"]
+    private static func combinedPrecision(_ x:String,_ y:String)->String? {
+        if methods.contains(x) {return quantization(x+"_"+y,exact:true)}
+        if methods.contains(y) {return quantization(y+"_"+x,exact:true)}
+        let (width,full)=y.hasSuffix("BIT") && y.count==4 ? (y,x):(x,y)
+        if let bits=width.wholeMatch(of:#/([2-8])BIT/#)?.1,
+           full.firstMatch(of:#/^(?:(?:UD-|GSQ-RCO-)?[IT]?Q|(?:AWQ_|GPTQ_|BNB_|HQQ_)?(?:INT|W|NF|(?:MX|NV)?FP)?)([2-8])(?:_|BIT|A\d+|$)/#)?.1==bits {return full}
+        return nil
+    }
+    fileprivate static func precisionLabel(_ declared:String?,_ named:String?)->String? {
+        guard let declared,let named,declared != named else{return declared ?? named}
+        if named.hasPrefix(declared+"_") {return named}
+        let detailed=declared.replacing(#/_([2-8])BIT(?=_|$)/#,with:{"_INT"+$0.1})
+        if detailed==named || named.replacing(#/_([2-8])BIT(?=_|$)/#,with:{"_INT"+$0.1}).hasPrefix(detailed+"_") {return named}
+        return combinedPrecision(declared,named) ?? declared
     }
     var badges:[String] {
         // Older cached entries and /api/tags can lack the manifest's runner.
@@ -241,16 +478,75 @@ struct LocalModel:Identifiable,Equatable,Codable {
         if let engine=apiEngine ?? engineLabel {add(engine.rawValue)}
         if let modelFormat {add(modelFormat)}
         let useTitle=backend == .compatible || backend == .mlx || modelFormat=="MLX"
-        let lower=((useTitle ? modelName:nil) ?? name).split(separator:"/").last?.lowercased() ?? ""
-        if backend != .gguf,
-           lower.range(of:#"(?:^|[-_: ])mlx(?=$|[-_: ])"#,options:.regularExpression) != nil {add("MLX")}
-        if lower.contains("nvfp4") {add("NVFP4")}
-        else if let quant=notes.first(where:{$0 != "DFlash2"}) {add(quant)}
-        else if let match=lower.range(of:ModelRules.shared.quantization,options:.regularExpression) {
-            add(String(lower[match]))
+        func leaf(_ value:String)->String {Self.variantParts(String(value.split(whereSeparator:{"/\\".contains($0)}).last ?? "")).base}
+        let source=leaf((useTitle ? modelName:nil) ?? name)
+        let other=modelName.flatMap{$0==name ? nil:leaf(useTitle ? name:$0)}
+        var markers=ModelRules.markerWords(source)
+        if let other {markers.formUnion(ModelRules.markerWords(other))}
+        var hinted=Set<String>()
+        for word in detectedTags ?? [] {
+            if let label=Self.quantization(word,exact:true) {hinted.insert(label)}
+            else {markers.insert(word)}
         }
-        if lower.contains("dflash2") || notes.contains("DFlash2") {add("DFlash2")}
+        if backend != .gguf,markers.contains("mlx") {add("MLX")}
+        for token in ["gguf","safetensors","onnx"] where markers.contains(token) {add(token)}
+        let declared=notes.first(where:{$0 != "DFlash2"}).map{Self.quantization($0,exact:true) ?? $0}
+        let named=Self.quantization(source) ?? other.flatMap{Self.quantization($0)}
+        let fallback:String?
+        if hinted.count==2,let first=hinted.popFirst(),let second=hinted.first {fallback=Self.combinedPrecision(first,second)}
+        else {fallback=hinted.count==1 ? hinted.first:nil}
+        let precision=Self.precisionLabel(declared,named ?? fallback)
+        if precision != "W4A16_NVFP4",layerPrecisions?.contains("NVFP4")==true {add("NVFP4")}
+        else if let precision {add(precision)}
+        if !isImage {
+            var words=markers
+            words.formUnion((capabilities ?? []).map{$0.lowercased()})
+            for (label,aliases) in ModelRules.variants where !words.isDisjoint(with:aliases) {add(label)}
+        }
+        if markers.contains("dflash2") || notes.contains("DFlash2") {add("DFlash2")}
+        for label in layerPrecisions ?? [] {add(label)}
         return labels
+    }
+    // Accept only exact technical declarations. Display tags do not select an engine or enable a capability.
+    fileprivate mutating func detectTags(_ info:Object) {
+        if let levels=ModelRules.layerPrecisions(info) {layerPrecisions=levels}
+        let meta=info["model_info"] as? Object
+        var tags=Set(detectedTags ?? []),disabled=Set<String>()
+        func add(_ value:Any?) {
+            guard let raw=value as? String,raw.utf8.count<=32 else{return}
+            let word=raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+            if ModelRules.technical(word) {tags.insert(word)}
+        }
+        let lists:[Any?]=[info["tags"],info["general.tags"],meta?["general.tags"],info["capabilities"]]
+        for case let list as [Any] in lists {for value in list.prefix(64) {add(value)}}
+        for (key,value) in info["capabilities"] as? Object ?? [:] {
+            guard let enabled=Catalog.capabilityFlag(value) else{continue}
+            if enabled {add(key)} else {disabled.insert(key.trimmingCharacters(in:.whitespacesAndNewlines).lowercased())}
+        }
+        if let draft=info["draft"] as? Object,Catalog.capabilityFlag(draft) != false,
+           draft["architecture"] as? String=="DFlash2DraftModel" || (draft["architectures"] as? [String])?.contains("DFlash2DraftModel")==true {
+            tags.insert("dflash2")
+        }
+        if let spec=info["speculative_config"] as? Object,Catalog.capabilityFlag(spec) != false,
+           let method=spec["method"] as? String,["dflash","dflash2","eagle3","mtp"].contains(method.lowercased()) {add(method)}
+        if let runner=(info["runner"] ?? (info["details"] as? Object)?["runner"]) as? String,runner.lowercased()=="mlx" {tags.insert("mlx")}
+        if let number=(meta?["general.file_type"] ?? info["general.file_type"]) as? NSNumber,
+           CFGetTypeID(number) != CFBooleanGetTypeID(),let index=Int(exactly:number),ModelRules.shared.ggufTypes.indices.contains(index),
+           let label=ModelRules.shared.ggufTypes[index] {
+            tags.insert("gguf")
+            if notes.allSatisfy({$0=="DFlash2"}),Self.quantization(name)==nil {notes.insert(label,at:0)}
+        }
+        for (_,words) in ModelRules.variants where !disabled.isDisjoint(with:words) {tags.subtract(words)}
+        tags.subtract(disabled)
+        if !tags.isEmpty || !disabled.isEmpty {detectedTags=tags.sorted()}
+    }
+    // Only read the denoiser's explicit quantization, never a text encoder or VAE's precision.
+    mutating func detectImagePrecision(_ config:Object) {
+        guard isImage,notes.isEmpty,Self.quantization(name)==nil else{return}
+        var primary=Object()
+        primary["quantization"]=config["quantization"]
+        primary["quantization_config"]=config["quantization_config"]
+        if let level=ModelRules.quantizationLabel(primary) {detectedTags=[level.lowercased()]}
     }
     mutating func readMetadata(_ info:Object) {
         let knownChat=backend == .compatible || backend == .external || backend == .studio || capabilities?.isEmpty==false
@@ -259,14 +555,17 @@ struct LocalModel:Identifiable,Equatable,Codable {
         let quant=info["quantization"] as? Object
         if backend == .ollama || backend == .external {
             if ((info["runner"] ?? details?["runner"]) as? String)?.lowercased()=="mlx" {modelFormat="MLX"}
-        }else if let format=(info["format"] as? String)?.uppercased(),["GGUF","MLX"].contains(format) {modelFormat=format}
-        let variant=(info["selected_variant"] as? String)?.firstMatch(of:#/@([A-Za-z0-9_.-]{1,24})$/#).map{String($0.1)}
-        let levels:[Any?]=[details?["quantization_level"],info["file_type"],quant?["name"],variant]
-        if let value=levels.compactMap({$0 as? String}).first(where:{!$0.isEmpty && $0.lowercased() != "unknown" && $0.count<=24}) {
-            notes=[value.uppercased()]+notes.filter{$0=="DFlash2"}
         }
-        if let draft=info["draft"] as? Object, draft["architecture"] as? String=="DFlash2DraftModel",
-           !notes.contains("DFlash2") {notes.append("DFlash2")}
+        let formats:[Any?]=[info["format"],info["model_format"],details?["format"],info["file_type"]]
+        if modelFormat != "MLX",let format=formats.compactMap({($0 as? String)?.uppercased()}).first(where:ModelRules.containers.contains) {modelFormat=format}
+        let variant=(info["selected_variant"] as? String)?.firstMatch(of:#/@([A-Za-z0-9_.-]{1,24})$/#).flatMap{Self.quantization(String($0.1),exact:true)}
+        let levels:[Any?]=[details?["quantization_level"],info["quantization_level"],info["file_type"],quant?["name"],variant]
+        if let value=levels.compactMap({$0 as? String}).first(where:{!$0.isEmpty && $0.lowercased() != "unknown" && $0.count<=24 && !ModelRules.containers.contains($0.uppercased())}) {
+            notes=[value.uppercased()]+notes.filter{$0=="DFlash2"}
+        }else if notes.allSatisfy({$0=="DFlash2"}),let level=ModelRules.quantizationLabel(info) {
+            notes.insert(level,at:0)
+        }
+        detectTags(info)
     }
     var techniques:[String] {techniques(for:badges)}
     func techniques(for badges:[String])->[String] {
@@ -278,10 +577,26 @@ struct LocalModel:Identifiable,Equatable,Codable {
     }
     var capabilityLabels:[String] {
         let aliases=ModelRules.aliases,order=ModelRules.shared.capabilityOrder
-        let values=(capabilities ?? []).map{aliases[$0.uppercased()] ?? $0.uppercased()}
+        let values=(capabilities ?? []).compactMap { value -> String? in
+            if !isImage,ModelRules.variants.contains(where:{$0.words.contains(value.lowercased())}) {return nil}
+            return aliases[value.uppercased().replacingOccurrences(of:"-",with:"_")] ?? value.uppercased()
+        }
         var labels=order.filter{values.contains($0)}
         for value in values where !labels.contains(value) {labels.append(value)}
         return labels
+    }
+    // Free-form service annotations may include private paths or credentials.
+    private static let agentLabels:Set<String> = {
+        var values:Set<String>=["MLX","GGUF","ONNX","MFLUX","DIFFUSERS","SD.CPP","SAFETENSORS","DFLASH2","W8A8"]
+        values.formUnion(ModelRules.shared.ggufTypes.compactMap{$0?.uppercased()})
+        values.formUnion(ModelRules.variants.map{$0.label.uppercased()})
+        return values
+    }()
+    func agentFeatures(_ badges:[String])->[String] {
+        let engine=(apiEngine ?? engineLabel)?.rawValue.uppercased(),backend=self.backend.rawValue.uppercased()
+        return techniques(for:badges).filter {
+            $0==backend || $0==engine || Self.agentLabels.contains($0) || Self.quantization($0,exact:true) != nil
+        }
     }
     var menuTitle:String {
         let suffix=showsPort ? servicePort.map{" · 127.0.0.1:\($0)"} ?? "":""
@@ -296,6 +611,7 @@ struct ModelListItem:Identifiable {
     let features:String
     let inputs:String
     private let keys:[String]
+    private let tags:[String]
     private let text:String
 
     init(_ model:LocalModel) {
@@ -307,16 +623,45 @@ struct ModelListItem:Identifiable {
         features=techniques.joined(separator:" · ")
         inputs=capabilities.isEmpty ? "能力未标明":capabilities.joined(separator:" · ")
         let names=[title,model.name,model.modelName ?? ""]
-        keys=(names+techniques).map(LocalModel.searchKey)
-        text=(names+[model.menuTitle]+techniques+capabilities).joined(separator:" ")
+        let short=techniques.compactMap { full -> String? in
+            let badge=LocalModel.compactBadge(full)
+            return badge==full ? nil:badge
+        }
+        let widths=labels.compactMap { label ->String? in
+            guard let match=label.firstMatch(of:#/(?i)^(?:(?:AWQ|GPTQ|HQQ|BNB)_)?(?:INT([2-8])|([2-8])BIT|W([248])A(?:4|8|16)|NF4|FP4)(?:_|$)/#) else{return nil}
+            return String(match.1 ?? match.2 ?? match.3 ?? "4")+"bit"
+        }
+        tags=labels.map(LocalModel.searchKey)
+        let formats=labels.filter{["W4A16_NVFP4","W4A16_MXFP4"].contains($0)}.map{String($0.dropFirst(6)).lowercased()}
+        keys=(names+techniques+short).map(LocalModel.searchKey)+widths+formats
+        text=(names+[model.menuTitle]+techniques+capabilities).joined(separator:" ").lowercased()
     }
 
     static func results(_ rows:[Self],query:String,selectedID:String?)->[Self] {
-        let q=query.trimmingCharacters(in:.whitespacesAndNewlines),key=LocalModel.searchKey(q)
-        var matches=q.isEmpty ? rows:rows.filter { row in
-            if !key.isEmpty,row.keys.contains(where:{$0.contains(key)}) {return true}
-            return row.text.localizedCaseInsensitiveContains(q)
+        let q=query.isEmpty ? "":query.precomposedStringWithCompatibilityMapping.lowercased().replacing(#/\b([1-8])\s+bit\b/#) { "\($0.1)bit" }
+        let terms=q.split(whereSeparator:{$0.isWhitespace || $0=="·"}).map { part -> (Self)->Bool in
+            let word=String(part),key=LocalModel.searchKey(word)
+            if let variant=ModelRules.variants.first(where:{$0.words.contains(word)}) {
+                let label=LocalModel.searchKey(variant.label)
+                return { $0.keys.contains(label) }
+            }
+            if key=="dflash2" || key=="nvfp4" {return { $0.keys.contains(key) }}
+            // Q4 and IQ4 are different families even though one contains the other.
+            if key.firstMatch(of:#/^[it]?q[1-8]/#) != nil,LocalModel.quantization(word,exact:true) != nil {
+                let prefixes=[key,"ud"+key,"gsqrco"+key]
+                return { row in row.tags.contains { value in prefixes.contains(where:value.hasPrefix) } }
+            }
+            if key.wholeMatch(of:#/[1-8]bit/#) != nil {
+                let tags=[key,"ud"+key,"gsqrco"+key]
+                return { row in row.keys.contains(where:tags.contains) }
+            }
+            let alias=ModelRules.aliases[word.uppercased().replacingOccurrences(of:"-",with:"_")]
+            return { row in
+                (!key.isEmpty && row.keys.contains(where:{$0.contains(key)})) ||
+                row.text.contains(word) || alias.map{row.inputs.contains($0)}==true
+            }
         }
+        var matches=terms.isEmpty ? rows:rows.filter { row in terms.allSatisfy{$0(row)} }
         if let selectedID,let i=matches.firstIndex(where:{$0.id==selectedID}),i>0 {
             let current=matches.remove(at:i)
             matches.insert(current,at:0)
@@ -338,26 +683,47 @@ enum Catalog {
               digest.range(of:"^sha256:[0-9a-fA-F]{64}$",options:.regularExpression) != nil else{return nil}
         return root.appendingPathComponent("blobs/"+digest.replacingOccurrences(of:":",with:"-"))
     }
-    // Check the same files during discovery and launch. /api/tags includes config in the size.
-    private static func manifestSize(_ manifest:Object,root:URL,model:inout LocalModel)->Int64? {
+    // Share only weight metadata between aliases in one repository scan. A launch always reopens the file.
+    private struct OllamaHeaders {
+        private var parsed:[URL:(stat,LocalModel)]=[:]
+        mutating func metadata(_ file:URL,_ info:stat)->LocalModel? {
+            if let (old,cached)=parsed[file],old.st_dev==info.st_dev,old.st_ino==info.st_ino,old.st_size==info.st_size,
+               old.st_ctimespec.tv_sec==info.st_ctimespec.tv_sec,old.st_ctimespec.tv_nsec==info.st_ctimespec.tv_nsec {
+                return cached
+            }
+            var meta=LocalModel(backend:.ollama,name:"")
+            guard let data=ggufHeader(file,size:info.st_size),readGGUF(data,size:info.st_size,into:&meta) else{return nil}
+            if parsed.count<256,(meta.ggufArch?.utf8.count ?? 0)<=256 {parsed[file]=(info,meta)}
+            return meta
+        }
+    }
+    private static func manifestSize(_ manifest:Object,root:URL,model:inout LocalModel,headers:inout OllamaHeaders)->Int64? {
         guard var parts=manifest["layers"] as? [Object],!parts.isEmpty,parts.count<=20000 else{return nil}
-        let gguf=parts.first{$0["mediaType"] as? String=="application/vnd.ollama.image.model"} ?? parts.first{
+        let gguf=parts.firstIndex{$0["mediaType"] as? String=="application/vnd.ollama.image.model"} ?? parts.firstIndex{
             guard let name=($0["name"] as? String)?.lowercased() else{return false}
             return name.hasSuffix(".gguf") && !auxiliaryGGUF(name)
         }
-        if let gguf {
-            guard let file=blob(gguf,in:root),let size=regularSize(file),let header=ggufHeader(file,size:size),
-                  readGGUF(header,size:size,into:&model) else{return nil}
-        }else if !parts.contains(where:{
+        if gguf==nil && !parts.contains(where:{
             $0["mediaType"] as? String=="application/vnd.ollama.image.tensor" || ($0["name"] as? String)?.hasSuffix(".safetensors")==true
         }) {return nil}
+        // /api/tags includes config in the size.
         if let config=manifest["config"] as? Object {parts.append(config)}
         var total:Int64=0
-        for part in parts {
+        for (index,part) in parts.enumerated() {
             if Task.isCancelled {return nil}
-            guard let file=blob(part,in:root),let bytes=regularSize(file),bytes>0,bytes<=Int64.max-total,
-                  fm.isReadableFile(atPath:file.path) else{return nil}
+            guard let file=blob(part,in:root),let info=regularInfo(file),fm.isReadableFile(atPath:file.path) else{return nil}
+            let bytes=info.st_size
+            guard bytes>0,bytes<=Int64.max-total else{return nil}
             if let expected=part["size"] as? Int64,expected != bytes {return nil}
+            if index==gguf {
+                guard let meta=headers.metadata(file,info) else{return nil}
+                model.ggufArch=meta.ggufArch
+                model.modelFormat="GGUF"
+                model.detectedTags=meta.detectedTags
+                if LocalModel.quantization(model.name)==nil {model.notes=meta.notes}
+                model.maxContext=meta.maxContext
+                model.capabilities=meta.capabilities
+            }
             total+=bytes
         }
         return total
@@ -366,34 +732,52 @@ enum Catalog {
         guard let data=jsonData(url),manifestDigest(data)==digest,
               let manifest=(try? JSONSerialization.jsonObject(with:data)) as? Object else{return false}
         var check=LocalModel(backend:.ollama,name:"")
-        return manifestSize(manifest,root:root,model:&check) != nil
+        var headers=OllamaHeaders()
+        return manifestSize(manifest,root:root,model:&check,headers:&headers) != nil
     }
     // Accept booleans and {enabled: ...}. Foundation also bridges 0/1 to Bool.
-    private static func capabilityFlag(_ value:Any?)->Bool? {
+    fileprivate static func capabilityFlag(_ value:Any?)->Bool? {
         let flag=(value as? Object)?["enabled"] ?? value
         guard let n=flag as? NSNumber,CFGetTypeID(n)==CFBooleanGetTypeID() else{return nil}
         return n.boolValue
     }
-    static func features(_ info:Object,chatService:Bool=false)->[String]? {
-        func strings(_ value:Any?)->[String] {
-            (value as? [Any] ?? []).compactMap{($0 as? String)?.lowercased()}
-        }
-        let caps=info["capabilities"] as? Object ?? [:]
-        var flags=Set(strings(info["capabilities"])),disabled=Set<String>()
-        if flags.isEmpty {
-            if info["type"] as? String=="llm" || (info["model_type"] as? String)?.isEmpty==false {flags.insert("completion")}
-            if info["vision_config"] is Object {flags.insert("vision")}
-            if info["audio_config"] is Object {flags.insert("audio")}
-            if let template=info["chat_template"] as? String,!template.isEmpty {
-                flags.insert("completion")
-                if template.contains("tools") && template.contains("tool_calls") {flags.insert("tools")}
-                if template.contains("enable_thinking") {flags.insert("thinking")}
+    // Inspect only the default and tool templates. Never execute user-supplied Jinja.
+    static func chatTemplate(_ value:Any?)->String? {
+        if let text=value as? String {return text.contains(where:{!$0.isWhitespace}) ? text:nil}
+        var choices=value as? Object ?? [:]
+        if let rows=value as? [Any] {
+            for case let row as Object in rows.prefix(16) {
+                if let name=row["name"] as? String {choices[name]=row["template"]}
             }
-            for (key,value) in caps {
-                let name=key.lowercased()
-                if capabilityFlag(value)==true || (name=="reasoning" && (value as? Object).map({$0["enabled"]==nil})==true) {
-                    flags.insert(name)
-                }
+        }
+        let text=["default","tool_use"].compactMap{choices[$0] as? String}.joined(separator:"\n")
+        return text.contains(where:{!$0.isWhitespace}) ? text:nil
+    }
+    static func features(_ info:Object,chatService:Bool=false)->[String]? {
+        func canonical(_ value:String)->String {
+            value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().replacingOccurrences(of:"-",with:"_")
+        }
+        func strings(_ value:Any?)->[String] {
+            (value as? [Any] ?? []).compactMap{($0 as? String).map(canonical)}.filter{!$0.isEmpty}
+        }
+        var caps=Object()
+        for (key,value) in info["capabilities"] as? Object ?? [:] {
+            let name=canonical(key)
+            if capabilityFlag(caps[name]) != false {caps[name]=value}
+        }
+        var flags=Set(strings(info["capabilities"])),disabled=Set<String>()
+        if flags.isEmpty,info["type"] as? String=="llm" || (info["model_type"] as? String)?.isEmpty==false {flags.insert("completion")}
+        if info["vision_config"] is Object {flags.insert("vision")}
+        if info["audio_config"] is Object {flags.insert("audio")}
+        let template=info["chat_template"] ?? (info["model_info"] as? Object)?["tokenizer.chat_template"] ?? info["tokenizer.chat_template"]
+        if let template=chatTemplate(template) {
+            flags.insert("completion")
+            if template.contains("tools") && template.contains("tool_calls") {flags.insert("tools")}
+            if template.contains("enable_thinking") {flags.insert("thinking")}
+        }
+        for (name,value) in caps {
+            if capabilityFlag(value)==true || (name=="reasoning" && (value as? Object).map({$0["enabled"]==nil})==true) {
+                flags.insert(name)
             }
         }
         // Only capability-bearing parameters imply support. Never display arbitrary API options.
@@ -407,13 +791,18 @@ enum Catalog {
         if capabilityFlag(caps["reasoning"])==true {disabled.remove("思考")}
         let input=[info["input_modalities"],(info["architecture"] as? Object)?["input_modalities"],
                    (info["modalities"] as? Object)?["input"],caps["input"]]
-        let declared=input.compactMap{$0 as? [Any]}.first{!$0.isEmpty}
-        let inputs=strings(declared ?? info["modalities"])
+        let declared=input.lazy.map(strings).first{!$0.isEmpty}
+        let inputs=declared ?? strings(info["modalities"])
         flags.formUnion(inputs)
-        if capabilityFlag(info["language_model_only"])==true || capabilityFlag(caps["vision"])==false ||
-            (declared != nil && inputs.contains("text") && !inputs.contains("image") && !inputs.contains("vision")) {
+        // A reference image for edits does not imply that chat can read images.
+        let languageOnly=capabilityFlag(info["language_model_only"])==true
+        let listsText=declared?.contains("text")==true
+        if languageOnly || capabilityFlag(caps["image"])==false || capabilityFlag(caps["vision"])==false || capabilityFlag(caps["chat_vision"])==false ||
+            (listsText && !inputs.contains("image") && !inputs.contains("vision")) {
             disabled.insert("视觉")
         }
+        if languageOnly || capabilityFlag(caps["audio"])==false || (listsText && !inputs.contains("audio")) {disabled.insert("音频")}
+        if languageOnly || capabilityFlag(caps["video"])==false || (listsText && !inputs.contains("video")) {disabled.insert("视频")}
         // Explicit limits must not be mistaken for omitted service metadata and filled from cache.
         if chatService && !disabled.isEmpty {flags.insert("text")}
         var labels=[String]()
@@ -421,7 +810,8 @@ enum Catalog {
             labels.append(pair[1])
         }
         for flag in flags.sorted() where flag.range(of:#"^[a-z][a-z0-9_-]{0,31}$"#,options:.regularExpression) != nil {
-            labels.append(flag)
+            if !ModelRules.containers.contains(flag.uppercased()),!ModelRules.variantWords.contains(flag),
+               LocalModel.quantization(flag,exact:true)==nil {labels.append(flag)}
         }
         return labels.isEmpty ? nil:labels
     }
@@ -459,7 +849,7 @@ enum Catalog {
         10:(256,84),11:(256,110),12:(256,144),13:(256,176),14:(256,210),15:(256,292),
         24:(1,1),25:(1,2),26:(1,4),27:(1,8),28:(1,8),30:(1,2)]
     // Read a bounded prefix only. Skip metadata by GGUF type, never search arbitrary tokenizer strings.
-    private static func readGGUF(_ data:Data,size:Int64,into model:inout LocalModel,part:Int=0,total:Int=1)->Bool {
+    static func readGGUF(_ data:Data,size:Int64,into model:inout LocalModel,part:Int=0,total:Int=1)->Bool {
         data.withUnsafeBytes { bytes -> Bool in
             var offset=4
             func read<T:FixedWidthInteger>(_ type:T.Type)->T? {
@@ -509,9 +899,10 @@ enum Catalog {
                     alignment=Int(value)
                     continue
                 }
-                if key=="general.file_type",type==4,part==0,model.backend == .gguf {
+                if key=="general.file_type",type==4,part==0,model.backend == .gguf || model.backend == .ollama {
                     guard let index=read(UInt32.self) else{return partial}
-                    if index<ggufTypes.count,let tag=ggufTypes[Int(index)],model.badges.count==1 {model.notes=[tag]}
+                    if index<ggufTypes.count,let tag=ggufTypes[Int(index)],model.notes.isEmpty,
+                       LocalModel.quantization(model.name)==nil {model.notes=[tag]}
                     continue
                 }
                 if key=="general.name",type==8,part==0,model.backend == .gguf {
@@ -561,10 +952,14 @@ enum Catalog {
                 }
                 guard type<widths.count,type != 9 else{return false}
                 if type==8 {
-                    for _ in 0..<length {
+                    let collect=part==0 && key=="general.tags"
+                    var tags=[String]()
+                    for index in 0..<length {
                         guard let n=read(UInt64.self),n<=bytes.count-offset else{return partial}
+                        if collect,index<64,n<=32 {tags.append(String(decoding:bytes[offset..<offset+Int(n)],as:UTF8.self))}
                         offset+=Int(n)
                     }
+                    if !tags.isEmpty {model.detectTags(["tags":tags])}
                 }else{
                     let width=widths[Int(type)]
                     guard length<=(bytes.count-offset)/width else{return partial}
@@ -622,8 +1017,15 @@ enum Catalog {
         }
         return data
     }
+    static func isRemote(_ info:Object)->Bool {
+        ["remote_host","remote_model"].contains{info[$0] != nil && !(info[$0] is NSNull)}
+    }
+    static func ollamaCompletion(_ info:Object,listing:Bool=true)->Bool {
+        guard let caps=info["capabilities"] as? [Any] else{return true}
+        return (listing && caps.isEmpty) || caps.contains{($0 as? String)?.lowercased()=="completion"}
+    }
     private static func isLocal(_ name:String,_ info:Object)->Bool {
-        guard info["remote_host"]==nil,info["remote_model"]==nil,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+        guard !isRemote(info),!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
               name.rangeOfCharacter(from:.controlCharacters)==nil else{return false}
         let tag=name.lowercased()
         return !tag.hasSuffix("-cloud") && !tag.hasSuffix(":cloud") && !tag.contains(":cloud-")
@@ -811,7 +1213,7 @@ enum Catalog {
         let repo=dir.deletingLastPathComponent().lastPathComponent=="snapshots" ? dir.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent : dir.lastPathComponent
         guard let info=MLXRuntime.configuration(in:dir),let type=info["model_type"] as? String,!type.isEmpty else{return nil}
         guard let layout=try? MLXRuntime.validatedLayout(in:dir,config:info,headers:headers) else{return nil}
-        let tag=MLXRuntime.quantizationLabel(info)
+        let tag=ModelRules.quantizationLabel(info)
         let name=repo.components(separatedBy:"--").last ?? repo
         var model=LocalModel(backend:.mlx,name:name,path:dir.path,notes:tag.map{[$0]} ?? [],size:layout.size,maxContext:contextLimit(info))
         // Only accept a plain repository ID, never an absolute path or a URL from a training machine.
@@ -828,14 +1230,26 @@ enum Catalog {
         model.mlxType=type
         model.mlxClasses=MLXRuntime.classes(info)
         var meta=info
-        if let template=dict(dir.appendingPathComponent("tokenizer_config.json"))?["chat_template"] as? String {meta["chat_template"]=template}
+        let tokenizerFile=dir.appendingPathComponent("tokenizer_config.json").resolvingSymlinksInPath()
+        let tokenizer=localItem(tokenizerFile) ? dict(tokenizerFile):nil
+        let template=chatTemplate(tokenizer?["chat_template"])
+        var plainTemplate=tokenizer?["chat_template"] is String ? template:nil
+        if template==nil || (mistral != nil && plainTemplate==nil) {
+            let file=dir.appendingPathComponent("chat_template.jinja").resolvingSymlinksInPath()
+            if localItem(file),let size=regularSize(file),size>0,size<=4*1024*1024 {
+                plainTemplate=chatTemplate(try? String(contentsOf:file,encoding:.utf8))
+            }
+        }
+        if let text=template ?? plainTemplate {meta["chat_template"]=text}
         model.readMetadata(meta)
-        let variant=layout.plain ? mistral.flatMap{AppleCLI.mistralVariant(model,$0,info)}:nil
+        // A template collection can describe MLX features but cannot qualify a plain mistral.rs launch.
+        let variant=layout.plain ? mistral.flatMap{AppleCLI.mistralVariant(model,$0,info,tokenizer,plainTemplate)}:nil
         return (model,variant)
     }
     static func strataModel(_ profile:StrataProfile)->LocalModel {
         LocalModel(backend:profile.backend,name:profile.name,path:profile.file,notes:profile.quant.map{[$0]} ?? [],
-                   size:profile.size,maxContext:profile.maxContext,capabilities:profile.vision ? ["文本","视觉"]:["文本"])
+                   size:profile.size,maxContext:profile.maxContext,capabilities:profile.vision ? ["文本","视觉"]:["文本"],
+                   detectedTags:profile.detectedTags)
     }
     static func files(_ custom:[String],defaults:Bool=true,environment:[String:String]=ProcessInfo.processInfo.environment,
                       userHome:URL=home,useIndex:Bool=true)->[LocalModel] {
@@ -870,6 +1284,7 @@ enum Catalog {
         func ollama(_ root:URL){
             guard repositories.insert(root.path).inserted,
                   localItem(root.appendingPathComponent("blobs").resolvingSymlinksInPath()) else{return}
+            var headers=OllamaHeaders()
             func blob(_ layer:Object?)->URL? {Catalog.blob(layer,in:root)}
             for folder in ["manifests-v2","manifests"] {
                 let base=root.appendingPathComponent(folder)
@@ -883,8 +1298,9 @@ enum Catalog {
                     guard parts.count>=4,let data=jsonData(url),let manifest=(try? JSONSerialization.jsonObject(with:data)) as? Object,
                           let layers=manifest["layers"] as? [Object], !layers.isEmpty else{continue}
                     let config=manifest["config"] as? Object
-                    let info=blob(config).flatMap(dict) ?? [:]
-                    if let caps=info["capabilities"] as? [String],!caps.isEmpty,!caps.contains("completion") {continue}
+                    let configFile=blob(config)
+                    let info=configFile.flatMap(dict) ?? [:]
+                    guard ollamaCompletion(info) else{continue}
                     var prefix=Array(parts.dropLast(2))
                     if ["registry.ollama.ai","registry.ollama.com","ollama.com"].contains(parts[0]){
                         prefix.removeFirst()
@@ -893,19 +1309,24 @@ enum Catalog {
                     let tag=(prefix+[parts[parts.count-2]]).joined(separator:"/")+":"+parts.last!
                     guard isLocal(tag,info),isLocal(tag,manifest) else{continue}
                     var m=LocalModel(backend:.ollama,name:tag,path:root.path)
-                    guard let bytes=manifestSize(manifest,root:root,model:&m) else{continue}
+                    guard let bytes=manifestSize(manifest,root:root,model:&m,headers:&headers) else{continue}
                     // DFlash models have a separate draft/config.json with a different limit.
                     let main=layers.first{$0["name"] as? String=="config.json"}
-                    let primary=blob(main).flatMap(dict)
+                    let primary=blob(main).flatMap{$0==configFile ? info:dict($0)}
                     if (manifest["runner"] as? String)?.lowercased()=="mlx" {
                         m.modelFormat="MLX"
-                        if let primary,let label=MLXRuntime.quantizationLabel(primary) {m.notes=[label]}
+                        if let primary,let label=ModelRules.quantizationLabel(primary) {m.notes=[label]}
                     }
                     m.size=bytes
                     m.maxContext=contextLimit(primary) ?? contextLimit(info) ?? m.maxContext
                     m.manifestPath=url.path
                     m.manifestDigest=manifestDigest(data)
                     if let primary {m.readMetadata(primary)}
+                    // The main export, never draft/hf_quant_config.json or the KV cache.
+                    if let file=blob(layers.first{$0["name"] as? String=="hf_quant_config.json"}),
+                       Catalog.localItem(file.resolvingSymlinksInPath()),let size=regularSize(file),size<=4*1024*1024,let cfg=dict(file) {
+                        m.detectTags(cfg)
+                    }
                     m.readMetadata(info)
                     add(m)
                 }
@@ -1013,7 +1434,12 @@ enum Catalog {
         return (found,missingStrata)
     }
     static func status(_ item:Object)->String? {
-        ((item["status"] as? Object)?["value"] as? String ?? item["status"] as? String ?? item["state"] as? String)?.lowercased()
+        for key in ["status","state"] {
+            guard let field=item[key],!(field is NSNull) else{continue}
+            guard let value=((field as? Object)?["value"] ?? field) as? String else{return "unknown"}
+            return value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        }
+        return nil
     }
     // mistral.rs advertises a virtual "default" in front of its real model IDs.
     // Keep a standalone default for older single-model servers.
@@ -1023,14 +1449,11 @@ enum Catalog {
         return actual.isEmpty ? direct:actual
     }
     static func supportsChat(_ item:Object)->Bool {
+        func canonical(_ value:String)->String {
+            value.lowercased().replacingOccurrences(of:"_",with:"-")
+        }
         func excluded(_ value:String)->Bool {
-            switch value.lowercased().replacingOccurrences(of:"_",with:"-") {
-            case "embedding","embeddings","text-embedding","text-embeddings","feature-extraction","decision",
-                 "rerank","reranker","reranking","tts","asr","speech-to-text","automatic-speech-recognition",
-                 "text-to-speech","text-to-image","image-generation","image-edit","image-editing","transcription",
-                 "text-to-video","image-to-video","video-generation","image-to-image":return true
-            default:return false
-            }
+            ModelRules.shared.nonChatTasks?.contains(canonical(value))==true
         }
         if let state=status(item),["failed","error"].contains(state) {return false}
         if ["type","task"].contains(where:{(item[$0] as? String).map(excluded)==true}) {return false}
@@ -1044,7 +1467,7 @@ enum Catalog {
         if (output==nil && active.contains(where:excluded)) ||
             (item["id"] as? String).map(nonChatName)==true {
             let hints=[item["type"],item["task"]].compactMap{$0 as? String}+active
-            return hints.contains{["llm","text","chat","completion","chat-completion","chat-completions","text-generation"].contains($0.lowercased().replacingOccurrences(of:"_",with:"-"))}
+            return hints.contains{ModelRules.shared.chatHints?.contains(canonical($0))==true}
         }
         return true
     }
@@ -1060,14 +1483,15 @@ enum Catalog {
             }
         }
         for item in rows {
-            guard let name=item[key] as? String,name.count<=512,isLocal(name,item),
+            let field=kind == .external && (item[key]==nil || item[key] is NSNull) ? "model":key
+            guard let name=item[field] as? String,name.count<=512,isLocal(name,item),
                   item["owned_by"] as? String != "glimmer" else{continue}
             let port=item["servicePort"] as? Int
             let bytes=item[kind == .studio ? "size_bytes":"size"] as? Int64 ?? 0
             if kind == .studio && item["type"] as? String != "llm" {continue}
             if kind == .compatible {
                 guard let port,(1024...65535).contains(port) else{continue}
-                if let object=item["object"],object as? String != "model" {continue}
+                if let object=item["object"],!(object is NSNull),object as? String != "model" {continue}
                 guard supportsChat(item) else{continue}
                 // Apple Basalt lists its entire cache but sends generation to the loaded model.
                 if engines[port] == .basalt || item["owned_by"] as? String=="basalt" {
@@ -1080,8 +1504,7 @@ enum Catalog {
                    engines[port]?.strataFamily == true || ["strata","polystrata","projectmaya"].contains(item["owned_by"] as? String ?? "") || ids[port]?.contains(alias)==true {continue}
             }
             if kind == .external {
-                guard bytes>0 else{continue}
-                if let caps=item["capabilities"] as? [String],!caps.isEmpty,!caps.contains("completion") {continue}
+                guard bytes>0,ollamaCompletion(item) else{continue}
             }
             guard seen.insert("\(port ?? 0)|"+name).inserted else{continue}
             var model=LocalModel(backend:kind,name:name,size:bytes,maxContext:contextLimit(item),servicePort:port)
@@ -1126,6 +1549,8 @@ enum Catalog {
                 if model.maxContext==nil {model.maxContext=cached.maxContext}
                 if model.capabilities==nil {model.capabilities=cached.capabilities}
                 if model.notes.isEmpty {model.notes=cached.notes}
+                if model.detectedTags==nil {model.detectedTags=cached.detectedTags}
+                if model.layerPrecisions==nil {model.layerPrecisions=cached.layerPrecisions}
                 if model.modelFormat==nil {model.modelFormat=cached.modelFormat}
             }
             found.append(model)
@@ -1259,6 +1684,8 @@ enum Catalog {
             if let linked=models[i].diskUsageID,linked != copy.usageID,
                models[i].repository != nil || models[i].manifestDigest==nil {continue}
             if models[i].notes.isEmpty {models[i].notes=copy.notes}
+            if models[i].detectedTags==nil {models[i].detectedTags=copy.detectedTags}
+            if models[i].layerPrecisions==nil {models[i].layerPrecisions=copy.layerPrecisions}
             if models[i].modelFormat==nil {models[i].modelFormat=copy.modelFormat}
             if models[i].capabilities==nil {models[i].capabilities=copy.capabilities}
             if let limit=copy.maxContext {models[i].maxContext=limit}
@@ -1314,7 +1741,7 @@ enum AppleCLI {
 
     // Safetensors and MLX share the snapshot layout, but a packed MLX checkpoint
     // is not a plain HF model. Check the architecture and tokenizer before launch.
-    static func mistralVariant(_ source:LocalModel,_ cli:URL,_ info:Object)->LocalModel? {
+    static func mistralVariant(_ source:LocalModel,_ cli:URL,_ info:Object,_ tokenizer:Object?,_ plainTemplate:String?)->LocalModel? {
         guard let classes=source.mlxClasses,classes.count==1,
               ModelRules.shared.mistralrsArchitectures?.contains(classes[0])==true else{return nil}
         let dir=URL(fileURLWithPath:source.path,isDirectory:true)
@@ -1329,15 +1756,11 @@ enum AppleCLI {
                   config["load_in_8bit"] as? Bool != true else{return nil}
         }
         guard !cli.path.hasPrefix(dir.resolvingSymlinksInPath().path+"/"),info["is_encoder_decoder"] as? Bool != true,
-              local("tokenizer.json") != nil,let file=local("tokenizer_config.json"),
-              let tokenizer=dict(file),tokenizer["auto_map"]==nil else{return nil}
+              local("tokenizer.json") != nil,local("tokenizer_config.json") != nil,
+              let tokenizer,tokenizer["auto_map"]==nil,let plainTemplate else{return nil}
         var item=variant(source,.mistralrs)
-        if (tokenizer["chat_template"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty != false {
-            guard let file=local("chat_template.jinja"),(regularSize(file) ?? 0)<=4*1024*1024,
-                  let text=try? String(contentsOf:file,encoding:.utf8),!text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return nil}
-            var metadata=info
-            metadata["chat_template"]=text
-            item.capabilities=Catalog.features(metadata)
+        if !(tokenizer["chat_template"] is String) {
+            item.capabilities=Catalog.features(info.merging(["chat_template":plainTemplate]){_,v in v})
         }
         item.modelFormat="SAFETENSORS"
         if classes[0]=="Mistral3ForConditionalGeneration" {
@@ -1433,6 +1856,8 @@ enum AppleCLI {
                              maxContext:source.maxContext,capabilities:source.capabilities)
         model.modelName=source.modelName
         model.modelFormat=source.backend.rawValue
+        model.detectedTags=source.detectedTags
+        model.layerPrecisions=source.layerPrecisions
         if let draft {
             model.splashDraft=draft
             if !(family(source) ?? "").hasPrefix("Muse-") {model.notes.append("DFlash2")}
@@ -1706,17 +2131,6 @@ enum MLXRuntime {
     static func quantization(_ config:Object)->Object? {
         let text=config["text_config"] as? Object
         return (config["quantization"] ?? config["quantization_config"] ?? text?["quantization"] ?? text?["quantization_config"]) as? Object
-    }
-
-    static func quantizationLabel(_ config:Object)->String? {
-        guard let q=quantization(config) else{return nil}
-        let settings=(q["quantization"] as? Object) ?? q
-        if let mode=(settings["quant_algo"] ?? q["mode"] ?? q["quant_method"]) as? String,
-           ["nvfp4","mxfp4","mxfp8","fp8","awq","gptq"].contains(mode.lowercased()) {return mode.uppercased()}
-        if let format=q["format"] as? String,["nvfp4-pack-quantized","mxfp4-pack-quantized"].contains(format) {
-            return String(format.prefix(5)).uppercased()
-        }
-        return (q["bits"] as? Int).map{"\($0)bit"}
     }
 
     private static let tensorWidths:[String:Int64]=[

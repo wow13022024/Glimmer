@@ -12,6 +12,35 @@ function fixture(t) {
     return home;
 }
 
+test('旧地址过多时保留指定端口和多个正在运行的服务',()=>{
+    const ports=require('../Windows/ports.cjs');
+    const stale=Array.from({length:20},(_,i)=>12000+i);
+    const active=[13001,13002,13003];
+    for (const kind of ['compatible','ollama','studio']) {
+        const live=active.map(p=>kind+':'+p+(kind==='compatible'?':vllm':''));
+        const env={GLIMMER_API_PORTS:'14001',OLLAMA_HOST:'localhost:14001',LM_STUDIO_PORT:'14001'};
+        const chosen=ports.candidates(kind,env,{[kind]:14002},live,stale);
+        assert.equal(chosen.length,12);
+        assert.equal(chosen[0],14001);
+        assert(chosen.includes(stale[0]));
+        for (const p of active) assert(chosen.includes(p),kind+':'+p);
+    }
+});
+
+test('多个进程监听同一端口时不授予引擎身份，同进程多条监听可识别',async()=>{
+    const ports=require('../Windows/ports.cjs');
+    const found=await ports.listeners('C:\\Windows',async(exe,args)=>{
+        if (exe.endsWith('powershell.exe')) return null;
+        if (exe.endsWith('tasklist.exe')) return ['inferssd-server','inferssd-server','other']
+            .map((name,i)=>'"'+name+'.exe","'+(i+10)+'","Console"').join('\n');
+        return [11,12,10].flatMap((pid,i)=>[
+            ' TCP 0.0.0.0:'+(13001+i)+' 0.0.0.0:0 LISTENING 10',
+            ' TCP 127.0.0.1:'+(13001+i)+' 0.0.0.0:0 LISTENING '+pid
+        ]).join('\n');
+    });
+    assert.deepEqual(found,['compatible:13003:inferssd']);
+});
+
 test('父目录扫描只替换能遍历到的模型，移除重叠目录按剩余搜索范围保留选择',async t=>{
     const {Backend}=require('../Windows/backend.cjs');
     const home=fixture(t),dir=path.join(home,'自选仓库'),child=path.join(dir,'.cache','hub'),visible=path.join(dir,'普通');
@@ -56,6 +85,34 @@ test('父目录扫描只替换能遍历到的模型，移除重叠目录按剩�
     assert.equal((await b.invoke('removeFolder',repo)).selected.id,model.id);
     assert.equal((await b.invoke('removeFolder',manifests)).models.length,0);
     await b.invoke('quit');
+});
+
+test('相同名称的无效、嵌入或远程记录不遮挡后续本机对话模型',async t=>{
+    const {combine,listServices}=require('../Windows/service-catalog.cjs');
+    const {once}=require('node:events');
+    const lists={
+        '/api/tags':{models:[
+            {name:'same',size:10,remote_host:'remote'},
+            {model:'same',size:20,capabilities:['completion']}]},
+        '/api/v1/models':{models:[
+            {key:'same',type:'embedding'},{key:'same',type:'llm',size_bytes:30}]},
+        '/v1/models':{data:[
+            {id:{toString:null}},{id:'other',state:{value:' FAILED '}},{id:'same',state:{value:'loaded'}}]}
+    };
+    const service=require('node:http').createServer((req,res)=>res.end(JSON.stringify(lists[req.url])));
+    service.listen(0,'127.0.0.1');
+    await once(service,'listening');
+    t.after(()=>service.close());
+    const port=service.address().port;
+    const probe=kind=>listServices(kind,[port],undefined,port,()=>undefined,()=>undefined);
+    const [ollama,studio,api]=await Promise.all(['ollama','studio','compatible'].map(probe));
+    assert.deepEqual(combine([],ollama).map(m=>m.size),[20]);
+    assert.deepEqual(combine([],null,studio).map(m=>m.size),[30]);
+    assert.deepEqual(combine([],null,null,api).map(m=>m.name),['same']);
+    lists['/v1/models'].data=[null,{id:'same'}];
+    const incomplete=await probe('compatible');
+    assert.equal(incomplete.models.length,2); // No proof of exclusive ownership.
+    assert.deepEqual(combine([],null,null,incomplete).map(m=>m.name),['same']);
 });
 
 test('PolyStrata 改名目录只核对服务入口、解释器或紧随的模型配置',async()=>{

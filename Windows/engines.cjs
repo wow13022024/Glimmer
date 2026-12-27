@@ -5,7 +5,7 @@ const path=require('node:path');
 const os=require('node:os');
 const {execFile}=require('node:child_process');
 const {createHash,randomBytes}=require('node:crypto');
-const {validLimit,contextLimit,features,rules}=require('./model-metadata.cjs');
+const {validLimit,contextLimit,features,chatTemplate,rules,nameQuant,configuredQuant,detectTags}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 
 const local=file=>localPath(file) && !/(?:^|[\\/])(?:OneDrive(?: - [^\\/]+)?|iCloudDrive|Dropbox|Google Drive|\$Recycle\.Bin)(?:[\\/]|$)/i.test(file);
@@ -146,8 +146,7 @@ async function pack(file,backend,active) {
     const base=last?path.parse(file).name.slice(0,-3):path.parse(file).name;
     const name=typeof meta.name==='string' && meta.name.length<=512 && meta.name.trim() ? meta.name:base;
     if (backend==='Seppia' && !seppiaModel([name,base])) return;
-    return {name,size:sizes.reduce((a,b)=>a+b),config:meta.gguf_kv || meta,
-        quant:base.match(/(?:NVFP4|MXFP4|BF16|FP16|FP8|(?:UD[-_])?I?Q[1-8](?:_[A-Z0-9]+){0,2})/i)?.[0].toUpperCase()};
+    return {name,size:sizes.reduce((a,b)=>a+b),config:meta.gguf_kv || meta,quant:nameQuant(base)};
 }
 
 function folderName(dir) {
@@ -220,6 +219,10 @@ async function mistralTemplate(dir,config) {
     if (tokenizer.auto_map) return;
     const template=tokenizer.chat_template;
     if (typeof template==='string' && template.trim()) return template;
+    return templateFile(dir);
+}
+
+async function templateFile(dir) {
     const file=path.join(dir,'chat_template.jinja'),n=await size(file);
     if (n>0 && n<=4*MiB) return (await bytes(file,n)).toString().trim();
 }
@@ -236,7 +239,7 @@ async function safetensors(dir,config,active,mistral) {
     } else if (!seppiaModel([name,config._name_or_path,config.name_or_path]) ||
         !/qwen4|qwen3[._]?[56]_?moe|nemochonk|inkling|muse|glimmer/i.test(arch) ||
         config.quantization?.group_size) return;
-    else capabilities=features({type:'llm',...config});
+
     if (!await size(path.join(dir,'tokenizer.json'))) return;
     const index=await optionalJSON(path.join(dir,'model.safetensors.index.json'),16*MiB);
     const map=index?.weight_map;
@@ -278,7 +281,8 @@ async function inspect(file,engines,gguf,active=()=>true,requested) {
     const dir=path.dirname(file),leaf=path.basename(file).toLowerCase();
     const variant=requested==='Basalt-Ada' || !engines.Basalt?'Basalt-Ada':'Basalt';
     try {
-        if (!await size(file)) return;
+        // json() already verifies the resolved path, type and byte limit.
+        if (leaf!=='config.json' && !await size(file)) return;
         const configFile=leaf==='config.json' ? await json(file):null;
         const mistral=Array.isArray(configFile?.architectures) && rules.mistralrsArchitectures?.includes(configFile.architectures[0]);
         const backend=leaf.endsWith('.basalt')?variant:leaf==='openvino_model.xml'?'OpenVINO':mistral?'mistral.rs':'Seppia';
@@ -311,6 +315,13 @@ async function inspect(file,engines,gguf,active=()=>true,requested) {
             }
         }
         const maxContext=validLimit(data.maxContext) ? data.maxContext:contextLimit(config) ?? undefined;
+        detectTags(meta,config);
+        if (!meta.quant) meta.quant=configuredQuant(config) || undefined;
+        if (!mistral && (configFile || leaf==='openvino_model.xml')) {
+            const tokenizer=await optionalJSON(path.join(dir,'tokenizer_config.json'),4*MiB).catch(()=>null);
+            const template=chatTemplate(tokenizer?.chat_template) || await templateFile(dir).catch(()=>null);
+            meta.capabilities=features({type:'llm',...config,chat_template:template || config.chat_template});
+        }
         return {backend,file,...engine,name:alias,capabilities:['文本'],...meta,maxContext};
     } catch {return;}
 }

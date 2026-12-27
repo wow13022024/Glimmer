@@ -133,7 +133,8 @@ private func check(_ condition: Bool, _ description: String) throws {
             let server=LANServer()
             defer {server.stop()}
             var usage=UsageCount()
-            let routing=LocalRouting(current:text,models:[text],preferences:.standard,prepare:{id,wake,one in
+            let clip=LocalModel(backend:.image,name:"clip",path:"fixture",imagePipeline:"ltx-mlx")
+            let routing=LocalRouting(current:text,models:[text,clip],preferences:.standard,prepare:{id,wake,one in
                 guard id==text.id && wake && one else{return nil}
                 return EngineRoute(port:backend,model:text.name,key:nil)
             },record:{count,target in
@@ -151,6 +152,7 @@ private func check(_ condition: Bool, _ description: String) throws {
             }
             let client=Client(access:access,key:key)
             var streams=[URLSession.AsyncBytes]()
+            var queuedClip:Task<Int,Error>?
             for i in 1...limit {
                 // Abort a second stream while the first is still waiting for
                 // its terminal frame. Its replacement must reuse only its slot.
@@ -158,6 +160,11 @@ private func check(_ condition: Bool, _ description: String) throws {
                     let (cancelled,headers)=try await session.bytes(for:chat(client,"cancel-pair",stream:true))
                     try check((headers as? HTTPURLResponse)?.statusCode==200,"Second stream blocked")
                     cancelled.task.cancel()
+                    // Let a new chat use the free slot once, even with a video at the head.
+                    let video=try request(client.url+"/videos/generations",key:key,body:["model":LANAccess.alias,"prompt":"clip"])
+                    queuedClip=Task {try await fetch(video).0}
+                    for _ in 0..<60 where server.acceptsChat(text.id,one:true) {try await Task.sleep(for:.milliseconds(5))}
+                    try check(!server.acceptsChat(text.id,one:true),"Video did not queue behind the first stream")
                 }
                 let prompt="pair-\(source)-\(i)"
                 let (bytes,response)=try await session.bytes(for:chat(client,prompt,stream:true))
@@ -168,6 +175,7 @@ private func check(_ condition: Bool, _ description: String) throws {
                 streams.append(bytes)
             }
             try check(try await fetch(chat(client,"expired")).0==503,"Queued chat did not expire independently")
+            if let queuedClip {try check(try await queuedClip.value==503,"Video did not retain its original wait limit")}
             try check(server.activity.generating && server.activity.count()==1,"Queue timeout interrupted a stream")
             _ = try await fetch(request("http://127.0.0.1:\(backend)/\(source)"))
             for bytes in streams {
@@ -177,6 +185,40 @@ private func check(_ condition: Bool, _ description: String) throws {
             try check(!server.hasEngineRequests && usage.calls==limit && usage.input==limit*5 &&
                       usage.output==(limit==2 ? 3:1),"Mixed or duplicate parallel usage")
         }
+    }
+
+    static func loopback(_ port:Int) throws ->FileHandle {
+        let fd=socket(AF_INET,SOCK_STREAM,0)
+        try check(fd>=0,"loopback socket")
+        let file=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        var address=sockaddr_in()
+        address.sin_len=UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family=sa_family_t(AF_INET)
+        address.sin_addr.s_addr=inet_addr("127.0.0.1")
+        address.sin_port=UInt16(port).bigEndian
+        let code=withUnsafePointer(to:&address){p in
+            p.withMemoryRebound(to:sockaddr.self,capacity:1){connect(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))}
+        }
+        try check(code==0,"loopback connection")
+        return file
+    }
+
+    static func stalledReader(port:Int,backend:Int) async throws {
+        let server=LANServer()
+        try server.startLocal(port:port,backendPort:backend,name:"fixture-a",model:"fixture-a",ollama:false,
+                              scheduler:EngineScheduler(writeIdle:0.2)) {_ in preconditionFailure("unfinished chat counted")}
+        defer {server.stop()}
+        let client=try loopback(port)
+        defer {try? client.close()}
+        var buffer:Int32=4096
+        try check(setsockopt(client.fileDescriptor,SOL_SOCKET,SO_RCVBUF,&buffer,socklen_t(MemoryLayout<Int32>.size))==0,"receive buffer")
+        let data=#"{"model":"fixture-a","messages":[{"role":"user","content":"blocked-reader"}],"stream":true}"#
+        let head="POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(data.utf8.count)\r\n\r\n"
+        try client.write(contentsOf:Data((head+data).utf8))
+        for _ in 0..<100 where !server.activity.generating {try await Task.sleep(for:.milliseconds(10))}
+        try check(server.activity.generating,"stalled reader never reached engine")
+        for _ in 0..<150 where server.hasEngineRequests {try await Task.sleep(for:.milliseconds(20))}
+        try check(!server.hasEngineRequests && !server.activity.generating && server.activity.count()==0,"stalled reader held the engine")
     }
 
     @MainActor static func mixedQueue(port:Int,backend:Int) async throws {
@@ -198,20 +240,9 @@ private func check(_ condition: Bool, _ description: String) throws {
         do {
             var uploads=[FileHandle]()
             defer {for file in uploads {try? file.close()}}
-            var address=sockaddr_in()
-            address.sin_len=UInt8(MemoryLayout<sockaddr_in>.size)
-            address.sin_family=sa_family_t(AF_INET)
-            address.sin_addr.s_addr=inet_addr("127.0.0.1")
-            address.sin_port=UInt16(port).bigEndian
             for _ in 0..<4 {
-                let fd=socket(AF_INET,SOCK_STREAM,0)
-                try check(fd>=0,"upload socket")
-                let file=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+                let file=try loopback(port)
                 uploads.append(file)
-                let code=withUnsafePointer(to:&address){p in
-                    p.withMemoryRebound(to:sockaddr.self,capacity:1){connect(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))}
-                }
-                try check(code==0,"upload connection")
                 let head="POST /v1/videos/generations HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{"
                 try file.write(contentsOf:Data(head.utf8))
             }
@@ -309,6 +340,12 @@ private func check(_ condition: Bool, _ description: String) throws {
         for _ in 0..<100 where server.hasEngineRequests {try await Task.sleep(for:.milliseconds(10))}
         try check(!server.hasEngineRequests && !server.activity.generating,"finished SSE still blocks a switch")
         try check(try await final.next()==nil,"SSE did not finish")
+        for stream in [false,true] {
+            let (_,reply)=try await fetch(chat(a,"engine-error",stream:stream))
+            let error=String(decoding:reply,as:UTF8.self)
+            try check(error.contains("error") && !error.contains("private-path"),"missing error or exposed engine path")
+            try check(!server.hasEngineRequests,"engine error held queue after failure")
+        }
         server.stop()
         try check(!server.hasRequests, "stopped relay blocks updates")
         try check(server.activity.count()==0 && !server.activity.generating && devices.last==0 && devices.allSatisfy{(0...1).contains($0)},
@@ -321,6 +358,14 @@ private func check(_ condition: Bool, _ description: String) throws {
         var output=Data()
         for byte in metrics {output.append(probe.receive(Data([byte])))}
         try check(output==metrics && probe.finish().usage?.total==4,"split SSE usage")
+        var empty=ReplyMeter(streaming:true)
+        let marker=Data(": keepalive\n\ndata: [DONE]\n\n".utf8)
+        try check(empty.receive(marker)==marker && empty.streamEnded && empty.finish().usage==nil,"empty SSE counted")
+        for stream in [false,true] {
+            var native=ReplyMeter(streaming:stream,native:true)
+            let last=Data("{\"done\":true,\"prompt_eval_count\":7,\"eval_count\":2,\"response\":\"ok\"}\n".utf8)
+            try check(native.receive(last)==last && native.streamEnded && native.terminalUsage?.total==9,"native terminator held until EOF")
+        }
         let multi="event: message\r\ndata: {\"model\":\"local\",\r\ndata: \"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n" +
                   "data: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":8,\ndata: \"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
         for include in [false,true] {
@@ -349,13 +394,17 @@ private func check(_ condition: Bool, _ description: String) throws {
         for stream in [false,true] {
             for status in ["completed","incomplete","failed","cancelled","queued","in_progress"] {
                 for metrics in [true,false] {
-                    var meter=ReplyMeter()
-                    meter.streaming=stream
+                    var meter=ReplyMeter(streaming:stream,responses:true)
                     let usage=metrics ? #"{"input_tokens":6,"output_tokens":2,"input_tokens_details":{"cached_tokens":1}}"#:"null"
                     let response=#"{"status":"\#(status)","error":null,"usage":\#(usage)}"#
                     let event=#"{"type":"response.\#(status)","response":\#(response)}"#
                     let bytes=Data((stream ? "data: "+event+"\n\n":response).utf8)
                     try check(meter.receive(bytes)==bytes,"Responses API payload changed")
+                    if stream {
+                        let pending=["queued","in_progress"].contains(status)
+                        try check(meter.streamEnded != pending,"Responses terminator \(status)")
+                        if pending {_=meter.receive(marker)}
+                    }
                     let terminal=status=="completed" || (status=="incomplete" && metrics)
                     let value=metrics ? UsageCount(calls:1,reported:1,input:5,output:2,cache:1):UsageCount(calls:1)
                     try check(meter.finish().usage==(terminal ? value:nil),"Responses usage \(status), stream=\(stream), metrics=\(metrics)")
@@ -492,10 +541,52 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(try await emptyResult("call1")==503 && wakes==7,"An empty tool result should resume its call")
         localServer.stop()
         server.stop()
+        let repository="registry:5000/library/example"
+        for (name,suffix,expected) in [(repository,":latest",503),(repository+":q4",":latest",404),
+                                      (repository+":latest",":latest",404)] {
+            try localServer.startLocal(port:taken,backendPort:previous,name:name,model:"private-id",ollama:true,
+                                       engine:engine) {_ in preconditionFailure("alias probe counted")}
+            let status=try await fetch(request(root+"api/show",body:["model":name+suffix])).0
+            try check(status==expected,"incorrect :latest alias for \(name)")
+            localServer.stop()
+        }
+        var completed=UsageCount()
+        try localServer.startLocal(port:taken,backendPort:backend,name:a.model,model:a.model,ollama:true) {completed.add($0)}
+        for mime in ["text/event-stream","application/x-ndjson","application/json"] {
+            let responses=mime=="text/event-stream"
+            let path=responses ? "v1/responses":"api/generate"
+            let params:Object=["model":a.model,"stream":true,(responses ? "input":"prompt"):mime]
+            let (code,body)=try await fetch(request(root+path,body:params))
+            try check(code==200 && String(decoding:body,as:UTF8.self).contains(responses ? "response.completed":"\"done\":true"),"lost terminal data \(mime)")
+            try check(!localServer.hasEngineRequests && !localServer.activity.generating,"terminal \(mime) still blocking model switch")
+        }
+        for state in ["completed","incomplete","cancelled","failed"] {
+            let params:Object=["model":a.model,"stream":true,"input":"event-"+state]
+            let (code,body)=try await fetch(request(root+"v1/responses",body:params))
+            try check(code==200 && String(decoding:body,as:UTF8.self).contains("event: response."+state),"lost SSE envelope")
+            try check(!localServer.hasEngineRequests,"metadata terminal still blocks a switch")
+        }
+        try check(completed==UsageCount(calls:5,reported:5,input:35,output:10),"incorrect per-stream usage")
+        localServer.stop()
         try await parallelQueue(port:taken,backend:backend,host:host,verifier:rotated,key:next.key)
         try await mixedQueue(port:taken,backend:backend)
+        try await stalledReader(port:taken,backend:backend)
+        // A mode switch can immediately reuse the same port, without waiting a run-loop tick.
+        for _ in 0..<32 {
+            try localServer.startLocal(port:taken,backendPort:backend,name:a.model,model:a.model,ollama:true) {_ in}
+            localServer.stop()
+        }
         let plain=LocalModel(backend:.ollama,name:"text",path:"/private/hidden.gguf",maxContext:32768,capabilities:["text"])
         let vision=LocalModel(backend:.ollama,name:"fixture-a",capabilities:["vision"])
+        let disk=LocalModel(backend:.gguf,name:vision.name,path:"/private/same.gguf")
+        let mixed=LocalRouting(current:disk,models:[disk,vision],preferences:.standard,
+                               prepare:{_,_,_ in preconditionFailure("Listing models attempted to start an engine")},record:{_,_ in})
+        try localServer.startLocal(port:taken,backendPort:backend,name:disk.name,model:disk.name,ollama:false,routing:mixed) {_ in}
+        let (tagStatus,tagData)=try await fetch(request(root+"api/tags"))
+        let tags=try JSONSerialization.jsonObject(with:tagData) as? Object
+        try check(tagStatus==200 && (tags?["models"] as? [Object])?.compactMap{$0["name"] as? String}==[vision.name,LANAccess.alias],
+                  "A selected GGUF masked the native Ollama catalog")
+        localServer.stop()
         let routing=LocalRouting(current:plain,models:[plain,vision],preferences:.standard,prepare:{id,wake,one in
             guard id==vision.id && wake && one else{return nil}
             return EngineRoute(port:backend,model:vision.name,key:nil)

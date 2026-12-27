@@ -66,7 +66,28 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
     assert.equal(result([hits]),null);
     const partial={usage:{completion_tokens:8,total_tokens:20}};
     assert.deepEqual(result([hits,partial]),responseCounts(partial));
+    const split={usage:{...partial.usage,prompt_cache_hit_tokens:10,prompt_cache_miss_tokens:2}};
+    assert.deepEqual(result([split,split]),expected);
+    assert.deepEqual(result([{response:split}]),expected);
+    const mismatch={completion_tokens:8,prompt_cache_hit_tokens:10,prompt_cache_miss_tokens:2,...detail(0).usage};
+    assert.deepEqual(result([{usage:mismatch}]),responseCounts({usage:{completion_tokens:8}}));
+    const hit={usage:{prompt_cache_hit_tokens:10}},miss={usage:{prompt_cache_miss_tokens:2}};
+    for (const frames of [[hit,miss],[miss,hit,hit],[{usage:{...miss.usage,...hit.usage}}]]) {
+        assert.deepEqual(result(frames),responseCounts({usage:{prompt_tokens:12,prompt_cache_hit_tokens:10}}));
+        const input=result([...frames,{usage:{total_tokens:20}}]);
+        assert.deepEqual([input.input,input.cache,input.missingOutput,input.unassigned],[2,10,1,8]);
+    }
+    assert.equal(result([hit,miss,{usage:{total_tokens:5}}]).missingInput,1);
+    assert.equal(result([miss]),null);
+    assert.equal(result([hit,{usage:{prompt_cache_miss_tokens:2147483647}}]),null);
+    for (const frames of [[hit,miss,partial],[partial,miss,hit],[miss,partial,hit,miss,hit]])
+        assert.deepEqual(result(frames),expected);
+    assert.deepEqual(result([hit,miss,{usage:{prompt_cache_hit_tokens:9}},partial]),responseCounts(partial));
+    assert.deepEqual(result([partial,hit,miss,{usage:{prompt_cache_miss_tokens:1}}]),responseCounts(partial));
+    for (const invalid of [3,-1,true,2.5,'2',2147483647])
+        assert.deepEqual(result([{usage:{...split.usage,prompt_cache_miss_tokens:invalid}}]),responseCounts(partial));
     for (const frame of [hits,{response:{usage:{input_tokens_details:{cached_tokens:10}}}},
+        {usage:{prompt_cache_hit_tokens:10}},{response:{usage:{prompt_cache_hit_tokens:10}}},
         {prompt_eval_cached_count:10}]) {
         for (const frames of [[frame,counts],[counts,frame],[frame,partial,counts,frame,counts]])
             assert.deepEqual(result(frames),expected);
@@ -75,6 +96,8 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
     for (const frames of [[detail(0),timings],[timings,detail(0)],[detail(0),timings,counts],[counts,hits,timings,detail(0)]])
         assert.deepEqual(result(frames),responseCounts(counts));
     const changed={usage:{prompt_tokens:15,completion_tokens:8}};
+    assert.deepEqual(result([{usage:{...counts.usage,prompt_cache_hit_tokens:10,...detail(0).usage}}]),responseCounts(counts));
+    assert.deepEqual(result([counts,{usage:{prompt_cache_hit_tokens:13}}]),responseCounts(counts));
     assert.deepEqual(result([counts,hits,changed]),responseCounts(changed));
     assert.equal(result([counts,hits,{usage:{completion_tokens:9}}]).cache,10);
     for (const invalid of [13,-1,true,3.5,'4']) {
@@ -88,6 +111,29 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
     }
 });
 
+test('流式累计输出修订时，单独到达的计时只对应同一份计数',()=>{
+    const partial={usage:{completion_tokens:5}},final={usage:{completion_tokens:10}};
+    const old={timings:{predicted_ms:200}},latest={timings:{predicted_ms:500}};
+    for (const start of [[partial,old],[old,partial],[{...partial,...old}]]) {
+        const meter=new ReplyUsage();
+        for (const frame of start) meter.update(frame);
+        assert.equal(meter.result().seconds,0.2);
+        meter.update(final);
+        assert.equal(meter.result().timedTokens,0);
+        meter.update(latest);
+        meter.update(final);
+        meter.update({...final,timings:{predicted_ms:86400000}});
+        assert.deepEqual([meter.result().timedTokens,meter.result().seconds],[10,0.5]);
+    }
+});
+
+test('外层取消或其他候选明确失败时不能被成功状态掩盖',()=>{
+    for (const obj of [{status:'cancelled',response:{status:'completed'}},
+        {status:'completed',response:{status:'failed'}},{done_reason:'error',choices:[{finish_reason:'stop'}]},
+        {choices:[{finish_reason:'stop'},{finish_reason:'error'}]}]) assert(ReplyUsage.failed(obj));
+    assert(!ReplyUsage.failed({error:null,choices:[{finish_reason:'stop'},{finish_reason:'length'}]}));
+});
+
 test('同一模型有无 Token 的图片记录混合保存，只有输出的计时参与速度',t=>{
     const {open}=profile(t),item={id:'mixed'};
     const book=open();
@@ -99,6 +145,20 @@ test('同一模型有无 Token 的图片记录混合保存，只有输出的计�
     const {total}=open().snapshot(item).periods[2];
     assert.deepEqual([total.calls,total.reported,total.images,total.input,total.output,total.unassigned],[4,3,4,7,16,12]);
     assert.deepEqual([total.missingInput,total.missingOutput,total.seconds,total.timedTokens],[2,2,5,16]);
+});
+
+test('普通版与去审查版显示名称相同，累计用量仍按模型 ID 区分',t=>{
+    const {entry}=require('../Windows/model-metadata.cjs');
+    const {open}=profile(t);
+    const book=open();
+    const standard=entry('Strata','qwen4-35b-a3b-ud-q4_k_xl');
+    const variant=entry('Strata','qwen4-35b-a3b-abliterated-ud-q4-k-xl');
+    for (const [model,count] of [[standard,3],[variant,7]]) {
+        book.record(model,'chat',responseCounts({usage:{prompt_tokens:count,completion_tokens:1}}));
+    }
+    book.close();
+    const reopened=open();
+    assert.deepEqual([standard,variant].map(m=>reopened.snapshot(m).periods[2].total.input),[3,7]);
 });
 
 test('旧 JSON 保持只读，新用量按日期、身份与来源增量保存，重开不重复累计',t=>{
@@ -419,6 +479,18 @@ test('Ollama 用量和计时分帧时保留速度，Responses 嵌套元数据不
     assert.equal(meter.result().seconds,0.2);
 });
 
+test('多候选或并行工具分段输出也能计时，忽略空候选和工具元数据',()=>{
+    for (const delta of [{content:'ok'},{function_call:{arguments:'{}'}},
+        {tool_calls:[{id:'a'},{function:{arguments:'{}'}}]}]) {
+        const meter=new ReplyUsage();
+        meter.update({choices:[{delta:{tool_calls:[{id:'x'}]}}]},0);
+        for (const now of [2000,2250]) meter.update({choices:[{delta:{}},{delta}]},now);
+        meter.update({usage:{completion_tokens:11}},5000);
+        assert.equal(meter.result().seconds,0.25);
+        assert.equal(meter.result().timedTokens,10);
+    }
+});
+
 test('仅多段实际输出可估算生成速度，排除排队、首字等待和尾帧延迟，重启后保留估算标记',t=>{
     const usage={prompt_tokens:30,completion_tokens:11};
     const first={choices:[{delta:{reasoning_content:'thinking'}}]};
@@ -519,6 +591,9 @@ test('历史统计逐条跳过损坏的消息并保留同日有效用量',async 
         }));
         add({input:10,output:3,cache:{read:4}});
         add({input:2,output:1});
+        for (const time of [{firstToken:'bad',streamed:5},{firstToken:0,streamed:true},
+            {firstToken:-1,streamed:3},{firstToken:0,streamed:86400000}])
+            insert.run(book.legacyBefore-1,JSON.stringify({model:{id:'local',providerID:'ollama'},tokens:{input:1,output:2},time}));
         add({input:20,output:30},book.legacyBefore);
         add({input:-1,output:3});
         add({input:3,output:-1});
@@ -528,5 +603,5 @@ test('历史统计逐条跳过损坏的消息并保留同日有效用量',async 
     const result=await book.readExternal('local','auto');
     assert.ok(!result.unavailable);
     assert.deepEqual(result.rows.map(r=>r.values),
-        [{calls:2,reported:2,input:12,output:4,cache:4,timedTokens:2,seconds:0.20025}]);
+        [{calls:6,reported:6,input:16,output:12,cache:4,timedTokens:2,seconds:0.20025}]);
 });

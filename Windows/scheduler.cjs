@@ -31,9 +31,10 @@ function takeNext(waiting,running) {
         const state=remote.snapshot?.();
         return state?.ready && state.selected===item;
     };
-    if (!head.deferred && images.video(head.item)) {
-        const chat=waiting.findIndex(job=>!images.enabled(job.item));
-        if (chat>0 && allowed(waiting[chat])) {
+    if (head.one && !head.deferred && images.video(head.item)) {
+        // A direct model ID can turn One off. Never pass that mode change.
+        const chat=waiting.findIndex(job=>!job.one || !images.enabled(job.item));
+        if (chat>0 && waiting[chat].one && allowed(waiting[chat])) {
             head.deferred=true;
             return waiting.splice(chat,1)[0];
         }

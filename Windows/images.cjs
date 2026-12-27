@@ -5,7 +5,7 @@ const fsp=fs.promises;
 const path=require('node:path');
 const {execFile}=require('node:child_process');
 const {createHash,randomUUID}=require('node:crypto');
-const {cleanName,entry,readMetadata,rules}=require('./model-metadata.cjs');
+const {cleanName,entry,readMetadata,rules,nameQuant,configuredQuant}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 const {imageSizeChoices,createModelDisplay}=require('./model-display.js');
 const {displayTitle}=createModelDisplay(rules);
@@ -180,8 +180,16 @@ async function inspect(file,active=()=>true) {
                 path.basename(path.dirname(path.dirname(dir))).split('--').pop():path.basename(dir);
             item=entry(backends[0],name,dir,size);
             item.imagePipeline=index._class_name;
+            const main=path.join(dir,'unet' in index?'unet':'transformer','config.json');
+            const needsPrecision=!nameQuant(name);
+            const config=mode==='video' ? await json(main):needsPrecision ? await json(main).catch(()=>null):null;
+            // Text encoders and VAEs often have a different precision from the denoiser.
+            if (config && needsPrecision) {
+                const {quantization,quantization_config}=config;
+                item.quant=configuredQuant({quantization,quantization_config}) || undefined;
+            }
             if (mode==='video') {
-                item.videoSizes=videoSizes(index,await json(path.join(dir,'transformer/config.json')),
+                item.videoSizes=videoSizes(index,config,
                     await json(path.join(dir,'vae/config.json')));
                 if (!item.videoSizes.length) return;
             }
@@ -462,7 +470,9 @@ function asVideo(raw) {
     return raw;
 }
 function result(raw,elapsed,route) {
-    const data=raw?.data?.[0]?.b64_json;
+    // All supported media requests ask for one result. A partial or failed job is not a completed generation.
+    if (!Array.isArray(raw?.data) || raw.data.length!==1 || ReplyUsage.failed(raw)) throw Error();
+    const data=raw.data[0]?.b64_json;
     const b64_json=route===videoRoute ? asVideo(data):asImage(data,true);
     const meter=new ReplyUsage();
     meter.update(raw);
@@ -483,11 +493,11 @@ function result(raw,elapsed,route) {
     if (counts.reported) {
         if (!counts.missingInput) body.usage.prompt_tokens=counts.input+counts.cache;
         // Preserve a reported zero without inventing a cache breakdown for other engines.
-        if (counts.cache || meter.hits===0)
+        if (counts.cache || (!counts.missingInput && meter.explicitZeroCache))
             body.usage.prompt_tokens_details={cached_tokens:counts.cache};
         if (!counts.missingOutput) body.usage.completion_tokens=counts.output;
         const total=counts.input+counts.output+counts.cache+(counts.unassigned ?? 0);
-        if ((!counts.missingInput && !counts.missingOutput) || counts.unassigned || raw.usage?.total_tokens===total)
+        if ((!counts.missingInput && !counts.missingOutput) || counts.unassigned || meter.total===total)
             body.usage.total_tokens=total;
     }
     return {body,counts};

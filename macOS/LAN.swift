@@ -334,7 +334,8 @@ final class LANServer {
 
 private final class LANSocket {
     let fd: Int32
-    init?(_ fd: Int32) {
+    private let closed:DispatchGroup?
+    init?(_ fd: Int32,closed:DispatchGroup?=nil) {
         guard fd >= 0 else { return nil }
         var yes: Int32 = 1
         guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1, fcntl(fd, F_SETFD, FD_CLOEXEC) != -1,
@@ -343,8 +344,10 @@ private final class LANSocket {
             return nil
         }
         self.fd = fd
+        self.closed=closed
+        closed?.enter()
     }
-    deinit { close(fd) }
+    deinit { close(fd); closed?.leave() }
     // A dispatch source must keep its descriptor alive until cancellation completes.
     func watch(_ source: DispatchSourceProtocol, _ action: @escaping () -> Void) {
         source.setCancelHandler { [self] in withExtendedLifetime(self) {} }
@@ -393,6 +396,7 @@ private final class Client {
     var finished = false
     var deadline = DispatchTime.now() + 15
     var waitLimit = DispatchTime.distantFuture
+    var writeDeadline = DispatchTime.distantFuture
     var upstreamTimeout: TimeInterval {
         isVideo ? EngineTimeout.video:header?.generation == true ? EngineTimeout.generation : EngineTimeout.control
     }
@@ -417,7 +421,7 @@ private struct LocalAPI {
     var tags:[String] {names(native:true)}
     private func names(native:Bool)->[String] {
         guard let routing else{return native && !ollama ? []:[publicID]}
-        let models=routing.choices.filter{!native || LocalRouting.ollama($0)}
+        let models=native ? routing.nativeChoices:routing.choices
         guard !models.isEmpty else{return []}
         var seen:Set<String>=[LANAccess.alias]
         let names=models.map(\.name).filter{seen.insert($0).inserted}
@@ -435,12 +439,13 @@ private struct LocalAPI {
         } else {
             let requested=body["model"] ?? body["name"] ?? name
             guard let id=requested as? String,id==model || id==name ||
-                (ollama && (id+":latest"==name || name+":latest"==id)),
+                (ollama && ollamaAlternate(name)==id),
                 !route.hasPrefix("/api/") || body["name"]==nil || body["name"] as? String==id else{throw Rejection.route}
         }
         body["model"]=model
         if route=="/api/show" {body["name"]=model}
         meter.streaming = !route.hasPrefix("/api/") && body["stream"] as? Bool == true
+        meter.responses = route=="/v1/responses"
         if route.hasPrefix("/api/") {
             body["keep_alive"]=nil // ownership stays with the launcher
         }else if route.hasSuffix("/completions"),body["stream"] as? Bool == true {
@@ -519,7 +524,7 @@ private struct ChatHeader {
         if let local {
             guard headers["origin"]==nil,let host=headers["host"]?.split(separator:":").first,
                   ["127.0.0.1","localhost"].contains(host) else{throw Rejection.unauthorized}
-            let ollama = !local.tags.isEmpty
+            let ollama = local.routing.map{!$0.nativeChoices.isEmpty} ?? local.ollama
             let info=["/health"]+(ollama ? ["/api/tags","/api/version","/api/ps"]:[])
             let calls=["/v1/chat/completions","/v1/completions","/v1/responses"] +
                 (ollama ? ["/api/chat","/api/generate","/api/show"]:[])
@@ -737,6 +742,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var verifier: LANVerifier
     private let queue = DispatchQueue(label: "local.mooebing.glimmer.share")
     private var listener: DispatchSourceRead?
+    private let listenerClosed=DispatchGroup()
     private var timer: DispatchSourceTimer?
     private var clients = [Int32: Client]()
     private var devices=DeviceActivity()
@@ -766,7 +772,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     func listen(_ preferredPort:Int,_ onLoss: @escaping () -> Void,excluding:Int=0,one:Bool=false) throws -> LANAccess {
         try queue.sync {
-            guard let socket = LANSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0)) else { throw ShareError.listener }
+            guard let socket = LANSocket(Darwin.socket(AF_INET, SOCK_STREAM, 0),closed:listenerClosed) else { throw ShareError.listener }
             var reuse: Int32 = 1
             setsockopt(socket.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, 4)
             var address = sockaddr_in()
@@ -804,7 +810,9 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             socket.watch(source) { [weak self] in self?.accept(socket.fd) }
             let timer = DispatchSource.makeTimerSource(queue: queue)
             self.timer = timer
-            timer.schedule(deadline: .now() + 1, repeating: 1)
+            // Only the shared listener needs to monitor the network while idle.
+            if local != nil {timer.schedule(deadline:.distantFuture)}
+            else {timer.schedule(deadline:.now()+1,repeating:1)}
             timer.setEventHandler { [weak self] in
                 guard let self, listener != nil else { return }
                 guard local != nil || host.available else { shutdownRelay(); onLoss(); return }
@@ -814,7 +822,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                     }
                 }
                 let now=DispatchTime.now()
-                for c in clients.values where c.deadline <= now {
+                for c in clients.values where c.deadline <= now || c.writeDeadline <= now {
                     if c.waitLimit != .distantFuture {expireQueued(c)}
                     else {drop(c)}
                 }
@@ -869,7 +877,12 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             local?.unified=enabled
         }
     }
-    func stop() { queue.sync { shutdownRelay() } }
+    func stop() {
+        queue.sync { shutdownRelay() }
+        // Dispatch cancellation runs on queue. Wait outside it for close(2) before
+        // rebinding the same port, without waiting for client sockets or URLSession.
+        _ = listenerClosed.wait(timeout:.now() + .milliseconds(250))
+    }
 
     func replaceKey(_ next: LANVerifier) {
         queue.sync {
@@ -920,6 +933,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         guard clients.count < (image==nil && (local?.routing ?? sharedRouting)?.images.isEmpty != false ? 16:5), inet_ntop(AF_INET, &peer.sin_addr, &address, socklen_t(address.count)) != nil,
               local != nil ? String(cString:address)=="127.0.0.1" : (host.accepts(String(cString: address)) && host.available) else { return }
         let client = Client(socket, peer:host.deviceAddress(peer.sin_addr.s_addr), queue: queue)
+        if local != nil && clients.isEmpty {timer?.schedule(deadline:.now()+1,repeating:1)}
         clients[descriptor] = client
         socket.watch(client.reader) { [weak self, weak client] in
             if let client { self?.read(client) }
@@ -929,6 +943,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private func drop(_ c: Client) {
         guard clients[c.socket.fd] === c else { return }
         clients.removeValue(forKey: c.socket.fd)
+        if local != nil && clients.isEmpty {timer?.schedule(deadline:.distantFuture)}
         if c.countsAsDevice {updateDevices()}
         c.reader.cancel()
         c.writer?.cancel()
@@ -1102,24 +1117,20 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         }
     }
 
-    private func takeNext()->Client {
-        let head=waiting[0]
-        // A chat may pass a queued One video once, never an explicit switch.
-        if head.requestedOne,head.isVideo,!head.deferredForChat,
-           let index=waiting.prefix(while:{$0.requestedOne && $0.mayWake}).firstIndex(where:{!$0.isImage}) {
-            head.deferredForChat=true
-            return waiting.remove(at:index)
-        }
-        return waiting.removeFirst()
-    }
-
     private func next() {
         guard let head=waiting.first,listener != nil else{return}
+        // A chat can pass a queued One video once. Check the actual candidate
+        // against the free slot before spending that turn or changing the queue.
+        var index=0
+        if head.requestedOne,head.isVideo,!head.deferredForChat {
+            index=waiting.prefix(while:{$0.requestedOne && $0.mayWake}).firstIndex(where:{!$0.isImage}) ?? 0
+        }
         if let current=active.values.first {
             guard active.count==1,current.scheduled,current.task != nil,
-                  let id=current.parallelModel,head.parallelModel==id else{return}
+                  let id=current.parallelModel,waiting[index].parallelModel==id else{return}
         }
-        let c = takeNext()
+        if index>0 {head.deferredForChat=true}
+        let c=waiting.remove(at:index)
         active[c.id] = c
         if c.mayWake,let scheduler {
             c.scheduled=true
@@ -1194,6 +1205,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         request.timeoutInterval = c.upstreamTimeout
         request.httpMethod = c.body==nil ? "GET":"POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        c.meter.shared=local==nil
         let one=c.requestedOne || (local==nil && model==LANAccess.alias)
         if destination.privateID || c.target?.backend == .mistralrs || (one && !c.isImage && c.header!.generation) {
             c.privateBackend=true
@@ -1237,7 +1249,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         c.body=nil
         c.input=Data()
         begin(c, code, "application/json")
-        if c.isImage {c.deadline = .now() + EngineTimeout.mediaWrite}
+        if c.isImage {c.deadline = .now() + EngineTimeout.writeIdle}
         // Send the small header first so large media can reuse its existing storage.
         if c.isImage && data.count > 65_536 {
             flush(c)
@@ -1255,6 +1267,10 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             let n = c.output.withUnsafeBytes { send(c.socket.fd, $0.baseAddress, $0.count, 0) }
             if n < 0 && errno == EINTR { continue }
             if n < 0 && errno == EAGAIN {
+                // New upstream tokens must not extend a stalled downstream write.
+                if c.writeDeadline == .distantFuture {
+                    c.writeDeadline = .now() + (scheduler?.writeIdle ?? EngineTimeout.writeIdle)
+                }
                 if c.writer == nil {
                     let writer = DispatchSource.makeWriteSource(fileDescriptor: c.socket.fd, queue: queue)
                     c.writer = writer
@@ -1265,7 +1281,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                 return
             }
             guard n > 0 else { drop(c); return }
-            if c.isImage {c.deadline = .now() + EngineTimeout.mediaWrite}
+            c.writeDeadline = .distantFuture
+            if c.isImage {c.deadline = .now() + EngineTimeout.writeIdle}
             c.output.removeFirst(n)
         }
         c.writer?.cancel()
@@ -1309,8 +1326,11 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         }
         if !c.responding {
             // Probe a bounded prefix without buffering the first generation.
-            let first=data.prefix(512-c.input.count).first{!($0==9 || $0==10 || $0==13 || $0==32)}
-            if first==nil && c.input.count+data.count<512 {c.input.append(data);return}
+            let prefix=c.input+data.prefix(512-c.input.count)
+            let bom=ReplyMeter.utf8BOM
+            if prefix.count<bom.count && bom.starts(with:prefix) {c.input=prefix;return}
+            let first=prefix.dropFirst(prefix.starts(with:bom) ? bom.count:0).first{!($0==9 || $0==10 || $0==13 || $0==32)}
+            if first==nil && prefix.count<512 {c.input=prefix;return}
             c.meter.streaming=first.map{"deir:".utf8.contains($0)} ?? false
             begin(c,200,c.meter.streaming ? "text/event-stream":"application/json")
             if !c.input.isEmpty {
@@ -1325,7 +1345,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             c.countable=false
             (c.record ?? onUsage)(count)
         }
-        // Only the full [DONE] event ends the stream. Its HTTP socket can remain open.
+        // A protocol terminator releases the engine even if the HTTP socket stays open.
         if c.meter.streamEnded {c.finished=true}
         flush(c)
     }
@@ -1336,8 +1356,10 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             guard error==nil,c.countable,
                   let result=ImageResult(c.input,elapsed:ProcessInfo.processInfo.systemUptime-c.started,video:c.isVideo)
             else{reject(c,.backend);return}
+            c.input=Data() // Discard the full worker reply before serializing the validated media.
+            guard let body=try? result.publicResponse() else{reject(c,.backend);return}
             (c.record ?? onUsage)(result.usage)
-            sendJSON(c,200,c.input)
+            sendJSON(c,200,body)
             return
         }
         if !c.responding { reject(c, .backend); return }

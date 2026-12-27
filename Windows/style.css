@@ -63,9 +63,8 @@ button, input, textarea {
   -webkit-app-region: no-drag;
   -webkit-tap-highlight-color: transparent;
 }
-button { cursor: pointer; }
+button, input[type="range"], .withDetail label { cursor: default; }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
-button:disabled { cursor: default; }
 button:disabled:not(#model,#toggle,#contextControl,#chatToggle,.shareToggle,#shareFields button,#refreshUsage,#checkUpdates,#installUpdate,[data-phase="off"] .refresh) { color: rgb(237 237 237 / 49%); }
 button:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
 input, textarea { width: 100%; min-width: 0; outline: none; }
@@ -254,6 +253,7 @@ body:not([data-phase="off"]) #toggle .play, body:not([data-phase="ready"]) #togg
 }
 :is([data-phase="ready"],[data-phase="stopping"]) #toggle[data-borrowed] { color: #fff; --action-left: #55565d; --action-center: #55565d; --action-right: #55565d; }
 #toggle .progress { animation: spin .9s linear infinite; }
+#main.paused #status::before, #main.paused #toggle .progress, #main.paused .refresh svg { animation-play-state: paused; }
 @keyframes spin { to { transform: rotate(360deg); } }
 #chatToggle, #settings { width: 78px; }
 #chat {
@@ -351,7 +351,7 @@ header #dismissShortcuts, header #showSettings { margin-left: 0; }
 .preferenceIcon svg { width: 20px; height: 20px; color: var(--gold); }
 .preference.withDetail { display: flex; padding: 0; gap: 0; }
 .withDetail button:focus-visible { outline-offset: -3px; border-radius: 10px; }
-.withDetail label { display: flex; align-items: center; cursor: pointer; }
+.withDetail label { display: flex; align-items: center; }
 .withDetail label, .withDetail [aria-controls] { flex: 1; min-width: 0; justify-content: start; gap: 12px; padding-left: 15px; text-align: left; }
 .withDetail [aria-controls] > svg { margin-left: auto; color: var(--soft); }
 .withDetail [role="switch"] { flex: none; padding: 0 15px 0 12px; }

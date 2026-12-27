@@ -73,6 +73,36 @@ for (const poly of [true,false]) test((poly?'PolyStrata':'Project Maya')+' 仅�
     assert.equal(await key(8082,{[envName]:moved}),undefined);
 });
 
+for (const poly of [true,false]) test((poly?'PolyStrata':'Project Maya')+' 用主权重补足精度，保留原始 ID 和启动参数',async t=>{
+    const {cwd,cfg,weight,original,scan}=fixture(t,poly);
+    const main=Buffer.alloc(192);
+    gguf().copy(main);
+    main.writeBigUInt64LE(2n,16);
+    main.writeBigUInt64LE(20n,24);main.write('general.architecture',32);
+    main.writeUInt32LE(8,52);main.writeBigUInt64LE(5n,56);main.write('llama',64);
+    main.writeBigUInt64LE(17n,69);main.write('general.file_type',77);
+    main.writeUInt32LE(4,94);main.writeUInt32LE(17,98);
+    fs.writeFileSync(weight,main);
+    if (!poly) cfg.exe=file(cwd,'build/maya.exe');
+    cfg.args=[poly?'--model':'--gguf',weight,'--max-context','8192'];
+    cfg.model_name='qwen3.6-35b';
+    for (const [quant,expected] of [['unknown','Q5_K_M'],['ud-q4-k-xl','UD-Q4_K_XL']]) {
+        fs.writeFileSync(original,JSON.stringify({...cfg,installer:{quant}}));
+        const plan=(await scan()).get(key(weight));
+        assert.equal(plan.name,cfg.model_name);
+        assert.equal(plan.quant,expected);
+        assert.deepEqual(plan.config.args,cfg.args);
+        assert.equal(plan.config.installer,undefined);
+    }
+    const draft=file(cwd,'assist/draft.gguf',gguf());
+    for(const [extra,expected] of [[['--mtp','2'],['mtp']],[['--mtp','off'],undefined],[['--dflash',draft],['dflash']],[['--dflash',draft,'--no-draft'],undefined],[['--draft-model',draft],undefined]]) {
+        fs.writeFileSync(original,JSON.stringify({...cfg,args:[...cfg.args,...extra]}));
+        const plan=(await scan()).get(key(weight));
+        assert(plan);
+        assert.deepEqual(plan.detectedTags,expected);
+    }
+});
+
 for (const poly of [true,false]) test((poly?'PolyStrata':'Project Maya')+' 使用独立配置、密钥与退出管道',async t=>{
     const {home,pack,cfg,weight,scan,original,track}=fixture(t,poly);
     const profile=file(pack,'expert-profile.txt','cached');

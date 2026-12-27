@@ -67,30 +67,44 @@ final class ModelLibrary {
     private var rows:[ModelListItem]?
     private var last:(query:String,selection:String?,matches:[ModelListItem])?
     private var preparation:Task<Void,Never>?
+    private var reusable=[ModelListItem]()
 
     deinit {preparation?.cancel()}
 
     func prepare(_ models:[LocalModel]) {
+        guard models != catalog else{return}
         preparation?.cancel()
         last=nil
-        let previous=rows ?? []
+        if let rows {reusable=rows}
         catalog=models
         rows=nil
-        preparation=Task.detached(priority:.utility) { [weak self] in
-            var result=[ModelListItem]()
-            result.reserveCapacity(models.count)
-            for (i,model) in models.enumerated() {
-                if Task.isCancelled {return}
-                if i<previous.count,previous[i].model==model {result.append(previous[i])}
-                else {result.append(ModelListItem(model))}
-            }
+        if models.isEmpty {rows=[];reusable=[];preparation=nil;return}
+        preparation=Task.detached(priority:.utility) { [weak self,previous=reusable] in
+            guard let result=Self.index(models,previous:previous,cancellable:true) else{return}
             await self?.accept(result)
         }
+    }
+
+    // An inserted, removed or re-sorted row should not invalidate every later item.
+    private nonisolated static func index(_ models:[LocalModel],previous:[ModelListItem],cancellable:Bool)->[ModelListItem]? {
+        var byID=[String:Int](),result=[ModelListItem]()
+        result.reserveCapacity(models.count)
+        for (i,model) in models.enumerated() {
+            if cancellable && Task.isCancelled {return nil}
+            if i<previous.count,previous[i].model==model {result.append(previous[i]);continue}
+            if byID.isEmpty && !previous.isEmpty {
+                for (pos,row) in previous.enumerated() {byID[row.id]=pos}
+            }
+            if let pos=byID[model.id],previous[pos].model==model {result.append(previous[pos])}
+            else {result.append(ModelListItem(model))}
+        }
+        return result
     }
 
     private func accept(_ result:[ModelListItem]) {
         guard !Task.isCancelled else{return}
         rows=result
+        reusable=[]
         preparation=nil
     }
 
@@ -99,7 +113,8 @@ final class ModelLibrary {
         if rows==nil {
             preparation?.cancel()
             preparation=nil
-            rows=catalog.map(ModelListItem.init)
+            rows=Self.index(catalog,previous:reusable,cancellable:false)
+            reusable=[]
         }
         let result=ModelListItem.results(rows ?? [],query:query,selectedID:selectedID)
         last=(query,selectedID,result)

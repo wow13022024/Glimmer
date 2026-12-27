@@ -60,6 +60,10 @@ import Foundation
         let header="GGUF"+field(3,4)+field(1)
         let arch=field(20)+"general.architecture"+field(8,4)+field(5)+"qwen4"
         let gguf=header+field(1)+arch+String(repeating:"\0",count:64)
+        func quantized(_ type:Int)->String {
+            let meta=header+field(2)+arch+field(17)+"general.file_type"+field(4,4)+field(type,4)
+            return meta+String(repeating:"\0",count:192-meta.utf8.count)
+        }
         try write(trunk,gguf)
         try write(shard,gguf)
         try write(profile,"profile")
@@ -81,6 +85,37 @@ import Foundation
         }
         try check(item.title=="Qwen4 35B-A3B" && item.badges.contains("UD-Q4_K_XL") && item.contexts.last==128,"name, quantization or context")
         try check(files(root).map(\.id)==[item.id] && files(prepared).map(\.id)==[item.id],"custom folder and trunk alias")
+        let variant="qwen4-35b-a3b-abliterated-ud-q4-k-xl"
+        try save(original,cfg.merging(["model_name":variant]){_,v in v})
+        let changed=files().first
+        try check(changed?.name==variant && changed?.id != item.id && changed?.title==item.title && changed?.notes==item.notes &&
+                  changed?.badges==["Strata","UD-Q4_K_XL","去审查"],"variant identity or badges")
+        try save(original,cfg.merging(["model_name":"qwen4-35b-a3b-q4_k_m_instruct"]){_,v in v})
+        let instruct=files().first
+        try check(instruct?.title=="Qwen4 35B-A3B-Instruct" && instruct?.badges==["Strata","Q4_K_M"],"variant swallowed by quantization")
+        do {
+            let name="qwen4-35b-a3b"
+            var plain=cfg
+            plain["model_name"]=name
+            try save(original,plain)
+            try check(files().first?.badges==["Strata","UD-Q4_K_XL"],"missing prepared weight tag")
+            plain["installer"]=["quant":"iq3-xxs"]
+            try save(original,plain)
+            try check(files().first?.badges==["Strata","IQ3_XXS"],"missing installer quant")
+            let neutral=prepared.deletingLastPathComponent().appendingPathComponent("default/trunk40.gguf")
+            try write(neutral,quantized(15))
+            try write(shard,quantized(7))
+            plain["installer"]=["quant":"unknown"]
+            plain["args"]=args.map{$0==trunk.path ? neutral.path:$0}
+            try save(original,plain)
+            let primary=files().first{$0.name==name}
+            try check(primary?.badges==["Strata","Q4_K_M"] && primary?.title=="Qwen4 35B-A3B","wrong primary GGUF precision")
+            try write(neutral,gguf)
+            try check(files().first{$0.name==name}?.badges==["Strata"],"inferred from PLE or KV instead of primary")
+            try fm.removeItem(at:neutral.deletingLastPathComponent())
+            try write(shard,gguf)
+        }
+        try save(original,cfg)
         do {
             // Updates can remove both the old Control and its bundled expert profile.
             let previous=components.appendingPathComponent("control/0.1.2")
@@ -269,12 +304,14 @@ import Foundation
         cfg["qwen4_mtp"]=rt.path
         cfg["qwen4_mtp_mode"]="on"
         try save(original,cfg)
-        try check(files().map(\.name)==[name],"MTP companion exposed as a model")
+        let withDraft=files()
+        try check(withDraft.map(\.name)==[name] && withDraft.first?.badges.contains("MTP")==true,"missing verified MTP or extra companion")
         try fm.removeItem(at:weight)
         try await reject()
         cfg["qwen4_mtp_mode"]="auto"
         try save(original,cfg)
-        try check(files().map(\.name)==[name],"optional missing MTP disabled the main model")
+        let withoutDraft=files()
+        try check(withoutDraft.map(\.name)==[name] && withoutDraft.first?.badges.contains("MTP")==false,"optional missing MTP retained")
 
         // Relocate the installation registry and the component store separately.
         let library=home.appendingPathComponent("我的 数据")
@@ -471,6 +508,18 @@ import Foundation
             try fm.copyItem(at:server,to:dir.appendingPathComponent("serve/server.py"))
             try save(file,spec)
             try check(files(alt).contains(where:{$0.backend==kind && $0.name==sharedID && $0.maxContext==16384}),"setup profile not found")
+            let dflash=opts+["--dflash",shard.path]
+            try save(file,spec.merging(["args":dflash]){_,v in v})
+            try check(files(alt).first{$0.backend==kind}?.detectedTags==["dflash"],"explicit DFlash")
+            try save(file,spec.merging(["args":dflash+["--no-draft"]]){_,v in v})
+            try check(files(alt).first{$0.backend==kind}?.detectedTags==nil,"disabled drafter")
+            try write(altWeight,quantized(17))
+            for (recorded,expected) in [("unknown","Q5_K_M"),("ud-q4-k-xl","UD-Q4_K_XL")] {
+                try save(file,spec.merging(["installer":["quant":recorded]]){_,v in v})
+                try check(files(alt).first{$0.backend==kind && $0.name==sharedID}?.badges.contains(expected)==true,"fork precision")
+            }
+            try write(altWeight,meta+String(repeating:"\0",count:128-meta.utf8.count+4))
+            try save(file,spec)
             try check(!files(prepared).contains(where:{$0.backend==kind}),"unrelated manual folder")
             for delta:Object in [["exe":altWeight.path],["args":opts+["--host","0.0.0.0"]],["args":opts+["--max-context","8"]]] {
                 try save(file,spec.merging(delta){_,v in v})

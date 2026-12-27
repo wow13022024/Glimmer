@@ -94,6 +94,23 @@ test('GGUF 使用头部的模型名，保留文件别名和量化标签，忽略
     check(await cached.invoke('initialize'));
 });
 
+test('常用量化拼写归一，保留非量化词和服务声明的精度',()=>{
+    const {entry,readMetadata}=require('../Windows/model-metadata.cjs');
+    for (const [suffix,expected] of [['ud_q4-k-xl','UD-Q4_K_XL'],['gsq-rco-iq2-ch','GSQ-RCO-IQ2_CH'],
+        ['q4-k-m-instruct','Q4_K_M'],['q4_0-4-8','Q4_0_4_8'],['iq3-xxs','IQ3_XXS'],['tq1-0','TQ1_0'],['4-bit','4bit']]) {
+        const item=entry('GGUF','Orbit-7b-'+suffix);
+        assert.deepEqual(item.badges,['GGUF',expected],suffix);
+    }
+    for (const suffix of ['ultra','4bitPlus','q4Plus','iq23','instruct','chat','balanced']) {
+        assert.deepEqual(entry('GGUF','Orbit-7b-'+suffix).badges,['GGUF'],suffix);
+    }
+    const item=entry('LM Studio','Orbit-7b-q4-k-m');
+    readMetadata(item,{quantization:{name:'q5-k-s'}});
+    assert.deepEqual(item.badges,['LM Studio','Q5_K_S']);
+    assert.deepEqual(readMetadata(item,{quantization:{name:'CUSTOM-HALF'}}).badges,['LM Studio','CUSTOM-HALF']);
+    for (const kind of ['Diffusers','SD.cpp']) assert.deepEqual(entry(kind,'Orbit-abliterated').badges,[kind]);
+});
+
 test('Jan 内置目录和 GGUF 量化标记，逐卷验证编号，合并后零分卷可用',async t=>{
     const {b,home,opts}=await fixture(t);
     engineFile(home);
@@ -142,12 +159,37 @@ test('Jan 内置目录和 GGUF 量化标记，逐卷验证编号，合并后零�
     assert.match((await again.invoke('start')).error,/完整的 GGUF/);
 });
 
+test('Ollama 只返回 model 时仍能发现并复用已加载模型，刷新保留身份且不接入云端',async t=>{
+    const name='qwen4:fixture';
+    let includeName=false;
+    const {b,opts}=await fixture(t,(route,body,json)=>{
+        if (route==='/api/tags') return json({models:[null,
+            {model:name,...(includeName && {name}),size:100,remote_host:null,remote_model:null,capabilities:['COMPLETION']},
+            {model:'other:cloud',size:100},{model:'remote',remote_host:'example.invalid',size:100},
+            {model:'vectors',size:100,capabilities:['embedding']}]});
+        if (route==='/api/ps') return json({models:[{model:name,context_length:4096}]});
+        assert.equal(route,'/api/show');
+        assert.equal(body.model,name);
+        json({remote_host:null,capabilities:['COMPLETION','tools']});
+    });
+    const first=await b.invoke('initialize');
+    assert.deepEqual(first.models.map(m=>m.name),[name]);
+    assert.equal(first.selected.servicePort,opts.ports.ollama);
+    const loaded=await b.invoke('start');
+    assert.equal(loaded.phase,'ready',loaded.error);
+    assert.equal(loaded.actualContext,4096);
+    assert.equal(b.track.borrowed,true);
+    await b.invoke('stop');
+    includeName=true;
+    assert.equal((await b.invoke('scan')).selected.id,first.selected.id);
+});
+
 test('兼容 API 保留路径形式的调用 ID，过滤非对话端点，读取服务实际上下文及流式速度',async t=>{
     const {b,opts}=await fixture(t);
     const id='D:\\Models\\Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf';
     let seen=0;
     const port=await service(t,(route,body,json,res)=>{
-        if (route==='/v1/models') return json({data:[
+        if (route==='/v1/models') return json({data:[null,{id,object:'group'},
             {id,owned_by:'llamacpp',context_length:8192,meta:{n_ctx_train:131072},architecture:{input_modalities:['text','image']}},
             {id:'tts',type:'tts'}, {id:'embed',capabilities:['embedding']},
             {id:'broken',status:{value:'failed'}},{id:'reranker',task:'rerank'},
@@ -458,7 +500,12 @@ test('LM Studio 休眠后重新核对引擎并转发到新实例，唤醒失败�
     const generate=()=>fetch(state.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({model:'Glimmer One',messages:[{role:'user',content:'hi'}]})});
     const beforeSleep=b.s.readySince=Date.now()-65000;
+    const standby=require('node:net').connect(Number(new URL(state.endpoint).port),'127.0.0.1');
+    t.after(()=>standby.destroy());
+    await once(standby,'connect');
     await b.sleep(b.track);
+    assert.equal(b.s.sleeping,true,'空闲预连接不应阻止休眠');
+    standby.destroy();
     assert.equal(b.s.readySince,null);
     assert.deepEqual(unloaded,['session-1']);
     available=false;
@@ -905,7 +952,8 @@ test('自动统计在模型切换和退出时取消，数据库暂时不可用�
     assert.equal(await read(),blocked);
     db.exec('ROLLBACK');
     assert.equal((await b.usageReport(true)).unavailable,false);
-    t.mock.timers.enable({apis:['setTimeout','Date'],now:Date.now()});
+    // Keep the retry window within one day. Midnight intentionally invalidates the snapshot.
+    t.mock.timers.enable({apis:['setTimeout','Date'],now:new Date().setHours(12,0,0,0)});
     const slow=b.usageReport(true);
     t.mock.timers.tick(15000);
     const timeout=await slow;
@@ -1040,8 +1088,14 @@ test('本机模拟 LM Studio 连续切换和休眠唤醒 100 轮，每个实例�
         assert.equal(next.phase,'ready',next.error);
         assert.equal(next.selected.id,ids[i%2]);
         assert(old.signal.aborted);
+        assert(!old.idle,'已停止的引擎不能持有休眠计时器');
         assert.equal(next.endpoint,endpoint);
+        const armed=b.track.idle;
+        assert(armed);
+        for(let n=0;n<10;n++) b.armIdle(b.track);
+        assert.equal(b.track.idle,armed,'相同时长的活动应复用计时器');
         await b.sleep(b.track);
+        assert(!b.track.idle,'已休眠的引擎应无计时器');
         assert(b.s.sleeping && !sessions.size);
         await Promise.all([b.wake(b.track),b.wake(b.track)]);
         assert(!b.s.sleeping && !b.s.waking && !b.track.wakeClients);
@@ -2360,7 +2414,7 @@ test('Ollama 端口换用兼容引擎时可接入，原生空目录和鉴权失�
     await b.invoke('stop');
     opts.env.GLIMMER_API_PORTS=String(opts.ports.ollama);
     reads=0;
-    for (native of [401,403,{models:[]},{models:[{name:'embed',size:8,capabilities:['embedding']}]}])
+    for (native of [401,403,500,503,{error:'forbidden'},{models:[]},{models:[{name:'embed',size:8,capabilities:['embedding']}]}])
         assert.deepEqual((await b.invoke('scan')).models,[]);
     assert.equal(reads,0);
     native=404;
@@ -2400,7 +2454,7 @@ test('Studio 原生空列表、嵌入模型、鉴权失败和内部错误不触�
     });
     for (response of [401,403,500,{error:'forbidden'}]) assert.deepEqual((await b.invoke('scan')).models,[]);
     opts.env.GLIMMER_API_PORTS=String(opts.ports.studio);
-    for (response of [401,403,{models:[]},{models:[{type:'embedding',key:'embed'}]}])
+    for (response of [401,403,500,503,{error:'forbidden'},{models:[]},{models:[{type:'embedding',key:'embed'}]}])
         assert.deepEqual((await b.invoke('scan')).models,[]);
 });
 

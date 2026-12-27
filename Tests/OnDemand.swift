@@ -61,6 +61,28 @@ import Foundation
         let shorthand=try routing([text,fallback]).target("same",route:chat,body:[:])
         precondition(chosen.id==twin.id && tagged.id==fallback.id && shorthand.id==fallback.id)
         precondition((try? routing([twin,other]).target(one,route:chat,body:["text_model":twin.name]))==nil)
+        let native=LocalModel(backend:.ollama,name:"same",capabilities:["文本","视觉","工具"])
+        let nativeRouting=routing([twin,native,text])
+        precondition(nativeRouting.nativeChoices.map(\.name)==["same","text"])
+        precondition((try? nativeRouting.target("same",route:chat,body:[:]))?.id==twin.id)
+        precondition((try? nativeRouting.target(one,route:chat,body:["text_model":"same"]))==nil)
+        precondition((try? nativeRouting.target("same",route:"/api/chat",body:[:]))?.id==native.id)
+        precondition((try? nativeRouting.target("same:latest",route:"/api/show",body:[:]))?.id==native.id)
+        precondition((try? nativeRouting.target(one,route:"/api/generate",body:["images":["AA=="]]))?.id==native.id)
+        let second=LocalModel(backend:.external,name:"same")
+        let duplicates=routing([twin,native,second,text])
+        precondition((try? duplicates.target("same",route:"/api/chat",body:[:]))==nil)
+        precondition((try? routing([native,second,text]).target("same",route:"/api/chat",body:[:]))?.id==native.id)
+        for (name,id,valid) in [("qwen:4bit","qwen:4bit:latest",false),("qwen:latest","qwen:latest:latest",false),
+                                ("registry:123/library/qwen:latest","registry:123/library/qwen",true),("qwen","qwen:latest",true)] {
+            let item=LocalModel(backend:.ollama,name:name)
+            for route in ["/api/chat",chat] {
+                precondition(((try? routing([item]).target(id,route:route,body:[:]))?.id==item.id)==valid)
+            }
+        }
+        let selectedTwin=routing([twin,other]).listing(["same"],local:true).first!
+        let variantInfo=(selectedTwin["variants"] as! [Object])[0]
+        precondition(variantInfo["requires_selection"] as? Bool==true && variantInfo["selector"]==nil)
         let catalog=routing([text,vision,editor,h3,both])
         let explicit=try catalog.target(one,route:chat,body:["text_model":text.name])
         precondition(explicit.id==text.id)
@@ -90,10 +112,30 @@ import Foundation
         precondition(local[1]["name"] as? String=="Qwen4 35B-A3B" && local[1]["max_context"] as? Int==131072)
         precondition(local[2]["name"] as? String==one && local[2]["max_context"]==nil)
         precondition((local[2]["capabilities"] as? Object)?["chat_vision"] as? Bool==false)
+        let standard=LocalModel(backend:.strata,name:"qwen4-35b-a3b-ud-q4_k_xl")
+        let variant=LocalModel(backend:.strata,name:"qwen4-35b-a3b-abliterated-ud-q4-k-xl")
+        let versions=routing([standard,variant])
+        precondition(standard.usageID != variant.usageID)
+        for model in [standard,variant] {
+            let row=versions.listing([model.name],local:true)[0]
+            precondition(row["id"] as? String==model.name && row["name"] as? String=="Qwen4 35B-A3B")
+            let info=(row["variants"] as! [Object])[0]
+            let features=info["features"] as! [String]
+            precondition(info["name"] as? String==model.title && info["output"] as? String=="text")
+            precondition(info["selector"] as? String=="text_model" && features.contains("UD-Q4_K_XL"))
+            precondition(features.contains("去审查") == (model.id==variant.id))
+            let target=try versions.target(one,route:chat,body:["text_model":model.name])
+            precondition(target.id==model.id && target.usageID==model.usageID)
+        }
+        let privateItem=LocalModel(backend:.compatible,name:"private-item",notes:["token-secret"],servicePort:1234)
+        let privateRow=routing([privateItem]).listing([privateItem.name],local:true)[0]
+        precondition((privateRow["variants"] as! [Object])[0]["features"] as? [String]==["本机 API"])
+        precondition(versions.listing([standard.name])[0]["variants"]==nil)
         for privateName in ["/private/a","file:///private/a","C:\\private\\a","../private/a","~/private/a"] {
             var item=qwen
             item.modelName=privateName
-            precondition(routing([item]).listing([item.name],local:true)[0]["name"] as? String==item.name)
+            let row=routing([item]).listing([item.name],local:true)[0]
+            precondition(row["name"] as? String==item.name && (row["variants"] as! [Object])[0]["name"] as? String==item.name)
         }
         let messages:Object=["messages":[["role":"user","content":[["type":"image_url","image_url":["url":"data:image/png;base64,AA=="]]]]]]
         let requests:[(String,Object)]=[(chat,messages),("/v1/responses",["input":[["content":[["type":"input_image","file_id":"test-image"]]]]]),
@@ -108,6 +150,38 @@ import Foundation
             let named=try catalog.target(text.name,route:route,body:body)
             precondition(picked.id==vision.id && named.id==text.id)
         }
+        do {
+            let audio=LocalModel(backend:.gguf,name:"audio",capabilities:["text","audio"])
+            let reader=LocalModel(backend:.gguf,name:"movie",capabilities:["text","video"])
+            let movie=LocalModel(backend:.image,name:"movie",capabilities:["文生视频","图生视频"],imagePipeline:"ltx-mlx")
+            let omni=LocalModel(backend:.gguf,name:"omni",capabilities:["文本","视觉","音频","视频","工具"])
+            let items=[text,movie,audio,reader],all=routing(items+[omni])
+            let sound:Object=["type":"input_audio","input_audio":["data":"AQ==","format":"wav"]]
+            let clip:Object=["type":"video_url","video_url":["url":"data:video/mp4;base64,AA=="]]
+            func pick(_ parts:[Object],extra:Object=[:],from models:LocalRouting=all)->String? {
+                var body=extra
+                body["messages"]=[["role":"user","content":parts] as Object]
+                return try? models.target(one,route:chat,body:body).id
+            }
+            precondition(pick([sound])==audio.id && pick([clip])==reader.id && pick([sound,clip])==omni.id)
+            precondition(pick([sound],extra:["tools":[["type":"function"]]])==omni.id)
+            let legacy=routing([vision,unknown])
+            precondition(pick([sound],extra:["text_model":vision.name],from:legacy)==nil)
+            precondition(pick([sound],extra:["text_model":unknown.name],from:legacy)==unknown.id)
+            let photo:Object=["type":"image_url","image_url":["url":"file"]]
+            precondition(pick([photo],extra:["text_model":vision.name],from:legacy)==vision.id)
+            precondition(pick([photo,sound],extra:["text_model":vision.name],from:legacy)==nil)
+            precondition(pick([sound],extra:["text_model":text.name])==nil && pick([sound,clip],from:routing(items))==nil)
+            precondition(pick([["type":"input_audio","input_audio":["data":" "]]])==text.id)
+            let body:Object=["input":[["type":"input_video","file_id":"clip"]]]
+            precondition((try? all.target(one,route:"/v1/responses",body:body))?.id==reader.id)
+            precondition((try? all.target(one,route:ImageOptions.video,body:[:]))?.id==movie.id)
+            let info=all.listing([one],local:true)[0],inputs=["text","image","audio","video"]
+            precondition(info["input_modalities"] as? [String]==inputs && info["output_modalities"] as? [String]==["text","video"])
+            precondition((info["architecture"] as? Object)?["input_modalities"] as? [String]==inputs)
+            precondition((info["capabilities"] as? Object)?["input"] as? [String]==inputs)
+            precondition(all.listing([one])[0]["input_modalities"] as? [String]==["text","image"])
+        }
         let agent=LocalModel(backend:.gguf,name:"agent",capabilities:["vision","tools"])
         let agentRouting=routing([vision,text,agent])
         let agentBody:Object=["tools":[["type":"function","function":["name":"read"]] as Object]]
@@ -118,6 +192,13 @@ import Foundation
             try? agentRouting.target(id,route:route,body:body).name
         }
         precondition(pick(agentBody)==text.name && pick(agentBody,vision.name)==vision.name)
+        let forced:Object=["tool_choice":["type":"function","function":["name":"lookup"]] as Object]
+        precondition(pick(forced)==text.name && pick(forced.merging(["text_model":vision.name]){v,_ in v})==vision.name)
+        precondition(pick(["tool_choice":"required"])==text.name && pick(["tool_choice":"auto"])==vision.name)
+        precondition(pick(["tool_choice":["type":"function","name":"lookup"]],one,"/v1/responses")==text.name)
+        precondition(pick(["function_call":["name":"lookup"]])==text.name)
+        precondition(pick(["tool_choice":"none","function_call":["name":"lookup"]])==vision.name)
+        precondition(pick(["tool_choice":["type":"function","name":" "]])==vision.name)
         precondition(pick(agentBody.merging(messages){v,_ in v})==agent.name)
         precondition(pick(["tools":[]])==vision.name && pick(agentBody.merging(["tool_choice":"none"]){v,_ in v})==vision.name)
         precondition(pick(agentBody,one,"/api/chat")==text.name)
@@ -129,6 +210,11 @@ import Foundation
         precondition(pick(["input":[["type":"function_call","name":"read"]]],one,"/v1/responses")==text.name)
         let reasoning=LocalModel(backend:.ollama,name:"reasoner",capabilities:["text","thinking"])
         let smart=routing([vision,text,reasoning,agent])
+        let advertised=smart.listing([one,text.name,reasoning.name],local:true)
+        precondition(advertised.map{($0["capabilities"] as? Object)?["reasoning"] as? Bool}==[true,nil,true])
+        precondition(advertised.map{($0["capabilities"] as? Object)?["tools"] as? Bool}==[true,true,false])
+        precondition((smart.listing([one],local:true)[0]["capabilities"] as? Object)?["reasoning"] as? Bool==true)
+        precondition((smart.listing([one])[0]["capabilities"] as? Object)?["reasoning"]==nil)
         func select(_ body:Object,_ name:String=one)->String? {
             try? smart.target(name,route:chat,body:body).name
         }
@@ -158,6 +244,15 @@ import Foundation
         let text=LocalModel(backend:.gguf,name:name)
         let image=LocalModel(backend:.image,name:name,path:"image",capabilities:["文生图","图像编辑"])
         let movie=LocalModel(backend:.image,name:name,path:"movie",capabilities:["文生视频","图生视频"],imagePipeline:"ltx-mlx")
+        var canvas=image,film=movie
+        canvas.modelName="Canvas"
+        film.modelName="Movie"
+        for current in [canvas,film] {
+            let pair=LocalRouting(current:current,models:[film,canvas],preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+            let row=pair.listing([name],local:true)[0]
+            precondition(row["name"] as? String=="Canvas")
+            precondition((row["variants"] as! [Object]).compactMap{$0["name"] as? String}==["Canvas","Movie"])
+        }
         let models=[text,image,movie]
         for current in models {
             let catalog=LocalRouting(current:current,models:models,preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
@@ -165,6 +260,9 @@ import Foundation
             let info=localAgentInfo(baseURL:"http://127.0.0.1:11744/v1",models:listing,routed:true)
             let routes=info["routes"] as! [String:[String:String]]
             precondition(routes.count==4)
+            let variants=listing[1]["variants"] as! [Object]
+            precondition(listing[0]["variants"]==nil && variants.compactMap{$0["output"] as? String}==["text","image","video"])
+            precondition(variants.compactMap{$0["selector"] as? String}==["text_model","image_model","video_model"])
             for (kind,target) in [("chat",text),("image_generation",image),("image_edit",image),("video_generation",movie)] {
                 // A client should be able to request a specific model using the returned route alone.
                 let route=routes[kind]!
@@ -310,6 +408,10 @@ import Foundation
         let separate=client.replacingOccurrences(of:#""image":{"modelID":"Glimmer One""#,with:#""image":{"modelID":"actual-image""#)
         try Data(separate.utf8).write(to:config)
         precondition(endpoint().models.count==2 && !endpoint().sync(to:11745))
+        let tagged=LocalModel(backend:.ollama,name:"qwen:4bit")
+        try Data(client.replacingOccurrences(of:"Glimmer One",with:"qwen:4bit:latest").utf8).write(to:config)
+        precondition(OpenCodeEndpoint.match([endpoint()],tagged)==nil)
+        try Data(separate.utf8).write(to:config)
         let m=Model(preferences:defaults)
         let temp=root.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:temp,withIntermediateDirectories:false)

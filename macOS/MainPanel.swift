@@ -35,7 +35,7 @@ private struct ModelHeader:View,Equatable {
                             .frame(maxWidth:.infinity,alignment:.leading)
                             .contentShape(Rectangle())
                     }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!selectable)
-                    .help(selected?.title ?? "选择本机模型").accessibilityHint("打开本机模型列表")
+                    .accessibilityLabel(selected?.title ?? "选择本机模型").accessibilityHint("打开本机模型列表")
                     RefreshIcon(m:m,progress:m.scanProgress)
                 }.frame(height:26)
                 badges
@@ -48,7 +48,9 @@ struct Panel:View {
     fileprivate static let icon:NSImage = NSImage(contentsOf:Bundle.main.resourceURL!.appendingPathComponent("icon_128x128.png")) ?? NSApp.applicationIconImage
     @ObservedObject var m:Model
     @State private var copyEvent: (port: Int, id: UUID)?
+    @State private var windowVisible=false
     private var choosing:Bool {m.browsing || m.choosingContext || m.page != nil}
+    private var homeVisible:Bool {windowVisible && !choosing}
     private var navigating:Bool {m.page == .navigation}
     private var canOpenChat:Bool {
         m.phase == .ready || (m.selected?.isImage==true && m.hasChatContent)
@@ -108,7 +110,7 @@ struct Panel:View {
                 }
                 HStack(spacing:6){
                     ModelStatusLight(phase:m.displayPhase,resting:m.idleStatus != nil,
-                                     active:!choosing && m.processingRequest)
+                                     active:homeVisible && m.processingRequest)
                     Text(m.idleStatus ?? m.displayPhase.rawValue).centeredText(.glimmer(12,500))
                         .accessibilityValue(m.processingRequest ? "正在处理请求":"")
                 }.padding(.horizontal,11).frame(height:26).haloSurface(HaloShape.compact)
@@ -231,13 +233,15 @@ struct Panel:View {
             } label:{
                 HStack {
                     Group {
-                        if m.displayPhase == .loading || m.displayPhase == .stopping {ModelProgressRing()}
+                        if m.displayPhase == .loading || m.displayPhase == .stopping {
+                            if homeVisible {ModelProgressRing()} else {Color.clear}
+                        }
                         else if m.displayPhase == .off {lucideIcon("play")}
                         else {lucideIcon("square",size:14)}
                     }.frame(width:16,height:16)
                     Text(actionTitle).centeredBody(600)
                     if m.idleStatus == nil,let start=m.readySince {
-                        ModelRuntime(start:start)
+                        ModelRuntime(start:start,visible:homeVisible)
                     }
                 }.frame(maxWidth:.infinity).frame(height:44).contentShape(HaloShape.control)
             }.buttonStyle(QuietButton(dimWhenDisabled:false))
@@ -351,6 +355,14 @@ struct Panel:View {
             NoticeBanner(m:m).frame(height:46).padding(.top,5)
         }
         .background(WindowSurface(uniform:m.choosingContext))
+        // The main view stays mounted behind other pages and when ordered out.
+        // Keyboard focus alone must not stop updates in a visible launcher.
+        .onAppear {
+            windowVisible=NSApp.windows.contains {$0 is LauncherWindow && $0.occlusionState.contains(.visible)}
+        }
+        .onReceive(NotificationCenter.default.publisher(for:NSWindow.didChangeOcclusionStateNotification)) { note in
+            if let window=note.object as? LauncherWindow {windowVisible=window.occlusionState.contains(.visible)}
+        }
         .onChange(of:m.selectable) {_,selectable in
             // Chat and API activity can start while the user has a picker open.
             if !selectable {
@@ -655,6 +667,7 @@ private struct ModelProgressRing:View {
 // Keep one clock per run. Only the small readout redraws each second.
 struct ModelRuntime:View {
     let start:ContinuousClock.Instant
+    let visible:Bool
     @State private var seconds:Int64=0
 
     static func label(_ seconds:Int64)->String {
@@ -666,7 +679,8 @@ struct ModelRuntime:View {
             .frame(minWidth:56)
             .opacity(0.76).lineLimit(1)
             .accessibilityLabel("已运行 "+Self.label(seconds))
-            .task(id:start){
+            .task(id:visible ? start:nil){
+                guard visible else{return}
                 while !Task.isCancelled {
                     seconds=start.duration(to:.now).components.seconds
                     do {try await Task.sleep(until:start + .seconds(seconds+1),clock:.continuous)}

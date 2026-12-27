@@ -53,7 +53,7 @@
     </nav>
     <section class="card glass">
       <div class="row">
-        <button id="model" title="选择模型" aria-haspopup="dialog" aria-controls="picker">选择本机模型</button>
+        <button id="model" aria-description="打开本机模型列表" aria-haspopup="dialog" aria-controls="picker">选择本机模型</button>
         <button class="refresh" aria-label="刷新本机模型"><svg><use href="#i-refresh"/></svg></button>
       </div>
       <div id="badges"><span>点击刷新查找本机模型</span></div>
@@ -73,7 +73,7 @@
     <div class="actions">
       <button id="toggle" disabled><img class="play" src="Lucide/play.svg" alt=""><img class="stop" src="Lucide/square.svg" alt=""><svg class="progress" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity=".22"/><circle cx="8" cy="8" r="6" stroke-dasharray="14 24"/></svg><span>启动模型</span><time id="runtime" hidden></time></button>
       <button id="chatToggle" class="glass" aria-expanded="false" aria-haspopup="dialog" disabled><img class="openChat" src="Lucide/message-square.svg" alt=""><img class="collapse" src="Lucide/chevron-up.svg" alt=""><span>对话</span></button>
-      <button id="settings" class="glass" aria-controls="shortcuts"><img src="Lucide/layout-grid.svg" alt="">功能</button>
+      <button id="settings" class="glass" title="功能" aria-controls="shortcuts"><img src="Lucide/layout-grid.svg" alt="">功能</button>
     </div>
   </main></div>
   <section id="chat" role="dialog" aria-labelledby="chatTitle" hidden>

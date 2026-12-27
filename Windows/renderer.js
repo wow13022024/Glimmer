@@ -215,6 +215,7 @@ function copyLabel(button,text) {
   button.replaceChildren(original,note);
 }
 for (const button of document.querySelectorAll('#copy, [data-copy]')) {
+  if (button.dataset.copy) button.title=button.getAttribute('aria-label');
   button.onclick = async () => {
     const field = button.dataset.copy;
     const original = button.firstElementChild;
@@ -423,6 +424,7 @@ function imageBubble(bubble,turn) {
   if (turn.video) {
     // Defer MP4 transfer until opened. A long history must not load every clip into the renderer.
     const button=node('button','videoResult','预览视频');
+    button.title='播放视频';
     const play=new Image();
     play.src='Lucide/play.svg';
     play.alt='';
@@ -434,6 +436,7 @@ function imageBubble(bubble,turn) {
   bubble.classList.toggle('imageGrid',ids.length>1);
   for (const [index,id] of ids.slice(0,9).entries()) {
     const button=node('button','imageResult');
+    if (!turn.imageIDs) button.title='预览图片';
     button.onclick=()=>previewImage(id);
     const image=new Image();
     image.draggable=false;
@@ -505,21 +508,26 @@ function renderChat() {
   use($('send'),state.generating ? 'stop' : 'send');
 }
 let runtimeTimer, runtimeStart;
+function tickRuntime() {
+  const elapsed = Math.max(0,Date.now()-runtimeStart);
+  const seconds = Math.floor(elapsed/1000);
+  const parts = [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60];
+  setText($('runtime'),parts.map(n=>String(n).padStart(2,'0')).join(':'));
+  runtimeTimer=setTimeout(tickRuntime,1000-elapsed%1000);
+}
+function syncHomeActivity() {
+  const paused=document.hidden || $('main').inert || !$('shortcuts').hidden;
+  $('main').classList.toggle('paused',paused);
+  clearTimeout(runtimeTimer);
+  if (!paused && runtimeStart) tickRuntime();
+}
 function showRuntime(start) {
   if (start === runtimeStart) return;
   runtimeStart = start;
-  clearTimeout(runtimeTimer);
   const el = $('runtime');
   el.hidden = !start;
-  if (!start) return setText(el,'');
-  function tick() {
-    const elapsed = Math.max(0, Date.now() - start);
-    const seconds = Math.floor(elapsed / 1000);
-    const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
-    setText(el,parts.map(n => String(n).padStart(2,'0')).join(':'));
-    runtimeTimer = setTimeout(tick,1000 - elapsed % 1000);
-  }
-  tick();
+  if (!start) setText(el,'');
+  syncHomeActivity();
 }
 let stopTimer, retryTimer;
 function renderActivity() {
@@ -626,7 +634,12 @@ function fitBadges() {
   const row = $('badges');
   if (!row.dataset.content) return;
   const labels = modelDisplay.featureLabels(JSON.parse(row.dataset.content));
-  const chips = labels.slice(0,3).map(value=>node('span','',value));
+  const chips = labels.slice(0,3).map(full=>{
+    const caption=modelDisplay.compactBadge(full);
+    const chip=node('span','',caption);
+    if (caption!==full) chip.setAttribute('aria-label',full);
+    return chip;
+  });
   row.replaceChildren(...chips);
   const right = row.getBoundingClientRect().right;
   if (chips.length && (labels.length > 3 || chips.at(-1).getBoundingClientRect().right > right)) {
@@ -638,7 +651,8 @@ function fitBadges() {
       if (chip.getBoundingClientRect().right > limit) chip.remove();
     }
   }
-  const visible=chips.filter(chip=>chip.isConnected).map(chip=>chip.textContent);
+  // Strip only the original tags represented by the visible chips.
+  const visible=labels.filter((_,i)=>chips[i]?.isConnected);
   const name=state.selected ? modelDisplay.displayTitle(state.selected,visible):'选择本机模型';
   setAttr($('model'),'aria-label',name);
   setText($('model'),fitName($('model'),name));
@@ -675,7 +689,6 @@ function update(next) {
       old.oneShareEnabled!==state.oneShareEnabled) cancelSharePress();
   renderPhase(!changed && old.phase === 'off' && !!old.error);
   $('model').toggleAttribute('disabled',!selectable());
-  setAttr($('model'),'title',selected ? (selected.modelName || selected.name)+' · 选择模型' : '选择模型');
   const badges = selected?.badges || ['点击刷新查找本机模型'];
   if (changed || old.selected?.name !== selected?.name || old.selected?.modelName !== selected?.modelName ||
       old.selected?.backend !== selected?.backend || old.selected?.format !== selected?.format ||
@@ -684,6 +697,7 @@ function update(next) {
     fitBadges();
   }
   for (const button of document.querySelectorAll('.refresh')) {
+    setAttr(button,'title',off ? '刷新本机模型':'停止模型后可刷新全部目录');
     button.toggleAttribute('disabled',!off || generating || !!state.scanning);
     button.toggleAttribute('data-searching',!!state.scanning && !selected);
     setAttr(button,'aria-busy',String(!!state.scanning));
@@ -731,11 +745,16 @@ function update(next) {
       .some(key=>state[key]!==old[key])) refreshShareInfo();
   if (!$('picker').hidden) {
     $('add').disabled=!!state.scanning;
+    const foldersChanged=JSON.stringify(state.folders)!==JSON.stringify(old.folders);
+    const phaseChanged=phase!==old.phase && (folders || localServicePort(pickerQuery));
     if (!selectable()) closePicker();
-    else if (changed || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB || old.borrowed!==state.borrowed || listChanged || phase!==old.phase || JSON.stringify(state.folders)!==JSON.stringify(old.folders)) renderPicker();
-    else if (old.scanning!==state.scanning) {
-      const connect=$('items').querySelector('.connectLocal');
-      if (connect) connect.disabled=state.scanning;
+    else if (changed || listChanged || phaseChanged || (folders && foldersChanged)) renderPicker(true);
+    else {
+      if (foldersChanged || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB) renderPickerFooter();
+      if (old.scanning!==state.scanning) {
+        const connect=$('items').querySelector('.connectLocal');
+        if (connect) connect.disabled=!!state.scanning || connectingPort!=null;
+      }
     }
   }
 }
@@ -749,21 +768,34 @@ function fitHardware() {
   setAttr($('infoText'),'aria-label',processor);
   setAttr($('info'),'title',processor+memory);
 }
-function renderPicker() {
-  const focusedModel=document.activeElement?.modelId;
-  folders = folders && state.folders.length > 0;
+function renderPickerFooter() {
+  $('manage').hidden = folders || !state.folders.length;
+  fitHardware();
+}
+function localServicePort(query) {
+  const port=Number(query.trim().match(/^(?:http:\/\/)?(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/v1)?\/?$/i)?.[1]);
+  return port>=1024 && port<=65535 ? port:undefined;
+}
+let connectingPort, pickerQuery='';
+function renderPicker(refresh=false) {
+  // Background updates must not commit an unfinished IME composition or reset the viewport.
+  const top=refresh ? $('list').scrollTop:0;
+  if (!refresh) pickerQuery=$('search').value;
+  const focused=document.activeElement,focusedModel=focused?.modelId;
+  // A keyboard selection may have scrolled out of view before the scan completed.
+  const offscreen=focusedModel && (focused.offsetTop+focused.offsetHeight<=top || focused.offsetTop>=top+$('list').clientHeight);
+  const lastRemoved=folders && !state.folders.length;
+  if (lastRemoved) folders=false;
   const off = state.phase === 'off';
   setText($('pickerTitle'),folders ? '模型目录' : '选择模型');
   $('count').hidden = folders;
   setText($('count').firstElementChild,String(state.models.length));
   $('foldersHelp').hidden = !folders;
   $('searchRow').hidden = folders;
-  $('erase').hidden = !$('search').value;
+  $('erase').hidden = !pickerQuery;
   $('add').disabled=!!state.scanning;
-  $('manage').hidden = folders || !state.folders.length;
   $('folderBack').hidden = !folders;
-  fitHardware();
-  $('footer').querySelector('.refresh').title=off ? '刷新本机模型':'停止模型后可刷新全部目录';
+  renderPickerFooter();
   if (folders) {
     $('items').replaceChildren(...state.folders.map(path => {
       const row = node('div','folder');
@@ -776,22 +808,31 @@ function renderPicker() {
       return row;
     }));
   } else {
-    const q = $('search').value.trim().toLowerCase();
-    const port=Number(q.match(/^(?:http:\/\/)?(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/v1)?\/?$/)?.[1]);
-    if (off && port>=1024 && port<=65535) {
+    const q = pickerQuery.trim().toLowerCase();
+    const port=localServicePort(q);
+    if (off && port) {
       const row=node('button','entry connectLocal');
-      const title=node('span','title','接入本机');
+      const title=node('span','title',connectingPort===port ? '正在连接':'接入本机');
       row.append(icon('network'),title);
-      row.disabled=state.scanning;
+      row.disabled=!!state.scanning || connectingPort!=null;
       row.onclick=async()=>{
+        if (connectingPort!=null || state.scanning || !row.isConnected) return;
+        connectingPort=port;
         row.disabled=true;
         setText(title,'正在连接');
         const result=await invoke('addService',port);
-        if ($('picker').hidden || folders || $('search').value.trim().toLowerCase()!==q) return;
+        connectingPort=undefined;
+        if ($('picker').hidden || folders) return;
+        if ($('search').value.trim().toLowerCase()!==q) {
+          const other=$('items').querySelector('.connectLocal');
+          if (other) {other.disabled=!!state.scanning;setText(other.querySelector('.title'),'接入本机');}
+          return;
+        }
         if (result?.addedService) {
           dismissNotice();
           setInput($('search'),'');
           renderPicker();
+          $('search').focus({preventScroll:true});
         } else {
           const retry=$('items').querySelector('.connectLocal');
           if (!retry) return;
@@ -810,10 +851,11 @@ function renderPicker() {
     $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
   }
   fitPanelNames();
+  $('list').scrollTop=top;
   if (focusedModel) {
     const row=[...$('items').children].find(item=>item.modelId===focusedModel);
-    (row || $('search')).focus();
-  } else $('list').scrollTop = 0;
+    (row || $('search')).focus({preventScroll:!!offscreen});
+  } else if (lastRemoved) $('search').focus({preventScroll:true});
   trackScrollEntries($('list'));
 }
 function modelRow({model:m,title:name,features,inputs}) {
@@ -831,7 +873,7 @@ function modelRow({model:m,title:name,features,inputs}) {
   row.append(box,detail);
   if (current) row.append(icon('ok','check'));
   row.onclick = () => {
-    if (!selectable()) return;
+    if (!selectable() || !row.isConnected || !state.models.some(model=>model.id===m.id)) return;
     closePicker();
     // A stopped selection can now have an engine running outside Glimmer.
     if (!current || state.autoConnect || state.phase==='off') invoke('select',m.id);
@@ -1145,13 +1187,11 @@ async function refreshShareInfo() {
   const url=one ? info.oneShareURL : info.shareURL;
   address.toggleAttribute('disabled',!url);
   copyLabel(address,url || '未连接局域网');
-  setAttr(address,'title',url);
   const model=$('shareModel');
   const id=one ? $('unifiedTitle').textContent : info.shareModel;
   model.toggleAttribute('disabled',!id);
   copyLabel(model,fitName(model,id) || '未选择模型');
   setAttr(model,'aria-description',id);
-  setAttr(model,'title',id);
 }
 function renderShare() {
   const one=Boolean(state.unifiedAccess);
@@ -1374,13 +1414,14 @@ function settlePeriod() {
   periodBar.classList.remove('pressing','scrubbing');
   positionPeriod(usagePeriod);
 }
-function finishPeriod(immediate=false) {
+function finishPeriod(cancelled=false) {
   const press=periodPress;
   periodPress=null;
   if (press) {
     if (periodBar.hasPointerCapture(press.id)) periodBar.releasePointerCapture(press.id);
+    if (cancelled) return settlePeriod();
     choosePeriod(press.target);
-    if (!immediate && !press.drag && performance.now()-press.time<280) {
+    if (!press.drag && performance.now()-press.time<280) {
       periodBar.style.setProperty('--motion','100ms');
       periodBar.style.setProperty('--surface','100ms');
       periodTimer=setTimeout(()=>{
@@ -1419,7 +1460,7 @@ function movePeriod(e) {
   positionPeriod(index);
 }
 periodBar.onpointermove=e=>{
-  if (periodPress?.id===e.pointerId && e.pointerType==='mouse' && !(e.buttons&1)) finishPeriod();
+  if (periodPress?.id===e.pointerId && e.pointerType==='mouse' && !(e.buttons&1)) finishPeriod(true);
   else movePeriod(e);
 };
 periodBar.onpointerup=e=>{
@@ -1589,7 +1630,11 @@ for (const field of [$('message'),$('search')]) field.addEventListener('input',(
 $('message').addEventListener('input',()=>{
   if (clearing && clearing.model===conversationId(state.selected)) clearing.edited=true;
 });
-$('search').oninput = renderPicker;
+function filterModels(event) {
+  if (!event.isComposing && !$('picker').hidden && !folders && event.target.value!==pickerQuery) renderPicker();
+}
+$('search').addEventListener('input',filterModels);
+$('search').addEventListener('compositionend',filterModels);
 $('erase').onclick = () => { setInput($('search'),''); renderPicker(); $('search').focus(); };
 $('manage').onclick = $('folderBack').onclick = () => {
   folders = !folders;
@@ -1599,9 +1644,14 @@ $('manage').onclick = $('folderBack').onclick = () => {
 $('add').onclick = async () => {
   const path = await command('folder');
   if (!path) return;
-  setInput($('search'),'');
+  // Reset before the scan. Its reply may arrive while the user is typing a new query.
+  if (!$('picker').hidden) {
+    folders=false;
+    setInput($('search'),'');
+    renderPicker();
+    $('search').focus({preventScroll:true});
+  }
   await invoke('addFolder',path);
-  if (!$('picker').hidden) renderPicker();
 };
 document.addEventListener('keydown',e => {
   if (e.isComposing || e.keyCode === 229) return;
@@ -1952,6 +2002,12 @@ if (chatWindow) {
   api.on(receive);
   invoke('state');
 } else {
+  // Covered panels stay mounted. Resume from the original start, not the previous tick.
+  const homeObserver=new MutationObserver(syncHomeActivity);
+  homeObserver.observe($('main'),{attributeFilter:['inert']});
+  homeObserver.observe($('shortcuts'),{attributeFilter:['hidden']});
+  document.addEventListener('visibilitychange',syncHomeActivity);
+  syncHomeActivity();
   new ResizeObserver(refitNames).observe($('badges'));
   document.fonts.ready.then(refitNames);
   document.addEventListener('visibilitychange',refreshShareInfo);

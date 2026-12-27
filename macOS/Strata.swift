@@ -14,6 +14,12 @@ struct StrataProfile:Sendable,Equatable {
     private let store:URL
     private let config:Data
     private(set) var backend:Backend = .strata
+    var detectedTags:[String]? = nil
+
+    private static func draftTags(mtp:Bool,dflash:Bool=false)->[String]? {
+        let tags=(dflash ? ["dflash"]:[])+(mtp ? ["mtp"]:[])
+        return tags.isEmpty ? nil:tags
+    }
 
     private static func path(_ value:String?)->URL? {
         guard let value,value.hasPrefix("/"),!value.hasPrefix("//"),!value.contains("\0") else{return nil}
@@ -217,6 +223,25 @@ struct StrataProfile:Sendable,Equatable {
         if result[original.path]==nil {result.updateValue(nil,forKey:original.path)}
         return true
     }
+    // Only the model-level settings and the primary weight describe the main precision.
+    private static func profileQuant(_ cfg:Object,_ name:String,_ file:URL)->String? {
+        func exact(_ raw:Any?)->String? {
+            guard let value=raw as? String,value.count<=40 else{return nil}
+            let tag=value.trimmingCharacters(in:.whitespaces)
+            if tag.wholeMatch(of:#/(?i)sq-\d+|compact|balanced|ultra/#) != nil {return tag.uppercased()}
+            return LocalModel.quantization(tag,exact:true)
+        }
+        let fields=[(cfg["installer"] as? Object)?["quant"],cfg["quantization_level"],cfg["quant"],
+                    (cfg["quantization"] as? Object)?["name"],cfg["quantization"]]
+        for value in fields {
+            if let tag=exact(value) {return tag}
+        }
+        if let tier=name.firstMatch(of:#/(?i)(?:^|-)(sq-\d+|compact|balanced|ultra)$/#) {return tier.1.uppercased()}
+        if let tag=LocalModel.quantization(name) ?? LocalModel.quantization(file.lastPathComponent) {return tag}
+        if let prepared=file.path.firstMatch(of:#/(?i)/prepared/([^/]+)/trunk\d+\.gguf$/#) {return exact(String(prepared.1))}
+        return nil
+    }
+
     private static func check(_ cfg:Object,_ source:[String],_ primary:URL,_ store:URL,_ root:URL,_ home:URL,_ explicit:URL?,
                               _ engines:inout [String:Set<String>],_ result:inout [String:StrataProfile?])->StrataProfile? {
         var args=source
@@ -336,11 +361,16 @@ struct StrataProfile:Sendable,Equatable {
             guard let mtp=path(raw),present(mtp) || metalMTP(mtp,&result) ||
                 (component=="engine" && ["dense.bin","experts.bin"].allSatisfy({present(mtp.appendingPathComponent($0))})) else{return nil}
         }
-        var size:Int64=0
+        var size:Int64=0,quant=profileQuant(cfg,name,primary)
         for weight in weights {
             guard present(weight),let bytes=regularSize(weight),bytes<=Int64.max-size else{return nil}
             switch weight.pathExtension.lowercased() {
-            case "gguf":guard Catalog.ggufHeader(weight,total:weight==primary ? volumes:1) != nil else{return nil}
+            case "gguf":
+                guard let header=Catalog.ggufHeader(weight,size:bytes,total:weight==primary ? volumes:1) else{return nil}
+                if weight==primary,quant==nil {
+                    var metadata=LocalModel(backend:.gguf,name:name)
+                    if Catalog.readGGUF(header,size:bytes,into:&metadata,total:volumes) {quant=metadata.notes.first}
+                }
             case "strata":guard native(weight) else{return nil}
             default:return nil
             }
@@ -377,11 +407,11 @@ struct StrataProfile:Sendable,Equatable {
             vision=true
         }
         safe["args"]=vision ? args:args.filter{$0 != "--vision"}
-        let label=name.uppercased()
-        let quant=label.range(of:#"(?<=-)((UD-|GSQ-RCO-)?I?Q[1-8]\w*|SQ-\d+|COMPACT|BALANCED|ULTRA|NVFP4|FP8)$"#,options:.regularExpression).map{String(label[$0])}
         guard let data=try? JSONSerialization.data(withJSONObject:safe,options:.sortedKeys) else{return nil}
+        let mtp=safe["qwen4_mtp"] != nil || arg("--mtp") != nil ||
+            (safe["mtp"] as? Bool==true && arg("--draft-tokens").flatMap(Int.init) != 0)
         return StrataProfile(name:name,file:primary.path,size:size,maxContext:ctx,quant:quant,vision:vision,port:cfg["port"] as? Int,
-                             control:control,store:store,config:data)
+                             control:control,store:store,config:data,detectedTags:draftTags(mtp:mtp))
     }
 
     // Both upstream checkouts use serve.server with a local Metal engine. Only
@@ -485,6 +515,7 @@ struct StrataProfile:Sendable,Equatable {
             "--consensus-bias","--prefill-cache-bias","--prefill-cache-bias-max","--skip-weight","--prompt-batch"]
         var args=[String](),seen=Set<String>(),i=0,context:Int?
         var companions=[String]()
+        var hasMTP=false,hasDFlash=false
         while i<source.count {
             let option=source[i]
             guard seen.insert(option).inserted else{return nil}
@@ -496,6 +527,7 @@ struct StrataProfile:Sendable,Equatable {
             if values.contains(option) || (option=="--mtp" && exe.lastPathComponent=="strata-q36") {
                 guard value.range(of:#"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$"#,options:.regularExpression) != nil else{return nil}
                 if option=="--max-context" {context=Int(value)}
+                if option=="--mtp" {hasMTP=(Int(value) ?? 0)>0 || ["true","on"].contains(value.lowercased())}
                 args += [option,value]
                 continue
             }
@@ -507,8 +539,10 @@ struct StrataProfile:Sendable,Equatable {
                 guard file.appendingPathComponent("tokenizer").path==tokenizer.path,present(file.appendingPathComponent("native_experts.txt")) else{return nil}
             case "--mtp":
                 guard metalMTP(file,&reserved) || ["dense.bin","experts.bin"].allSatisfy({present(file.appendingPathComponent($0))}) else{return nil}
+                hasMTP=true
             case "--ple-gguf","--draft-model","--dflash":
                 guard present(file),["gguf","safetensors"].contains(file.pathExtension.lowercased()) else{return nil}
+                if option=="--dflash",file != primary {hasDFlash=true}
                 if file.pathExtension.lowercased()=="gguf",file != primary {
                     guard Catalog.ggufHeader(file) != nil else{return nil}
                     companions.append(file.path)
@@ -540,10 +574,11 @@ struct StrataProfile:Sendable,Equatable {
         }
         guard let data=try? JSONSerialization.data(withJSONObject:safe,options:.sortedKeys) else{return nil}
         for part in companions where reserved[part]==nil {reserved.updateValue(nil,forKey:part)}
-        let recorded=(cfg["installer"] as? Object)?["quant"] as? String
-        let quant=recorded.flatMap{$0.wholeMatch(of:#/[\w.+ -]{1,40}/#) != nil ? $0:nil}
+        let quant=profileQuant(cfg,name,primary)
+        let tags=seen.contains("--no-draft") ? nil:draftTags(mtp:hasMTP && safe["mtp"] as? Bool != false,dflash:hasDFlash)
         return StrataProfile(name:name,file:primary.path,size:gguf.size,maxContext:min(ctx,gguf.maxContext ?? ctx),
-            quant:quant ?? gguf.notes.first,vision:safe["vision"] != nil,port:cfg["port"] as? Int,control:control,store:base,config:data,backend:backend)
+            quant:quant ?? gguf.notes.first,vision:safe["vision"] != nil,port:cfg["port"] as? Int,control:control,store:base,config:data,
+            backend:backend,detectedTags:tags)
     }
 
     func prepare(port:Int,context:Int,directory:URL,apiKey:String,environment:[String:String]) throws ->

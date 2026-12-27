@@ -1,0 +1,53 @@
+{
+  "families": [
+    "meta-llama-3.1-8b-instruct", "qwen3-coder-next", "deepseek-v3.2", "minimax-h3-image", "mixtral-8x22b-instruct-v0.1", "gemma-4-26b-a4b",
+    "qwen2_5_vl_7b_instruct", "llama3_2-3b-instruct", "phi_3_5-mini-instruct", "deepseek-v3_2-exp", "gpt-oss-20b", "gemma-3-27b-it", "minicpm-v-2_6", "glm-4_5-air", "qwen3_5-35b-a3b", "qwen2.5vl-7b-instruct", "lfm2.5-1.2b-instruct", "nvidia-nemotron-3-nano-30b-a3b",
+    "qwen4-35b-a3b", "deepseek-r1-distill-qwen-14b", "llama3.3-70b-instruct", "muse-glimmer-1.5",
+    "Mistral-Small-3.2-24B", "gemma-3n-e4b-it", "phi3.5-mini-instruct", "Kimi-K2.5",
+    "MiniMax-M3.1", "glm-4.5v-9b", "Qwen-Image-2.1-Turbo", "wan2.1-t2v-14b",
+    "LTX-Video", "flux.1-dev", "future_family_2_7b", "新模型-13b"
+  ],
+  "extraPrecisions": [
+    "AWQ_INT4_128G", "GPTQ_4BIT_128G", "IQ4_XS", "W4A8", "FP8_E4M3FNUZ", "INT8", "EXL2_3.75BPW", "W8A16", "GPTQ_INT8", "HQQ_2BIT",
+    "FP8_DYNAMIC", "INT4_SYM", "INT4_ASYM", "INT8_SYM", "INT8_ASYM", "EXL2_1.5BPW", "EXL2_4.0BPW_H6", "4BIT_G64", "GPTQ_INT4_128G", "AWQ_4BIT_G128", "W4A16_NVFP4", "W4A16_MXFP4", "1.58BPW", "FP8_E5M2FNUZ", "BNB_FP4", "FP8_BLOCK",
+    "AWQ", "AWQ_INT4", "W4A16", "W8A8", "GPTQ_4BIT", "BNB_NF4", "EXL2_4.5BPW",
+    "FP8_E4M3FN", "NF4", "UD-Q4_K_XL", "GSQ-RCO-IQ2_CH", "UD-IQ1_S", "UD-3BIT",
+    "3BIT", "4BIT", "5BIT", "6BIT", "8BIT", "MXFP8", "HQQ_3BIT", "FP32", "FP16", "INT4", "INT8", "TQ2_0"
+  ],
+  "queries": [
+    ["qwen4 去审查", [0]],
+    ["ＱＷＥＮ４　４ＢＩＴ", [0, 1]],
+    ["Q4_NL", []],
+    ["ＩＱ４＿ＮＬ", [2]],
+    ["4bit QWEN4", [0, 1]],
+    ["4 bit　Qwen4", [0, 1]],
+    ["Qwen4 35B A3B  UD-4BIT", [0]],
+    ["STRATA · UD-Q4_K_XL · 去审查", [0]],
+    ["Qwen4 uncensored", [0]],
+    ["qwen4 gguf 视觉", [1]],
+    ["vision 工具 4BIT", [1]],
+    ["qwen4 5bit 去审查", []],
+    ["q4", [0, 1, 4]],
+    ["GGUF Q4", [1, 4]],
+    ["IQ4", [2]],
+    ["Q4-K-M 文本", [1, 4]],
+    ["Qwen4 Q4_K_M", [1]],
+    ["Qwen4  ·  IQ4_NL", [2]],
+    ["4BIT", [0, 1, 4]],
+    ["qwen4-35b-a3b-abliterated-ud-q4-k-xl", [0]],
+    ["Llama 3.2 Q4", [4]],
+    ["Llama 32 Q4", []],
+    ["  ", [0, 1, 2, 3, 4]]
+  ],
+  "aliases": ["GPTQ-Int4","AWQ-4bit","AWQ-8bit","IQ4_XS","INT4_SYM","GPTQ_INT4_128G","4BIT_G64","W4A16_NVFP4","BNB_NF4","FP8_DYNAMIC"],
+  "aliasQueries": [
+    ["4 bit", [0,1,4,5,6,7,8]], ["NVFP4", [7]], ["GPTQ 4bit",[0,5]], ["８ｂｉｔ", [2]], ["Q4_XS", []], ["IQ4_XS", [3]]
+  ],
+  "names": [
+    "qwen4-35b-a3b-abliterated-ud-q4-k-xl",
+    "qwen4-35b-a3b-Q4_K_M",
+    "qwen4-35b-a3b-IQ4_NL",
+    "qwen4-35b-a3b-Q5_K_S",
+    "Llama-3.2-3B-Q4_K_M"
+  ]
+}

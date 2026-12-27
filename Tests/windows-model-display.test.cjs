@@ -17,6 +17,108 @@ test('共用名称规则，显示标签增减时重新判断哪些特性可省�
     assert.equal(display.displayTitle(qwen),'Qwen4 35B-A3B');
 });
 
+test('GGUF 表与其他常用精度在横线、服务后缀和括号写法下保留模型身份',()=>{
+    const {families,extraPrecisions}=require('./model-search.json');
+    const precisions=new Set([...rules.ggufTypes.filter(Boolean),...extraPrecisions]);
+    const display=createModelDisplay(rules);
+    for (const stem of families) {
+        const title=display.displayTitle(entry('LM Studio',stem));
+        for (const tag of precisions) {
+            for (const name of [stem+'-'+tag,stem+'@'+tag.toLowerCase(),stem+' ['+tag+']']) {
+                display.update([entry('LM Studio',name)]);
+                const [row]=display.search('');
+                assert.equal(row.title,title,name);
+                assert.equal(row.features,'LM STUDIO · '+tag,name);
+                assert.equal(row.model.name,name);
+            }
+        }
+    }
+});
+
+test('主界面简写量化，选择列表保留全称，搜索支持两种写法',()=>{
+    const display=createModelDisplay(rules);
+    for (const [full,short] of require('./model-badges.json')) {
+        assert.equal(display.compactBadge(full),short,full);
+    }
+    const versions=['UD-Q4_K_XL','Q4_K_M','Q5_K_S'].map(q=>entry('GGUF','Orbit-7B-'+q));
+    display.update(versions);
+    assert.deepEqual(display.search('').map(r=>r.features),['GGUF · UD-Q4_K_XL','GGUF · Q4_K_M','GGUF · Q5_K_S']);
+    for (const q of ['UD-4BIT','ud 4bit','UD-Q4_K_XL']) {
+        assert.deepEqual(display.search(q).map(r=>r.model.id),[versions[0].id],q);
+    }
+    assert.deepEqual(display.search('4bit').map(r=>r.model.id),versions.slice(0,2).map(m=>m.id));
+    assert.deepEqual(display.search('5BIT').map(r=>r.model.id),[versions[2].id]);
+});
+
+test('去审查仅作独立特性，同名模型保留原始 ID、搜索与明确选模',()=>{
+    const {localCatalog,localTarget,alias}=require('../Windows/model-routing.cjs');
+    const display=createModelDisplay(rules);
+    const models=['qwen4-35b-a3b-ud-q4_k_xl','qwen4-35b-a3b-abliterated-ud-q4-k-xl']
+        .map(name=>entry('Strata',name));
+    const [standard,variant]=models;
+    assert.deepEqual(variant.badges,['Strata','UD-Q4_K_XL','去审查']);
+    assert.deepEqual(standard.badges,['Strata','UD-Q4_K_XL']);
+    display.update(models);
+    assert.deepEqual(display.search('Qwen4 35B-A3B').map(r=>r.title),['Qwen4 35B-A3B','Qwen4 35B-A3B']);
+    for(const q of ['去审查','abliterated',variant.name]) {
+        assert.deepEqual(display.search(q).map(r=>r.model.id),[variant.id]);
+    }
+    assert.deepEqual(display.search('UD-Q4_K_XL').map(r=>r.model.id),models.map(m=>m.id));
+    const state={models,selected:standard,one:true,recent:[],ready:true};
+    const catalog=localCatalog(state,false,undefined,{agent:true});
+    for (const m of models) {
+        assert.equal(catalog.find(row=>row.id===m.name).name,'Qwen4 35B-A3B');
+        assert.strictEqual(localTarget(state,'/v1/chat/completions',{model:alias,text_model:m.name}),m);
+    }
+    const replaced={...state,models:[variant],selected:variant};
+    assert.equal(localTarget(replaced,'/v1/chat/completions',{model:alias,text_model:standard.name}),undefined);
+});
+
+test('引擎声明的去审查仅在技术行出现一次，保留工具和视觉能力',()=>{
+    const item=readMetadata(entry('本机 API','Orbit-7B-Q4-K-M-DFlash2'),
+        {capabilities:['text','uncensored','abliterated','tools','vision']});
+    const display=createModelDisplay(rules);
+    display.update([item]);
+    const [row]=display.search('去审查');
+    assert.equal(row.features,'本机 API · Q4_K_M · 去审查 · DFLASH2');
+    assert.equal(row.inputs,'文本 · 视觉 · 工具');
+    assert(!readMetadata(entry('本机 API','Orbit-7B'),{capabilities:{uncensored:false}}).badges.includes('去审查'));
+});
+
+test('成对括号仅移除已显示的完整技术词，名称中的相似字符不改变精度',()=>{
+    const display=createModelDisplay(rules);
+    for (const [suffix,labels] of [
+        ['(Abliterated) [UD-Q4_K_XL]',['UD-Q4_K_XL','去审查']],
+        ['（去审查）【UD-Q4-K-XL】',['UD-Q4_K_XL','去审查']],
+        ['(MLX) [NVFP4] 【DFlash2】',['MLX','NVFP4','DFlash2']],
+        ...['UD-4BIT','UD-4-bit','UD_4BIT'].map(tag=>[tag,['UD-4BIT']])
+    ]) {
+        const item=entry('本机 API','Orbit-7B '+suffix);
+        assert.deepEqual(item.badges,['本机 API',...labels],suffix);
+        assert.equal(display.displayTitle(item),'Orbit 7B',suffix);
+    }
+    for (const suffix of ['DFlash20-NVFP4X','DFlash2.1-NVFP4.2','(Uncensored Plus)','[Trial NVFP4 Demo]']) {
+        assert.deepEqual(entry('GGUF','Orbit-7B-'+suffix+'-Q4_K_M').badges,['GGUF','Q4_K_M']);
+    }
+});
+
+test('特性词按完整单词匹配，保留发布者、版本及 GGUF 的激活参数量',()=>{
+    const display=createModelDisplay(rules);
+    for (const name of ['abliterated/Orbit-7B','BlueBird-UncensoredPlus','qwen4-notabliterated','Aurora-未去审查版']) {
+        assert(!entry('GGUF',name).badges.includes('去审查'),name);
+    }
+    const model=readMetadata({...entry('GGUF','qwen4-35b-a3b-abliterated-UD-Q4-K-XL'),modelName:'Qwen4 35B Uncensored'});
+    assert.equal(model.badges.filter(b=>b==='去审查').length,1);
+    assert.equal(display.displayTitle(model),'Qwen4 35B-A3B');
+    assert.equal(display.displayTitle({...model,modelName:'Qwen4 32B Uncensored'}),'Qwen4 32B');
+    assert.equal(display.displayTitle({...model,modelName:'Qwen4 35B Coder Uncensored'}),'Qwen4 35B Coder');
+    for (const name of ['Lab/Orbit-7b-UnCeNsOrEd','Lab/Orbit-7b-去审查','Lab/Orbit-7b.ABLITERATED:latest']) {
+        const item=entry('GGUF',name);
+        assert(item.badges.includes('去审查'),name);
+        assert.equal(display.displayTitle(item),'Lab/Orbit 7B');
+    }
+});
+
 test('模型快照只刷新有变动的搜索条目，保留同名模型和原始 ID',()=>{
     const display=createModelDisplay(rules);
     const a=entry('GGUF','qwen4-35b-a3b-Q4_K_M','a');
@@ -33,8 +135,40 @@ test('模型快照只刷新有变动的搜索条目，保留同名模型和原�
     assert.equal(display.search('v21').length,0);
     assert.equal(display.search('视觉')[0].model.id,a.id);
     assert(display.update([b]));
+    assert.strictEqual(display.search('')[0],second);
     assert.equal(display.search('视觉').length,0);
     assert.deepEqual(display.search('  ').map(r=>r.model.id),[b.id]);
+});
+
+test('友好标题不覆盖服务 ID 中的技术标签，重排复用未变的记录',()=>{
+    const display=createModelDisplay(rules);
+    const {aliases,aliasQueries}=require('./model-search.json');
+    const items=aliases.map(quant=>readMetadata({...entry('本机 API','qwen3-8b-'+quant),modelName:'Qwen3 8B'}));
+    display.update(items);
+    const rows=display.search('');
+    for (const [query,indices] of aliasQueries) {
+        assert.deepEqual(display.search(query).map(r=>r.model.id),indices.map(i=>items[i].id),query);
+    }
+    display.update(structuredClone(items).reverse());
+    display.search('').forEach((row,i)=>assert.strictEqual(row,rows[rows.length-1-i]));
+});
+
+test('名称、引擎、技术标签和能力支持组合搜索，同一条记录必须满足全部条件',()=>{
+    const display=createModelDisplay(rules);
+    const {names,queries}=require('./model-search.json');
+    const models=names.map((n,i)=>readMetadata(entry(i===0?'Strata':'GGUF',n),
+        {capabilities:i===1?['text','vision','tools']:['text']}));
+    display.update(models);
+    for (const [query,expected] of queries) {
+        assert.deepEqual(display.search(query).map(r=>r.model.id),expected.map(i=>models[i].id),query);
+    }
+    const negative=['Uncensored/Orbit-7B','Orbit-未去审查版','Orbit-7B-AbliteratedPlus','Orbit-NVFP4x-DFlash20'];
+    display.update([...models,...negative.map(n=>entry('GGUF',n))]);
+    for (const term of ['uncensored','去审查','abliterated']) {
+        assert.deepEqual(display.search(term).map(r=>r.model.id),[models[0].id],term);
+    }
+    for (const term of ['DFlash2','NVFP4']) assert.equal(display.search(term).length,0,term);
+    for (const name of negative) assert.equal(display.search(name)[0].model.name,name);
 });
 
 test('按引擎名搜索，同名服务不会改变本机地址和调用 ID',()=>{
@@ -52,6 +186,36 @@ test('按引擎名搜索，同名服务不会改变本机地址和调用 ID',()=
     }
 });
 
+test('聊天读图与参考图分开识别，明确禁用的能力不由模板补回',()=>{
+    for (const [name,info,expected] of require('./model-capabilities.json').metadata) {
+        assert.deepEqual(readMetadata(entry('本机 API',name),info).capabilities,expected,name);
+    }
+});
+
+test('服务模型量化后缀与位数，保留完整调用 ID 和更具体的规格',()=>{
+    const display=createModelDisplay(rules);
+    for (const [name,info,title,badges] of require('./model-capabilities.json').variants) {
+        const model=readMetadata(entry('LM Studio',name),info);
+        assert.equal(model.name,name);
+        assert.deepEqual(model.badges,badges,name);
+        assert.equal(display.displayTitle(model),title,name);
+    }
+});
+
+test('Ollama 分次声明运行方式和权重类型时，匿名别名与原名保留同一组特性',()=>{
+    const {variants}=require('./model-capabilities.json');
+    const [,weights]=variants.find(([name,info])=>name==='qwen4-35b-a3b' && info.quantization?.quant_algo==='MIXED_PRECISION');
+    for (const name of ['alias:latest','qwen4:35b-a3b-dflash2-nvfp4']) {
+        const model=entry('Ollama 服务',name);
+        readMetadata(model,{runner:'mlx',quantization:{mode:'mxfp8',bits:8}});
+        readMetadata(model,weights);
+        readMetadata(model,{model_format:'safetensors',draft:{architecture:'DFlash2DraftModel'},capabilities:['completion','vision','tools','thinking']});
+        assert.deepEqual(model.badges,['Ollama 服务','MLX','NVFP4','DFlash2','MXFP8']);
+        assert.deepEqual(model.capabilities,['文本','视觉','工具','思考']);
+        assert.equal(model.name,name);
+    }
+});
+
 test('双端共用能力声明与 One 选模用例，显式限制优先，组合输入保留视觉和工具',()=>{
     const {models:fixtures,requests}=require('./model-capabilities.json');
     const {localTarget,alias}=require('../Windows/model-routing.cjs');
@@ -63,4 +227,13 @@ test('双端共用能力声明与 One 选模用例，显式限制优先，组合
     const state={models,selected:models[0],ready:true,one:true,recent:[]};
     for (const [route,body,expected] of requests)
         assert.equal(localTarget(state,route,{model:alias,...body})?.name,expected,JSON.stringify(body));
+});
+
+test('本机 Agent 目录保留检测到的格式与精度，不公开自定义备注',()=>{
+    const {localCatalog}=require('../Windows/model-routing.cjs');
+    const m=readMetadata(entry('本机 API','orbit-7b'),{format:'onnx',quantization_level:'int4_sym',tags:['private/path']});
+    const [item]=localCatalog({selected:m,models:[m],one:true,ready:true,recent:[]},false,m.name,{agent:true});
+    assert.equal(item.id,'orbit-7b');
+    assert.equal(item.name,'Orbit 7B');
+    assert.deepEqual(item.variants[0].features,['本机 API','ONNX','INT4_SYM']);
 });

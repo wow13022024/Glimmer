@@ -64,11 +64,11 @@ import Foundation
         first.portEnvironment=["MAYA_API_KEY":key]
         let state=home.appendingPathComponent("external-state")
         let post=home.appendingPathComponent("external-post")
-        for mode in ["unloaded","loading","multiple"] {
+        for mode in ["unloaded","loading","nested-idle","conflict","multiple"] {
             try Data(mode.utf8).write(to:state,options:.atomic)
             first.scan()
             try await wait{!first.scanning}
-            try check(first.phase == .off && !fm.fileExists(atPath:post.path),"woke a dormant or ambiguous service")
+            try check(first.phase == .off && !fm.fileExists(atPath:post.path),"woke a dormant or ambiguous service: "+mode)
         }
         guard let model=first.models.first(where:{$0.servicePort==port && $0.name==name && $0.apiEngine == .projectMaya}) else{
             throw Issue("ProjectMaya was not discovered with MAYA_API_KEY")

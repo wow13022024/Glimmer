@@ -76,6 +76,14 @@ test('图片引擎仅接受完整权重，模型标题保留 Image 和 FLUX.2',a
     assert.equal(display.displayTitle(item),'Qwen-Image-2.1-Turbo');
     assert.equal(item.path,model);
     assert.equal(item.imageLimit,32);
+    fs.writeFileSync(path.join(model,'text_encoder/config.json'),'{"quantization":{"bits":4}}');
+    assert.deepEqual((await images.inspect(index)).badges,item.badges);
+    fs.writeFileSync(path.join(model,'transformer/config.json'),'{"quantization":{"bits":8}}');
+    const detected=await images.inspect(index);
+    assert.deepEqual(detected.badges,[...item.badges,'8bit']);
+    assert.equal(detected.id,item.id);
+    assert.equal(display.displayTitle(detected),display.displayTitle(item));
+    assert.deepEqual(detected.capabilities,item.capabilities);
     const options={home,dataDir:path.join(home,'data'),env:{}};
     const b=new Backend(options);
     b.apply(item,false);
@@ -190,6 +198,16 @@ test('图片接口禁止加载路径、图片网址、未知参数和越界值',
         {prompt:'a'.repeat(4097)},{response_format:'url'},{n:2},{strength:0},{strength:0.09},{model:'other'},{file:'out.png'}])
         assert.throws(()=>images.payload({...input,...other},'m',edit,'strength'));
     const reply={data:[{b64_json:png}]};
+    for (const invalid of [{status:'failed'},{status:'cancelled'},{error:{message:'failed'}},
+        {data:[reply.data[0],reply.data[0]]},{data:{0:reply.data[0]}}])
+        assert.throws(()=>images.result({...reply,...invalid},1));
+    for (const cached_tokens of [0,3]) {
+        const fields={prompt_tokens:7,completion_tokens:10,total_tokens:17,prompt_tokens_details:{cached_tokens}};
+        const raw={model:'/private/worker',data:[{b64_json:png,path:'/private/worker'}],usage:{...fields,path:'/private/worker'}};
+        const {body}=images.result(raw,2);
+        assert.doesNotMatch(JSON.stringify(body),/private/);
+        assert.deepEqual(body.usage,{...fields,generation_seconds:2,estimated:false});
+    }
     const missing=images.result(reply,1).counts;
     assert.deepEqual([missing.reported,missing.output,missing.seconds,missing.images],[0,0,0,1]);
     const usage={prompt_tokens:7,completion_tokens:4096,estimated:false,generation_seconds:8};
