@@ -240,6 +240,16 @@ func contextValue(_ k:Double,prefix:String="")->some View {
     }
 }
 
+// Three geometric dots stay centered regardless of the font's punctuation baseline.
+struct FeatureDots:View {
+    var diameter:CGFloat=2
+    var body:some View {
+        HStack(spacing:diameter) {
+            ForEach(0..<3,id:\.self){_ in Circle().frame(width:diameter,height:diameter)}
+        }.accessibilityHidden(true)
+    }
+}
+
 struct ModelBadges: View {
     let labels: [String]
     let captions:[String]
@@ -281,10 +291,10 @@ struct ModelBadges: View {
                     .accessibilityLabel(labels[i])
             }
             if visible.count < labels.count {
-                Text("···").tracking(1).centeredText(.glimmer(13,600),lift:2)
+                FeatureDots()
                     .frame(width:Self.markWidth,height:23)
                     .foregroundStyle(accent).background(accent.opacity(0.09),in:HaloShape.badge)
-                    .accessibilityLabel("已省略部分特性")
+                    .accessibilityElement(children:.ignore).accessibilityLabel("已省略部分特性")
             }
         }.frame(height:24)
     }
@@ -326,6 +336,7 @@ struct PageCard:View {
 struct RefreshButton:View {
     let title:String
     var busy:()->Bool={false}
+    var dimWhenDisabled=false
     let refresh:()->Void
     @State private var rotation=0.0
 
@@ -337,7 +348,7 @@ struct RefreshButton:View {
         } label:{
             Image(systemName:"arrow.clockwise").rotationEffect(.degrees(rotation))
                 .frame(width:26,height:26).contentShape(Rectangle())
-        }.buttonStyle(QuietButton(dimWhenDisabled: !busy())).accessibilityLabel(title).help(title)
+        }.buttonStyle(QuietButton(dimWhenDisabled:dimWhenDisabled)).accessibilityLabel(title).help(title)
     }
 }
 
@@ -446,60 +457,21 @@ private struct ContextLayers: View {
     }
 }
 
-// Measure the unanimated row so motion never feeds back into visibility or scroll range.
-private struct ScrollEntry:ViewModifier {
-    struct Sample:Equatable {
-        let offset,viewport,height:CGFloat
-        let visible:Bool
-    }
-    let start:CGFloat? // nil starts at the end of a conversation
-    let fadeOnly:Bool
-    @State private var previous:(sample:Sample,time:TimeInterval,speed:Double)?
-    @State private var trigger:TimeInterval?
-    @State private var direction:CGFloat=0
-
-    func body(content:Content)->some View {
-        content.keyframeAnimator(initialValue:0.0,trigger:trigger){[direction] view,remaining in
-            view.offset(y:fadeOnly ? 0:16*direction*remaining)
-                .opacity(1-remaining*(direction==0 ? 0.2:fadeOnly ? 0.55:1))
-        } keyframes:{_ in
-            MoveKeyframe(1.0)
-            LinearKeyframe(0.0,duration:direction==0 ? 0.10:fadeOnly ? 0.22:0.30,timingCurve:.easeOut)
-        }
-        .onGeometryChange(for:Sample?.self){proxy in
-            guard let viewport=proxy.bounds(of:.scrollView),viewport.height>0,
-                  let list=proxy.bounds(of:.named("entryList")) else{return nil}
-            return Sample(offset:viewport.minY-list.minY,viewport:viewport.height,height:list.height,
-                          visible:viewport.minY<proxy.size.height && viewport.maxY>0)
-        } action:{sample in
-            guard let sample else{return}
-            let now=ProcessInfo.processInfo.systemUptime
-            // Ignore initial selection, filtering, and automatic scrolling as a reply grows.
-            guard let last=previous else{
-                let initial=start ?? max(0,sample.height-sample.viewport)
-                if start==0 || abs(sample.offset-initial)<1 {previous=(sample,now,0)}
-                return
-            }
-            guard last.sample.height==sample.height,last.sample.viewport==sample.viewport else{
-                previous=(sample,now,0)
-                return
-            }
-            let elapsed=max(0.001,now-last.time)
-            let delta=sample.offset-last.sample.offset
-            let distance=abs(delta)/sample.viewport
-            let speed=elapsed<0.12 ? last.speed+(distance/elapsed-last.speed)*(1-exp(-elapsed/0.15)) : distance/0.15
-            previous=(sample,now,speed)
-            if delta != 0 && sample.visible && !last.sample.visible {
-                direction=speed>=2 ? 0:(delta>0 ? 1:-1)
-                trigger=now
-            }
-        }
+// Derive the fade from the clipped row itself. No timer, offset or retained scroll state.
+enum ScrollEntry {
+    static func opacity(height:CGFloat,viewport:CGRect?)->Double {
+        guard height>0,let viewport,viewport.height>0 else{return 1}
+        let visible=min(height,viewport.maxY)-max(0,viewport.minY)
+        let t=min(1,max(0,visible/min(32,height*0.5)))
+        return 0.45+0.55*t*t*(3-2*t)
     }
 }
 
 extension View {
-    func scrollEntry(start:CGFloat?=0,fadeOnly:Bool=false)->some View {
-        modifier(ScrollEntry(start:start,fadeOnly:fadeOnly))
+    func scrollEntry()->some View {
+        visualEffect { effect,proxy in
+            effect.opacity(ScrollEntry.opacity(height:proxy.size.height,viewport:proxy.bounds(of:.scrollView)))
+        }
     }
 }
 
@@ -543,7 +515,7 @@ struct ContextBrowser:View {
         .accessibilityLabel(contextLabel(n)+"，"+label)
         .accessibilityAddTraits(current ? .isSelected:[])
     }
-    private func grid(_ options:[Double],start:CGFloat=0)->some View {
+    private func grid(_ options:[Double])->some View {
         VStack(spacing:rowGap){
             ForEach(0..<((options.count+columns-1)/columns),id:\.self){row in
                 HStack(spacing:12) {
@@ -554,7 +526,7 @@ struct ContextBrowser:View {
                     }
                 }
                 .frame(maxWidth:options.count<columns ? CGFloat(options.count)*118-12:.infinity)
-                .scrollEntry(start:start,fadeOnly:true)
+                .scrollEntry()
             }
         }
     }
@@ -577,13 +549,12 @@ struct ContextBrowser:View {
             }
             if options.count>columns*2 {
                 let selected=options.firstIndex(of:value) ?? 0
-                let start=CGFloat(max(0,selected/columns-1))*(cardHeight+rowGap)
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
-                        grid(options,start:start).coordinateSpace(name:"entryList")
+                        grid(options)
                     }
                     .onAppear {
-                        if start>0 {proxy.scrollTo(selected,anchor:.bottom)}
+                        if selected>=columns*2 {proxy.scrollTo(selected,anchor:.bottom)}
                     }
                 }.frame(height:viewport).id(options)
             }else{

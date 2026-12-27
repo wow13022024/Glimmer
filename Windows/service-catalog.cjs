@@ -4,9 +4,10 @@
 // across a refresh, even if another process reused the same port.
 const path=require('node:path');
 const {createHash}=require('node:crypto');
-const {OL,LIVE,LM,API,ST,apiLabels,capabilityFlag,readMetadata,entry,cleanName,validLimit,contextLimit,rules}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,API,ST,apiLabels,capabilityFlag,readMetadata,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,rules}=require('./model-metadata.cjs');
 const {ggufTitle,nonChatName}=require('./gguf.cjs');
 const {request}=require('./engine-host.cjs');
+const {ReplyUsage}=require('./usage.cjs');
 const strata=require('./strata.cjs');
 const forks=require('./forks.cjs');
 const profileEngines=new Map([[ST,strata],['PolyStrata',forks],['ProjectMaya',forks]]);
@@ -38,8 +39,13 @@ function ollamaCompletion(info,listing=true) {
     const caps=info?.capabilities;
     return !Array.isArray(caps) || (listing && !caps.length) || caps.some(c=>typeof c==='string' && c.toLowerCase()==='completion');
 }
-const localOllama=m=>cleanName(m.name) && !m.remote_host && !m.remote_model && m.size>0 && ollamaCompletion(m);
-const localStudio=m=>m.type==='llm' && cleanName(m.key) && !m.remote_host && !m.remote_model;
+const engineTasks=new Set(rules.engineTasks);
+const engineRole=value=>typeof value==='string' && engineTasks.has(value.trim().toLowerCase());
+const modelRecord=m=>m && (m.object==null || m.object==='model') && !engineRole(m.type) && !engineRole(m.task) && m.owned_by!=='glimmer';
+const weightSize=n=>Number.isSafeInteger(n) && n>0;
+const localOllama=m=>modelRecord(m) && cleanName(m.name) && !m.remote_host && !m.remote_model && weightSize(m.size) && ollamaCompletion(m);
+const localStudio=m=>modelRecord(m) && m.type==='llm' && cleanName(m.key) && !m.remote_host && !m.remote_model &&
+    (weightSize(m.size_bytes) || !isEngineName(m.key));
 function localChat(item) {
     const output=[item?.architecture?.output_modalities,item?.output_modalities,item?.modalities?.output,item?.capabilities?.output]
         .find(v=>Array.isArray(v) && v.length);
@@ -56,8 +62,12 @@ function localChat(item) {
         const hints=[item.type,item.task,...active];
         if (!hints.some(v=>chatHints.has(canonical(v)))) return false;
     }
-    return item && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model &&
-        item.owned_by!=='glimmer' && (item.object==null || item.object==='model');
+    return modelRecord(item) && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model;
+}
+// A managed worker may echo its own name in a handshake. Advertising a model requires more evidence.
+function catalogChat(item) {
+    return localChat(item) && (!isEngineName(item.id) || (validModelTitle(item.display_name) &&
+        (item.is_loaded===true || item.is_ready===true || weightSize(item.size) || weightSize(item.size_bytes))));
 }
 function apiOwner(item) {
     const owner=item.owned_by;
@@ -144,7 +154,7 @@ function combine(files, api, studio, compatible, previous=[]) {
         m.maxContext=contextLimit(item);
         models.set(m.id,readMetadata(m,item));
     }
-    const apis=(compatible?.models || []).filter(item=>localChat(item) && !nativePorts.has(item.servicePort));
+    const apis=(compatible?.models || []).filter(item=>catalogChat(item) && !nativePorts.has(item.servicePort));
     const installed=Map.groupBy(files.filter(m=>profileEngines.has(m.backend)),m=>m.backend+'|'+m.name);
     const profileKey=m=>m.apiEngine+'|'+m.id;
     const strataPorts=Map.groupBy(apis.filter(item=>profileAPI(item.apiEngine)),profileKey);
@@ -183,7 +193,7 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
             // error is not proof that the native protocol is unsupported.
             else if (!compatible && (error.statusCode>=400 || !error.statusCode)) native.push(port);
         });
-        if (listing?.error!=null) {
+        if (ReplyUsage.hasError(listing)) {
             if (!compatible) native.push(port);
             return [];
         }
@@ -200,13 +210,13 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
         if (apiEngine==='mistralrs') return mistralModels(rows).map(m=>({...m,servicePort:port,apiEngine}));
         // A manually connected server may omit its owner. Prefer its real ID over advertised aliases.
         const ids=compatible && items.some(m=>m?.alias_of) &&
-            new Set(items.filter(m=>!m?.alias_of && localChat(m)).map(m=>m.id));
+            new Set(items.filter(m=>!m?.alias_of && catalogChat(m)).map(m=>m.id));
         return rows.filter(m=>m && typeof m==='object' && !(ids && m.alias_of && ids.has(m.alias_of)))
             .map(m=>({...m,servicePort:port,apiEngine}));
     }));
     const byName=new Map(),ambiguous=new Set();
     const field=compatible?'id':studio?'key':'name';
-    const usable=compatible?localChat:studio?localStudio:localOllama;
+    const usable=compatible?catalogChat:studio?localStudio:localOllama;
     for (const group of groups) for (const model of group) {
         if (kind==='ollama') model.name ??= model.model;
         if (typeof model[field]!=='string') {
@@ -225,4 +235,4 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
     return {models:[...byName.values()],fallback,native,denied,ambiguous};
 }
 
-module.exports={profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus};
+module.exports={profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus};

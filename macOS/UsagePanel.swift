@@ -277,14 +277,15 @@ struct UsagePanel:View {
                 VStack(spacing:0){
                     if !pictures && report.total.reported<report.total.calls {
                         notice("有 "+amount(report.total.calls-report.total.reported)+" 次调用未返回 Token 数")
+                            .scrollEntry()
                     }
-                    row("本机",report.local,icon:"monitor",pictures:pictures)
-                    row("网络",report.lan,icon:"globe",pictures:pictures)
+                    row("本机",report.local,icon:"monitor",pictures:pictures).scrollEntry()
+                    row("网络",report.lan,icon:"globe",pictures:pictures).scrollEntry()
                     Divider().padding(.vertical,5)
                     if let selected {
-                        row(selected.title,report.total,icon:"box",modelName:selected.name,pictures:pictures)
+                        row(selected.title,report.total,icon:"box",modelName:selected.name,pictures:pictures).scrollEntry()
                     }else{
-                        Text("未选择模型").foregroundStyle(.secondary).frame(height:28)
+                        Text("未选择模型").foregroundStyle(.secondary).frame(height:28).scrollEntry()
                     }
                 }
             }.scrollBounceBehavior(.basedOnSize).id(period)

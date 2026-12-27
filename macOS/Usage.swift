@@ -70,17 +70,16 @@ struct ReplyUsage {
     private var first:TimeInterval?, last:TimeInterval?
 
     private var counts:UsageCount? {
-        // A complete llama.cpp breakdown can fill gaps only when it agrees with the reply.
         var input=prompt,output=generated,cache=0
-        if let t=breakdown,(prompt==nil || prompt==t.input+t.cache),(generated==nil || generated==t.output),
-           (total==nil || total==t.total) {
-            input=t.input+t.cache; output=t.output; cache=t.cache
-        }
-        // A complete cache hit/miss pair describes the input even when the output is unknown.
+        // An explicit hit/miss pair takes priority over the timing snapshot.
         if input==nil,let misses,let hits {
             let paired=misses+hits
             let fits=total.map { sum in output.map{paired+$0==sum} ?? (paired<=sum) } ?? true
             if paired<=Int32.max,fits {input=paired}
+        }
+        if let t=breakdown,(input==nil || input==t.input+t.cache),(generated==nil || generated==t.output),
+           (total==nil || total==t.total) {
+            input=t.input+t.cache; output=t.output; cache=t.cache
         }
         guard input != nil || output != nil || total != nil else{return nil}
         if let hits,let input,hits<=input {cache=hits}
@@ -94,11 +93,12 @@ struct ReplyUsage {
     static func failureEvent(_ event:String)->Bool {
         ["response.failed","response.cancelled","response.canceled","error"].contains(event)
     }
+    static func hasError(_ data:Object)->Bool {
+        guard let error=data["error"],!(error is NSNull) else{return false}
+        // JSON booleans can bridge to NSNumber. Only an actual false clears the flag.
+        return CFGetTypeID(error as CFTypeRef) != CFBooleanGetTypeID() || (error as? Bool) != false
+    }
     static func failed(_ obj:Object)->Bool {
-        func hasError(_ data:Object)->Bool {
-            guard let error=data["error"] else{return false}
-            return !(error is NSNull)
-        }
         let response=obj["response"] as? Object ?? [:]
         let choices=obj["choices"] as? [Object] ?? []
         let errors=["failed","cancelled","canceled","error"]
@@ -137,7 +137,11 @@ struct ReplyUsage {
             if first==nil {first=now}
             last=now
         }
-        let usage=obj["usage"] as? Object ?? (obj["response"] as? Object)?["usage"] as? Object
+        let outer=obj["usage"] as? Object,nested=(obj["response"] as? Object)?["usage"] as? Object
+        // Treat wrapper counts and the Responses payload as two snapshots of one reply.
+        var reported=false
+        if let outer,nested != nil {reported=update(["usage":outer],now:now)}
+        let usage=nested ?? outer
         let times=obj["timings"] as? Object
         let predicted=number(times?["predicted_n"])
         let input=number(usage?["prompt_tokens"]) ?? number(usage?["input_tokens"]) ?? number(obj["prompt_eval_count"])
@@ -148,10 +152,12 @@ struct ReplyUsage {
         let alternate=(usage?["input_tokens_details"] as? Object)?["cached_tokens"]
         let native=obj["prompt_eval_cached_count"],direct=usage?["prompt_cache_hit_tokens"]
         let miss=number(usage?["prompt_cache_miss_tokens"])
-        var reported=input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil || direct != nil || miss != nil
-        if reported {
+        if input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil || direct != nil || miss != nil {
+            reported=true
             // A cache-only frame can precede the first prompt, but not carry across a revision.
             if let input,let prompt,input != prompt {total=nil;hits=nil}
+            if let input,let misses,let hits,input != misses+hits {self.hits=nil}
+            if input != nil {misses=nil}
             if let output,let generated,output != generated {total=nil}
             prompt=input ?? prompt; generated=output ?? generated; total=sum ?? total
             let cached=number(details) ?? number(alternate) ?? number(native) ?? number(direct)
@@ -234,11 +240,15 @@ struct ReplyMeter {
     var terminalUsage:UsageCount? {terminal ? usage:nil}
     private var lineHasContent=false
     private(set) var streamEnded=false
+    // Responses terminal events can repeat the full output. Count UTF-8 wire
+    // bytes, including separators, without raising the ordinary delta limit.
+    private var eventLimit:Int {responses ? 1024*1024:256*1024}
 
     mutating func receive(_ data:Data)->Data {
-        let limit=streaming ? 262144:4194304
+        guard !streamEnded else{return Data()}
         var output=Data()
         if !streaming {
+            let limit=4*1024*1024
             // Pass large plain replies through before the pending HTTP write reaches its 4 MiB limit.
             if holdingJSON && !protectErrors && buffer.count+data.count>limit/2 {
                 checkChatLimit=false
@@ -280,10 +290,10 @@ struct ReplyMeter {
             if !native && !lineHasContent {lineHasContent=part.contains{$0 != 13 && $0 != 10}}
             let complete=end != nil && (native || !lineHasContent)
             if end != nil {lineHasContent=false}
-            if overflow || buffer.count+part.count>limit {
+            if overflow || buffer.count+part.count>eventLimit {
                 if protectErrors {
                     failed=true;streamEnded=true
-                    output.append(Data("data: ".utf8)+Self.backendError+Data([10,10]))
+                    output.append(streamError)
                     buffer.removeAll()
                     return output
                 }
@@ -300,6 +310,10 @@ struct ReplyMeter {
             remaining=remaining[part.endIndex...]
         }
         return output
+    }
+
+    private var streamError:Data {
+        native ? Self.backendError+Data([10]):Data("data: ".utf8)+Self.backendError+Data([10,10])
     }
 
     // One and managed mistral.rs expose public IDs only in protocol metadata.
@@ -359,10 +373,10 @@ struct ReplyMeter {
         guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? Object else{
             guard protectErrors else{return buffer}
             failed=true;streamEnded=true
-            return native ? Self.backendError+Data([10]):Data("data: ".utf8)+Self.backendError+Data([10,10])
+            return streamError
         }
         if consume(obj,event:event) {return Data()}
-        if shared,failed {return Data("data: ".utf8)+Self.backendError+Data([10,10])}
+        if shared,failed {return streamError}
         if emptyLimit {
             emptyLimit=false
             return metadata+Data("data: ".utf8)+Self.outputLimitError+Data([10,10])
@@ -489,13 +503,13 @@ struct UsageReport {
         let unique = !models.contains{$0.name==selected.name && $0.id != selected.id}
         let day=UsageRow.day(now)
         let prefix=day.prefix(period==0 ? 10:period==1 ? 7:0)
-        for row in rows where row.model==selected.name && row.day.hasPrefix(prefix) {
+        for row in rows where row.day.hasPrefix(prefix) {
             if row.source=="opencode" {
-                guard external else{continue}
+                guard external,row.model==selected.name else{continue}
                 openCode.add(row.values)
             } else if let modelID=row.modelID {
                 guard modelID==id else{continue}
-            } else if !unique {continue}
+            } else if !unique || row.model != selected.name {continue}
             total.add(row.values)
             if row.source=="lan" {lan.add(row.values)} else {local.add(row.values)}
         }

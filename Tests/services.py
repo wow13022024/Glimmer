@@ -35,7 +35,7 @@ class Echo(BaseHTTPRequestHandler):
    digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
    data['/api/tags']['models'].append({'name':'local:a','size':1409,'digest':'sha256:'+digest})
   data['/api/ps']['models'].append({'name':'local:a','context_length':2048})
-  data['/v1/models']={'data':[None,{'id':'other-model','object':'group'},
+  data['/v1/models']={'error':False,'data':[None,{'id':'other-model','object':'group'},
                               {'id':'other-model','object':'model','max_model_len':8192}]}
   self.answer(json.dumps(data[self.path]))
  def do_POST(self):

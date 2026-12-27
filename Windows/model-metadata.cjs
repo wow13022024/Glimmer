@@ -17,6 +17,13 @@ const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['v
 
 const cleanName = name => typeof name === 'string' && !!name.trim() &&
     !/([:-]cloud|:cloud-.+)$/i.test(name) && !/[\p{Cc}\p{Bidi_Control}]/u.test(name);
+const engineIDs=new Set(rules.engineIdentifiers);
+function isEngineName(value) {
+    if (typeof value!=='string') return false;
+    const leaf=path.win32.basename(value.trim()).trim().toLowerCase();
+    return engineIDs.has(leaf.replace(/:latest$/,'').replace(/\.(exe|app|py)$/,'').replace(/[ ._-]/g,''));
+}
+const validModelTitle=value=>cleanName(value) && value.length<=256 && value.trim().toLowerCase()!=='default' && !isEngineName(value);
 const key = value => process.platform === 'win32' ? value.toLowerCase() : value;
 
 const validLimit=n=>Number.isInteger(n) && n>0 && n<=0x7fffffff;
@@ -126,8 +133,14 @@ const capabilityFlag=value=>typeof value==='boolean' ? value:value?.enabled;
 
 // The language layers can differ from vision, draft weights and KV cache precision.
 function layerPrecisions(info) {
-    const q=info.quantization ?? info.quantization_config ?? info.text_config?.quantization ?? info.text_config?.quantization_config;
-    const settings=q?.quantization ?? q;
+    // A default MLX mode may coexist with a complete per-layer quantization_config.
+    for (const q of [info.quantization,info.quantization_config,info.text_config?.quantization,info.text_config?.quantization_config]) {
+        const result=mixedLayers(q?.quantization ?? q);
+        if (result) return result;
+    }
+    return mixedLayers(info);
+}
+function mixedLayers(settings) {
     if (settings?.quant_algo!=='MIXED_PRECISION') return;
     const layers=settings.quantized_layers;
     if (!layers || typeof layers!=='object' || Array.isArray(layers)) return;
@@ -244,6 +257,12 @@ function features(info,chatService=false) {
 }
 const engineLabels=new Map(['polystrata','projectmaya','inferssd','basalt-ada'].map(id=>[id.replace('-',''),apiLabels.get(id)]));
 function readMetadata(m, info={}) {
+    // Old caches may contain a runner label instead of the model's own title.
+    if (isEngineName(m.modelName)) delete m.modelName;
+    if (!m.modelName && managed.has(m.backend) && /\.(basalt|seppia)$/i.test(m.path) && isEngineName(m.name)) {
+        const file=path.win32.parse(m.path).name.replace(/-01$/,'');
+        if (validModelTitle(file)) m.modelName=file;
+    }
     const knownChat=m.backend===API || m.backend===LIVE || m.backend===LM || m.capabilities?.length>0;
     const caps=features(info,knownChat);
     if (caps.length) m.capabilities=caps;
@@ -258,7 +277,7 @@ function readMetadata(m, info={}) {
     if (m.backend===API) {
         const key=String(m.apiEngine || m.owner || '').toLowerCase().replace(/[-_: ]/g,'');
         const label=engineLabels.get(key);
-        if (label && cleanName(info.display_name) && info.display_name.length<=256) m.modelName=info.display_name;
+        if (validModelTitle(info.display_name) && (label || isEngineName(m.name))) m.modelName=info.display_name;
         if (apiLabels.has(m.apiEngine)) labels.add(apiLabels.get(m.apiEngine));
         else if (label) labels.add(label); // Keep manual endpoint identity pinned to its port.
     }
@@ -289,8 +308,13 @@ function readMetadata(m, info={}) {
     }
     const fallback=hinted.size===1 ? hinted.values().next().value:hinted.size===2 ? combinedPrecision(...hinted):undefined;
     const precision=precisionLabel(m.quant,named || m.ggufQuant || fallback);
-    if (precision!=='W4A16_NVFP4' && m.layerPrecisions?.includes('NVFP4')) labels.add('NVFP4');
-    else if (precision) labels.add(precision);
+    const layers=m.layerPrecisions || [];
+    // Prefer the named format when confirmed by the language layers. A detailed
+    // W4A16_NVFP4 label already includes NVFP4, so don't add it a second time.
+    const detailed=layers.includes('NVFP4') && [named,precision].includes('W4A16_NVFP4');
+    const match=layers.find(q=>q===named || /^[2-8]bit$/.test(named) && combinedPrecision(named,q)===q);
+    const primary=detailed ? 'W4A16_NVFP4':match || (layers.includes('NVFP4') ? 'NVFP4':precision);
+    if (primary) labels.add(primary);
     const dflash=m.dflash || markers.has('dflash2');
     if (!m.imageMode && m.backend!=='Diffusers' && m.backend!=='SD.cpp') {
         // Variants may also be declared in the file name, header or service capabilities.
@@ -298,7 +322,7 @@ function readMetadata(m, info={}) {
         for (const [label,words] of variants) if (words.some(word=>markers.has(word))) labels.add(label);
     }
     if (dflash) labels.add('DFlash2');
-    for (const label of m.layerPrecisions || []) labels.add(label);
+    for (const label of layers) if (!detailed || label!=='NVFP4') labels.add(label);
     m.badges=[...labels];
     return m;
 }
@@ -309,4 +333,4 @@ function entry(backend, name, file = '', size = 0) {
     return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
 }
 
-module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,chatTemplate,capabilityFlag,readMetadata,rules,entry,entryID,cleanName,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};
+module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,chatTemplate,capabilityFlag,readMetadata,rules,entry,entryID,cleanName,isEngineName,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};

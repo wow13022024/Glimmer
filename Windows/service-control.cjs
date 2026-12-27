@@ -6,11 +6,12 @@ const {key}=require('./model-metadata.cjs');
 const {mistralModels,localChat,serviceStatus}=require('./service-catalog.cjs');
 const portsAPI=require('./ports.cjs');
 const {request}=require('./engine-host.cjs');
+const {ReplyUsage}=require('./usage.cjs');
 const {NoticeError}=require('./lan.cjs');
 
 async function mistralOperation(port,id,signal,operation='status') {
     const result=await request(port,'/v1/models/'+operation,{model_id:id},{signal,timeout:operation==='status'?4000:15000});
-    return !result.error && result.model_id===id ? serviceStatus(result):undefined;
+    return !ReplyUsage.hasError(result) && result.model_id===id ? serviceStatus(result):undefined;
 }
 
 // A missing status is allowed for a single-model server. An invalid or contradictory
@@ -86,7 +87,7 @@ async function unloadControlled(track) {
     if (matches.length!==1 || (mistral && rows.length!==1)) {
         return '运行模型已变化 已断开连接';
     }
-    if (listing.error!=null) throw new NoticeError('未确认引擎模型状态');
+    if (ReplyUsage.hasError(listing)) throw new NoticeError('未确认引擎模型状态');
     if (!requiresUnload(matches[0])) return;
     try {
         if (mistral) {
@@ -105,7 +106,7 @@ async function unloadControlled(track) {
         track.signal.throwIfAborted();
         const route=control.engine==='polystrata'?'/v1/unload':'/models/unload';
         const result=await request(port,route,{model},{...options,timeout:15000});
-        if (result.error || result.model && result.model!==model || !(result.success===true || result.unloaded===true ||
+        if (ReplyUsage.hasError(result) || result.model && result.model!==model || !(result.success===true || result.unloaded===true ||
             ['unloaded','not loaded'].includes(serviceStatus(result)))) throw new NoticeError('未确认引擎卸载模型');
     } catch (error) {
         if (error.statusCode===409) throw new NoticeError('模型正在使用 请稍后停止');
@@ -117,14 +118,14 @@ async function unloadControlled(track) {
         if (!await portsAPI.verifyControl(control)) return '服务进程已变化 已断开连接';
         const fresh=await request(port,'/v1/models',null,{...options,signal:track.signal});
         const only=Array.isArray(fresh.data) ? fresh.data.filter(r=>r?.alias_of!==model):[];
-        if (fresh.error!=null || only.length!==1 || only[0]?.id!==model || only[0].alias_of!=null)
+        if (ReplyUsage.hasError(fresh) || only.length!==1 || only[0]?.id!==model || only[0].alias_of!=null)
             throw new NoticeError('模型已变化 已取消停止');
         if (!requiresUnload(only[0])) return;
         if (!await portsAPI.releaseControl(control)) throw new NoticeError('未确认引擎停止');
         return;
     }
     const after=await request(port,'/v1/models',null,options);
-    if (after.error!=null || !Array.isArray(after.data) || after.data.some(r=>typeof r?.id!=='string' ||
+    if (ReplyUsage.hasError(after) || !Array.isArray(after.data) || after.data.some(r=>typeof r?.id!=='string' ||
         r.id===model && serviceActivity(r)!=='unloaded'))
         throw new NoticeError('未确认引擎卸载模型');
 }

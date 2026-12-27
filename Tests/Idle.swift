@@ -18,7 +18,9 @@ import Network
         }
         let a=LocalModel(backend:.gguf,name:"Tiny",path:first.path)
         let b=LocalModel(backend:.gguf,name:"Other",path:second.path)
-        model.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
+        let fixture=try fixtureEngine()
+        defer {try? fm.removeItem(at:fixture)}
+        model.base=fixture
         model.portHome=root
         let config=root.appendingPathComponent("one-\(UUID().uuidString).json")
         model.portEnvironment=["OPENCODE_CONFIG":config.path]
@@ -252,8 +254,25 @@ import Network
         try await wait("usage"){model.usage.rows.count==2 && !model.localInUse && model.oneSharing.activity.count()==0}
         precondition(model.usage.rows.allSatisfy{$0.modelID==a.usageID && $0.values.calls==1})
         precondition(!model.sleeping && !model.waking && model.process?.isRunning==true && model.endpoint==host)
+        // A slow switch preflight must finish before the old worker can go to sleep.
+        let params=NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any)
+        let slow=try NWListener(using:params)
+        slow.newConnectionHandler={connection in
+            connection.start(queue:.global())
+            DispatchQueue.global().asyncAfter(deadline:.now()+0.55) {connection.cancel()}
+        }
+        slow.start(queue:.main)
+        defer {slow.cancel()}
+        try await wait("slow API"){(slow.port?.rawValue ?? 0)>0}
+        let awake=model.process!
         model.testIdleDelay = .milliseconds(200)
         model.setIdleMinutes(15)
+        model.select(LocalModel(backend:.compatible,name:"missing",servicePort:Int(slow.port!.rawValue)))
+        try await Task.sleep(for:.milliseconds(350))
+        guard model.error.isEmpty,!model.sleeping,awake.isRunning else{throw Issue("Preflight lost active model")}
+        try await wait("failed preflight"){!model.error.isEmpty}
+        model.error=""
         try await wait("second sleep"){model.sleeping && model.process==nil}
         model.testIdleDelay = .seconds(30)
         model.draft="hi"
@@ -360,6 +379,7 @@ import Network
         // Borrow the test's own tiny engine from a second controller, without probing other services.
         guard let args=model.process?.arguments,let index=args.firstIndex(of:"--port"),
               let enginePort=Int(args[index+1]) else{throw Issue("No fixture port")}
+        precondition(LocalPorts.listeners().engines[enginePort]==nil)
         legacy.portHome=root
         legacy.apply(a)
         legacy.phase = .ready

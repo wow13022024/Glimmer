@@ -81,8 +81,9 @@ test('GGUF 使用头部的模型名，保留文件别名和量化标签，忽略
     file(home,'Models/weights-Q4_K_M.gguf',gguf('llama','Llama-3.2-3B-Instruct'));
     file(home,'Models/other.gguf',gguf('llama','title\nexample'));
     file(home,'Models/Llama-3.2-8B.gguf',gguf('llama','Llama'));
+    file(home,'Models/DeepSeek-R1-Distill.gguf',gguf('llama','llama.cpp'));
     const check=state=>{
-        assert.equal(state.models.length,3);
+        assert.equal(state.models.length,4);
         const item=state.models.find(m=>m.name==='weights-Q4_K_M');
         assert.equal(item.modelName,'Llama-3.2-3B-Instruct');
         assert(item.badges.includes('Q4_K_M'));
@@ -92,6 +93,27 @@ test('GGUF 使用头部的模型名，保留文件别名和量化标签，忽略
     const cached=new Backend(opts);
     t.after(()=>cached.invoke('quit'));
     check(await cached.invoke('initialize'));
+});
+
+test('启动逐条修正旧缓存中的引擎标题，保留手动端口和真实的模型别名',async t=>{
+    const {b,home,opts}=await fixture(t);
+    const {combine}=require('../Windows/service-catalog.cjs');
+    engineFile(home);
+    file(home,'Models/DeepSeek-R1.gguf',gguf());
+    const {selected}=await b.invoke('initialize');
+    const api=(id,servicePort,display_name)=>combine([],null,null,{models:[{id,servicePort,display_name,is_loaded:true}]})[0];
+    const bad={...api('worker',17781),name:'llama.cpp',id:'本机 API|17781|llama.cpp'};
+    const valid=api('Strata',17782,'Qwen4-35B');
+    const prefs={...JSON.parse(fs.readFileSync(b.path)),lastId:bad.id,catalog:[bad,valid,{...selected,modelName:'vLLM'}]};
+    delete prefs.catalogSlot;
+    delete prefs.apiPorts;
+    fs.writeFileSync(b.path,JSON.stringify(prefs));
+    const app=new Backend(opts);
+    t.after(()=>app.invoke('quit'));
+    assert.deepEqual([...app.apiPorts],[17781,17782]);
+    const state=await app.invoke('initialize');
+    assert.deepEqual(state.models.map(m=>m.modelName || m.name),['Qwen4-35B','DeepSeek-R1']);
+    assert.equal(state.selected.id,valid.id);
 });
 
 test('常用量化拼写归一，保留非量化词和服务声明的精度',()=>{

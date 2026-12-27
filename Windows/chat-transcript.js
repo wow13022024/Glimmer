@@ -40,6 +40,8 @@ function createChatTranscript({viewport,log,node,imageBubble,thumbnails,trackScr
       old.imageIDs?.join()===next.imageIDs?.join();
   }
 
+  // Even a small upward scroll is a request to stay put during generation.
+  const atEnd=()=>viewport.scrollHeight-viewport.clientHeight-viewport.scrollTop<=1;
   let frame,followAt,measuredTop;
   function refresh() {
     if (frame) return;
@@ -114,10 +116,7 @@ function createChatTranscript({viewport,log,node,imageBubble,thumbnails,trackScr
     if (!row || row.turn.role!=='assistant' || row.turn.imageID || row.turn.content.length!==from)
       return render(turns);
     // Multiple chunks in one frame need only one scroll decision and one layout.
-    if (followAt===undefined) {
-      const top=viewport.scrollTop;
-      followAt=viewport.scrollHeight-viewport.clientHeight-top<=24 ? top : null;
-    }
+    if (followAt===undefined) followAt=atEnd() ? viewport.scrollTop:null;
     setChatText(row.lastElementChild,turn.content,from);
     row.turn.content=turn.content;
     refresh();
@@ -126,6 +125,7 @@ function createChatTranscript({viewport,log,node,imageBubble,thumbnails,trackScr
     let count=log.childElementCount, start=0;
     while (start<Math.min(count,turns.length) && sameTurn(log.children[start].turn,turns[start])) start++;
     if (start===count && start===turns.length) return;
+    const stick=!count || (followAt!=null && viewport.scrollTop===followAt) || atEnd();
     // At the history limit a new turn displaces up to three rows (images, prompt, reply).
     if (!start && count===turns.length && count>3) {
       for (let drop=1;drop<=3;drop++) {
@@ -137,8 +137,6 @@ function createChatTranscript({viewport,log,node,imageBubble,thumbnails,trackScr
         break;
       }
     }
-    const stick = count<turns.length || start<count-1 || (followAt!=null && viewport.scrollTop===followAt) ||
-      viewport.scrollHeight-viewport.clientHeight-viewport.scrollTop<=24;
     followAt=undefined;
     const last=turns[start];
     const stream=start===count-1 && last?.role==='assistant' && !last.imageID &&
@@ -163,7 +161,7 @@ function createChatTranscript({viewport,log,node,imageBubble,thumbnails,trackScr
       }
       row.turn={...turn};
     }
-    if (stick) {
+    if (stick || last?.role==='user') {
       viewport.scrollTop = viewport.scrollHeight;
       trackScrollEntries(viewport);
     }

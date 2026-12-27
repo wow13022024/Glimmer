@@ -231,7 +231,9 @@ import Combine
         try preferenceMigration()
         try await sharedSelection()
         let model=Model()
-        model.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
+        let fixture=try fixtureEngine()
+        defer {try? fm.removeItem(at:fixture)}
+        model.base=fixture
         let testPort=try freePort(11434)
         model.preferences.set(testPort,forKey:"enginePort")
         // Keep client configuration isolated while using the installed Qwen fixture.

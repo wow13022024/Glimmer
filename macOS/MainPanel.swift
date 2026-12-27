@@ -124,7 +124,7 @@ struct Panel:View {
                     .frame(height:114).scrollEntry()
                 PageCard(title:"用量统计",subtitle:"调用次数与 Token 用量",artwork:"Usage"){m.page = .usage}
                     .frame(height:114).scrollEntry()
-            }.coordinateSpace(name:"entryList")
+            }
         }.scrollBounceBehavior(.basedOnSize)
         .onExitCommand {m.page=nil}
     }
@@ -453,24 +453,24 @@ struct ChatPanel:View {
                                 HStack(alignment:.top,spacing:8) {
                                     ChatImageGroup(urls:ImageStore.sources(references)).id(references)
                                     ChatAvatar(mine:true)
-                                }.frame(maxWidth:.infinity,alignment:.trailing).scrollEntry(start:nil)
+                                }.frame(maxWidth:.infinity,alignment:.trailing).scrollEntry()
                             } else if creating,let path=turn["image"] {
                                 HStack(alignment:.top,spacing:8) {
                                     ChatAvatar(mine:false)
                                     ChatImageResult(m:m,url:URL(fileURLWithPath:path),writing:$writing,playing:$playingVideo)
                                         .id(path)
-                                }.frame(maxWidth:.infinity,alignment:.leading).scrollEntry(start:nil)
+                                }.frame(maxWidth:.infinity,alignment:.leading).scrollEntry()
                             } else {
                                 ChatBubble(text:turn["content"] ?? "",mine:turn["role"] == "user")
-                                    .equatable().scrollEntry(start:nil)
+                                    .equatable().scrollEntry()
                             }
                         }
                         Color.clear.frame(height:1).id("end")
                             .onGeometryChange(for:Bool.self){proxy in
                                 guard let viewport=proxy.bounds(of:.scrollView) else{return true}
-                                return viewport.maxY >= proxy.size.height-24
+                                return viewport.maxY >= proxy.size.height-1
                             } action:{followingReply=$0}
-                    }.coordinateSpace(name:"entryList")
+                    }
                 }.overlay {
                     if m.turns.isEmpty {
                         Text("本次会话保留最近 \(Model.chatLimit) 条消息")
@@ -486,7 +486,10 @@ struct ChatPanel:View {
                 }
                 .onChange(of:m.turns){old,new in
                     if let url=playingVideo,!new.contains(where:{$0["image"]==url.path}) {playingVideo=nil}
-                    if followingReply || new.count>old.count || new.last?["content"]=="" || (creating && new.last?["image"] != old.last?["image"]) {
+                    // Sending at the history limit replaces old messages without growing the list.
+                    // A completed image also has empty text, but should not pull a reader back down.
+                    let sent=new.last?["content"]=="" && new.last?["image"]==nil
+                    if followingReply || new.count>old.count || sent {
                         reader.scrollTo("end",anchor:.bottom)
                     }
                 }

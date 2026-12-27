@@ -51,7 +51,7 @@ struct ServiceCatalog {
                         if row["alias_of"] is NSNull {row["alias_of"]=nil}
                         return row
                     }
-                    if status==200,let error=listing["error"],!(error is NSNull) {return (port,0,nil,false)}
+                    if status==200,ReplyUsage.hasError(listing) {return (port,0,nil,false)}
                     let success=status==200
                     // Some servers return a generic 200 for unsupported paths. Only
                     // an explicit connection may retry these as compatible endpoints.

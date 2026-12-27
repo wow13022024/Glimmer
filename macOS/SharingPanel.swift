@@ -5,6 +5,7 @@ import AppKit
 private struct GlimmerSwitch: View {
     let label:String
     @Binding var isOn: Bool
+    var dimWhenDisabled = true
     @Environment(\.isEnabled) private var enabled
     @State private var translation: CGFloat?
 
@@ -59,7 +60,7 @@ private struct GlimmerSwitch: View {
         .animation(translation == nil ? spring : nil, value: x)
         .frame(width: 54, height: 32)
         .contentShape(Rectangle())
-        .opacity(enabled ? 1 : 0.52)
+        .opacity(enabled || !dimWhenDisabled ? 1 : 0.52)
         .overlay { PressTracking(handle: track).allowsHitTesting(enabled) }
         .onChange(of: enabled) { _,_ in translation = nil }
         .focusable(true, interactions: .activate)
@@ -96,7 +97,7 @@ struct SettingsPanel: View {
                 Button(action:back) {
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
                         .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
-                }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
+                }.buttonStyle(QuietButton(dimWhenDisabled:false)).keyboardShortcut(.cancelAction)
                     .accessibilityLabel(!choosingIdle ? "返回功能":"返回设置")
             }.disabled(confirmingReset)
             ScrollView {
@@ -123,7 +124,7 @@ struct SettingsPanel: View {
                     row("arrow.down.circle","自动检查更新","发现新版本时提醒我",
                         Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates),checkNow:{m.checkUpdates?()})
                         .scrollEntry()
-                }.disabled(confirmingReset).coordinateSpace(name:"entryList")
+                }.disabled(confirmingReset)
                 .onGeometryChange(for:CGFloat?.self) { $0.bounds(of:.scrollView)?.minY } action:{ _ in
                     if confirmingReset {confirmingReset=false}
                 }
@@ -235,7 +236,7 @@ struct SettingsPanel: View {
                 Text("重置").centeredBody(600).foregroundStyle(accent).frame(width:54)
             }.padding(.leading,16).padding(.trailing,8).contentShape(Rectangle())
                 .haloSurface(HaloShape.row)
-        }.buttonStyle(QuietButton())
+        }.buttonStyle(QuietButton(dimWhenDisabled:false))
         .accessibilityLabel("重置统计数据").accessibilityHint("清除所有模型的用量记录")
     }
 
@@ -280,13 +281,13 @@ struct SettingsPanel: View {
                     label(icon,title,detail)
                     if open != nil {disclosure.padding(.trailing,5)}
                 }
-            }.buttonStyle(QuietButton()).accessibilityHidden(open==nil)
+            }.buttonStyle(QuietButton(dimWhenDisabled:false)).accessibilityHidden(open==nil)
                 .accessibilityLabel(title+"详情")
             if let checkNow {
                 RefreshButton(title:"立即检查更新",refresh:checkNow)
                     .font(.system(size:14,weight:.medium)).foregroundStyle(accent).padding(.trailing,5)
             }
-            GlimmerSwitch(label:title,isOn:value).accessibilityHint(detail)
+            GlimmerSwitch(label:title,isOn:value,dimWhenDisabled:false).accessibilityHint(detail)
         }
         .padding(.leading,16).padding(.trailing,8).haloSurface(HaloShape.row)
     }
@@ -337,7 +338,7 @@ private struct ShareControls:View {
                     Text(share.resetting ? "重置中":didReset ? "已重置":"重置密钥")
                         .centeredBody(500).foregroundStyle(accent)
                         .frame(width:56,height:32).contentShape(Rectangle())
-                }.buttonStyle(QuietButton()).disabled(share.resetting)
+                }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(share.resetting)
                 .alert(one ? "重置 Glimmer One 密钥？":"重置访问密钥？",isPresented:$confirmReset) {
                     Button("取消",role:.cancel) {}
                     Button("重置密钥",role:.destructive) {m.resetShareKey(one:one)}

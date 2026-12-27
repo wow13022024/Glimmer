@@ -69,7 +69,7 @@ async function fixture(t,[engine,variable,owner],loaded=true) {
                 if (!state.loaded) item.is_loaded=false;
             }
             const rows=state.conflict ? [item,{...item,status:'unloaded'}]:[item];
-            return json({object:'list',data:rows});
+            return json({object:'list',data:rows,error:engine==='polystrata'?false:null});
         }
         if (req.url==='/v1/models/current' && engine==='basalt-ada') return json(item);
         if (req.url==='/props' && engine==='inferssd') return json({default_generation_settings:{n_ctx:8192}});
@@ -134,6 +134,27 @@ async function chat(endpoint,token) {
     assert.equal(res.status,200);
     assert.equal((await res.json()).choices[0].message.content,'ok');
 }
+
+test('休眠后接管外部引擎须先验证对话，重试成功后监视进程并允许停止',async t=>{
+    const {b,state,port}=await fixture(t,engines[0],false);
+    const item=b.s.selected,abort=new AbortController();
+    // A local profile went to sleep. The same model now has an external listener.
+    item.backend='PolyStrata';
+    t.mock.method(require('../Windows/forks.cjs'),'profile',async()=>({name:model,port}));
+    const track=b.track={item,abort,signal:abort.signal,closeLocal:b.local,one:false};
+    Object.assign(b.s,{phase:'ready',sleeping:true});
+    await assert.rejects(b.wake(track));
+    assert(b.s.sleeping && !b.s.waking);
+    assert.equal(track.control,undefined);
+    assert.equal(track.watch,undefined);
+    state.loaded=true;
+    await b.wake(track);
+    assert(!b.s.sleeping && !b.s.borrowed);
+    assert.equal(track.control?.port,port);
+    assert.ok(track.watch);
+    assert.equal((await b.invoke('stop')).phase,'off');
+    assert.equal(state.loaded,false);
+});
 
 test('识别嵌套状态和空别名，未加载时不接管，卸载后重新检查状态',async t=>{
     const {b,state}=await fixture(t,engines[1],false);

@@ -83,6 +83,17 @@ class Backend(BaseHTTPRequestHandler):
             self.server.failures.append('wrong upstream Authorization')
         if data.get('reasoning_effort') != ('off' if prompt == '你好' else None):
             self.server.failures.append('unexpected reasoning effort')
+        if prompt in ('partial-json', 'partial-stream'):
+            body = b'{"choices":[{"message":{"content":"private-partial"}}],"usage":{"completion_tokens":8}}'
+            stream = prompt == 'partial-stream'
+            if stream:
+                body = b'data: ' + body + b'\n\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
+            self.send_header('Content-Length', str(len(body) + 20))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if prompt == 'engine-error':
             error = {'error': {'message': 'private-path'}, 'choices': [], 'usage': {'completion_tokens': 8}}
             if not data.get('stream'):
@@ -179,7 +190,7 @@ class Backend(BaseHTTPRequestHandler):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / 'lan-test'
-        subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/Strata.swift', ROOT / 'macOS/InferSSD.swift',
+        subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/ModelDisplay.swift', ROOT / 'macOS/Strata.swift', ROOT / 'macOS/InferSSD.swift',
                         ROOT / 'macOS/ModelRouting.swift', ROOT / 'macOS/EngineScheduler.swift', ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift', ROOT / 'macOS/ImageModels.swift', ROOT / 'macOS/Images.swift',
                         ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:

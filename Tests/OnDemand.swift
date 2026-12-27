@@ -175,6 +175,19 @@ import Foundation
             precondition(pick([["type":"input_audio","input_audio":["data":" "]]])==text.id)
             let body:Object=["input":[["type":"input_video","file_id":"clip"]]]
             precondition((try? all.target(one,route:"/v1/responses",body:body))?.id==reader.id)
+            func file(_ type:String)->Object {["type":"file","file":["file_data":"data:"+type+";base64,AQ=="]]}
+            let files=routing(items+[vision,omni])
+            precondition(pick([file("image/jpeg")],from:files)==vision.id)
+            precondition(pick([file("AUDIO/wav")])==audio.id)
+            precondition(pick([file("image/png"),file("audio/ogg")])==omni.id)
+            precondition(pick([file("video/mp4")],extra:["text_model":text.name])==nil)
+            let remote:Object=["type":"file","file":["filename":"x.png","file_url":"https://example.invalid/x.png"]]
+            precondition(pick([file("application/pdf"),remote],from:files)==text.id)
+            let embedded:Object=["type":"input_file","file_url":"data:video/mp4;base64,AQ=="]
+            func response(_ body:Object)->String? {try? all.target(one,route:"/v1/responses",body:body).id}
+            precondition(response(["input":[embedded]])==reader.id)
+            precondition(response(["prompt":["id":"p","variables":["clip":embedded]] as Object])==reader.id)
+            precondition(response(["input":[["type":"function_call_output","call_id":"id","output":[embedded]] as Object]])==omni.id)
             precondition((try? all.target(one,route:ImageOptions.video,body:[:]))?.id==movie.id)
             let info=all.listing([one],local:true)[0],inputs=["text","image","audio","video"]
             precondition(info["input_modalities"] as? [String]==inputs && info["output_modalities"] as? [String]==["text","video"])
@@ -252,6 +265,16 @@ import Foundation
             let row=pair.listing([name],local:true)[0]
             precondition(row["name"] as? String=="Canvas")
             precondition((row["variants"] as! [Object]).compactMap{$0["name"] as? String}==["Canvas","Movie"])
+            let route=current.isVideo ? ImageOptions.video:ImageOptions.generate
+            let hint=[current.isVideo ? "video_model":"image_model":current.title]
+            precondition((try? pair.target(one,route:route,body:hint))?.id==current.id)
+            var twin=current
+            twin.path="other"
+            twin.modelName="Brush"
+            let duplicate=LocalRouting(current:current,models:[current,twin],preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+            precondition((try? duplicate.target(one,route:route,body:hint))==nil)
+            precondition((try? duplicate.target(name,route:route,body:[:]))?.id==current.id)
+            precondition((try? duplicate.target(one,route:route,body:[:]))?.id==current.id)
         }
         let models=[text,image,movie]
         for current in models {
@@ -427,7 +450,9 @@ import Foundation
         try fm.copyItem(at:first,to:second)
         let a=LocalModel(backend:.gguf,name:"Demand",path:second.path)
         let b=LocalModel(backend:.gguf,name:"DemandAlt",path:first.path)
-        m.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
+        let fixture=try fixtureEngine()
+        defer {try? fm.removeItem(at:fixture)}
+        m.base=fixture
         m.portHome=root
         m.portEnvironment=["OPENCODE_CONFIG":root.appendingPathComponent("unused.json").path]
         defaults.set(try freePort(11744),forKey:"enginePort")
@@ -639,6 +664,41 @@ import Foundation
         try await wait("Final stop"){m.phase == .off}
         try check(!m.unifiedAccess && !defaults.bool(forKey:"glimmerOneEnabled"),"Manual setting was overwritten")
         try check(defaults.string(forKey:"autoConnectModel")==a.id,"Overwrote startup preference")
+        // A client can reach the listener before a manual launch has finished.
+        let beforeStart=calls(a)
+        m.start()
+        let duringLaunch=try await chat(one,local)
+        try check(duringLaunch==200 && m.phase == .ready && m.unifiedAccess && m.selected?.id==a.id,
+                  "One request during manual launch returned \(duringLaunch)")
+        try await wait("Launch accounting"){calls(a)==beforeStart+1}
+        // Make the handover observable after the old process exits but before the next one starts.
+        let beforeCancel=calls(b)
+        m.readMemory={.low}
+        let cancelled=Task {try await chat(b.name,local)}
+        try await wait("Releasing for switch"){m.phase == .stopping && m.pending?.model.id==b.id}
+        cancelled.cancel()
+        _=try? await cancelled.value
+        try await wait("Cancelled handover settled"){m.phase == .off || m.phase == .ready}
+        m.readMemory=MemoryCondition.current
+        try check(m.phase == .off && m.process==nil && m.selected?.id==a.id && m.unifiedAccess &&
+                  calls(b)==beforeCancel && m.localAPIURL==local,"Cancelled handover launched another engine or lost One")
+        m.setSharing(true,one:true)
+        try await wait("One standby for manual launch"){m.oneSharing.access != nil}
+        guard let sharedURL=m.oneSharing.access?.url,let sharedKey=await m.shareKeyForCopy(one:true) else {
+            throw Issue("Missing standby credentials")
+        }
+        let beforeShared=calls(b,"lan")
+        m.start()
+        let sharedLaunch=try await chat(one,sharedURL,sharedKey,hint:b.name)
+        try check(sharedLaunch==200 && m.selected?.id==b.id && m.oneSharing.access?.url==sharedURL &&
+                  m.localAPIURL==local,"One LAN switch during manual launch returned \(sharedLaunch)")
+        try await wait("Shared launch accounting"){calls(b,"lan")==beforeShared+1}
+        m.setSharing(false,one:true)
+        m.stop()
+        try await wait("Stop after shared launch"){m.phase == .off}
+        m.apply(a)
+        m.setUnifiedAccess(false)
+        print("Manual launch, local and LAN One handover, cancellation and accounting OK")
         // One active request plus three queued clients share a cold start. Repeated
         // stops must leave the same listener usable, and count each reply exactly once.
         for round in 1...3 {

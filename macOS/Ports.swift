@@ -88,6 +88,15 @@ struct OpenCodeEndpoint {
               !value.contains(where:{"{}$".contains($0)}) else{return nil}
         return value
     }
+    static func one(_ entries:[Self],catalog:[LocalModel])->Self? {
+        let matches=entries.filter{$0.models.contains(LANAccess.alias)}
+        guard matches.count==1,let entry=matches.first else{return nil}
+        if entry.models.count==1 {return entry}
+        // A shared provider is read-only. Never take over an engine's own port.
+        guard entry.compatible,!entry.shared,!catalog.contains(where:{$0.servicePort==entry.port}) else{return nil}
+        let publicIDs=Set(catalog.map(\.name))
+        return entry.models.allSatisfy{$0==LANAccess.alias || publicIDs.contains($0)} ? entry:nil
+    }
     static func match(_ entries:[Self],_ model:LocalModel,catalog:[LocalModel]=[])->Self? {
         guard model.separateService != true else{return nil}
         let kind:Backend=model.backend == .ollama ? .external:model.backend

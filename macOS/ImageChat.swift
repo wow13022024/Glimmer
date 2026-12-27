@@ -66,7 +66,6 @@ struct ImageContextBrowser:View {
         let viewport=2*72+gap+CGFloat(2-controls)*(sliderHeight+spacing)
         let height=(viewport-CGFloat(rows-1)*rowGap)/CGFloat(rows)
         let selectedRow=(choices.firstIndex{$0.value==m.imageSize} ?? 0)/3
-        let start=CGFloat(max(0,selectedRow+1-rows))*(height+rowGap)
         return ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 // Measure each row before it crosses the edge, including partial entries.
@@ -79,14 +78,14 @@ struct ImageContextBrowser:View {
                                     sizeButton(choices[index],height:height).id(choices[index].value)
                                 }else {Color.clear.frame(height:height)}
                             }
-                        }.scrollEntry(start:start,fadeOnly:true)
+                        }.scrollEntry()
                     }
-                }.coordinateSpace(name:"entryList")
+                }
             }
             .scrollBounceBehavior(.basedOnSize)
             .onAppear {
                 // Reveal the saved size once. Subsequent scrolling should stop at any offset.
-                if start>0 {proxy.scrollTo(m.imageSize,anchor:.bottom)}
+                if selectedRow>=rows {proxy.scrollTo(m.imageSize,anchor:.bottom)}
             }
         }.frame(height:viewport).id(values)
     }

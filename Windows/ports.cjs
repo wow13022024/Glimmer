@@ -334,6 +334,16 @@ function ollamaAlternate(name) {
     if (!leaf.includes(':')) return leaf ? name+':latest':undefined;
     if (/^[^:]+:latest$/.test(leaf)) return name.slice(0,-7);
 }
+function oneBinding(entries,alias,catalog) {
+    const matches=entries.filter(e=>e.models.includes(alias));
+    if (matches.length!==1) return;
+    const [entry]=matches;
+    if (entry.models.length===1) return entry;
+    // A shared provider is read-only. Never take over an engine's own port.
+    if (!compatible(entry) || entry.shared || catalog.some(m=>m.servicePort===entry.port)) return;
+    const ids=new Set(catalog.map(m=>m.name));
+    if (entry.models.every(id=>id===alias || ids.has(id))) return entry;
+}
 function binding(entries,item,catalog=[]) {
     if (!item || item.scoped) return;
     const ollama=item.backend.startsWith('Ollama'),ids=[item.name];
@@ -389,5 +399,5 @@ function sync(entry,port) {
     } catch {} finally {if (created) try {fs.unlinkSync(tmp);} catch {}}
     return false;
 }
-module.exports={valid,localPort,configs,configuredPorts,localAPIKey,binding,ollamaAlternate,sync,dedicated,providerID,originalAPI,listeners,apiEngine,candidates,
+module.exports={valid,localPort,configs,configuredPorts,localAPIKey,binding,oneBinding,ollamaAlternate,sync,dedicated,providerID,originalAPI,listeners,apiEngine,candidates,
     acquireControl,verifyControl,releaseControl};

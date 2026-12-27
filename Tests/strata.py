@@ -122,7 +122,7 @@ class Control(BaseHTTPRequestHandler):
             models.append({'id': 'second-model', 'status': 'loaded'})
         if conflict:
             models.append({'id': name, 'status': 'unloaded', 'owned_by': 'strata'})
-        self.respond({'data': models})
+        self.respond({'data': models, 'error': False})
 
     def do_POST(self):
         if not self.authorized():
@@ -134,9 +134,9 @@ class Control(BaseHTTPRequestHandler):
             if Path('busy').exists():
                 return self.send_error(409)
             if Path('still-running').exists():
-                return self.respond({'status': 'unloaded'})
+                return self.respond({'status': 'unloaded', 'error': False})
             external_state.write_text('unloaded')
-            return self.respond({'status': 'unloaded'})
+            return self.respond({'status': 'unloaded', 'error': False})
         if self.path == '/v1/responses':
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if (request.get('model') != name or request.get('max_output_tokens') != 128

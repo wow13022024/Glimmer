@@ -26,16 +26,16 @@ class ReplyUsage {
     get explicitZeroCache() {return this.cacheDetail===0;}
     get counts() {
         const t=this.breakdown;
-        // Timings can fill gaps only when their complete breakdown agrees with the reply.
-        const match=t && (this.prompt==null || this.prompt===t.input+t.cache) &&
-            (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
-        let prompt=this.prompt ?? (match ? t.input+t.cache:null);
-        const output=this.output ?? (match ? t.output:null);
-        // A complete cache hit/miss pair describes the input even when the output is unknown.
+        let prompt=this.prompt;
+        // An explicit hit/miss pair takes priority over the timing snapshot.
         if (prompt==null && this.cacheMiss!=null && this.cacheDetail!=null) {
             const paired=this.cacheMiss+this.cacheDetail;
-            if (valid(paired) && (this.total==null || (output==null ? this.total>=paired:this.total===paired+output))) prompt=paired;
+            if (valid(paired) && (this.total==null || (this.output==null ? this.total>=paired:this.total===paired+this.output))) prompt=paired;
         }
+        const match=t && (prompt==null || prompt===t.input+t.cache) &&
+            (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
+        if (prompt==null && match) prompt=t.input+t.cache;
+        const output=this.output ?? (match ? t.output:null);
         if (prompt==null && output==null && this.total==null) return null;
         const cache=prompt!=null && this.cacheDetail<=prompt ? this.cacheDetail:(match ? t.cache:0);
         const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
@@ -49,11 +49,14 @@ class ReplyUsage {
     static failureEvent(type) {
         return ['response.failed','response.cancelled','response.canceled','error'].includes(type);
     }
+    static hasError(obj) {
+        return obj?.error!=null && obj.error!==false;
+    }
     static failed(obj) {
         const errors=['failed','cancelled','canceled','error'];
-        return !!(obj.error || obj.response?.error || errors.includes(obj.status) || errors.includes(obj.response?.status) ||
+        return ReplyUsage.hasError(obj) || ReplyUsage.hasError(obj.response) || errors.includes(obj.status) || errors.includes(obj.response?.status) ||
             errors.includes(obj.done_reason) || (Array.isArray(obj.choices) && obj.choices.some(c=>errors.includes(c?.finish_reason))) ||
-            ReplyUsage.failureEvent(obj.type));
+            ReplyUsage.failureEvent(obj.type);
     }
     update(obj,now=performance.now()) {
         if (text(obj?.response) || hasDelta(obj?.message) ||
@@ -62,7 +65,10 @@ class ReplyUsage {
             this.first??=now;
             this.last=now;
         }
-        const usage=obj?.usage ?? obj?.response?.usage;
+        // Treat wrapper counts and the Responses payload as two snapshots of one reply.
+        const outer=obj?.usage,nested=obj?.response?.usage;
+        const wrapped=outer!=null && nested!=null && this.update({usage:outer},now);
+        const usage=nested ?? outer;
         const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
         const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
         // Identify cache-only events for stream filtering even when a count is invalid.
@@ -75,6 +81,11 @@ class ReplyUsage {
             if (this.prompt!=null && prompt!=null && this.prompt!==prompt) {
                 this.cacheDetail=undefined;
                 this.total=undefined;
+            }
+            if (prompt!=null) {
+                if (this.cacheMiss!=null && this.cacheDetail!=null && prompt!==this.cacheMiss+this.cacheDetail)
+                    this.cacheDetail=undefined;
+                this.cacheMiss=undefined;
             }
             if (this.output!=null && output!=null && this.output!==output) this.total=undefined;
             this.prompt=prompt ?? this.prompt;
@@ -100,7 +111,7 @@ class ReplyUsage {
         const tokens=predicted ?? output, current=this.output ?? this.breakdown?.output;
         // Bind an unnumbered duration once. A later output revision needs a new duration.
         if (current && this.timing && this.timing.tokens==null) this.timing.tokens=current;
-        if (current && this.timing?.tokens===current && tokens!==current) return explicit || breakdown;
+        if (current && this.timing?.tokens===current && tokens!==current) return explicit || breakdown || wrapped;
         if (tokens==null || valid(tokens)) {
             const duration=obj?.eval_duration,ms=obj?.timings?.predicted_ms;
             const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
@@ -110,7 +121,7 @@ class ReplyUsage {
                 this.timing={tokens:tokens ?? current,seconds,rate:!positive(duration) && Number.isFinite(rate) ? rate:undefined};
             }
         }
-        return explicit || breakdown;
+        return explicit || breakdown || wrapped;
     }
     result() {
         const c=this.counts;
@@ -528,14 +539,15 @@ class UsageBook {
     snapshot(item,unique,external) {
         if (!this.includeLegacy) external=null; // A pre-reset query may have just resolved.
         const now=new Date(),day=dateKey(now),cached=this.cache;
-        if (cached && cached.item===item && cached.unique===unique && cached.external===external && cached.day===day)
+        const identity=item && (item.usageID || item.id),name=item?.name;
+        if (cached && cached.identity===identity && cached.name===name && cached.unique===unique && cached.external===external && cached.day===day)
             return cached.data;
         const id=item && modelKey(item);
         // Legacy entries only identify a model by name. Never guess between duplicates.
         const rows=item ? this.rows.filter(r=>r.modelID===undefined ? unique && r.model===item.name : r.modelID===id):[];
         if (external?.rows) rows.push(...external.rows);
         const data={periods:[0,1,2].map(i=>report(rows,i,now)),failed:!!(this.failed||this.corrupt),unavailable:!!external?.unavailable};
-        this.cache={item,unique,external,day,data};
+        this.cache={identity,name,unique,external,day,data};
         return data;
     }
 }

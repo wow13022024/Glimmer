@@ -53,6 +53,14 @@ function createModelDisplay(rules) {
     return capabilityAliases.get(key.replaceAll('-','_')) || key;
   }
   const searchKey=value=>value.toLowerCase().replace(/[-_: ]/g,'');
+  const weightWidth=rules.weightWidth && new RegExp(rules.weightWidth,'i');
+  // Do not treat activation precision, IQ/TQ format names or BPW as a weight-width alias.
+  function precisionAliases(label) {
+    const bits=weightWidth?.exec(label)?.[1];
+    if (!bits || !quantization.test(label)) return [];
+    const width=bits+'BIT';
+    return label==='W4A16_NVFP4' || label==='W4A16_MXFP4' ? [width,label.slice(6)]:[width];
+  }
   // Bound the cache even when engines report arbitrary sets of badges.
   const patternCache=new Map();
   function titlePatterns(labels) {
@@ -64,8 +72,6 @@ function createModelDisplay(rules) {
           if (fp) return ['F'+fp[1],'FP'+fp[1],'FLOAT'+fp[1]];
           const alias=aliases.get(label.toUpperCase());
           if (alias) return [label,...alias];
-          const low=label.match(/^(?:(?:NV|MX)?FP|NF)(4|8)$/);
-          if (low) return [label,low[1]+'BIT'];
           if (/^W[248]A(?:16|8|4)$/i.test(label)) return ['quantized.'+label,label];
           const pair=label.match(/^(AWQ|GPTQ|BNB|HQQ|EXL2)_(.+)$/i);
           if (pair) {
@@ -76,7 +82,7 @@ function createModelDisplay(rules) {
           const short=compactBadge(label);
           return short!==label && short.endsWith('BIT') ? [label,short]:variants.get(label.toUpperCase()) || [label];
       });
-      const tags=words.map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/([2-8])bit(?=$|_)/i,'$1-bit')
+      const tags=words.concat(labels.flatMap(precisionAliases)).map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/([2-8])bit(?=$|_)/i,'$1-bit')
           .split(/[-_ ]+/).filter(Boolean).map(RegExp.escape).join('[-_ ]?')).filter(Boolean).join('|');
       if (!tags) return;
       const patterns={plain:new RegExp('(?:^|[-_.: +])(?:'+tags+')(?=$|[-_: +]|[.](?![0-9]))','gi'),
@@ -133,6 +139,11 @@ function createModelDisplay(rules) {
   function featureLabels(labels) {
     return [...new Set(labels.map(label=>label.trim().toUpperCase()).filter(label=>label && !/^\d+(?:[.,]\d+)?\s*[KMGT]I?B$/.test(label)))];
   }
+  function homeLabels(badges) {
+    const labels=featureLabels(badges);
+    // The picker keeps the backend. On the home card MLX already identifies the runner.
+    return ['OLLAMA','OLLAMA 服务'].includes(labels[0]) && labels.includes('MLX') ? labels.slice(1):labels;
+  }
   const quantization=new RegExp('^'+quantizationPattern(rules)+'$','i');
   function compactBadge(label) {
     if (!/^(?:UD[-_]|GSQ[-_]RCO[-_])?[IT]?Q[1-8]/.test(label) || !quantization.test(label)) return label;
@@ -164,11 +175,9 @@ function createModelDisplay(rules) {
     const tags=model.badges.map(searchKey);
     const keys=[...names,model.backend].map(searchKey).concat(tags);
     for (const full of model.badges) {
-      if (full==='W4A16_NVFP4' || full==='W4A16_MXFP4') keys.push(searchKey(full.slice(6)));
+      keys.push(...precisionAliases(full).map(searchKey));
       const short=compactBadge(full);
       if (short!==full) keys.push(searchKey(short));
-      const bits=full.match(/^(?:(?:AWQ|GPTQ|HQQ|BNB)_)?(?:INT([2-8])|([2-8])BIT|W([248])A(?:4|8|16)|NF4|FP4)(?:_|$)/i);
-      if (bits) keys.push((bits[1] || bits[2] || bits[3] || '4')+'bit');
     }
     return {model,title,features,inputs,keys,tags,text};
   }
@@ -213,6 +222,6 @@ function createModelDisplay(rules) {
     });
     return entries.filter(row=>terms.every(matches=>matches(row)));
   }
-  return {update,search,displayTitle,featureLabels,compactBadge,capabilityLabel,videoSizes:rules.videoSizes};
+  return {update,search,displayTitle,featureLabels,homeLabels,compactBadge,capabilityLabel,videoSizes:rules.videoSizes};
 }
 if (typeof module!=='undefined') module.exports={createModelDisplay,markerWords,markerGroups,groupMarkers,variantParts,quantizationPattern,imageSizeChoices};

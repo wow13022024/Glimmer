@@ -249,7 +249,9 @@ function showAttachment() {
     !imageModel() ? '输入消息' : count ? '输入修改要求' :
     state.selected.imageMode==='edit' ? '请先添加参考图' : '输入提示词';
   setAttr($('message'),'placeholder',hint);
-  const disabled=readingImages || state.generating || state.phase!=='ready';
+  const unavailable=state.generating || state.phase!=='ready';
+  const disabled=readingImages || unavailable;
+  setAttr($('composer'),'aria-busy',String(readingImages && !unavailable));
   $('attach').toggleAttribute('hidden',!imageModel());
   $('attach').toggleAttribute('disabled',disabled);
   setAttr($('attach'),'title',count>1 ? '已添加 '+count+' 张 点击移除最后一张' : count ? '移除参考图片':'添加参考图片');
@@ -625,15 +627,14 @@ function fitName(el,name,available=el.clientWidth) {
   }
   return left.replace(/[\s_/:·–—.-]+$/u,'')+'…'+right.replace(/^[\s_/:·–—.-]+/u,'');
 }
-function fitPanelNames() {
-  const labels=document.querySelectorAll('#items .details .title, #usageRows .usageName[aria-label]');
+function fitPanelNames(labels=document.querySelectorAll('#items .details .title, #usageRows .usageName[aria-label]')) {
   const shown=Array.from(labels,el=>fitName(el,el.getAttribute('aria-label')));
   labels.forEach((el,i)=>{if (el.lastChild.data!==shown[i]) el.lastChild.data=shown[i];});
 }
 function fitBadges() {
   const row = $('badges');
   if (!row.dataset.content) return;
-  const labels = modelDisplay.featureLabels(JSON.parse(row.dataset.content));
+  const labels = modelDisplay.homeLabels(JSON.parse(row.dataset.content));
   const chips = labels.slice(0,3).map(full=>{
     const caption=modelDisplay.compactBadge(full);
     const chip=node('span','',caption);
@@ -752,6 +753,7 @@ function update(next) {
     else {
       if (foldersChanged || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB) renderPickerFooter();
       if (old.scanning!==state.scanning) {
+        if (folders) for (const button of $('items').querySelectorAll('.folder button')) button.disabled=!off || !!state.scanning;
         const connect=$('items').querySelector('.connectLocal');
         if (connect) connect.disabled=!!state.scanning || connectingPort!=null;
       }
@@ -776,7 +778,82 @@ function localServicePort(query) {
   const port=Number(query.trim().match(/^(?:http:\/\/)?(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/v1)?\/?$/i)?.[1]);
   return port>=1024 && port<=65535 ? port:undefined;
 }
-let connectingPort, pickerQuery='';
+let connectingPort, pickerQuery='', modelWindow;
+// Keep one viewport buffered on either side of the visible pages. Leave both
+// Tab endpoints and any offscreen keyboard focus mounted in document order.
+function windowModels(items,top,focusedModel) {
+  const grid=$('list'),list=$('items'),last=items.length-1;
+  const style=getComputedStyle(list);
+  const inset=parseFloat(style.paddingTop),gap=parseFloat(style.rowGap);
+  const step=parseFloat(style.getPropertyValue('--model-height'))+gap;
+  const page=Math.max(1,Math.ceil(grid.clientHeight/step));
+  list.replaceChildren();
+  list.classList.add('windowed');
+  list.setAttribute('role','listbox');
+  list.setAttribute('aria-labelledby','pickerTitle');
+  list.style.height=(items.length*step-gap+2*inset)+'px';
+  grid.scrollTop=top;
+
+  let painted;
+  function paint(target) {
+    const first=Math.floor(grid.scrollTop/(page*step))*page;
+    if (painted===first && target==null) return;
+    painted=first;
+    const needed=new Set([0,last]);
+    for(let i=Math.max(0,first-page);i<Math.min(items.length,first+3*page);i++) needed.add(i);
+    if (document.activeElement?.modelIndex!=null) needed.add(document.activeElement.modelIndex);
+    if (target>=0) needed.add(target);
+    for (const row of [...list.children]) if (!needed.delete(row.modelIndex)) row.remove();
+    if (!needed.size) return;
+    const labels=[];
+    for (const i of needed) {
+      const row=modelRow(items[i]);
+      row.modelIndex=i;
+      row.style.top=(i*step+inset)+'px';
+      row.setAttribute('role','option');
+      row.setAttribute('aria-selected',row.getAttribute('aria-pressed'));
+      row.removeAttribute('aria-pressed');
+      row.setAttribute('aria-posinset',String(i+1));
+      row.setAttribute('aria-setsize',String(items.length));
+      list.insertBefore(row,[...list.children].find(el=>el.modelIndex>i) || null);
+      labels.push(row.querySelector('.title'));
+    }
+    fitPanelNames(labels);
+  }
+  paint(focusedModel ? items.findIndex(item=>item.model.id===focusedModel):-1);
+  function navigate(event) {
+    const i=event.target.modelIndex;
+    if (i==null) return false;
+    let next;
+    switch (event.key) {
+      case 'ArrowUp':next=i===0 ? last:i-1;break;
+      case 'ArrowDown':next=i===last ? 0:i+1;break;
+      case 'Home':next=0;break;
+      case 'End':next=last;break;
+      case 'Tab':
+        next=i+(event.shiftKey ? -1:1);
+        if (next<0 || next>last) return false;
+        break;
+      default:return false;
+    }
+    paint(next);
+    [...list.children].find(row=>row.modelIndex===next).focus();
+    return true;
+  }
+  function dispose() {
+    list.replaceChildren();
+    list.classList.remove('windowed');
+    list.removeAttribute('role');
+    list.removeAttribute('aria-labelledby');
+    list.style.height='';
+  }
+  return {paint,navigate,dispose};
+}
+function clearModelWindow() {
+  $('list').onscroll=null;
+  modelWindow?.dispose();
+  modelWindow=undefined;
+}
 function renderPicker(refresh=false) {
   // Background updates must not commit an unfinished IME composition or reset the viewport.
   const top=refresh ? $('list').scrollTop:0;
@@ -784,6 +861,7 @@ function renderPicker(refresh=false) {
   const focused=document.activeElement,focusedModel=focused?.modelId;
   // A keyboard selection may have scrolled out of view before the scan completed.
   const offscreen=focusedModel && (focused.offsetTop+focused.offsetHeight<=top || focused.offsetTop>=top+$('list').clientHeight);
+  clearModelWindow();
   const lastRemoved=folders && !state.folders.length;
   if (lastRemoved) folders=false;
   const off = state.phase === 'off';
@@ -801,7 +879,7 @@ function renderPicker(refresh=false) {
       const row = node('div','folder');
       const remove = node('button','','移除');
       row.title = path;
-      remove.disabled=!off;
+      remove.disabled=!off || !!state.scanning;
       remove.title=off ? '从列表移除':'停止模型后可移除目录';
       remove.onclick = () => invoke('removeFolder',path);
       row.append(node('span','path',path),remove);
@@ -848,15 +926,39 @@ function renderPicker(refresh=false) {
     const index = items.findIndex(row => row.model.id === state.selected?.id);
     if (index > 0) items.unshift(items.splice(index,1)[0]);
     const empty = state.models.length ? '没有匹配的模型' : '未发现可启动的本机模型';
-    $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
+    if (items.length>64) modelWindow=windowModels(items,top,focusedModel);
+    else $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
   }
-  fitPanelNames();
-  $('list').scrollTop=top;
+  if (!modelWindow) {
+    fitPanelNames();
+    $('list').scrollTop=top;
+  }
   if (focusedModel) {
     const row=[...$('items').children].find(item=>item.modelId===focusedModel);
     (row || $('search')).focus({preventScroll:!!offscreen});
+    modelWindow?.paint();
   } else if (lastRemoved) $('search').focus({preventScroll:true});
-  trackScrollEntries($('list'));
+  // A catalog refresh replaces rows, not the user's current scroll position.
+  const paint=modelWindow ? ()=>modelWindow.paint():null;
+  if (refresh && $('items').classList.contains('scrollEntries')) $('list').onscroll=paint;
+  else trackScrollEntries($('list'),$('items'),paint);
+}
+function modelDetail(css,text) {
+  const line=node('span','description '+css);
+  const track=node('span','');
+  // Keep each separator with the next grapheme so it cannot dangle before an ellipsis.
+  let start=0;
+  const segments=graphemes.segment(text);
+  for (const gap of text.matchAll(/[\s_/:·–—.\-]+/gu)) {
+    const end=gap.index+gap[0].length;
+    if (end===text.length) break;
+    if (gap.index>start) track.append(text.slice(start,gap.index));
+    start=end+segments.containing(end).segment.length;
+    track.append(node('span','join',text.slice(gap.index,start)));
+  }
+  track.append(text.slice(start));
+  line.append(track);
+  return line;
 }
 function modelRow({model:m,title:name,features,inputs}) {
   const current = m.id === state.selected?.id;
@@ -868,7 +970,28 @@ function modelRow({model:m,title:name,features,inputs}) {
   const detail = node('span','details');
   const title=node('span','title',name);
   title.setAttribute('aria-label',title.textContent);
-  detail.append(title,node('span','description features',features),node('span','description capabilities',inputs));
+  const line=modelDetail('features',features);
+  detail.append(title,line,modelDetail('capabilities',inputs));
+  // Keep the moving copy at its current position until it has faded out.
+  row.onmouseenter=()=>{
+    if (line.childElementCount>1) return;
+    const track=line.firstElementChild;
+    const distance=track.scrollWidth-track.clientWidth;
+    if (distance<=0) return;
+    // Retain the same spacing around separators during the crossfade.
+    const roll=track.cloneNode(true);
+    roll.className='roll';
+    roll.setAttribute('aria-hidden','true');
+    roll.style.setProperty('--travel',distance+'px');
+    // A quick pass can end before the first painted frame, without transitionend.
+    row.onmouseleave=roll.ontransitionend=()=>{
+      if (!row.matches(':hover') && getComputedStyle(roll).opacity==='0') {
+        row.onmouseleave=null;
+        roll.remove();
+      }
+    };
+    line.append(roll);
+  };
   row.setAttribute('aria-label',Array.from(detail.children,el=>el.textContent).join('，'));
   row.append(box,detail);
   if (current) row.append(icon('ok','check'));
@@ -894,7 +1017,7 @@ function openPicker() {
   $('search').focus({preventScroll:true});
 }
 function closePicker() {
-  $('list').onscroll=null;
+  clearModelWindow();
   $('picker').hidden = true;
   $('main').inert = false;
   returnHome($('model'));
@@ -1382,7 +1505,7 @@ function openUsage() {
   $('main').inert=true;
   $('usagePanel').hidden=false;
   usagePeriod=0;
-  $('usageRows').scrollTop=0;
+  showPageEntries($('usageRows'));
   renderUsage();
   $('usagePeriod').children[usagePeriod].focus({preventScroll:true});
   watchUsage();
@@ -1406,7 +1529,7 @@ function positionPeriod(index) {
 }
 function choosePeriod(index) {
   usagePeriod=index;
-  $('usageRows').scrollTop=0;
+  showPageEntries($('usageRows'));
   renderUsage();
 }
 function settlePeriod() {
@@ -1683,6 +1806,7 @@ document.addEventListener('keydown',e => {
   if (!sizes && !shortcuts && $('picker').hidden) return;
   if (e.key === 'Escape') { e.preventDefault(); shortcuts ? toggleShortcuts() : sizes ? closeContext() : closePicker(); return; }
   if (e.target.type==='range') return;
+  if (modelWindow?.navigate(e)) {e.preventDefault();return;}
   const rows = [...document.querySelectorAll(shortcuts ? '#shortcuts button' : sizes ? (imageModel()?'#imageSizes button':'#sizes button') : '#list .entry')];
   if (e.key === 'Enter' && e.target === $('search') && rows.length===1) rows[0].click();
   const horizontal = sizes && ['ArrowLeft','ArrowRight'].includes(e.key);
@@ -1820,48 +1944,26 @@ function positionContextGrid(grid,list=grid) {
   const current=grid.querySelector('[aria-pressed="true"]');
   current?.focus({preventScroll:true});
   current?.scrollIntoView({block:'nearest'});
-  // The scroll stops wherever the user leaves it. Only fade newly visible cards.
-  trackScrollEntries(grid,list,true);
+  trackScrollEntries(grid,list);
 }
 function showPageEntries(grid,list=grid,top=0) {
-  // A rapid return can reuse rows still animating from the previous scroll.
-  for (const motion of list.getAnimations({subtree:true})) {
-    if (motion.id==='scroll-entry') motion.cancel();
-  }
   grid.scrollTop=top;
   trackScrollEntries(grid,list);
 }
-function trackScrollEntries(grid,list=grid.firstElementChild,fadeOnly=false) {
-  // Sample only after the selected row has been positioned. Layout offsets ignore the animation itself.
-  let y=grid.scrollTop, at=0, speed=0;
+function trackScrollEntries(grid,list=grid.firstElementChild,prepare) {
+  // Chromium can retain finished view timelines across a hidden panel.
+  if (list.classList.contains('scrollEntries')) {
+    list.classList.remove('scrollEntries');
+    for (const animation of list.getAnimations({subtree:true}))
+      if (animation.timeline instanceof ViewTimeline) animation.cancel();
+  }
+  // Ignore the scroll event queued by a saved selection or automatic chat follow.
+  const initial=grid.scrollTop;
   grid.onscroll=()=>{
-    const previous=y;
-    y=grid.scrollTop;
-    if (previous===y) return;
-    const height=grid.clientHeight;
-    if (!height) return;
-    const distance=Math.abs(y-previous)/height;
-    const now=performance.now(), elapsed=Math.max(1,now-at);
-    // Smooth the number of viewports per second over 150 ms, resetting between gestures.
-    speed=elapsed>120 ? distance/.15 : speed+(distance*1000/elapsed-speed)*-Math.expm1(-elapsed/150);
-    at=now;
-    const fast=speed>=2;
-    for (const card of list.children) {
-      const top=card.offsetTop, bottom=top+card.offsetHeight;
-      if (bottom<=y || top>=y+height) {
-        for (const motion of card.getAnimations()) motion.cancel();
-      } else if (bottom<=previous || top>=previous+height) {
-        const frames=fast ? [{opacity:.8},{opacity:1,offset:.35},{opacity:1}] :
-          fadeOnly ? [{opacity:.45},{opacity:1}] :
-          [{opacity:0,transform:y>previous ? 'translateY(16px)' : 'translateY(-16px)'},{opacity:1,transform:'none'}];
-        const duration=fast ? 100:fadeOnly ? 220:300;
-        card.animate(frames,{id:'scroll-entry',duration,easing:'ease-out',fill:'backwards'});
-      } else if (fast) {
-        for (const motion of card.getAnimations()) {
-          if (motion.effect.getTiming().duration>100) motion.updatePlaybackRate(10);
-        }
-      }
-    }
+    if (!grid.clientHeight || grid.scrollTop===initial) return;
+    prepare?.();
+    list.classList.add('scrollEntries');
+    grid.onscroll=prepare ?? null;
   };
 }
 function spinRefresh(button) {

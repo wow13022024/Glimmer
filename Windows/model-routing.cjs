@@ -76,35 +76,111 @@ function usesReasoning(body) {
     if (flag!=null) return flag===true;
     return validLimit(body.reasoning_budget_tokens ?? body.thinking_token_budget ?? body.thinking_budget ?? body.thinking_budget_tokens);
 }
-// These are chat inputs, not requests to start a media generator.
+const nonempty=v=>typeof v==='string' && /\S/u.test(v);
+// An inline media header alone must not trigger a model switch.
+function mediaValue(value) {
+    if (typeof value!=='string' || !/^data:/i.test(value)) return nonempty(value);
+    const comma=value.indexOf(',');
+    return comma>=0 && nonempty(value.slice(comma+1));
+}
+const references=v=>Array.isArray(v) && v.length>0 && v.every(mediaValue);
+// Routing and wake checks must agree on what constitutes a media input.
+function mediaInput(p) {
+    const url=v=>mediaValue(v?.url ?? v) || nonempty(p.file_id);
+    switch (p?.type) {
+        case 'input_image': case 'image_url': return url(p.image_url) ? '视觉':null;
+        case 'input_audio': case 'audio_url': return mediaValue(p.input_audio?.data) || url(p.audio_url) ? '音频':null;
+        case 'input_video': case 'video_url': return url(p.video_url) ? '视频':null;
+        case 'file': case 'input_file': {
+            // Only inspect the inline MIME header, never guess from a filename or fetch a URL.
+            const file=p.file ?? p,data=file.file_data ?? file.file_url;
+            if (typeof data!=='string') return null;
+            const kind=/^data:(image|audio|video)\/[\w.+-]+(?:;[^,]*)?,\S/i.exec(data.slice(0,256))?.[1];
+            return kind ? {image:'视觉',audio:'音频',video:'视频'}[kind.toLowerCase()]:null;
+        }
+        default: return null;
+    }
+}
 function chatInputs(route,body) {
-    const nonempty=v=>typeof v==='string' && /\S/u.test(v);
-    const references=v=>Array.isArray(v) && v.some(nonempty);
     if (route==='/api/generate') return references(body.images) ? ['视觉']:[];
     if (route==='/api/chat') return Array.isArray(body.messages) && body.messages.some(m=>references(m?.images)) ? ['视觉']:[];
     const parts=route==='/v1/responses' ? body.input:route==='/v1/chat/completions' ? body.messages:null;
-    if (!Array.isArray(parts)) return [];
     const required=new Set();
-    const url=v=>nonempty(v?.url ?? v);
     function inspect(p) {
-        switch (p?.type) {
-            case 'input_image': case 'image_url':
-                if (url(p.image_url) || nonempty(p.file_id)) required.add('视觉');
-                break;
-            case 'input_audio': case 'audio_url':
-                if (nonempty(p.input_audio?.data) || url(p.audio_url) || nonempty(p.file_id)) required.add('音频');
-                break;
-            case 'input_video': case 'video_url':
-                if (url(p.video_url) || nonempty(p.file_id)) required.add('视频');
-                break;
-        }
+        const label=mediaInput(p);
+        if (label) required.add(label);
     }
-    for (const item of parts) {
+    const vars=route==='/v1/responses' && nonempty(body.prompt?.id) && body.prompt.variables;
+    if (vars && typeof vars==='object' && !Array.isArray(vars)) Object.values(vars).forEach(inspect);
+    for (const item of Array.isArray(parts) ? parts:[]) {
         inspect(item);
         if (Array.isArray(item?.content)) item.content.forEach(inspect);
         if (route==='/v1/responses' && toolOutput(item?.type) && Array.isArray(item.output)) item.output.forEach(inspect);
     }
     return [...required];
+}
+
+// A blank text part is common alongside an image, but cannot wake a model by itself.
+function contentInput(value) {
+    if (!Array.isArray(value)) return nonempty(value);
+    let present=false;
+    for (const part of value) {
+        if (['text','input_text','output_text'].includes(part?.type)) {
+            if (typeof part.text!=='string') return false;
+            present ||= nonempty(part.text);
+        } else if (part?.type==='file' || part?.type==='input_file') {
+            const file=part.file ?? part;
+            if (!nonempty(file.file_id) && !mediaValue(file.file_data) && !mediaValue(file.file_url)) return false;
+            present=true;
+        } else if (part?.type==='refusal' && nonempty(part.refusal) || mediaInput(part)) present=true;
+        else return false;
+    }
+    return present;
+}
+function mayWake(route,body) {
+    if (!nonempty(body.model) || body.stream!=null && typeof body.stream!=='boolean') return false;
+    const ollamaInput=(value,images)=>images==null || Array.isArray(images) && !images.length ?
+        nonempty(value):(value==null || typeof value==='string') && references(images);
+    if (route==='/api/generate') return ollamaInput(body.prompt,body.images);
+    if (route==='/v1/completions') {
+        const tokens=v=>Array.isArray(v) && v.length>0 && v.every(x=>Number.isSafeInteger(x) && x>=0);
+        const p=body.prompt;
+        return nonempty(p) || Array.isArray(p) && p.length>0 && (p.every(nonempty) || tokens(p) || p.every(tokens));
+    }
+    const calls=new Set();
+    if (route==='/v1/responses') {
+        if (nonempty(body.prompt?.id) || nonempty(body.input)) return true;
+        return Array.isArray(body.input) && body.input.length>0 && body.input.every(item=>{
+            const type=item?.type;
+            if (toolOutput(type)) {
+                const matched=calls.delete(item.call_id) || nonempty(body.previous_response_id);
+                return nonempty(item.call_id) && (contentInput(item.output) || matched && typeof item.output==='string');
+            }
+            if (type==='function_call' || type==='custom_tool_call') {
+                if (!nonempty(item.name)) return false;
+                if (nonempty(item.call_id)) calls.add(item.call_id);
+                return true;
+            }
+            if (type==='item_reference' || type==='reasoning') return nonempty(item.id) || nonempty(item.encrypted_content);
+            if (type==='message' || type==null) return contentInput(item?.content);
+            return contentInput([item]);
+        });
+    }
+    if (route!=='/api/chat' && route!=='/v1/chat/completions') return false;
+    return Array.isArray(body.messages) && body.messages.length>0 && body.messages.every(m=>{
+        if (!nonempty(m?.role)) return false;
+        if (m.role==='assistant' && nonempty(m.function_call?.name)) return true;
+        if (m.role==='assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+            for (const tool of m.tool_calls) {
+                if (nonempty(tool?.id)) calls.add(tool.id);
+                else if (!nonempty(tool?.function?.name) && !nonempty(tool?.custom?.name)) return false;
+            }
+            return true;
+        }
+        // An empty result must refer to an earlier tool invocation.
+        if (m.role==='tool' && calls.delete(m.tool_call_id) && typeof m.content==='string') return true;
+        return route==='/api/chat' ? ollamaInput(m.content,m.images):contentInput(m.content);
+    });
 }
 function modelInfo(id,choices,chat,remote=false,agent=false) {
     const video=choices.some(images.video);
@@ -169,7 +245,9 @@ function namedImage(models,id) {
     if (typeof id!=='string' || !id.trim() || id===alias) throw new Invalid();
     const matches=models.filter(m=>images.enabled(m) && m.name===id);
     if (matches.length) return matches.length===1 ? matches[0]:undefined;
-    return images.aliasTarget(models,id);
+    const target=images.aliasTarget(models,id);
+    // A distinct display alias must not bypass a duplicate public model ID.
+    if (target && !models.some(m=>m!==target && m.name===target.name)) return target;
 }
 function localTarget(state,route,body) {
     const {selected,one,instance,ready}=state;
@@ -258,4 +336,4 @@ function localTarget(state,route,body) {
     if (alternate) return localChoices(state,native).find(m=>ollama(m) && m.name===alternate);
 }
 
-module.exports={alias,ollama,vision,modelInfo,localCatalog,localTarget,Invalid,requireValid};
+module.exports={alias,ollama,vision,modelInfo,localCatalog,localTarget,mayWake,Invalid,requireValid};

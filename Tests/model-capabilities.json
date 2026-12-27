@@ -41,6 +41,21 @@
     ["video", {"input_modalities":["text","audio","video"],"capabilities":{"video":{"enabled":false}}}, ["文本","音频"]]
   ],
   "variants": [
+    ["qwen4:35b-a3b-dflash2-nvfp4", {
+      "quantization":{"mode":"mxfp8","bits":8},
+      "quantization_config":{"quant_algo":"MIXED_PRECISION","quantized_layers":{
+        "model.language_model.layers.0.mlp.experts":{"quant_algo":"W4A16_NVFP4"},
+        "model.language_model.layers.0.linear_attn.out_proj":{"quant_algo":"MXFP8"},
+        "model.vision_tower.layers.0.mlp":{"quant_algo":"Q8_0"},
+        "draft.layers.0.mlp":{"quant_algo":"INT4"}
+      }}
+    }, "Qwen4 35B-A3B", ["LM Studio","NVFP4","DFlash2","MXFP8"]],
+    ["orbit-7b-W4A16_NVFP4", {"quantization":{"mode":"mxfp8","bits":8},"quantization_config":{"quant_algo":"MIXED_PRECISION","quantized_layers":{"layers.0.mlp":{"quant_algo":"W4A16_NVFP4"},"layers.1.mlp":{"quant_algo":"MXFP8"}}}}, "Orbit 7B", ["LM Studio","W4A16_NVFP4","MXFP8"]],
+    ["orbit-7b-8bit", {"text_config":{"quantization_config":{"quant_algo":"MIXED_PRECISION","quantized_layers":{"layers.0.mlp":{"quant_algo":"NVFP4"},"layers.1.mlp":{"quant_algo":"MXFP8"}}}}}, "Orbit 7B", ["LM Studio","MXFP8","NVFP4"]],
+    ["qwen4-35b-a3b-4bit", {"quantization_level":"NVFP4"}, "Qwen4 35B-A3B", ["LM Studio","NVFP4"]],
+    ["orbit-7b-8bit", {"quantization_level":"FP8_DYNAMIC"}, "Orbit 7B", ["LM Studio","FP8_DYNAMIC"]],
+    ["orbit-7b-4bit", {"quantization_level":"W4A16_NVFP4"}, "Orbit 7B", ["LM Studio","W4A16_NVFP4"]],
+    ["orbit-7b-4bit", {"quantization_level":"FP8"}, "Orbit 7B-4bit", ["LM Studio","FP8"]],
     ["Qwen3-8B-AWQ",{"quantization_level":"INT4"},"Qwen3 8B",["LM Studio","AWQ_INT4"]],
     ["Qwen3-8B-INT4",{"quantization_level":"GPTQ"},"Qwen3 8B",["LM Studio","GPTQ_INT4"]],
     ["Qwen3-8B-MLX-4bit",{"quantization":{"mode":"mxfp4","bits":4}},"Qwen3 8B",["LM Studio","MLX","MXFP4"]],
@@ -175,6 +190,20 @@
     ["orbit-7b", {"quantization":{"bits":4.5}}, "Orbit 7B", ["LM Studio"]]
   ],
   "services": [
+    ["llama.cpp", {"object":"model","owned_by":"llama.cpp"}, false],
+    ["C:\\Tools\\llama-server.exe", {}, false],
+    ["/opt/mlx_lm.server", {"capabilities":["completion"]}, false],
+    ["LM Studio", {"is_loaded":true}, false],
+    ["vLLM:latest", {"display_name":"vllm"}, false],
+    ["PolyStrata", {"owned_by":"polystrata","display_name":"Qwen4 35B-A3B","is_loaded":true}, true],
+    ["OpenVINO", {"display_name":"Some Model","is_loaded":1,"size":true}, false],
+    ["unlisted-runtime", {"type":"Engine","capabilities":["chat"]}, false],
+    ["helper", {"task":" runtime "}, false],
+    ["Other", {"object":"engine"}, false],
+    ["Mistral", {"owned_by":"mistral.rs"}, true],
+    ["llama", {"owned_by":"llama.cpp"}, true],
+    ["mlx-community/Qwen4-35B-A3B-MLX-4bit", {"owned_by":"MLX-LM"}, true],
+    ["org/Strata-7B", {}, true],
     ["denoise", {"task":"Image_Editing","capabilities":["chat"]}, false],
     ["asr", {"type":"AUTOMATIC_SPEECH_RECOGNITION"}, false],
     ["reranking", {"capabilities":["RERANKING","vision"]}, false],

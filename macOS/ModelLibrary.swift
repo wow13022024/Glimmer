@@ -2,9 +2,10 @@ import Foundation
 
 // Keep the persisted catalog independent of per-model preferences and UI state.
 final class ModelLibrary {
-    static let version=8
+    static let version=9
     private let defaults:UserDefaults
     private(set) var hasCatalog=false
+    private var upgrading=false
     private var remembered:LocalModel?
 
     init(_ defaults:UserDefaults) {self.defaults=defaults}
@@ -18,30 +19,46 @@ final class ModelLibrary {
         }
     }
 
-    func save(_ models:[LocalModel],prepared:Snapshot?=nil) {
+    func save(_ models:[LocalModel],prepared:Snapshot?=nil,fullScan:Bool=false) {
         // Selection or a service probe may have changed the rows during discovery.
         let snapshot=prepared?.models==models ? prepared:Snapshot(models)
         guard let data=snapshot?.data else{return}
         defaults.set(data,forKey:"modelCatalog")
+        // Launching one model can interrupt the upgrade and refresh just that entry.
+        guard !upgrading || fullScan else{return}
+        upgrading=false
         defaults.set(true,forKey:"checkedModelEngines")
         defaults.set(Self.version,forKey:"modelCatalogVersion")
         hasCatalog=true
     }
 
+    private static func restoredModel(_ cached:LocalModel)->LocalModel? {
+        var model=cached
+        if let title=model.modelName,ModelRules.isEngineName(title) {model.modelName=nil}
+        if model.backend == .compatible,ModelRules.isEngineName(model.name),Catalog.modelLabel(model.modelName)==nil {return nil}
+        if model.backend == .studio || model.backend == .external,model.size<=0,ModelRules.isEngineName(model.name) {return nil}
+        if model.backend == .mlx,model.mlxArchitecture?.draftOnly==true {return nil}
+        return model
+    }
+
     func restore(preferred:String?=nil)->(models:[LocalModel],selected:LocalModel?)? {
         hasCatalog=false
+        upgrading=false
         if let data=defaults.data(forKey:"modelCatalog"),
            let cached=try? JSONDecoder().decode([LocalModel].self,from:data) {
             hasCatalog=defaults.integer(forKey:"modelCatalogVersion")==Self.version
+            upgrading = !hasCatalog
             if !defaults.bool(forKey:"checkedModelEngines") && defaults.object(forKey:"apiPorts")==nil {
                 let ports=cached.filter{$0.backend == .compatible}.compactMap(\.servicePort)
                 defaults.set(Array(Set(ports.filter(OpenCodeEndpoint.valid)).sorted().prefix(12)),forKey:"apiPorts")
             }
             let last=defaults.string(forKey:"lastModel")
-            return (cached,cached.first{$0.id==preferred} ?? cached.first{$0.id==last} ?? cached.first)
+            let models=cached.compactMap(Self.restoredModel)
+            return (models,models.first{$0.id==preferred} ?? models.first{$0.id==last} ?? models.first)
         }
         guard let data=defaults.data(forKey:"lastSelection"),
-              let item=try? JSONDecoder().decode(LocalModel.self,from:data) else{return nil}
+              let cached=try? JSONDecoder().decode(LocalModel.self,from:data),
+              let item=Self.restoredModel(cached) else{return nil}
         return ([item],item)
     }
 
@@ -64,7 +81,7 @@ final class ModelLibrary {
 // Retain only the last query and selection. Never reuse results after a catalog edit.
 @MainActor final class ModelPickerIndex {
     private var catalog=[LocalModel]()
-    private var rows:[ModelListItem]?
+    private var rows=[ModelListItem]()
     private var last:(query:String,selection:String?,matches:[ModelListItem])?
     private var preparation:Task<Void,Never>?
     private var reusable=[ModelListItem]()
@@ -75,48 +92,57 @@ final class ModelLibrary {
         guard models != catalog else{return}
         preparation?.cancel()
         last=nil
-        if let rows {reusable=rows}
+        if preparation==nil || rows.count>reusable.count {reusable=rows}
         catalog=models
-        rows=nil
-        if models.isEmpty {rows=[];reusable=[];preparation=nil;return}
+        rows=[]
+        rows.reserveCapacity(models.count)
+        if models.isEmpty {reusable=[];preparation=nil;return}
         preparation=Task.detached(priority:.utility) { [weak self,previous=reusable] in
-            guard let result=Self.index(models,previous:previous,cancellable:true) else{return}
-            await self?.accept(result)
+            var index=RowSource(previous:previous)
+            var batch=[ModelListItem]()
+            for (i,model) in models.enumerated() {
+                guard !Task.isCancelled else{return}
+                batch.append(index.item(model,at:i))
+                let done=i+1==models.count
+                if done || batch.count==64 {
+                    await self?.accept(batch,done:done)
+                    batch.removeAll(keepingCapacity:true)
+                }
+            }
         }
     }
 
     // An inserted, removed or re-sorted row should not invalidate every later item.
-    private nonisolated static func index(_ models:[LocalModel],previous:[ModelListItem],cancellable:Bool)->[ModelListItem]? {
-        var byID=[String:Int](),result=[ModelListItem]()
-        result.reserveCapacity(models.count)
-        for (i,model) in models.enumerated() {
-            if cancellable && Task.isCancelled {return nil}
-            if i<previous.count,previous[i].model==model {result.append(previous[i]);continue}
+    private struct RowSource {
+        let previous:[ModelListItem]
+        var byID=[String:Int]()
+        mutating func item(_ model:LocalModel,at i:Int)->ModelListItem {
+            if i<previous.count,previous[i].model==model {return previous[i]}
             if byID.isEmpty && !previous.isEmpty {
                 for (pos,row) in previous.enumerated() {byID[row.id]=pos}
             }
-            if let pos=byID[model.id],previous[pos].model==model {result.append(previous[pos])}
-            else {result.append(ModelListItem(model))}
+            if let pos=byID[model.id],previous[pos].model==model {return previous[pos]}
+            return ModelListItem(model)
         }
-        return result
     }
 
-    private func accept(_ result:[ModelListItem]) {
+    private func accept(_ batch:[ModelListItem],done:Bool) {
         guard !Task.isCancelled else{return}
-        rows=result
-        reusable=[]
-        preparation=nil
+        rows.append(contentsOf:batch)
+        if done {reusable=[];preparation=nil}
     }
 
     func matches(_ query:String,selectedID:String?)->[ModelListItem] {
         if let last,last.query==query,last.selection==selectedID {return last.matches}
-        if rows==nil {
-            preparation?.cancel()
+        if let task=preparation {
+            // Opening mid-scan should only finish the missing rows, never redo the whole catalog.
+            task.cancel()
             preparation=nil
-            rows=Self.index(catalog,previous:reusable,cancellable:false)
+            var index=RowSource(previous:reusable)
+            for i in rows.count..<catalog.count {rows.append(index.item(catalog[i],at:i))}
             reusable=[]
         }
-        let result=ModelListItem.results(rows ?? [],query:query,selectedID:selectedID)
+        let result=ModelListItem.results(rows,query:query,selectedID:selectedID)
         last=(query,selectedID,result)
         return result
     }

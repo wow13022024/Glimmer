@@ -202,6 +202,17 @@ test('服务模型量化后缀与位数，保留完整调用 ID 和更具体的�
     }
 });
 
+test('同一份 MLX 配置同时提供默认精度和逐层精度时保留两个可搜索的标签',()=>{
+    const display=createModelDisplay(rules);
+    const [name,info]=require('./model-capabilities.json').variants.find(([id])=>id==='qwen4:35b-a3b-dflash2-nvfp4');
+    const model=readMetadata(entry('Ollama 服务',name),{...info,runner:'mlx'});
+    assert.equal(model.name,name);
+    assert.deepEqual(model.badges,['Ollama 服务','MLX','NVFP4','DFlash2','MXFP8']);
+    assert.equal(display.displayTitle(model,display.homeLabels(model.badges).slice(0,3)),'Qwen4 35B-A3B');
+    display.update([model]);
+    for (const query of ['4bit','8bit','MXFP8','NVFP4']) assert.equal(display.search(query).length,1,query);
+});
+
 test('Ollama 分次声明运行方式和权重类型时，匿名别名与原名保留同一组特性',()=>{
     const {variants}=require('./model-capabilities.json');
     const [,weights]=variants.find(([name,info])=>name==='qwen4-35b-a3b' && info.quantization?.quant_algo==='MIXED_PRECISION');

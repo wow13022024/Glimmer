@@ -5,7 +5,7 @@ const path=require('node:path');
 const os=require('node:os');
 const {execFile}=require('node:child_process');
 const {createHash,randomBytes}=require('node:crypto');
-const {validLimit,contextLimit,features,chatTemplate,rules,nameQuant,configuredQuant,detectTags}=require('./model-metadata.cjs');
+const {validLimit,contextLimit,features,chatTemplate,rules,nameQuant,configuredQuant,detectTags,isEngineName}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 
 const local=file=>localPath(file) && !/(?:^|[\\/])(?:OneDrive(?: - [^\\/]+)?|iCloudDrive|Dropbox|Google Drive|\$Recycle\.Bin)(?:[\\/]|$)/i.test(file);
@@ -305,10 +305,11 @@ async function inspect(file,engines,gguf,active=()=>true,requested) {
         const alias=name.trim().replace(/[^\p{L}\p{N}_.-]+/gu,'-').replace(/^[_.-]+|[_.-]+$/g,'');
         if (!alias || alias.length>255) return;
         // A generic folder can hide a model ID. Never use the training path as a launch alias.
-        if (['config.json','openvino_model.xml'].includes(leaf) && /^(?:models?|weights|checkpoint|export|openvino|[a-f0-9]{32,64})$/i.test(alias)) {
+        if (['config.json','openvino_model.xml'].includes(leaf) &&
+            (isEngineName(alias) || /^(?:models?|weights|checkpoint|export|[a-f0-9]{32,64})$/i.test(alias))) {
             for (const value of [config._name_or_path,config.name_or_path]) {
                 const repo=typeof value==='string' && value.match(/^(?:[a-z0-9][a-z0-9_.-]{0,95}\/)?([a-z0-9][a-z0-9_.-]{0,191})$/i)?.[1];
-                if (repo && /[a-z]/i.test(repo) && /\d/.test(repo) && !/^[a-f0-9]{32,64}$/i.test(repo)) {
+                if (repo && /[a-z]/i.test(repo) && /\d/.test(repo) && !isEngineName(repo) && !/^[a-f0-9]{32,64}$/i.test(repo)) {
                     meta.modelName=repo;
                     break;
                 }

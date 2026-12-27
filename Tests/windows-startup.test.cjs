@@ -33,6 +33,57 @@ function fixture(t) {
     return {home,models,first,loads,boot};
 }
 
+test('One 识别共用本机地址的模型组，跳过重名提供商和混用的地址',async t=>{
+    const {home,first:b,models:[item]}=fixture(t);
+    b.s.unifiedAccess=true;
+    const file=path.join(home,'opencode.json');
+    b.env.OPENCODE_CONFIG=file;
+    const options={baseURL:'http://127.0.0.1:11744/v1'};
+    const group={options,models:{auto:{modelID:'Glimmer One'},manual:{id:item.name}}};
+    function write(provider) {fs.writeFileSync(file,JSON.stringify({provider}));}
+    write({glimmer:group});
+    const endpoint=b.clientFor(item);
+    assert.equal(endpoint?.port,11744);
+    assert.equal(b.portFor(item,endpoint),11744);
+    assert.equal(require('../Windows/ports.cjs').sync(endpoint,11745),false);
+    assert.equal(fs.readFileSync(file,'utf8'),JSON.stringify({provider:{glimmer:group}}));
+    write({glimmer:group,other:{...group,options:{baseURL:'http://localhost:11746/v1'}}});
+    assert.equal(b.clientFor(item),undefined);
+    for (const extra of [{id:'unrelated'},{id:'remote',options:{baseURL:'https://example.org/v1'}}]) {
+        write({glimmer:{...group,models:{...group.models,extra}}});
+        assert.equal(b.clientFor(item),undefined);
+    }
+    write({glimmer:group});
+    item.servicePort=11744;
+    assert.equal(b.clientFor(item),undefined);
+});
+
+test('升级后旧索引保留选中的原始 ID，只要求刷新一次',async t=>{
+    const {first,models,boot}=fixture(t);
+    await first.invoke('select',models[1].id);
+    const saved=JSON.parse(fs.readFileSync(first.path,'utf8'));
+    saved.catalogVersion=6;
+    fs.writeFileSync(first.path,JSON.stringify(saved));
+    const interrupted=boot(),gate=Promise.withResolvers();
+    interrupted.scanCatalog=async()=>{await gate.promise;throw new Error('scan interrupted');};
+    const pending=interrupted.invoke('initialize');
+    await interrupted.invoke('autoCheckUpdates',false);
+    gate.resolve();
+    await pending;
+    const next=boot();
+    assert.equal(next.s.autoCheckUpdates,false);
+    assert.equal(next.s.catalogReady,false);
+    assert.deepEqual(next.s.models.map(model=>model.id),models.map(model=>model.id));
+    assert.equal(next.lastId,models[1].id);
+    next.s.catalogReady=true;
+    next.save();
+    assert.equal(boot().s.catalogReady,false,'局部扫描不能完成旧索引升级');
+    next.save(true);
+    const restored=boot();
+    assert.equal(restored.s.catalogReady,true);
+    assert.equal((await restored.invoke('initialize')).selected.id,models[1].id);
+});
+
 test('仅在模型活动时采集实际内存，压力持续才提醒，恢复、睡眠和停止正确清理',async t=>{
     const {first:app,models}=fixture(t);
     const MiB=2**20,events=[];
@@ -95,6 +146,27 @@ test('仅在模型活动时采集实际内存，压力持续才提醒，恢复�
     const quit=read.mock.callCount();
     assert.equal(advance(12000),'');
     assert.equal(read.mock.callCount(),quit);
+});
+
+test('停止失败恢复监控后，旧的存活检查不能再停止模型或重复安排监控',async t=>{
+    const {first:app,models}=fixture(t);
+    app.apply(models[0],false);
+    app.listenWhileIdle=async()=>{};
+    app.load=async track=>{track.control={pid:10001};app.push({phase:'ready'});app.watchControl(track);};
+    t.mock.timers.enable({apis:['setTimeout']});
+    t.mock.method(process,'kill',()=>{throw Error('verify owner');});
+    t.mock.method(app,'stopControlled',async()=>{throw Error('busy');});
+    const probe=Promise.withResolvers();
+    const check=t.mock.method(require('../Windows/ports.cjs'),'verifyControl',()=>probe.promise);
+    await app.invoke('start');
+    t.mock.timers.tick(10000);
+    assert.equal(check.mock.callCount(),1);
+    assert.equal((await app.invoke('stop')).phase,'ready');
+    const current=app.track.watch;
+    probe.resolve(false);
+    await probe.promise;
+    assert.equal(app.s.phase,'ready');
+    assert.equal(app.track.watch,current);
 });
 
 test('切换只在旧模型释放后内存仍紧张时短暂等待，恢复、取消和未知读数均不阻塞',async()=>{

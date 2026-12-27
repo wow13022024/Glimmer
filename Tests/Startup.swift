@@ -102,6 +102,23 @@ import ServiceManagement
             model.portHome=root
             return model
         }
+        let config=root.appendingPathComponent("opencode.json")
+        let group=#"{"options":{"baseURL":"http://127.0.0.1:11744/v1"},"models":{"auto":{"modelID":"Glimmer One"},"manual":{"id":"local"}}}"#
+        let local=LocalModel(backend:.gguf,name:"local")
+        func one(_ providers:String,_ model:LocalModel) throws->OpenCodeEndpoint? {
+            let contents="{\"provider\":{"+providers+"}}"
+            try Data(contents.utf8).write(to:config)
+            let entries=OpenCodeEndpoint.read(home:root,env:["OPENCODE_CONFIG":config.path])
+            return OpenCodeEndpoint.one(entries,catalog:[model])
+        }
+        let provider="\"glimmer\":"+group
+        let match=try one(provider,local)
+        precondition(match?.port==11744 && match?.sync(to:11745)==false)
+        let duplicate=try one(provider+",\"also\":"+group,local)
+        let mixed=try one(provider.replacingOccurrences(of:"\"manual\":",with:"\"manual\":{},\"other\":"),local)
+        let split=try one(provider.replacingOccurrences(of:"\"manual\":",with:#""remote":{"options":{"baseURL":"https://example.org/v1"}},"manual":"#),local)
+        let reserved=try one(provider,LocalModel(backend:.compatible,name:"local",servicePort:11744))
+        precondition(duplicate==nil && mixed==nil && split==nil && reserved==nil)
         try await checkMemoryWarnings(app())
         let first=app()
         precondition(first.autoCheckUpdates && !first.updateBusy && !first.updateNeedsConfirmation)
@@ -234,12 +251,32 @@ import ServiceManagement
         precondition(library.restore()?.models==[a,b])
         library.remember(b)
         precondition(library.restore()?.selected==b)
+        prefs.set(8,forKey:"modelCatalogVersion")
+        let upgrading=ModelLibrary(prefs)
+        precondition(upgrading.restore()?.selected==b && !upgrading.hasCatalog)
+        var refreshed=b
+        refreshed.notes=["NVFP4"]
+        upgrading.save([a,refreshed])
+        precondition(!upgrading.hasCatalog && prefs.integer(forKey:"modelCatalogVersion")==8)
+        let retry=ModelLibrary(prefs)
+        precondition(retry.restore()?.selected==refreshed && !retry.hasCatalog)
+        retry.save([a,refreshed],fullScan:true)
+        precondition(retry.restore()?.selected==refreshed && retry.hasCatalog)
         let originalCatalog=prefs.data(forKey:"modelCatalog")
         library.remember(a)
         precondition(prefs.data(forKey:"modelCatalog")==originalCatalog)
         prefs.set(Data([1]),forKey:"modelCatalog")
         let fallbackLibrary=ModelLibrary(prefs)
         precondition(fallbackLibrary.restore()?.selected==a && !fallbackLibrary.hasCatalog)
+        let engine=LocalModel(backend:.compatible,name:"mlx_lm.server",servicePort:14211)
+        library.remember(engine)
+        precondition(fallbackLibrary.restore()==nil,"不能从旧选择恢复引擎占位项")
+        var stale=a
+        stale.modelName="llama.cpp"
+        let alias=LocalModel(backend:.compatible,name:"PolyStrata",servicePort:14212,modelName:"Qwen4 35B-A3B")
+        library.save([engine,stale,alias])
+        let repairedCatalog=library.restore(preferred:engine.id)
+        precondition(repairedCatalog?.models==[a,alias] && repairedCatalog?.selected==a)
         library.remember(nil)
         for key in ["lastModel","lastName","modelCatalog","modelCatalogVersion","checkedModelEngines"] {
             prefs.removeObject(forKey:key)
@@ -268,6 +305,18 @@ import ServiceManagement
         precondition(index.matches("no-such-test-model",selectedID:b.id).isEmpty)
         index.prepare([])
         precondition(index.matches("",selectedID:b.id).isEmpty)
+        let large=(1...257).map{LocalModel(backend:.gguf,name:"model-\($0)-NVFP4")}
+        index.prepare(large)
+        try await Task.sleep(for:.milliseconds(10))
+        precondition(index.matches("4bit",selectedID:nil).map(\.id)==large.map(\.id))
+        index.prepare(large.reversed())
+        await Task.yield()
+        index.prepare(Array(large.dropLast()))
+        try await Task.sleep(for:.milliseconds(20))
+        let expected=large.dropLast().map(\.id)
+        precondition(index.matches("",selectedID:nil).map(\.id)==expected)
+        await Task.yield()
+        precondition(index.matches("NVFP4",selectedID:nil).map(\.id)==expected)
         print("Repeated picker searches reuse the current list and invalidate on selection or catalog changes")
         func cache(_ models:[LocalModel])throws {
             prefs.set(try JSONEncoder().encode(models),forKey:"modelCatalog")

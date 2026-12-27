@@ -6,6 +6,11 @@ const path=require('node:path');
 const {DatabaseSync}=require('node:sqlite');
 const test=require('node:test');
 const {UsageBook,responseCounts,ReplyUsage}=require('../Windows/usage.cjs');
+test('兼容引擎返回 error:false 时仍处理正文，不覆盖明确的失败状态',()=>{
+    const {success,failure}=require('./reply-events.json');
+    for (const row of success) assert.equal(ReplyUsage.failed(row),false);
+    for (const row of failure) assert.equal(ReplyUsage.failed(row),true);
+});
 
 function profile(t) {
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-counters-'));
@@ -72,6 +77,10 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
     const mismatch={completion_tokens:8,prompt_cache_hit_tokens:10,prompt_cache_miss_tokens:2,...detail(0).usage};
     assert.deepEqual(result([{usage:mismatch}]),responseCounts({usage:{completion_tokens:8}}));
     const hit={usage:{prompt_cache_hit_tokens:10}},miss={usage:{prompt_cache_miss_tokens:2}};
+    const stale={timings:{prompt_n:16,cache_n:4,predicted_n:8}},output={usage:{completion_tokens:8}};
+    for (const frames of [[hit,miss,stale,output],[stale,output,miss,hit],[output,hit,miss,stale]])
+        assert.deepEqual(result(frames),expected);
+    assert.equal(result([hit,miss,{usage:{prompt_tokens:15,completion_tokens:8}}]).cache,0);
     for (const frames of [[hit,miss],[miss,hit,hit],[{usage:{...miss.usage,...hit.usage}}]]) {
         assert.deepEqual(result(frames),responseCounts({usage:{prompt_tokens:12,prompt_cache_hit_tokens:10}}));
         const input=result([...frames,{usage:{total_tokens:20}}]);
@@ -93,6 +102,7 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
             assert.deepEqual(result(frames),expected);
     }
     const timings={timings:{prompt_n:2,cache_n:10,predicted_n:8}};
+    assert.deepEqual(result([hit,miss,timings]),expected);
     for (const frames of [[detail(0),timings],[timings,detail(0)],[detail(0),timings,counts],[counts,hits,timings,detail(0)]])
         assert.deepEqual(result(frames),responseCounts(counts));
     const changed={usage:{prompt_tokens:15,completion_tokens:8}};
@@ -109,6 +119,16 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
         meter.update(detail(invalid));
         assert.deepEqual(meter.result(),expected);
     }
+});
+
+test('Responses 外层用量占位或仅有总量时，保留内层回报的分项和缓存命中',()=>{
+    const response={usage:{input_tokens:12,output_tokens:8,input_tokens_details:{cached_tokens:10}}};
+    for (const usage of [{},{total_tokens:20},{completion_tokens:true},response.usage])
+        assert.deepEqual(responseCounts({type:'response.completed',usage,response}),responseCounts(response));
+    assert.deepEqual(responseCounts({usage:{prompt_cache_hit_tokens:10,prompt_cache_miss_tokens:2},
+        response:{usage:{input_tokens:12,output_tokens:8}}}),responseCounts(response));
+    assert.deepEqual(responseCounts({usage:{total_tokens:20},response:{usage:{output_tokens:8}}}),
+        responseCounts({usage:{total_tokens:20,output_tokens:8}}));
 });
 
 test('流式累计输出修订时，单独到达的计时只对应同一份计数',()=>{
@@ -159,6 +179,16 @@ test('普通版与去审查版显示名称相同，累计用量仍按模型 ID �
     book.close();
     const reopened=open();
     assert.deepEqual([standard,variant].map(m=>reopened.snapshot(m).periods[2].total.input),[3,7]);
+});
+
+test('服务重新关联到另一份本机权重时，使用实际身份刷新缓存，不串入同名模型用量',t=>{
+    const {open}=profile(t),book=open();
+    const model={name:'local',id:'service',usageID:'a'};
+    book.record(model,'lan',null);
+    assert.equal(book.snapshot(model).periods[2].lan.calls,1);
+    model.usageID='b';
+    assert.equal(book.snapshot(model).periods[2].lan.calls,0);
+    assert.equal(book.snapshot({id:'a',name:'renamed'}).periods[2].lan.calls,1);
 });
 
 test('旧 JSON 保持只读，新用量按日期、身份与来源增量保存，重开不重复累计',t=>{

@@ -9,6 +9,10 @@ const {chromium} = require(process.env.PLAYWRIGHT_PACKAGE || path.join(os.homedi
 const modelRules=require('../Resources/ModelRules.json');
 const contentHeight=()=>Math.ceil(document.getElementById('main').getBoundingClientRect().height+document.getElementById('titlebar').offsetHeight);
 const initialized=()=>window.calls.some(([op])=>op==='initialize');
+const controlPaint=(page,selector)=>page.locator(selector).evaluateAll(rows=>rows.map(el=>{
+  const {color,opacity,filter}=getComputedStyle(el);
+  return [color,opacity,filter,el.getBoundingClientRect().toJSON()];
+}));
 function preload(rules){
   const models = [
     {id:'q',name:'qwen4:35b-a3b-dflash2-nvfp4',title:'Qwen4 35B-A3B',backend:'Ollama',badges:['Ollama','NVFP4','DFlash2'],capabilities:['文本','视觉','工具','思考'],size:36682000000},
@@ -103,6 +107,7 @@ function preload(rules){
           refreshSharing();
           break;
         case 'resetShareKey':
+          if(window.holdKeyReset)await new Promise(resolve=>window.releaseKeyReset=resolve);
           if(window.cancelReset)return;
           state.shareKeyError=window.resetError || '';
           state.shareError=state.shareKeyError;
@@ -167,107 +172,77 @@ function preload(rules){
     }
   };
 }
-// Partial rows should fade where they are and finish without a second scroll.
-async function checkGridFade(grid,columns) {
-  assert.deepEqual(await grid.evaluate(el=>{
-    const cards=Array.from(el.querySelectorAll('button'));
-    const motions=()=>el.getAnimations({subtree:true}).filter(a=>a.id==='scroll-entry');
-    const start=motions().length;
-    const roll=top=>{
-      el.scrollTop=top;
-      el.dispatchEvent(new Event('scroll'));
-      const all=motions(),result=all.map(motion=>{
-        motion.pause();
-        motion.currentTime=0;
-        const card=motion.effect.target, rect=card.getBoundingClientRect();
-        const viewport=el.getBoundingClientRect(),y=rect.top<viewport.top ? viewport.top+4:viewport.bottom-4;
-        const hit=document.elementFromPoint(rect.x+rect.width/2,y)?.closest('button')===card;
-        const opacity=Number(getComputedStyle(card).opacity);
-        motion.finish();
-        return [motion.effect.getTiming().duration,opacity,hit,
-          !motion.effect.getKeyframes().some(k=>k.transform),card.getBoundingClientRect().top===rect.top,
-          Number(getComputedStyle(card).opacity),el.scrollTop];
-      });
-      return result;
-    };
-    const down=roll(20);
-    roll(el.scrollHeight);
-    const up=roll(el.scrollTop-20);
-    roll(0);
-    return [start,down,up,cards.every(c=>getComputedStyle(c).opacity==='1')];
-  }),[0,Array(columns).fill([220,.45,true,true,true,1,20]),
-    Array(3).fill([100,.8,true,true,true,1,await grid.evaluate(el=>el.scrollHeight-el.clientHeight-20)]),true]);
+// Measure what is actually painted, including a reversal while only a sliver is visible.
+async function entries(top,area) {
+  return area.evaluate(async(el,top)=>{
+    if (top!==null) el.scrollTop=top;
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    const list=el.querySelector(':scope > :is(#items,#contextGrid,#messages)') || el;
+    const viewport=el.getBoundingClientRect();
+    const faded=[];
+    for (const [index,row] of Array.from(list.children).entries()) {
+      const rect=row.getBoundingClientRect(), style=getComputedStyle(row);
+      const start=Math.max(rect.top,viewport.top),end=Math.min(rect.bottom,viewport.bottom);
+      if (end<=start || row.classList.contains('line')) continue;
+      const t=top===null ? 1 : Math.min(1,(end-start)/Math.min(32,rect.height/2));
+      const opacity=Number(style.opacity);
+      if (Math.abs(opacity-(.45+.55*t*t*(3-2*t)))>.003 || style.transform!=='none')
+        throw Error(el.id+' row '+index+' at '+el.scrollTop+', visible '+(end-start)+', opacity '+opacity+', '+style.transform);
+      if (opacity<1) {
+        if (row.matches('button') && !row.contains(document.elementFromPoint(rect.x+rect.width/2,(start+end)/2)))
+          throw Error(el.id+' 滚动入场时点击位置偏移');
+        faded.push([index,opacity]);
+      }
+    }
+    return faded;
+  },top);
 }
-// Exercise wheel release as well as the in-motion position. Mandatory snap
-// initially reaches the correct offset, then slides back to the nearest row.
+async function checkGridFade(grid,columns) {
+  assert.deepEqual(await entries(null,grid),[]);
+  const bottom=await grid.evaluate(el=>el.scrollHeight-el.clientHeight);
+  assert.equal((await entries(20,grid)).length,columns);
+  assert.deepEqual(await entries(bottom,grid),[]);
+  assert.equal((await entries(bottom-20,grid)).length,3);
+  assert.deepEqual(await entries(0,grid),[]);
+}
+// Exercise real wheel release, reversal and a pause longer than the previous timed entrance.
 async function checkFreeScroll(page,grid) {
   const id=await grid.getAttribute('id');
   await grid.hover();
   assert.equal(await grid.evaluate(el=>el.scrollTop),0);
-  for (const [delta,expected] of [[31,31],[-17,14]]) {
-    await grid.evaluate(el=>{
-      el.dataset.wheelEnd='';
-      el.addEventListener('wheel',()=>el.addEventListener('scrollend',()=>{
-        el.dataset.wheelEnd=String(el.scrollTop);
-      },{once:true}),{once:true,passive:true});
-    });
+  let first;
+  for (const [delta,expected] of [[31,31],[-17,14],[17,31]]) {
     await page.mouse.wheel(0,delta);
-    await page.waitForFunction(id=>document.getElementById(id).dataset.wheelEnd!=='',id);
-    const landed=await grid.evaluate(async el=>{
-      const end=Number(el.dataset.wheelEnd);
-      delete el.dataset.wheelEnd;
-      await new Promise(requestAnimationFrame);
-      await new Promise(requestAnimationFrame);
-      return [end,el.scrollTop];
-    });
-    assert.deepEqual(landed,[expected,expected],id+' 松开滚轮后应停在原处');
+    await page.waitForFunction(({id,expected})=>document.getElementById(id).scrollTop===expected,{id,expected});
+    const current=await entries(expected,grid);
+    assert(current.length,id+' 应按可见距离渐显');
+    if (delta===31) first=current;
+    else if (delta>0) assert.deepEqual(current,first,id+' 反向回到相同位置时透明度一致');
   }
-  await grid.evaluate(el=>{el.scrollTop=0;});
+  await page.waitForTimeout(340);
+  assert.equal(await grid.evaluate(el=>el.scrollTop),31,id+' 松开滚轮后应停在原处');
+  assert.deepEqual(await entries(31,grid),first,id+' 停下后没有二次显现');
+  await entries(0,grid);
 }
-async function checkPageEntries(page,selector,count){
-  assert(await page.locator(selector).evaluate(el=>Array.from(el.children).every(row=>{
-    const style=getComputedStyle(row);
-    return !row.getAnimations().length && style.opacity==='1' && style.transform==='none';
-  })),selector+' 进入页面时应直接显示全部可见卡片');
-  const result=await page.locator(selector).evaluate((el,count)=>{
-    const original=Array.from(el.children).filter(row=>!row.hidden);
-    if (original.length>count) {
-      const bounds=el.getBoundingClientRect();
-      const last=original[count], top=last.getBoundingClientRect().top;
-      const fits=original[count-1].getBoundingClientRect().bottom<=bounds.bottom && top>=bounds.bottom;
-      el.scrollTop=top-bounds.bottom+10;
-      el.dispatchEvent(new Event('scroll'));
-      const animated=original.filter(row=>row.getAnimations().length);
-      el.scrollTop=0;
-      el.dispatchEvent(new Event('scroll'));
-      for (const motion of el.getAnimations({subtree:true}))motion.finish();
-      return [fits,animated.length===1 && animated[0]===last];
-    }
-    const rows=Array.from({length:count+1-el.children.length},()=>{
+async function checkPageEntries(page,selector,count) {
+  const grid=page.locator(selector);
+  assert.deepEqual(await entries(null,grid),[]);
+  await grid.evaluate((el,count)=>{
+    // The feature panel currently fits both actions. Simulate adding a third.
+    if (el.children.length===count) {
       const row=el.firstElementChild.cloneNode(true);
-      for(const node of [row,...row.querySelectorAll('[id]')])node.removeAttribute('id');
-      return row;
-    });
-    let last=rows.pop();
-    el.append(...rows);
-    const fits=el.scrollHeight===el.clientHeight && el.lastElementChild.getBoundingClientRect().bottom<=innerHeight-18;
-    el.append(last);
-    if(last.getBoundingClientRect().top<el.getBoundingClientRect().bottom){
-      rows.push(last);
-      last=last.cloneNode(true);
-      el.append(last);
+      for (const node of [row,...row.querySelectorAll('[id]')]) node.removeAttribute('id');
+      row.dataset.extra='true';
+      el.append(row);
     }
-    el.scrollTop=last.getBoundingClientRect().top-el.getBoundingClientRect().bottom+10;
-    el.dispatchEvent(new Event('scroll'));
-    const animated=Array.from(el.children).filter(row=>row.getAnimations().length);
-    el.scrollTop=0;
-    el.dispatchEvent(new Event('scroll'));
-    for(const motion of el.getAnimations({subtree:true}))motion.finish();
-    for(const row of [...rows,last])row.remove();
-    return [fits,animated.length===1 && animated[0]===last];
   },count);
-  assert(result[0],selector+' 应完整容纳 '+count+' 项');
-  assert(result[1],selector+' 滚动时只让新进入视野的卡片入场');
+  assert(await grid.evaluate((el,count)=>{
+    const bottom=el.getBoundingClientRect().bottom;
+    return el.children[count-1].getBoundingClientRect().bottom<=bottom && el.children[count].getBoundingClientRect().top>=bottom;
+  },count),selector+' 应完整容纳 '+count+' 项');
+  await checkFreeScroll(page,grid);
+  await grid.evaluate(el=>el.querySelector('[data-extra]')?.remove());
 }
 async function checkUpdates(page,view){
   const auto=page.getByRole('switch',{name:'自动检查更新',exact:true});
@@ -330,10 +305,12 @@ async function checkUpdates(page,view){
   await page.click('#confirmReset');
   assert.equal(await page.textContent('#notice'),'重置失败 请稍后重试');
   await page.evaluate(()=>{window.resetError=false;window.holdReset=true;});
+  const resetPaint=await controlPaint(page,'#resetUsage,#resetUsageHint');
   await reset.getByText('重置',{exact:true}).click();
   await page.keyboard.press('Tab');
   await page.keyboard.press('Space');
   assert(await reset.isDisabled() && await modal.isHidden());
+  assert.deepEqual(await controlPaint(page,'#resetUsage,#resetUsageHint'),resetPaint);
   await page.evaluate(()=>{window.holdReset=false;window.releaseReset();});
   await page.waitForFunction(()=>!document.getElementById('resetUsage').disabled);
   assert.equal(await page.textContent('#notice'),'统计数据已重置');
@@ -341,8 +318,10 @@ async function checkUpdates(page,view){
   await page.click('#notice');
   await page.click('#updateTitle');
   assert.equal(await auto.getAttribute('aria-checked'),'false');
+  const checkPaint=await controlPaint(page,'#checkUpdates');
   await check.click();
   assert(await check.isDisabled() && await check.locator('svg').evaluate(el=>el.getAnimations().length===1));
+  assert.deepEqual(await controlPaint(page,'#checkUpdates'),checkPaint);
   assert(!await auto.isChecked(),'手动检查不改变自动更新状态');
   await signal({phase:'current'});
   assert(await check.isEnabled() && await dialog.isHidden());
@@ -515,7 +494,7 @@ async function checkSettingsPanel(page,view,homeHeight){
     assert.equal(await page.evaluate(contentHeight),homeHeight);
   };
   const drag=async (control,on)=>{
-    await control.evaluate(el=>Promise.all(el.getAnimations().map(a=>a.finished)));
+    await control.evaluate(el=>Promise.all(el.getAnimations().filter(a=>a.timeline===document.timeline).map(a=>a.finished)));
     const track=control.locator('.switchTrack');
     await track.evaluate(el=>Promise.all(el.getAnimations().map(a=>a.finished)));
     const {x,y,width,height}=await track.boundingBox();
@@ -545,7 +524,7 @@ async function checkSettingsPanel(page,view,homeHeight){
   await drag(taskbar,true);
   await checkIcons(false,true);
   assert.equal(await page.getAttribute('#close','aria-label'),'关闭窗口');
-  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).filter(a=>a.timeline===document.timeline).map(a=>a.finished)));
   await view('settings-taskbar');
   await taskbar.press('Enter');
   await checkIcons(false,false);
@@ -555,16 +534,11 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert.equal(await page.getAttribute('#close','aria-label'),'关闭窗口并最小化到任务栏');
   await check(false,false);
   assert(await panel.evaluate(el=>el.scrollHeight<=el.clientHeight && el.scrollWidth<=el.clientWidth));
-  // The taskbar setting is on the next screen. Finish its return scroll
-  // separately so this assertion only observes animations started by the click.
   await login.scrollIntoViewIfNeeded();
-  await panel.evaluate(async el=>{
-    await new Promise(requestAnimationFrame);
-    await Promise.all(el.getAnimations({subtree:true}).filter(a=>a.id==='scroll-entry').map(a=>a.finished));
-  });
   await login.click();
   await check(true,false);
-  assert(await panel.locator('.preference').evaluateAll(rows=>rows.every(row=>!row.getAnimations().length)));
+  assert(await panel.locator('.preference').evaluateAll(rows=>rows.every(row=>
+    row.getAnimations().every(a=>a.timeline instanceof ViewTimeline))));
   await login.press('Space');
   await connect.press('Enter');
   await check(false,true);
@@ -651,7 +625,7 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert.equal(await page.textContent('#unifiedHint'),'切换模型时保持统一的模型 ID');
   await page.click('#unifiedTitle');
   assert(await unified.isChecked() && await rows.isVisible() && await page.isHidden('#sharePanel'));
-  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).map(a=>a.finished)));
+  await panel.evaluate(el=>Promise.all(el.getAnimations({subtree:true}).filter(a=>a.timeline===document.timeline).map(a=>a.finished)));
   const [track,other]=await Promise.all([unified,tray].map(control=>control.locator('.switchTrack').boundingBox()));
   assert.equal(track.x,other.x);
   const idleArrow=await page.locator('#showIdle > svg').boundingBox();
@@ -1289,7 +1263,11 @@ async function checkUsageUpdates(browser,url){
   },data(99));
   assert.equal(await sum(),'5.00');
   assert.equal(await page.locator('#usageRows .usageName').last().textContent(),'Gemma-4');
-  await page.evaluate(()=>document.getElementById('refreshUsage').click());
+  const refreshPaint=await controlPaint(page,'#refreshUsage');
+  await page.evaluate(()=>{window.delayUsage=true;document.getElementById('refreshUsage').click();});
+  assert(await page.isDisabled('#refreshUsage'));
+  assert.deepEqual(await controlPaint(page,'#refreshUsage'),refreshPaint);
+  await page.evaluate(fresh=>{window.delayUsage=false;window.releaseUsage(fresh);},data(5));
   assert.equal((await polls()).at(-1),true);
   await page.evaluate(()=>document.getElementById('dismissUsage').click());
   const before=(await polls()).length;
@@ -1606,6 +1584,29 @@ async function checkTranscriptLoad(chat) {
   assert(result.retained);
   assert.equal(result.last,'新内容 99','快速切换时不能显示过期回复');
 }
+async function checkChatFollow(chat) {
+  const log=chat.locator('#turns');
+  const turns=Array.from({length:20},(_,i)=>({role:'assistant',content:'历史消息 '+i}));
+  await chat.evaluate(turns=>window.setState({turns,phase:'ready',generating:true,replyId:220}),turns);
+  await log.hover();
+  for (const kind of ['stream','image']) {
+    const end=await log.evaluate(el=>el.scrollTop=el.scrollHeight-el.clientHeight);
+    await chat.mouse.wheel(0,-12);
+    await chat.waitForFunction(y=>document.getElementById('turns').scrollTop===y,end-12);
+    if (kind==='stream') {
+      await chat.evaluate(offset=>window.notify('reply',{replyId:220,offset,text:'\n\n继续'}),turns.at(-1).content.length);
+      turns.at(-1).content+='\n\n继续';
+    } else {
+      turns.push({role:'assistant',content:'',imageID:'final'});
+      await chat.evaluate(turns=>window.setState({turns,generating:false}),turns);
+    }
+    await chat.waitForFunction(y=>{
+      const el=document.getElementById('turns');
+      return el.scrollHeight-el.clientHeight>y;
+    },end);
+    assert.equal(await log.evaluate(el=>el.scrollTop),end-12,'上翻后收到回复不应强制回到底部 '+kind);
+  }
+}
 async function checkThumbnailWindow(chat) {
   await chat.evaluate(()=>{
     const canvas=document.createElement('canvas');
@@ -1884,6 +1885,81 @@ async function checkScaleChange(page){
     await session.detach();
   }
 }
+async function checkLargeCatalog(page){
+  const saved=await page.evaluate(()=>window.glimmer.invoke('state'));
+  await page.evaluate(({models:[selected,last]})=>{
+    const models=Array.from({length:998},(_,i)=>({...selected,id:'batch'+i,name:'Qwen-Lab-'+i}));
+    window.setState({models:[...models,selected,last],folders:['C:\\Models']});
+  },saved);
+  await page.click('#model');
+  const list=page.locator('#list'),rows=list.locator('.entry');
+  const focused=()=>page.evaluate(()=>document.activeElement.modelId || document.activeElement.id);
+  assert.equal(await page.textContent('#count'),'1000');
+  assert.deepEqual(await list.evaluate(el=>{
+    const first=el.querySelector('.entry');
+    return [el.clientHeight,el.scrollHeight,first.offsetTop,first.offsetHeight,first.modelId,first.ariaSetSize];
+  }),[202,69000-5,1,62,'q','1000']);
+  assert(await rows.count()<=16,'大目录只创建可见区域、缓冲区和焦点卡片');
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await focused(),'q');
+  assert.deepEqual(await list.evaluate(el=>{
+    el.scrollTop=69*500;
+    el.onscroll();
+    return [...el.querySelectorAll('.entry')].filter(card=>card.offsetTop>=el.scrollTop &&
+      card.offsetTop+card.offsetHeight<=el.scrollTop+el.clientHeight).map(card=>[
+        card.modelId,card.ariaPosInSet,getComputedStyle(card).opacity==='1'
+      ]);
+  }),[['batch499','501',true],['batch500','502',true],['batch501','503',true]]);
+  assert(await rows.count()<=16);
+  assert.equal((await entries(69*500+17,list)).length,1);
+  await entries(69*500,list);
+  await page.locator('#items [aria-posinset="502"]').focus();
+  assert.equal(await focused(),'batch500');
+  const partial=await entries(69*900+18,list);
+  assert.equal(partial.length,1);
+  await page.evaluate(async()=>{
+    const {models}=await window.glimmer.invoke('state');
+    window.setState({models:models.slice(1)});
+  });
+  assert.equal(await focused(),'batch500','离屏焦点根据原始 ID 保留');
+  assert.equal(await list.evaluate(el=>el.scrollTop),69*900+18);
+  assert.deepEqual(await entries(69*900+18,list),partial,'后台刷新不应使半行卡片突然显现');
+  await page.keyboard.press('Tab');
+  assert.equal(await focused(),'batch501');
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await focused(),'batch500');
+  assert.deepEqual(await list.evaluate(async el=>{
+    const {models}=await window.glimmer.invoke('state');
+    window.setState({selected:models.find(model=>model.id==='batch500')});
+    return [document.activeElement.modelId,el.scrollTop,el.querySelector('[aria-posinset="2"]')?.modelId];
+  }),['batch500',0,'batch1'],'刷新时可见焦点随当前模型移到首行，填满新的视口');
+  await page.keyboard.press('End');
+  assert.equal(await focused(),'g');
+  await page.keyboard.press('Tab');
+  assert.equal(await focused(),'add');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await focused(),'g');
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await focused(),'batch500');
+  await page.fill('#search','localhost:8080');
+  assert.equal(await list.textContent(),'接入本机');
+  assert(await list.evaluate(el=>el.clientHeight===el.scrollHeight && !el.onscroll));
+  await page.fill('#search','');
+  await page.click('#manage');
+  assert.equal(await list.locator('.folder').count(),1);
+  await page.evaluate(()=>window.setState({folders:Array.from({length:16},(_,i)=>'C:\\Models'+i)}));
+  const enterFolder=await list.evaluate(el=>[...el.firstElementChild.children].find(c=>c.offsetTop>=el.clientHeight).offsetTop-el.clientHeight+10);
+  assert((await entries(enterFolder,list)).length>0);
+  await page.evaluate(()=>window.setState({folders:['C:\\Models']}));
+  await page.click('#folderBack');
+  await page.focus('#search');
+  await page.keyboard.press('ArrowUp');
+  assert.equal(await focused(),'g');
+  await page.keyboard.press('Enter');
+  assert.equal(await page.textContent('#model'),'Gemma-4');
+  assert(await list.evaluate(el=>!el.onscroll && !el.querySelector('.entry')));
+  await page.evaluate(state=>window.setState(state),saved);
+}
 async function checkCatalogUpdates(page){
   await page.evaluate(async()=>{
     const full=await window.glimmer.invoke('state');
@@ -1972,6 +2048,7 @@ async function checkWindowEdges(browser,url){
       if(scale===1){
         await checkScaleChange(page);
         await checkEdges(true);
+        await checkLargeCatalog(page);
         await checkCatalogUpdates(page);
       }
       // A square overlay touching the corners must follow the same curve as the backdrop.
@@ -1993,6 +2070,7 @@ async function checkWindowEdges(browser,url){
       await checkChatWrap(page);
       if (scale===1) {
         await checkTranscriptLoad(page);
+        await checkChatFollow(page);
         await checkThumbnailWindow(page);
       }
     } finally {await page.close();}
@@ -2225,7 +2303,10 @@ async function run(){
       assert(await page.locator('#model').evaluate(el=>el.scrollWidth<=el.clientWidth && getComputedStyle(el).fontSize==='21px'),name);
       assert.equal(await page.getAttribute('#model','title'),null);
     }
-    await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','MLX','NVFP4','DFlash2']});
+    await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','MLX','NVFP4','DFlash2','MXFP8']});
+    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B');
+    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['MLX','NVFP4','DFLASH2','···']);
+    await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','GGUF','NVFP4','DFlash2']});
     assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B-DFlash2');
     const full='Qwen3.5-Coder-Distill-Mixed-Long-Instruct-2507';
     const checkShort=async (selector,name,size)=>{
@@ -2250,6 +2331,17 @@ async function run(){
     await page.hover('#badges .badgeMark');
     assert.deepEqual(await page.locator('#badges > *').allTextContents(),['GGUF','4BIT','MOE','···']);
     assert.equal(await page.locator('#badges [role="tooltip"],#badges [title],#badges [tabindex]').count(),0);
+    const dots=await page.locator('#badges .badgeMark').screenshot();
+    assert(await page.evaluate(async data=>{
+      const image=await createImageBitmap(new Blob([Uint8Array.fromBase64(data)],{type:'image/png'}));
+      const {width:w,height:h}=image,ctx=new OffscreenCanvas(w,h).getContext('2d');
+      ctx.drawImage(image,0,0);image.close();
+      const pixels=ctx.getImageData(0,0,w,h).data;
+      const xs=[],ys=[];
+      for(let i=0;i<w*h;i++) if(pixels[4*i]>170) {xs.push(i%w);ys.push(Math.floor(i/w));}
+      const centered=(a,n)=>Math.abs(Math.min(...a)+Math.max(...a)+1-n)<=2;
+      return xs.length>0 && centered(xs,w) && centered(ys,h);
+    },dots.toString('base64')),'省略提示的三个点应落在色块正中');
     await view('overflow');
     await page.evaluate(selected=>window.setState({selected}),{...variantModel,badges:['Strata','UD-Q4_K_XL','MoE','去审查']});
     assert.deepEqual(await page.locator('#badges > *').allTextContents(),['STRATA','UD-4BIT','MOE','···']);
@@ -2470,19 +2562,11 @@ async function run(){
     assert(await grid.evaluate(el=>el.clientWidth===el.offsetWidth && el.clientWidth===el.firstElementChild.offsetWidth));
     await checkCorners({12:'#sizes button',9:'.contextStack i'});
     await view('context-first');
-    const entries=(top,area)=>area.evaluate((el,top)=>{
-      if(top!==null){
-        el.scrollTop=top;
-        el.dispatchEvent(new Event('scroll'));
-      }
-      return el.getAnimations({subtree:true}).map(a=>a.id);
-    },top);
     const contextRows=top=>grid.evaluate(async(el,top)=>{
       if(top!==null)el.scrollTop=top;
       await new Promise(requestAnimationFrame);
       await new Promise(requestAnimationFrame);
       const viewport=el.getBoundingClientRect();
-      for (const motion of el.getAnimations({subtree:true})) if (motion.id==='scroll-entry') motion.finish();
       return Array.from(el.querySelectorAll('button')).flatMap(card=>{
         const y=viewport.top+card.offsetTop-el.scrollTop;
         if(y>=viewport.bottom || y+card.offsetHeight<=viewport.top)return [];
@@ -2497,10 +2581,10 @@ async function run(){
     const fullyShown=n=>Array(n).fill(100);
     assert.deepEqual(await contextRows(null),fullyShown(6));
     await checkGridFade(grid,2);
-    assert.deepEqual(await contextRows(20),fullyShown(8));
+    assert.deepEqual(await contextRows(20),[...fullyShown(6),62,62]);
     assert.deepEqual(await contextRows(40),fullyShown(8));
     assert.deepEqual(await contextRows(120),fullyShown(5));
-    assert.deepEqual(await contextRows(100),fullyShown(8));
+    assert.deepEqual(await contextRows(100),[62,62,62,...fullyShown(5)]);
     assert.deepEqual(await contextRows(0),fullyShown(6));
     await checkFreeScroll(page,grid);
     const middle=await sizes.nth(1).boundingBox(), below=await sizes.nth(3).boundingBox();
@@ -2759,6 +2843,8 @@ async function run(){
     assert.equal(await usageRows.locator('.usageNotice').count(),1);
     assert.match(await page.textContent('#notice'),/用量记录读写失败/);
     assert(!/OpenCode/.test(await page.innerHTML('#usagePanel')));
+    const noticeHeight=await usageRows.locator('.usageNotice').evaluate(el=>el.offsetHeight);
+    assert((await entries(noticeHeight-4,usageRows)).length>0,'用量提示超出视口时应跟随滚动');
     assert(await usageRows.evaluate(el=>{el.scrollTop=el.scrollHeight;return el.scrollTop>0;}));
     assert.deepEqual(await page.locator('.usageHeader').boundingBox(),detailHeader);
     await page.evaluate(empty=>{window.totals={periods:[empty]};window.setState({selected:null});},report([],0,now));
@@ -2787,14 +2873,20 @@ async function run(){
     assert(!/\d\s*G[I]?B/i.test(await page.textContent('#items')));
     await page.locator('.entry .title').nth(1).hover();
     assert.equal(await page.locator('.entry .title').nth(1).evaluate(el=>getComputedStyle(el).cursor),'default');
+    assert.equal(await page.locator('.entry .features').nth(1).evaluate(el=>el.getAnimations({subtree:true}).length),0);
     assert.equal(await page.locator('#search').evaluate(el=>getComputedStyle(el).cursor),'text');
     assert.equal(await page.locator('.entry[title],.entry [title]').count(),0,'模型卡片和标题悬浮时不显示文件路径');
     assert.equal(await page.textContent('.entry:nth-child(2) .title'),'Gemma-4');
     assert(await page.locator('.entry').evaluateAll(rows=>rows.every(el=>el.getBoundingClientRect().height===62)));
     await view('picker');
+    const footerPaint=()=>controlPaint(page,'#add,#add img,#infoText,#infoMemory,#footer .refresh');
+    const idleFooter=await footerPaint();
     await page.click('#footer .refresh');
+    assert(await page.isDisabled('#add'));
+    assert.deepEqual(await footerPaint(),idleFooter,'扫描时只转动刷新图标');
     assert.deepEqual(await refreshMotion('#footer .refresh'),spin);
     await page.waitForFunction(()=>!document.querySelector('#footer .refresh').disabled);
+    assert.deepEqual(await footerPaint(),idleFooter);
     const savedModels=await page.evaluate(async()=>(await window.glimmer.invoke('state')).models);
     for (const n of [1,12,128]) {
       await page.evaluate(({models,n})=>window.setState({models:Array.from({length:n},(_,i)=>({...models[0],id:'test'+i}))}),{models:savedModels,n});
@@ -2815,11 +2907,14 @@ async function run(){
     await page.evaluate(()=>window.setState({scanning:true}));
     await page.fill('#search','http://127.0.0.1:8000/v1');
     assert(await page.isDisabled('.connectLocal'));
+    const connectPaint=await controlPaint(page,'.connectLocal');
     await page.evaluate(()=>window.setState({scanning:false}));
     assert(await page.isEnabled('.connectLocal'));
+    assert.deepEqual(await controlPaint(page,'.connectLocal'),connectPaint);
     assert.equal(await page.textContent('.entry .title'),'接入本机');
     await page.keyboard.press('Enter');
     assert(await page.isDisabled('.connectLocal'));
+    assert.deepEqual(await controlPaint(page,'.connectLocal'),connectPaint);
     await page.evaluate(()=>window.setState({hardware:'Updated processor',scanning:false}));
     assert.equal(await page.textContent('.connectLocal .title'),'正在连接');
     assert(await page.isDisabled('.connectLocal'));
@@ -2908,10 +3003,50 @@ async function run(){
     assert.equal(await page.getAttribute('.entry','title'),null);
     assert.equal(await page.textContent('.entry .features'),'本机 API · 127.0.0.1:8000 · MLX · 4BIT · DFLASH2 · FLASH ATTENTION');
     assert.equal(await page.textContent('.entry .capabilities'),'文本 · 视觉 · 音频 · 视频 · 工具 · 思考 · 补全 · CUSTOM');
-    assert(await page.locator('.entry .features').evaluate(el=>el.scrollWidth>el.clientWidth &&
-      getComputedStyle(el).textOverflow==='ellipsis' && el.scrollHeight<=el.clientHeight));
+    await page.hover('#search');
+    const features=page.locator('.entry .features');
+    const resting=()=>features.evaluate(el=>el.firstElementChild.scrollWidth>el.clientWidth && el.scrollHeight<=el.clientHeight &&
+      getComputedStyle(el.firstElementChild).textOverflow==='"⋯"' && !el.getAnimations({subtree:true}).length);
+    assert(await resting());
     assert.equal((await page.locator('.entry').boundingBox()).height,62);
     await view('long-picker');
+    const rowBox=await page.locator('.entry').boundingBox();
+    await page.hover('.entry .title');
+    assert(await features.evaluate(el=>{
+      const track=el.querySelector('.roll');
+      const motion=track.getAnimations().find(a=>a.animationName==='read-features');
+      if (!motion || el.closest('.entry').getAnimations({subtree:true}).filter(a=>a instanceof CSSAnimation).length!==1) return false;
+      const fades=el.getAnimations({subtree:true}).filter(a=>a.transitionProperty==='opacity');
+      if (fades.length!==2 || track.textContent!==el.firstElementChild.textContent) return false;
+      for (const a of fades) {a.pause();a.currentTime=a.effect.getTiming().duration/2;}
+      if ([el.firstElementChild,track].some(e=>Math.abs(Number(getComputedStyle(e).opacity)-.5)>.02)) return false;
+      fades.forEach(a=>a.finish());
+      motion.pause();
+      const {delay,duration,iterations}=motion.effect.getTiming();
+      const {left,width}=el.getBoundingClientRect();
+      const distance=track.getBoundingClientRect().width-width;
+      const at=t=>{
+        motion.currentTime=delay+t*duration;
+        return left-track.getBoundingClientRect().left;
+      };
+      return distance>0 && iterations===Infinity && Math.abs(at(0))<1 && Math.abs(at(.5)-distance/2)<1 &&
+        Math.abs(at(1)-distance)<1 && Math.abs(at(1.5)-distance/2)<1 && Math.abs(at(2))<1;
+    }),'悬停只滚动超宽的技术行，完整露出末尾后返回起点');
+    await page.hover('#search');
+    await features.locator('.roll').waitFor({state:'detached',timeout:2000});
+    assert(await resting(),'移出卡片后应恢复静态省略');
+    assert(await features.evaluate(el=>{
+      const row=el.closest('.entry');
+      row.dispatchEvent(new MouseEvent('mouseenter'));
+      row.dispatchEvent(new MouseEvent('mouseleave'));
+      return el.childElementCount===1;
+    }),'快速划过卡片不应留下隐藏的滚动副本');
+    assert.deepEqual(await page.locator('.entry').boundingBox(),rowBox);
+    assert(await features.evaluate(el=>{
+      const pieces=[...el.querySelectorAll('.join')];
+      return pieces.some(e=>e.textContent===' · M') && pieces.some(e=>e.textContent===':8') &&
+        pieces.every(e=>getComputedStyle(e).display==='inline-block' && /[\p{L}\d]$/u.test(e.textContent));
+    }),'省略号前不应孤立显示分隔符');
     await page.evaluate(models=>window.setState({models}),savedModels);
     await page.fill('#search','视觉');
     assert.equal(await page.locator('.entry').count(),1);
@@ -2961,10 +3096,25 @@ async function run(){
     await page.keyboard.press('Enter');
     assert.equal(await page.textContent('#model'),'Gemma-4');
     await page.evaluate(()=>window.notify('browse'));
-    await page.click('#add');await page.click('#manage');await page.click('#add');
+    const beforeFolder=await footerPaint();
+    await page.click('#add');
+    assert.deepEqual(await footerPaint(),beforeFolder,'出现管理目录时，居中硬件信息不能跳动');
+    const managedFooter=await controlPaint(page,'#footer button,#footer img,#infoText,#infoMemory');
+    await page.evaluate(()=>window.setState({scanning:true}));
+    assert(await page.isDisabled('#add') && await page.isEnabled('#manage'));
+    assert.deepEqual(await controlPaint(page,'#footer button,#footer img,#infoText,#infoMemory'),managedFooter);
+    await page.click('#manage');
+    assert.deepEqual(await footerPaint(),beforeFolder);
+    assert(await page.isDisabled('.folder button'));
+    const removePaint=await controlPaint(page,'.folder button');
+    await page.evaluate(()=>window.setState({scanning:false}));
+    assert(await page.isEnabled('.folder button'));
+    assert.deepEqual(await controlPaint(page,'.folder button'),removePaint);
+    await page.click('#add');
     assert(await page.isHidden('#folderBack') && await page.locator('#search:focus').count());
     await page.click('#manage');await page.locator('.folder button').first().click();
     assert(await page.isHidden('#folderBack') && await page.locator('#search:focus').count());
+    assert.deepEqual(await footerPaint(),beforeFolder);
     const openShare=()=>page.evaluate(()=>window.notify('sharePanel'));
     await openShare();
     assert(await page.isHidden('#picker'));
@@ -2993,8 +3143,12 @@ async function run(){
     await stablePress('#shareToggle');
     await stablePress('#shareReset');
     const dragCalls=await checkShareSwitch(page);
-    await page.evaluate(()=>window.cancelReset=true);
+    const keyPaint=await controlPaint(page,'#shareReset');
+    await page.evaluate(()=>{window.cancelReset=true;window.holdKeyReset=true;});
     await page.click('#shareReset');
+    assert(await page.isDisabled('#shareReset'));
+    assert.deepEqual(await controlPaint(page,'#shareReset'),keyPaint);
+    await page.evaluate(()=>{window.holdKeyReset=false;window.releaseKeyReset();});
     assert.equal(await page.textContent('#shareReset'),'重置密钥');
     await page.evaluate(()=>{window.cancelReset=false;window.resetError='密钥保存失败。';});
     await page.click('#shareReset');
@@ -3335,7 +3489,11 @@ async function run(){
     const turns=chat.locator('#turns');
     const end=await turns.evaluate(el=>el.scrollTop);
     assert.deepEqual(await entries(null,turns),[],'自动定位不播放滚动动画');
-    assert((await entries(end-50,turns)).length>0,'滚动历史消息时播放入场动画');
+    const enterHistory=await turns.evaluate(el=>{
+      const row=[...el.firstElementChild.children].findLast(c=>c.offsetTop+c.offsetHeight<=el.scrollTop);
+      return row.offsetTop+row.offsetHeight-8;
+    });
+    assert((await entries(enterHistory,turns)).length>0,'滚动历史消息时播放入场动画');
     assert.equal(await turns.evaluate(el=>el.scrollHeight-el.clientHeight),end);
     assert(await turns.evaluate(el=>{
       window.notify('chat',false);
@@ -3510,7 +3668,18 @@ async function run(){
     assert(await chat.isVisible('#sourceImage'));
     await chat.click('#attach');
     assert(await chat.isHidden('#sourceImage'));
+    const attachPaint=await controlPaint(chat,'#attach,#send');
+    await chat.evaluate(()=>{
+      const read=FileReader.prototype.readAsDataURL;
+      FileReader.prototype.readAsDataURL=function(file){
+        FileReader.prototype.readAsDataURL=read;
+        window.finishRead=()=>read.call(this,file);
+      };
+    });
     await chat.setInputFiles('#imageFile',{name:'sample.png',mimeType:'image/png',buffer:png});
+    assert(await chat.isDisabled('#attach'));
+    assert.deepEqual(await controlPaint(chat,'#attach,#send'),attachPaint);
+    await chat.evaluate(()=>window.finishRead());
     await chat.waitForSelector('#sourceImage:not([hidden])');
     await chat.fill('#message','改成蓝色');
     await chat.evaluate(()=>{window.delaySend=true;});

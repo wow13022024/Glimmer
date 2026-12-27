@@ -7,9 +7,10 @@ const net = require('node:net');
 const os = require('node:os');
 const {timingSafeEqual} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
+const {once}=require('node:events');
 
 const images=require('./images.cjs');
-const {alias,ollama,vision,modelInfo,localCatalog,localTarget,Invalid,requireValid}=require('./model-routing.cjs');
+const {alias,ollama,vision,modelInfo,localCatalog,localTarget,mayWake,Invalid,requireValid}=require('./model-routing.cjs');
 const {ReplyUsage}=require('./usage.cjs');
 const outputLimitMessage='输出上限不足 请提高上限或关闭思考';
 const outputLimitError=JSON.stringify({error:{message:outputLimitMessage,type:'invalid_request_error',code:'empty_output_limit'}});
@@ -199,6 +200,7 @@ function payload(raw,model,legacyID,vision=false) {
         out.tool_choice=['auto','none','required'].includes(raw.tool_choice) ?
             raw.tool_choice:toolFunction(raw.tool_choice,'choice');
     }
+    requireValid(mayWake('/v1/chat/completions',out));
     return out;
 }
 
@@ -303,42 +305,47 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
         return failed || !counts || include || obj.choices?.length!==0;
     }
     if (stream) {
-        let pending='',event='';
+        // Responses terminal events can repeat the full output. Count wire bytes
+        // once per fragment, including CRLF, even if a UTF-8 character was split.
+        const eventLimit=responses ? 1024*1024:256*1024;
+        let event='',size=0,lineHasContent=false;
         source.setEncoding('utf8');
         for await (const chunk of source) {
-            const lines=(pending+chunk).split('\n');
-            pending=lines.pop();
             let send='';
-            for (const line of lines) {
-                const end=native || line==='' || line==='\r';
-                if (overflow || event.length+line.length>262144) {
-                    if (protectErrors) throw new Invalid();
-                    send+=event+line+'\n';
+            for (let start=0;start<chunk.length;) {
+                const lf=chunk.indexOf('\n',start);
+                const part=chunk.slice(start,lf<0 ? chunk.length:lf+1);
+                start+=part.length;
+                if (!native && !lineHasContent) lineHasContent=/[^\r\n]/.test(part);
+                const end=lf>=0 && (native || !lineHasContent);
+                if (lf>=0) lineHasContent=false;
+                size+=Buffer.byteLength(part);
+                if (overflow || size>eventLimit) {
+                    if (protectErrors) {
+                        yield send+(native ? backendError+'\n':'data: '+backendError+'\n\n');
+                        return;
+                    }
+                    send+=event+part;
                     overflow=!end;
-                } else if (!end) {
-                    event+=line+'\n';
-                    continue;
                 } else {
-                    const value=frame(native ? line:event);
-                    if (value!==null) send+=value+(native || publicID ? '\n':line+'\n');
+                    event+=part;
+                    if (!end) continue;
+                    const value=frame(event.slice(0,-1));
+                    if (value!==null) send+=value+'\n';
                 }
                 event='';
+                size=0;
                 if (done) {
                     if (saving) await saving;
                     yield send;
                     return;
                 }
             }
-            if (overflow || event.length+pending.length>262144) {
-                if (protectErrors) throw new Invalid();
-                send+=event+pending;
-                event=pending='';overflow=true;
-            }
             if (saving) {await saving;saving=null;}
             if (send) yield send;
         }
-        if (event || pending) {
-            const value=frame(event+pending);
+        if (event) {
+            const value=frame(event);
             if (saving) {await saving;saving=null;}
             if (value!==null) yield value;
         }
@@ -418,7 +425,7 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
     if (reply) yield reply;
 }
 
-async function forward(gateway,body,res,signal,onUsage,localRoute,publicID) {
+async function forward(gateway,body,res,signal,onUsage,localRoute,publicID,active=true) {
     const {port,model,key}=await gateway.upstream(signal);
     signal.throwIfAborted();
     if (body) {
@@ -427,13 +434,13 @@ async function forward(gateway,body,res,signal,onUsage,localRoute,publicID) {
     }
     // Only actual generation reaches the indicator. Queries, preloads, queued
     // requests and engine warm-ups never pulse the running light.
-    const active=body && localRoute!=='/api/show' &&
-        (images.routes.includes(localRoute) || mayWake(localRoute || '/v1/chat/completions',body));
     if (active) gateway.activity(1);
     try {await proxy(port,body,res,signal,onUsage,localRoute,key,publicID);}
     finally {
-        if (active) gateway.activity(-1);
-        if (body && localRoute!=='/api/show') gateway.idle();
+        if (active) {
+            gateway.activity(-1);
+            gateway.idle();
+        }
     }
 }
 // Some local OpenAI-compatible endpoints omit or mislabel the stream type.
@@ -528,30 +535,17 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicI
     if (!generating || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
     const ollamaJSON=!stream && (route==='/api/chat' || route==='/api/generate') && body.stream!==false;
     const chat=route==='/v1/chat/completions' && !(body.n>1) ? res:null;
-    await pipeline(upstream,source=>meter(source,stream,include,onUsage,native || ollamaJSON,publicID,chat,route==='/v1/responses',!localRoute),res,{signal});
+    const measured=source=>meter(source,stream,include,onUsage,native || ollamaJSON,publicID,chat,route==='/v1/responses',!localRoute);
+    if (stream || ollamaJSON) return pipeline(upstream,measured,res,{signal});
+    // pipeline destroys the client before the caller can report a truncated JSON reply as 502.
+    for await (const bytes of measured(upstream)) {
+        signal.throwIfAborted();
+        if (!res.write(bytes)) await once(res,'drain',{signal});
+    }
+    res.end();
 }
 
 const localRoutes=['/v1/chat/completions','/v1/completions','/v1/responses','/api/chat','/api/generate','/api/show',...images.routes];
-function mayWake(route,body) {
-    const text=v=>typeof v==='string' && !!v.trim();
-    const input=v=>text(v) || (Array.isArray(v) && v.length>0);
-    if (body.stream!=null && typeof body.stream!=='boolean') return false;
-    if (route==='/api/chat' || route==='/v1/chat/completions') {
-        const calls=new Set();
-        return Array.isArray(body.messages) && body.messages.length>0 && body.messages.every(m=>{
-            if (!object(m) || !text(m.role)) return false;
-            if (m.role==='assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-                for (const tool of m.tool_calls) if (text(tool?.id)) calls.add(tool.id);
-                return true;
-            }
-            // A successful tool can return no text. Only resume a matching call.
-            if (m.role==='tool' && calls.delete(m.tool_call_id) && typeof m.content==='string') return true;
-            return input(m.content);
-        });
-    }
-    if (route==='/v1/responses') return input(body.input) || object(body.prompt) && text(body.prompt.id);
-    return input(body.prompt);
-}
 function agentConnection(data,port) {
     const one=data.find(m=>m.id===alias),model=one || data[0],caps=model?.capabilities;
     const routes={};
@@ -576,7 +570,7 @@ function sendModels(res,route,list,localPort) {
     return found ? json(res,200,found):fail(res,404,'未找到模型');
 }
 async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,oneJobs=new OneQueue()}) {
-    const active=new Set(),generating=new Set();
+    const active=new Set(),generating=new Set(),users=new Set();
     let mediaJobs=0;
     const server=http.createServer(async (req,res)=>{
         const abort=new AbortController();
@@ -586,7 +580,8 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
             if (reserved) mediaJobs--;
             if (res.writableFinished) leave?.();
             else abort.abort();
-            if (generating.delete(abort) && !generating.size) onActivity(false);
+            generating.delete(abort);
+            if (users.delete(abort) && !users.size) onActivity?.(false);
         });
         try {
             if (req.socket.remoteAddress!=='127.0.0.1' || req.headers.origin!==undefined ||
@@ -594,7 +589,7 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
             const route=['/models','/chat/completions','/completions','/responses','/images/generations','/images/edits','/videos/generations'].includes(req.url) ||
                 req.url.startsWith('/models/') ? '/v1'+req.url:req.url;
             const image=images.routes.includes(route),native=route.startsWith('/api/');
-            let body,item,one;
+            let body,item,one,validInput=false;
             if (req.method==='GET') {
                 const state=snapshot();
                 item=state.selected;
@@ -646,28 +641,32 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
                     delete body[route===images.videoRoute?'video_model':'image_model'];
                     try {body=images.localPayload(body,id,route,item,imageSize?.(item));}
                     catch {return fail(res,400,route===images.videoRoute?'视频参数无效':'图片参数无效');}
-                } else if (route!=='/api/show' && (!state.ready || item!==state.selected || one!==state.one)) requireValid(mayWake(route,body));
+                }
+                validInput=image || mayWake(route,body);
+                if (route!=='/api/show' && (!state.ready || item!==state.selected || one!==state.one)) requireValid(validInput);
                 if (native) delete body.keep_alive;
                 else preferDirectAnswer(body,body,item,route);
             }
             // Model lists, health checks and model details never start an engine.
             const generation=!!body && route!=='/api/show';
             if (generation) {
-                leave=await oneJobs.enter(item,abort.signal,undefined,one);
+                // A validated caller is using this device while queued, without owning the engine.
+                if (validInput) {
+                    users.add(abort);
+                    if (users.size===1) onActivity?.(true);
+                }
+                leave=await oneJobs.enter(item,abort.signal,undefined,one,validInput);
                 // A queued preload must not switch back to a previous engine.
-                if (!image && !mayWake(route,body)) {
+                if (!validInput) {
                     const current=snapshot();
                     requireValid(current.ready && current.one===one && current.selected===item);
                 }
             }
-            const gateway=await activate(item,abort.signal,generation,one);
+            const gateway=await activate(item,abort.signal,validInput,one);
             abort.signal.throwIfAborted();
-            if (generation) {
-                generating.add(abort);
-                if (generating.size===1) onActivity(true);
-            }
+            if (generation) generating.add(abort);
             const publicID=one && generation ? alias:item.backend==='mistral.rs' ? item.name:undefined;
-            await forward(gateway,body,res,abort.signal,count=>onUsage(item,count),route,publicID);
+            await forward(gateway,body,res,abort.signal,count=>onUsage(item,count),route,publicID,validInput);
         } catch(e) {
             if (res.headersSent) res.destroy();
             else if (e instanceof RequestError) fail(res,e.statusCode,e.message);
@@ -691,9 +690,11 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
     close.disconnect=()=>{
         for (const abort of active) abort.abort();
         generating.clear();
+        if (users.size) {users.clear();onActivity?.(false);}
         server.closeAllConnections();
     };
     close.busy=()=>generating.size>0;
+    close.inUse=()=>users.size>0;
     close.pending=()=>active.size>0;
     return close;
 }

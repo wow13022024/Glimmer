@@ -151,32 +151,50 @@ struct LocalRouting {
 
     private static let inputLabels:Set<String>=["文本","视觉","音频","视频"]
 
-    // Chat inputs are independent from image and video generation.
+    private static func nonempty(_ value:Any?)->Bool {
+        (value as? String)?.contains(where:{!$0.isWhitespace})==true
+    }
+    // An inline media header alone must not trigger a model switch.
+    private static func mediaValue(_ value:Any?)->Bool {
+        guard let text=value as? String else{return false}
+        guard text.prefix(5).lowercased()=="data:" else{return nonempty(text)}
+        guard let comma=text.firstIndex(of:",") else{return false}
+        return text[text.index(after:comma)...].contains(where:{!$0.isWhitespace})
+    }
+    private static func references(_ item:Object)->Bool {
+        guard let images=item["images"] as? [Any] else{return false}
+        return !images.isEmpty && images.allSatisfy(mediaValue)
+    }
+    // Routing and wake checks must agree on what constitutes a media input.
+    private static func mediaInput(_ item:Object)->String? {
+        func url(_ value:Any?)->Bool {mediaValue((value as? Object)?["url"] ?? value) || nonempty(item["file_id"])}
+        switch item["type"] as? String {
+        case "image_url","input_image":return url(item["image_url"]) ? "视觉":nil
+        case "audio_url","input_audio":
+            return mediaValue((item["input_audio"] as? Object)?["data"]) || url(item["audio_url"]) ? "音频":nil
+        case "video_url","input_video":return url(item["video_url"]) ? "视频":nil
+        case "file","input_file":
+            // Only inspect the inline MIME header, never guess from a filename or fetch a URL.
+            let file=item["file"] as? Object ?? item
+            guard let data=firstValue(file["file_data"],file["file_url"]) as? String else{return nil}
+            let header=String(decoding:data.utf8.prefix(256),as:UTF8.self)
+            guard let kind=header.prefixMatch(of:#/(?i)data:(image|audio|video)\/[a-z0-9_.+-]+(?:;[^,]*)?,\S/#)?.1 else{return nil}
+            return ["image":"视觉","audio":"音频","video":"视频"][kind.lowercased()]
+        default:return nil
+        }
+    }
+
     private static func chatInputs(_ body:Object,route:String)->Set<String> {
-        func nonempty(_ value:Any?)->Bool {
-            (value as? String)?.contains(where:{!$0.isWhitespace})==true
-        }
-        func references(_ item:Object)->Bool {
-            (item["images"] as? [Any])?.contains(where:nonempty)==true
-        }
         if route=="/api/generate" {return references(body) ? ["视觉"]:[]}
         if route=="/api/chat" {return containsObject(body["messages"],matching:references) ? ["视觉"]:[]}
         let responses=route=="/v1/responses"
         guard responses || route=="/v1/chat/completions" else{return []}
         var required=Set<String>()
-        func url(_ value:Any?)->Bool {nonempty((value as? Object)?["url"] ?? value)}
         func inspect(_ item:Object) {
-            switch item["type"] as? String {
-            case "image_url","input_image":
-                if url(item["image_url"]) || nonempty(item["file_id"]) {required.insert("视觉")}
-            case "audio_url","input_audio":
-                if nonempty((item["input_audio"] as? Object)?["data"]) || url(item["audio_url"]) || nonempty(item["file_id"]) {
-                    required.insert("音频")
-                }
-            case "video_url","input_video":
-                if url(item["video_url"]) || nonempty(item["file_id"]) {required.insert("视频")}
-            default:break
-            }
+            if let label=mediaInput(item) {required.insert(label)}
+        }
+        if responses,let prompt=body["prompt"] as? Object,nonempty(prompt["id"]),let variables=prompt["variables"] as? Object {
+            for case let item as Object in variables.values {inspect(item)}
         }
         for case let item as Object in body[responses ? "input":"messages"] as? [Any] ?? [] {
             inspect(item)
@@ -186,6 +204,91 @@ struct LocalRouting {
             }
         }
         return required
+    }
+
+    // A blank text part is common alongside an image, but cannot wake a model by itself.
+    private static func contentInput(_ value:Any?)->Bool {
+        guard let parts=value as? [Object] else{return nonempty(value)}
+        var present=false
+        for part in parts {
+            switch part["type"] as? String {
+            case "text","input_text","output_text":
+                guard let text=part["text"] as? String else{return false}
+                present=present || nonempty(text)
+            case "file","input_file":
+                let file=part["file"] as? Object ?? part
+                guard nonempty(file["file_id"]) || mediaValue(file["file_data"]) || mediaValue(file["file_url"]) else{return false}
+                present=true
+            case "refusal" where nonempty(part["refusal"]):present=true
+            default:
+                guard mediaInput(part) != nil else{return false}
+                present=true
+            }
+        }
+        return present
+    }
+
+    static func canActivate(_ body:Object,route:String)->Bool {
+        guard nonempty(body["model"]) else{return false}
+        if let stream=body["stream"],!(stream is NSNull),CFGetTypeID(stream as CFTypeRef) != CFBooleanGetTypeID() {return false}
+        func ollamaInput(_ value:Any?,_ item:Object)->Bool {
+            guard let images=item["images"],!(images is NSNull),(images as? [Any])?.isEmpty != true else{return nonempty(value)}
+            return (value==nil || value is NSNull || value is String) && references(item)
+        }
+        var calls=Set<String>()
+        switch route {
+        case "/api/generate":return ollamaInput(body["prompt"],body)
+        case "/v1/completions":
+            func tokens(_ value:Any?)->Bool {
+                guard let values=value as? [Any],!values.isEmpty else{return false}
+                return values.allSatisfy {
+                    guard let n=$0 as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),let token=Int(exactly:n) else{return false}
+                    return (0...9_007_199_254_740_991).contains(token)
+                }
+            }
+            if nonempty(body["prompt"]) {return true}
+            guard let prompts=body["prompt"] as? [Any],!prompts.isEmpty else{return false}
+            return prompts.allSatisfy(nonempty) || tokens(prompts) || prompts.allSatisfy(tokens)
+        case "/v1/responses":
+            if nonempty((body["prompt"] as? Object)?["id"]) || nonempty(body["input"]) {return true}
+            guard let input=body["input"] as? [Object],!input.isEmpty else{return false}
+            return input.allSatisfy { item in
+                let type=item["type"] as? String
+                if toolOutput(type) {
+                    guard let id=item["call_id"] as? String,nonempty(id) else{return false}
+                    let matched=calls.remove(id) != nil || nonempty(body["previous_response_id"])
+                    return contentInput(item["output"]) || (matched && item["output"] is String)
+                }
+                switch type {
+                case "function_call","custom_tool_call":
+                    if let id=item["call_id"] as? String,nonempty(id) {calls.insert(id)}
+                    return nonempty(item["name"])
+                case "item_reference","reasoning":return nonempty(item["id"]) || nonempty(item["encrypted_content"])
+                case "message",nil:return contentInput(item["content"])
+                default:return contentInput([item])
+                }
+            }
+        case "/v1/chat/completions","/api/chat":
+            guard let messages=body["messages"] as? [Object],!messages.isEmpty else{return false}
+            return messages.allSatisfy { message in
+                guard let role=message["role"] as? String,nonempty(role) else{return false}
+                if role=="assistant",nonempty((message["function_call"] as? Object)?["name"]) {return true}
+                if role=="assistant",let tools=message["tool_calls"] as? [Object],!tools.isEmpty {
+                    for tool in tools {
+                        if let id=tool["id"] as? String,nonempty(id) {calls.insert(id)}
+                        else if !nonempty((tool["function"] as? Object)?["name"]) && !nonempty((tool["custom"] as? Object)?["name"]) {return false}
+                    }
+                    return true
+                }
+                // An empty result must refer to an earlier tool invocation.
+                if role=="tool",let id=message["tool_call_id"] as? String,calls.remove(id) != nil,
+                   message["content"] is String {return true}
+                let content=message["content"]
+                if route=="/api/chat" {return ollamaInput(content,message)}
+                return contentInput(content)
+            }
+        default:return false
+        }
     }
 
     private static func firstValue(_ values:Any?...)->Any? {
@@ -301,14 +404,18 @@ struct LocalRouting {
 
     private func namedImage(_ id:String,video:Bool,unique:Bool=false)throws->LocalModel {
         guard id.utf8.count<=1024,!id.hasPrefix("/"),!id.contains("|") else{throw Rejection.route}
+        let item:LocalModel
         if let exact=named(id).first(where:{$0.isImage && $0.isVideo==video}) {
-            guard !unique || ambiguous[Self.modality(exact)]?.contains(id) != true else{throw Rejection.route}
-            return exact
+            item=exact
+        }else {
+            let key=LocalModel.imageKey(id)
+            guard !key.isEmpty else{throw Rejection.route}
+            let matches=imageModels.filter{$0.isVideo==video && $0.matchesImageKey(key)}
+            guard matches.count==1,images[matches[0].id] != nil else{throw Rejection.route}
+            item=matches[0]
         }
-        let key=LocalModel.imageKey(id)
-        guard !key.isEmpty else{throw Rejection.route}
-        let matches=imageModels.filter{$0.isVideo==video && $0.matchesImageKey(key)}
-        guard matches.count==1,images[matches[0].id] != nil else{throw Rejection.route}
-        return matches[0]
+        // A distinct display alias must not bypass a duplicate public model ID.
+        guard !unique || ambiguous[Self.modality(item)]?.contains(item.name) != true else{throw Rejection.route}
+        return item
     }
 }

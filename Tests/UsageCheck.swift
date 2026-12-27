@@ -1,4 +1,4 @@
-// cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
+// cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 import class AppKit.NSWorkspace
 func checkTimingCounts() {
     let counts:Object=["prompt_tokens":32,"completion_tokens":10,"avg_tok_per_sec":14,"total_time_sec":3]
@@ -71,6 +71,12 @@ func checkSplitCacheHits() {
                          "prompt_tokens_details":["cached_tokens":0]]
     precondition(result([["usage":mismatch]])==UsageCount.response(["usage":["completion_tokens":8]]))
     let hit:Object=["usage":["prompt_cache_hit_tokens":10]],miss:Object=["usage":["prompt_cache_miss_tokens":2]]
+    let stale:Object=["timings":["prompt_n":16,"cache_n":4,"predicted_n":8]]
+    let output:Object=["usage":["completion_tokens":8]]
+    for frames in [[hit,miss,stale,output],[stale,output,miss,hit],[output,hit,miss,stale]] {
+        precondition(result(frames)==expected)
+    }
+    precondition(result([hit,miss,["usage":["prompt_tokens":15,"completion_tokens":8]]])?.cache==0)
     for frames in [[hit,miss],[miss,hit,hit],[["usage":["prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2]]]] {
         let input=UsageCount(calls:1,reported:1,input:2,cache:10,missingOutput:1)
         precondition(result(frames)==input)
@@ -90,6 +96,10 @@ func checkSplitCacheHits() {
         bad["prompt_cache_miss_tokens"]=invalid
         precondition(result([["usage":bad]])==UsageCount.response(partial))
     }
+    let nested:Object=["usage":["input_tokens":12,"output_tokens":8]]
+    precondition(result([["usage":["prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2],"response":nested]])==expected)
+    precondition(result([["usage":["total_tokens":20],"response":["usage":["output_tokens":8]]]])==UsageCount.response(partial))
+    precondition(result([["usage":split,"response":["usage":split]]])==expected)
     for frame:Object in [hits,["response":["usage":["input_tokens_details":["cached_tokens":10]]]],
                          ["usage":["prompt_cache_hit_tokens":10]],["response":["usage":["prompt_cache_hit_tokens":10]]],
                          ["prompt_eval_cached_count":10]] {
@@ -98,6 +108,7 @@ func checkSplitCacheHits() {
         }
     }
     let timing:Object=["timings":["prompt_n":2,"cache_n":10,"predicted_n":8]]
+    precondition(result([hit,miss,timing])==expected)
     for frames in [[detail(0),timing],[timing,detail(0)],[detail(0),timing,counts],[counts,hits,timing,detail(0)]] {
         precondition(result(frames)==UsageCount.response(counts))
     }
@@ -301,6 +312,37 @@ func checkPrivateID() throws {
     }
 }
 try checkPrivateID()
+func checkReplyEvents() throws {
+    let bytes=try Data(contentsOf:URL(fileURLWithPath:"Tests/reply-events.json"))
+    let cases=try JSONSerialization.jsonObject(with:bytes) as! [String:[Object]]
+    for item in cases["success"]! {precondition(!ReplyUsage.failed(item))}
+    for item in cases["failure"]! {precondition(ReplyUsage.failed(item))}
+    for item in cases["events"]! {
+        let responses=item["responses"] as! Bool,success=item["success"] as! Bool
+        let prefix=responses ? "event: response.completed\r\ndata: {\"response\":{":"data: {"
+        let suffix=responses ? "}}\r\n\r\n":",\"choices\":[{\"finish_reason\":\"stop\"}]}\r\n\r\n"
+        let start=prefix+"\"error\":false,\"model\":\"private-path\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50000},\"text\":\""
+        let size=item["bytes"] as! Int
+        let count=size-start.utf8.count-suffix.utf8.count-1
+        let text=String(repeating:"文",count:count/3)+String(repeating:"a",count:count%3)
+        let input=Data((start+text+"\""+suffix+"data: [DONE]\n\n").utf8)
+        var meter=ReplyMeter(streaming:true,responses:responses,publicID:"Glimmer One")
+        var wire=Data()
+        // Split UTF-8 characters and the CRLF terminator across reads.
+        for offset in stride(from:0,to:size-1,by:4093) {
+            wire.append(meter.receive(input[offset..<(size-1)].prefix(4093)))
+        }
+        precondition(!meter.streamEnded && wire.isEmpty)
+        wire.append(meter.receive(input[(size-1)...]))
+        precondition(meter.receive(Data("data: [DONE]\n\n".utf8)).isEmpty)
+        let reply=String(decoding:wire,as:UTF8.self)
+        precondition(meter.streamEnded && !reply.contains("private-path"))
+        precondition(reply.contains("本机模型服务不可用") == !success)
+        if success {precondition(reply.contains("Glimmer One") && reply.contains(text))}
+        precondition(meter.finish().usage?.total==(success ? 50100:nil))
+    }
+}
+try checkReplyEvents()
 for one in [false,true] {
     var meter=ReplyMeter(streaming:true)
     meter.shared=true
@@ -338,6 +380,17 @@ for kind in ["completed","incomplete","failed","cancelled"] {
     let event=Data("event: response.\(kind)\r\ndata: {\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}}\r\n\r\n".utf8)
     precondition(meter.receive(event)==event && meter.streamEnded)
     precondition(meter.terminalUsage?.total==(["completed","incomplete"].contains(kind) ? 9:nil))
+}
+for outer in ["{}", #"{"total_tokens":20}"#, #"{"completion_tokens":true}"#] {
+    var meter=ReplyMeter(streaming:true,responses:true)
+    let event=Data("""
+        event: response.completed
+        data: {"usage":\(outer),"response":{"usage":{"input_tokens":12,"output_tokens":8,"input_tokens_details":{"cached_tokens":10}}}}
+
+
+        """.utf8)
+    precondition(meter.receive(event)==event)
+    precondition(meter.terminalUsage==UsageCount(calls:1,reported:1,input:2,output:8,cache:10))
 }
 // Hold only bounded chat replies. Never lose a prefix or charge the event twice.
 for stream in [false,true] {
@@ -474,6 +527,9 @@ do {try await checkHistoricalUsage()} catch {print("历史用量读取失败",er
     precondition(UsageReport(reopened.rows,period:2,selected:a,models:[a,b]).total.calls==5)
     precondition(UsageReport(reopened.rows,period:2,selected:b,models:[a,b]).total.calls==1)
     precondition(UsageReport(reopened.rows,period:2,selected:a,models:[a]).total.calls==6)
+    let linked=LocalModel(backend:.external,name:"renamed",diskUsageID:a.usageID)
+    let linkedReport=UsageReport(reopened.rows,period:2,selected:linked,models:[linked])
+    precondition(linkedReport.local.calls==4 && linkedReport.lan.calls==1)
     let bad=Data("broken".utf8)
     prefs.set(bad,forKey:key)
     let damaged=UsageBook(prefs)

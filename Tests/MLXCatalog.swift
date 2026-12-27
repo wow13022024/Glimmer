@@ -1,4 +1,4 @@
-// cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift | swift -
+// cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift | swift -
 func checkMLXCatalog() throws {
     let badges=try JSONDecoder().decode([[String]].self,from:Data(contentsOf:URL(fileURLWithPath:"Tests/model-badges.json")))
     for row in badges {
@@ -53,13 +53,36 @@ func checkMLXCatalog() throws {
     }
     let services=fixtures["services"]!
     let rows=services.map{($0[1] as! Object).merging(["id":$0[0],"servicePort":14212]){a,_ in a}}
-    let accepted=Catalog.serviceModels(.compatible,["models":rows]).map(\.name)
+    let listed=Catalog.serviceModels(.compatible,["models":rows])
+    let accepted=listed.map(\.name)
     precondition(accepted==services.filter{$0[2] as! Bool}.map{$0[0] as! String},"\(accepted)")
+    precondition(listed.first{$0.name=="PolyStrata"}?.title=="Qwen4 35B-A3B")
+    let aliasRows:[Object]=[
+        ["id":"qwen4-35b-a3b","type":"engine","servicePort":14212],
+        ["id":"qwen4-35b-a3b","owned_by":"polystrata","display_name":"PolyStrata","servicePort":14212],
+        ["id":"llama.cpp","display_name":"Llama-3.2-3B","size_bytes":Int64(8_000_000_000),"servicePort":14213]]
+    let aliasModels=Catalog.serviceModels(.compatible,["models":aliasRows])
+    precondition(aliasModels.map(\.title)==["Qwen4 35B-A3B","Llama-3.2 3B"] && aliasModels.last?.name=="llama.cpp")
+    let runtimes:[Object]=[["name":"runner","type":"runtime","size":14],["name":"fake","size":true]]
+    precondition(Catalog.serviceModels(.external,["models":runtimes]).isEmpty)
+    let studioRows:[Object]=[["key":"LM Studio","type":"llm"],["key":"MLX","type":"llm","size_bytes":400]]
+    precondition(Catalog.serviceModels(.studio,["models":studioRows]).map(\.name)==["MLX"])
     let quantized=LocalModel(backend:.mlx,name:"qwen4-35b-a3b-mlx-4bit",notes:["4bit"])
     let service=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4")
     precondition(quantized.title=="Qwen4 35B-A3B" && quantized.title==service.title)
     precondition(quantized.badges==["MLX","4bit"] && service.badges==["MLX","NVFP4","DFlash2"])
     precondition(quantized.usageID != service.usageID && quantized.name=="qwen4-35b-a3b-mlx-4bit")
+    var mixedExport=service
+    mixedExport.modelFormat="MLX"
+    let info=fixtures["variants"]!.first{$0[0] as? String==service.name}![1] as! Object
+    mixedExport.readMetadata(info)
+    precondition(mixedExport.badges==["MLX","NVFP4","DFlash2","MXFP8"])
+    precondition(mixedExport.displayTitle(Array(mixedExport.badges.prefix(3)))=="Qwen4 35B-A3B")
+    precondition(mixedExport.name==service.name && mixedExport.usageID==service.usageID)
+    let mixedRows=[ModelListItem(mixedExport)]
+    for query in ["4bit","8bit","MXFP8","NVFP4"] {
+        precondition(ModelListItem.results(mixedRows,query:query,selectedID:nil).count==1,query)
+    }
     var card=service
     card.capabilities=["思考","text","TOOLS","视觉","图像","工具","视频","audio","reasoning","custom"]
     precondition(card.techniques==["OLLAMA","MLX","NVFP4","DFLASH2"])
@@ -76,7 +99,7 @@ func checkMLXCatalog() throws {
     let filtered=ModelListItem.results(list,query:"QWEN4 35B A3B",selectedID:service.id)
     // The GGUF's original filename stays searchable even when its metadata overrides the title.
     precondition(filtered.map(\.id)==[service.id,quantized.id,abbreviated.id])
-    precondition(ModelListItem.results(list,query:"4bit",selectedID:nil).map(\.id)==[quantized.id,abbreviated.id])
+    precondition(ModelListItem.results(list,query:"4bit",selectedID:nil).map(\.id)==[quantized.id,service.id,abbreviated.id])
     precondition(ModelListItem.results(list,query:"Q4_K_M",selectedID:nil).map(\.id)==[abbreviated.id])
     precondition(ModelListItem.results(list,query:"Qwen4 32B",selectedID:nil).map(\.id)==[abbreviated.id])
     precondition(ModelListItem.results(list,query:"   ",selectedID:nil).map(\.id)==list.map(\.id))
@@ -161,6 +184,12 @@ func checkMLXCatalog() throws {
     let hint=Catalog.inspectedMLX(generic)!
     precondition(hint.name=="model" && hint.title=="Qwen4 35B-A3B" && hint.badges==["MLX","4bit"])
     precondition(AppleCLI.family(hint)==nil)
+    let engineFolder=root.appendingPathComponent("mlx_lm")
+    try fm.copyItem(at:generic,to:engineFolder)
+    precondition(Catalog.inspectedMLX(engineFolder)?.title==hint.title)
+    try Data(#"{"model_type":"dflash","architectures":["DFlash2DraftModel"]}"#.utf8).write(to:engineFolder.appendingPathComponent("config.json"))
+    precondition(Catalog.inspectedMLX(engineFolder)==nil)
+    try fm.removeItem(at:engineFolder)
     try Data(#"{"model_type":"llama","_name_or_path":"/tmp/private/file2"}"#.utf8).write(to:generic.appendingPathComponent("config.json"))
     precondition(Catalog.inspectedMLX(generic)?.modelName==nil)
     try fm.removeItem(at:generic)

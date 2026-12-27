@@ -173,3 +173,37 @@ test('旧目录仅声明一种媒体能力时，指定模型也须满足全部�
     assert.equal(pick('see',[audio]),undefined);
     assert.equal(pick('unknown',[audio]),unknown);
 });
+
+test('One 根据内嵌文件类型匹配对话模型，不把附件名或外部链接当成媒体依据',()=>{
+    const chat=(name,...caps)=>({id:name,name,backend:'GGUF',capabilities:['文本',...caps]});
+    const plain=chat('plain'),image=chat('image','视觉'),audio=chat('audio','音频'),video=chat('video','视频');
+    const omni=chat('omni','视觉','音频','视频','工具');
+    const state={selected:plain,models:[plain,image,audio,video,omni],one:true,recent:[]};
+    const file=type=>({type:'file',file:{file_data:'data:'+type+';base64,AQ=='}});
+    const pick=(content,opts={})=>localTarget(state,'/v1/chat/completions',{model:alias,messages:[{role:'user',content}],...opts});
+    const response=opts=>localTarget(state,'/v1/responses',{model:alias,...opts});
+    const clip={type:'input_file',file_url:'data:video/mp4;base64,AQ=='};
+    assert.equal(pick([file('image/jpeg')]),image);
+    assert.equal(pick([file('AUDIO/wav')]),audio);
+    assert.equal(pick([file('image/png'),file('audio/ogg')]),omni);
+    assert.equal(pick([file('video/mp4')],{text_model:'plain'}),undefined);
+    assert.equal(response({input:[clip]}),video);
+    assert.equal(response({prompt:{id:'p',variables:{clip}}}),video);
+    assert.equal(response({input:[{type:'function_call_output',call_id:'id',output:[clip]}]}),omni);
+    assert.equal(pick([file('application/pdf'),{type:'file',file:{filename:'x.png',file_url:'https://example.invalid/x.png'}}]),plain);
+});
+
+test('同名图片或视频的显示别名不能绕过 One 选择器判重，手选后仍可直接使用',()=>{
+    for (const [imageMode,selector,route] of [['both','image_model','/v1/images/generations'],['video','video_model','/v1/videos/generations']]) {
+        const current={id:'a',name:'same',modelName:'Canvas',backend:'Diffusers',imageMode};
+        const other={...current,id:'b',modelName:'Brush'};
+        const state={selected:current,models:[current,other],one:true,recent:[]};
+        const choose=name=>localTarget(state,route,{model:alias,[selector]:name});
+        assert.equal(choose('same'),undefined);
+        assert.equal(choose('Canvas'),undefined);
+        assert.equal(localTarget(state,route,{model:'same'}),current);
+        assert.equal(localTarget(state,route,{model:alias}),current);
+        state.models.pop();
+        assert.equal(choose('Canvas'),current);
+    }
+});

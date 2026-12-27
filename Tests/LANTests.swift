@@ -263,9 +263,29 @@ private func check(_ condition: Bool, _ description: String) throws {
         release=true
         for job in jobs {try check(try await job.value==503,"Unexpected activation result")}
         try check(order==[clip.id,text.id,clip.id,text.id],"Short request blocked or video starved")
+
+        // A preload valid on arrival can lose its public identity before it gets a turn.
+        order.removeAll()
+        release=false
+        let active=Task {try await fetch(chat).0}
+        for _ in 0..<100 where order.isEmpty {try await Task.sleep(for:.milliseconds(5))}
+        let empty=try request(base+"/chat/completions",body:["model":one,"messages":[]])
+        let stale=Task {try await fetch(empty).0}
+        try await Task.sleep(for:.milliseconds(60))
+        server.updateRouting(routing,unified:false)
+        release=true
+        try check(try await active.value==503,"Unexpected active request result")
+        try check(try await stale.value==400 && order==[text.id],"Expired preload reached the engine after a mode switch")
     }
 
     @MainActor static func run() async throws {
+        let cases=URL(fileURLWithPath:#filePath).deletingLastPathComponent().appendingPathComponent("wake-inputs.json")
+        let inputs=try JSONSerialization.jsonObject(with:Data(contentsOf:cases)) as! [[Any]]
+        for row in inputs {
+            var request=row[2] as! Object
+            request["model"]=LANAccess.alias
+            try check(LocalRouting.canActivate(request,route:row[0] as! String)==(row[1] as! Bool),"Wake case failed: \(row)")
+        }
         try check(DeviceActivity(remote:2,local:true).count(includingHost:true)==3,"duplicate self connection")
         try check(DeviceActivity(remote:2).count(includingHost:true)==3,"local API omitted")
         try check(DeviceActivity(remote:2).count()==2,"idle host included")
@@ -340,6 +360,13 @@ private func check(_ condition: Bool, _ description: String) throws {
         for _ in 0..<100 where server.hasEngineRequests {try await Task.sleep(for:.milliseconds(10))}
         try check(!server.hasEngineRequests && !server.activity.generating,"finished SSE still blocks a switch")
         try check(try await final.next()==nil,"SSE did not finish")
+        let (partialStatus,partialBody)=try await fetch(chat(a,"partial-json"))
+        try check(partialStatus==502 && !String(decoding:partialBody,as:UTF8.self).contains("private-partial"),
+                  "truncated upstream JSON was relayed as a successful reply")
+        try check(!server.hasEngineRequests,"interrupted JSON held the queue")
+        let (streamStatus,partialStream)=try await fetch(chat(a,"partial-stream",stream:true))
+        try check(streamStatus==200 && !String(decoding:partialStream,as:UTF8.self).contains("HTTP/"),
+                  "upstream interruption sent a second HTTP response")
         for stream in [false,true] {
             let (_,reply)=try await fetch(chat(a,"engine-error",stream:stream))
             let error=String(decoding:reply,as:UTF8.self)
@@ -500,11 +527,24 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(try await fetch(request(root+"api/show",body:["name":original.model])).0==404,"raw name accepted")
         try check(try await fetch(request(root+"api/show",body:["name":current.model])).0==503,"valid metadata request rejected")
         try check(try await fetch(request(endpoint,body:["model":current.model,"messages":[]])).0==400,"invalid chat woke engine")
+        let blank:Object=["role":"user","content":[["type":"text","text":" "]]]
+        try check(try await fetch(request(endpoint,body:["model":current.model,"messages":[blank]])).0==400,"empty text block woke engine")
+        try check(try await fetch(request(shared.url+"/chat/completions",key:saved,
+                                         body:["model":shared.model,"messages":[blank]])).0==400,"LAN empty text block woke engine")
         try check(try await fetch(request(shared.url+"/chat/completions",key:saved,
                                          body:["model":current.model,"messages":[text]])).0==400,"LAN alias accepted")
         try check(try await fetch(chat(Client(access:shared,key:"invalid"),"strata")).0==401,"unauthorized chat")
         try check(localServer.lastActivity==nil && server.lastActivity==nil && wakes==0,"probe counted as activity")
-        try check(try await fetch(chat(current,"strata")).0==503 && wakes==1,"wake failure missing")
+        pause=true
+        let loading=Task {try await fetch(chat(current,"strata"))}
+        for _ in 0..<100 where hold==nil {try await Task.sleep(for:.milliseconds(10))}
+        let loadingActivity=localServer.activity
+        hold?.resume()
+        hold=nil
+        pause=false
+        try check(loadingActivity.local && !loadingActivity.generating,"local wake should count as one device before generation")
+        try check(try await loading.value.0==503 && wakes==1,"wake failure missing")
+        try check(localServer.activity.count()==0 && localUsage.calls==0,"failed wake left a device or usage behind")
         available=true
         try await checkEngineRelay(current,engineKey:engineKey)
         try check(localServer.lastActivity != nil && wakes==3,"missing local activity")
@@ -552,6 +592,8 @@ private func check(_ condition: Bool, _ description: String) throws {
         }
         var completed=UsageCount()
         try localServer.startLocal(port:taken,backendPort:backend,name:a.model,model:a.model,ollama:true) {completed.add($0)}
+        try check(try await fetch(chat(original,"partial-json")).0==502 && completed.calls==0,
+                  "truncated local reply counted or returned as success")
         for mime in ["text/event-stream","application/x-ndjson","application/json"] {
             let responses=mime=="text/event-stream"
             let path=responses ? "v1/responses":"api/generate"

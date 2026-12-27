@@ -525,7 +525,9 @@ import SQLite3
         precondition(labels == [.off])
         print("Fast MLX retries preserve the failure message and never paint a transient phase")
         let m=Model()
-        m.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
+        let engine=try fixtureEngine()
+        defer {try? fm.removeItem(at:engine)}
+        m.base=engine
         m.folders=[CommandLine.arguments[1]]
         let signals=URL(fileURLWithPath:CommandLine.arguments[2])
         let ollamaPort=Int(CommandLine.arguments[3])!,studioPort=Int(CommandLine.arguments[4])!
@@ -599,7 +601,6 @@ import SQLite3
             throw Issue("timeout")
         }
         // A cached disk entry must reuse the exact live model, without launching an engine.
-        let engine=m.base
         m.base=signals
         try fm.createSymbolicLink(atPath:signals.appendingPathComponent("ollama").path,withDestinationPath:"/usr/bin/false")
         m.models=[file];m.apply(file);m.start();try await wait{m.phase == .ready}
@@ -949,7 +950,8 @@ import SQLite3
         let name="Glimmer-Fixture-"+UUID().uuidString
         func serve(_ port:Int)async throws->Process {
             let p=Process()
-            p.executableURL=engine.appendingPathComponent("lib/ollama/llama-server")
+            // This check specifically requires a discoverable external llama.cpp process.
+            p.executableURL=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!).appendingPathComponent("lib/ollama/llama-server")
             p.arguments=["--offline","--host","127.0.0.1","--port",String(port),"-m",home.appendingPathComponent("Models/本机 测试/Tiny.gguf").path,"--alias",name,"-c","1024"]
             p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
             try p.run()

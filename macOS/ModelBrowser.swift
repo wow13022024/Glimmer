@@ -5,9 +5,69 @@ struct RefreshIcon:View {
     @ObservedObject var m:Model
     @ObservedObject var progress:Model.ScanProgress
     var body:some View {
-        RefreshButton(title:m.phase == .off ? "刷新本机模型":"停止模型后可刷新全部目录",busy:{m.scanning || (m.displayPhase == .off && m.phase != .off)}) {m.scan()}
+        RefreshButton(title:m.phase == .off ? "刷新本机模型":"停止模型后可刷新全部目录",
+                      busy:{m.scanning || m.phase != .off},dimWhenDisabled:m.displayPhase != .off || m.generating) {m.scan()}
             .font(.system(size:16,weight:.medium)).foregroundStyle(accent)
             .disabled(m.phase != .off || m.generating || progress.active)
+    }
+}
+
+struct ModelFeatureLine:View {
+    let value:String
+    let hoverSince:Date?
+    private static let font=NSFont.glimmer(11)
+
+    // Reserve the dots before breaking a cluster. Never leave a separator beside them.
+    static func fit(_ value:String,width:CGFloat)->(prefix:String,travel:CGFloat) {
+        let text=NSMutableAttributedString(string:value,attributes:[.font:font])
+        applyTextTracking(text)
+        let travel=ceil(text.size().width)-width
+        guard travel>0 else{return (value,0)}
+        guard width>12 else{return ("",travel)}
+        let count=CTTypesetterSuggestClusterBreak(CTTypesetterCreateWithAttributedString(text),0,width-12)
+        var prefix=value.prefix(upTo:String.Index(utf16Offset:count,in:value))
+        while let last=prefix.last,last.isWhitespace || "·-_.:/\\–—".contains(last) {prefix=prefix.dropLast()}
+        return (String(prefix),travel)
+    }
+
+    static func offset(travel:CGFloat,elapsed:TimeInterval)->CGFloat {
+        guard travel>0 else{return 0}
+        let pause=0.65,leg=travel/30+pause
+        let phase=max(0,elapsed).truncatingRemainder(dividingBy:2*leg)
+        return -min(travel,30*max(0,min(phase-pause,2*leg-phase)))
+    }
+
+    var body:some View {
+        let text=spacedText(value)
+        text.hidden().frame(maxWidth:.infinity,alignment:.leading)
+            .overlay {
+                GeometryReader { bounds in
+                    let fit=Self.fit(value,width:bounds.size.width)
+                    if fit.travel==0 {
+                        text.fixedSize()
+                    }else{
+                        ZStack(alignment:.leading) {
+                            HStack(spacing:2) {
+                                spacedText(fit.prefix).fixedSize()
+                                FeatureDots(diameter:1.5).offset(y:1)
+                            }.opacity(hoverSince==nil ? 1:0)
+                            if let start=hoverSince {
+                                TimelineView(.animation(minimumInterval:1/60)) { clock in
+                                    text.fixedSize()
+                                        .offset(x:Self.offset(travel:fit.travel,elapsed:clock.date.timeIntervalSince(start)))
+                                }
+                                .blendMode(.plusLighter)
+                                .transition(.opacity)
+                            }
+                        }
+                        // Crossfade without dimming the letters shared by both lines.
+                        .compositingGroup()
+                        .animation(.easeInOut(duration:0.24),value:hoverSince != nil)
+                    }
+                }.clipped()
+            }
+            .centeredText(Font(Self.font)).lineLimit(1).foregroundStyle(.secondary)
+            .accessibilityElement(children:.ignore).accessibilityLabel(value)
     }
 }
 
@@ -15,6 +75,7 @@ private struct ModelRow:View {
     let item:ModelListItem
     let current:Bool
     let choose:()->Void
+    @State private var hoverSince:Date?
     var body:some View {
         Button(action:choose) {
             HStack(spacing:12){
@@ -23,9 +84,8 @@ private struct ModelRow:View {
                     .frame(width:34,height:34).background(.white.opacity(0.055),in:HaloShape.compact)
                 VStack(alignment:.leading,spacing:1){
                     ModelName(item.title).centeredText(.pickerOption)
-                    spacedText(item.features).centeredText(.glimmer(11)).foregroundStyle(.secondary)
-                    spacedText(item.inputs)
-                        .centeredText(.glimmer(11)).foregroundStyle(.secondary)
+                    ModelFeatureLine(value:item.features,hoverSince:hoverSince)
+                    ModelFeatureLine(value:item.inputs,hoverSince:nil)
                 }.lineLimit(1)
                 Spacer(minLength:2)
                 if current {Image(systemName:"checkmark.circle.fill").font(.system(size:17)).foregroundStyle(accent)}
@@ -33,6 +93,8 @@ private struct ModelRow:View {
             .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15) : nil)
             .contentShape(Rectangle())
         }.buttonStyle(QuietButton())
+            .onHover {hoverSince=$0 ? .now:nil}
+            .onDisappear {hoverSince=nil}
             .accessibilityValue(current ? "已选择" : "")
     }
 
@@ -64,12 +126,17 @@ struct ModelBrowser:View {
     @State private var folders=false
     private var footer:some View {
         let stopped=m.phase == .off
+        let showManager = !folders && !m.folders.isEmpty
+        let hardware = HStack(spacing:0) {
+            ModelName(Self.processor)
+            spacedText(Self.memory).fixedSize()
+        }
         return HStack(spacing:10) {
             Button {
                 if m.manageFolder() {folders=false;clearSearch()}
             } label:{
                 lucideIcon("folder-plus",size:19).frame(width:26,height:26).contentShape(Rectangle())
-            }.buttonStyle(QuietButton()).foregroundStyle(accent)
+            }.buttonStyle(QuietButton(dimWhenDisabled: !m.selectable)).foregroundStyle(accent)
                 .disabled(!m.selectable || m.scanning)
                 .accessibilityLabel("添加目录")
                 .help(stopped ? "添加目录，右键指定 MLX 环境":"添加目录，只扫描新目录")
@@ -80,16 +147,17 @@ struct ModelBrowser:View {
                         Button("恢复自动选择"){m.chooseMLXEnvironment(automatic:true)}.disabled(!stopped || m.scanning)
                     }
                 }
-            if !folders && !m.folders.isEmpty {
+            if showManager {
                 Button {folders=true} label:{
                     lucideIcon("folder-cog",size:19)
                         .frame(width:26,height:26).contentShape(Rectangle())
                 }.buttonStyle(QuietButton()).foregroundStyle(.secondary)
                     .accessibilityLabel("管理目录").help("管理目录")
             }
-            HStack(spacing:0) {
-                ModelName(Self.processor)
-                spacedText(Self.memory).fixedSize()
+            // Balance the extra 26 pt button and 10 pt gap only when the full label fits.
+            ViewThatFits(in:.horizontal) {
+                hardware.fixedSize().padding(.trailing,showManager ? 36:0)
+                hardware
             }
             .centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary)
             .frame(maxWidth:.infinity).layoutPriority(-1)
@@ -132,10 +200,11 @@ struct ModelBrowser:View {
                                 Spacer()
                                 Button{m.manageFolder(p);if m.folders.isEmpty{folders=false;filtering=true}}label:{
                                     Image(systemName:"minus.circle")
-                                }.buttonStyle(QuietButton()).disabled(m.phase != .off || m.scanning).help("从列表移除")
+                                }.buttonStyle(QuietButton(dimWhenDisabled:m.phase != .off))
+                                    .disabled(m.phase != .off || m.scanning).help("从列表移除")
                             }.padding(12).haloSurface(HaloShape.row).scrollEntry()
                         }
-                    }.coordinateSpace(name:"entryList")
+                    }
                 }
             }else{
                 let results=pastedPort==nil ? m.modelList(search):[]
@@ -158,7 +227,7 @@ struct ModelBrowser:View {
                     Button{connect(port)}label:{
                         Label(connecting ? "正在连接":"接入本机",systemImage:"network")
                             .frame(maxWidth:.infinity).padding(14).haloSurface(HaloShape.row)
-                    }.buttonStyle(QuietButton()).foregroundStyle(accent).disabled(connecting || m.scanning)
+                    }.buttonStyle(QuietButton(dimWhenDisabled:false)).foregroundStyle(accent).disabled(connecting || m.scanning)
                     Spacer()
                 }else if results.isEmpty {
                     Text(m.models.isEmpty ? "未发现可启动的本机模型":"没有匹配的模型")
@@ -169,7 +238,7 @@ struct ModelBrowser:View {
                             ForEach(results){item in
                                 ModelRow(item:item,current:m.selected?.id==item.id){choose(item.model)}.scrollEntry()
                             }
-                        }.padding(1).coordinateSpace(name:"entryList")
+                        }.padding(1)
                     }
                     // Three full rows, two gaps and one point at either edge.
                     .frame(height:3*62 + 2*7 + 2)

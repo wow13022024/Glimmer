@@ -142,7 +142,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     }
     var shareStatus:String {shareStatus(currentShare)}
     func shareStatus(_ share:ShareSession)->String {
-        let devices=share.activity.count(includingHost:phase == .ready && (generating || localInUse))
+        let devices=share.activity.count(includingHost:localInUse || (phase == .ready && generating))
         if devices>0 {return "当前连接 \(devices) 台设备"}
         guard shareEnabled else{return "开启后可供局域网设备访问"}
         guard share.access != nil else {
@@ -393,7 +393,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     func disableRouting() {
         routingEnabled=false
         cancelLaunchTask()
-        checking?.cancel()
+        checking?.cancel();checking=nil
         localAPI.stop()
         listeningPort=nil
         closeShares()
@@ -859,8 +859,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         return enginePort
     }
     private func oneClient(_ entries:[OpenCodeEndpoint])->OpenCodeEndpoint? {
-        let matches=entries.filter{$0.models==[LANAccess.alias]}
-        return matches.count==1 ? matches[0]:nil
+        OpenCodeEndpoint.one(entries,catalog:models)
     }
     private func portFor(_ model:LocalModel?,entries:[OpenCodeEndpoint]?=nil)->Int {
         if let listeningPort {return listeningPort}
@@ -1422,7 +1421,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             }
             let changedList=models != updated
             if changedList { models=updated }
-            if changedList || !hasCatalog {library.save(models,prepared:result.prepared)}
+            if changedList || !hasCatalog {library.save(models,prepared:result.prepared,fullScan:folder==nil)}
             let picked=selected?.id != initial
             let next=chosen.map{updated[$0]}
             if selected != next {apply(next,entries:result.entries)}
@@ -1547,7 +1546,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         guard selectable else{return}
         cancelLaunchTask()
         if phase == .off || selected?.id==model.id {rememberConnection(model)}
-        checking?.cancel()
+        checking?.cancel();checking=nil
         if phase == .off && !scanning {checkRunning(only:model)}
         guard model.id != selected?.id else{return}
         if phase == .ready {
@@ -1559,6 +1558,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             }
             guard !servingRequest() else{return}
             checking=Task {
+                // A cancelled preflight may already have a replacement.
+                defer {if !Task.isCancelled {checking=nil}}
                 do {
                     let headers=switchHeaders(model)
                     _=try await resolve(model,headers:headers)
@@ -1900,7 +1901,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         if let testIdleDelay {interval=testIdleDelay}
         #endif
         idleTimer.start(interval:interval,servers:[localAPI,sharing.server,oneSharing.server],
-                        busy:{ [weak self] in self?.generating==true }) { [weak self] in
+                        busy:{ [weak self] in self?.generating==true || self?.checking != nil }) { [weak self] in
             self?.parkEngine()
         }
     }
@@ -1937,11 +1938,21 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         let switching=selected?.id != id
         let change=one != nil && one != unifiedAccess
         if switching || change {
-            let previous=selected?.id,session=sessionID,state=phase,mode=unifiedAccess
+            guard mayWake else{return nil}
+            let previous=selected?.id,session=sessionID,mode=unifiedAccess
+            // A manual launch or auto-connect can be ahead of the first API client.
+            // Only continue from that same session, never from a failed or stopped load.
+            if phase == .starting || phase == .loading {
+                await work?.value
+                guard phase == .ready else{return nil}
+            }else if let wakeTask {
+                guard await wakeTask.value else{return nil}
+            }
+            let state=phase
             func canSwitch()->Bool {
                 // The requesting relay serializes model changes. Never interrupt the other relay.
                 valid() && (share==nil || (one==true && mode && share==oneSharing.id)) &&
-                    mayWake && selectable && !waking && unifiedAccess==mode &&
+                    selectable && !waking && unifiedAccess==mode &&
                     phase==state && selected?.id==previous && sessionID==session && pending==nil &&
                     !(share==nil ? currentShare.server:localAPI).blocksSwitch(one:one==true && mode)
             }
@@ -1965,7 +1976,16 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 pending=(target,headers)
                 // Disconnect a pre-existing external instance without killing it.
                 stop(releaseControl:false,onDemand:true)
-                await stoppingTask?.value
+                await withTaskCancellationHandler {
+                    await stoppingTask?.value
+                } onCancel: { [weak self] in
+                    // Finish releasing the old engine, but revoke this client's pending launch.
+                    Task { @MainActor in
+                        guard let self,self.sessionID==session,self.phase == .stopping,
+                              self.pending?.model.id==id else{return}
+                        self.pending=nil
+                    }
+                }
             }else {
                 apply(target,onDemand:true)
                 start(entries:nil,headers:headers,existing:nil,onDemand:true)

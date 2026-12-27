@@ -13,7 +13,7 @@ const {Activation,launchChild,stopChild,memoryPressure,waitForRelease,cancelIdle
 const {OneQueue}=require('./scheduler.cjs');
 const {ViewState}=require('./view-state.cjs');
 const strata=require('./strata.cjs');
-const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,detectTags,exactQuant,entry,entryID,cleanName,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,detectTags,exactQuant,entry,entryID,cleanName,isEngineName,validModelTitle,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
 const {ggufHeader,inspectOllamaWeight,inspectGGUF,auxiliary}=require('./gguf.cjs');
 const images=require('./images.cjs');
 const direct=require('./engines.cjs');
@@ -22,10 +22,10 @@ const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
 const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
-const catalogVersion=6;
+const catalogVersion=7;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
-const {profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,apiOwner,apiID,combine,listServices,mistralModels}=require('./service-catalog.cjs');
+const {profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels}=require('./service-catalog.cjs');
 const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
 const fileEngines=new Set(['InferSSD','Basalt-Ada','mistral.rs']);
@@ -340,8 +340,8 @@ class Backend {
         this.albums=new Map();
         try {images.History.cleanSessions(dataDir);} catch {} // Retry inaccessible remnants on next launch.
         this.revision=0;
-        const catalog=Array.isArray(saved?.catalog) && saved.catalog.every(m=>m && cleanName(m.name) &&
-            (m.modelName===undefined || ([GG,API,'Seppia','OpenVINO','InferSSD','mistral.rs'].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
+        const cached=Array.isArray(saved?.catalog) && saved.catalog.every(m=>m && cleanName(m.name) &&
+            (m.modelName===undefined || ([GG,API,...managed].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
             (m.layerPrecisions===undefined || (Array.isArray(m.layerPrecisions) && m.layerPrecisions.length<=16 &&
                 m.layerPrecisions.every(v=>typeof v==='string' && v.length<=32 && exactQuant(v)))) &&
             (m.detectedTags===undefined || (Array.isArray(m.detectedTags) && m.detectedTags.every(v=>typeof v==='string' && v.length<=32))) &&
@@ -355,17 +355,24 @@ class Backend {
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
             Array.isArray(m.badges) && Array.isArray(m.capabilities))
             ? saved.catalog:null;
+        const engineOnly=m=>m.backend===API ? isEngineName(m.name) && !validModelTitle(m.modelName) :
+            (m.backend===LM || m.backend===LIVE) && !(Number.isSafeInteger(m.size) && m.size>0) && isEngineName(m.name);
+        // Unchanged arrays stay linked to the preferences cache, avoiding a full rewrite on every launch.
+        const catalog=cached?.some(engineOnly) ? cached.filter(m=>!engineOnly(m)):cached;
+        if (catalog && saved.catalogVersion!==catalogVersion) this.upgradeFrom=saved.catalogVersion ?? 0;
         if (catalog) for (const item of catalog) {
             // Older scanners could persist only the first part of a hyphenated label.
             if (item.quant && (item.backend===ST || /\.(?:basalt|seppia)$/i.test(item.path))) {
                 const full=nameQuant(item.backend===ST ? item.name:item.path);
                 if (full?.startsWith(item.quant+'_')) item.quant=full;
             }
+            const title=item.modelName;
             readMetadata(item);
+            if (title!==item.modelName) this.preferences.invalidate();
         }
         // Keep explicitly added ports even when a manual refresh finds their service offline.
         const portsSaved=Array.isArray(saved?.apiPorts) ? saved.apiPorts :
-            (catalog || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
+            (cached || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
         this.apiPorts=new Set(portsSaved.filter(portsAPI.valid).slice(-12));
         this.apiRoutes=Array.isArray(saved?.apiRoutes) ? saved.apiRoutes.filter(r=>portsAPI.valid(r?.upstream) &&
             portsAPI.valid(r.proxy) && r.upstream!==r.proxy && typeof r.owner==='string').slice(-12):[];
@@ -499,7 +506,7 @@ class Backend {
         return token;
     }
     syncDevices(notify=false) {
-        const local=this.s.phase==='ready' && !!(this.s.generating || this.track?.localActive);
+        const local=!!(this.local?.inUse() || (this.s.phase==='ready' && this.s.generating));
         const count=this.lan ? this.lan.deviceCount(local):Number(local);
         const field=this.s.unifiedAccess ? 'oneShareDevices':'shareDevices';
         if (this.s[field]===count) return;
@@ -566,7 +573,6 @@ class Backend {
             this.preflight?.abort();
             if (this.track?.next?.request) this.track.next=null;
             this.local?.disconnect();
-            if (this.track) this.track.localActive=false;
         } else if (this.track) this.track.one=one;
         this.closeShare(!one);
         return true;
@@ -658,8 +664,10 @@ class Backend {
         this.syncDevices();
         this.notify('state',this.snapshot());
     }
-    save() {
-        const prefs={catalogVersion,lastId:this.lastId,lastName:this.lastName,recentModels:this.recent,
+    save(fullScan=false) {
+        // Settings and partial scans must not discard the old catalog or finish its upgrade.
+        if (fullScan) this.upgradeFrom=undefined;
+        const prefs={catalogVersion:this.upgradeFrom ?? catalogVersion,lastId:this.lastId,lastName:this.lastName,recentModels:this.recent,
             autoCheckUpdates:this.s.autoCheckUpdates,
             idleEnabled:this.s.idleEnabled,idleMinutes:this.s.idleMinutes,
             glimmerOneEnabled:this.s.unifiedAccess || !!this.restoreOne,unifiedPort:this.restoreOne?.port ?? this.s.unifiedPort,pendingOnePort:this.pendingOnePort,
@@ -668,7 +676,7 @@ class Backend {
             autoConnect:this.s.autoConnect,contexts:[...this.contexts],imageSettings:[...this.imageSettings],folders:this.s.folders,
             apiPorts:[...this.apiPorts],apiRoutes:this.apiRoutes,legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
         try {
-            this.preferences.write(prefs,this.s.catalogReady ? this.s.models:undefined);
+            this.preferences.write(prefs,this.s.catalogReady || this.upgradeFrom!==undefined ? this.s.models:undefined);
             if (this.s.error===saveError) this.s.error='';
             this.savePending=false;
             return true;
@@ -676,9 +684,7 @@ class Backend {
     }
     clientFor(item,entries=portsAPI.configs(this.home,this.env)) {
         if (!this.s.unifiedAccess) return portsAPI.binding(entries,item,this.s.models);
-        // Keep dedicated provider addresses independent of automatic model requests.
-        const clients=entries.filter(e=>e.models.length===1 && e.models[0]===alias);
-        if (clients.length===1) return clients[0];
+        return portsAPI.oneBinding(entries,alias,this.s.models);
     }
     portFor(item,client) {
         if (this.local) return this.local.port;
@@ -943,7 +949,7 @@ class Backend {
                 this.s.endpoint='http://'+HOST+':'+this.portFor(next,this.clientFor(next,entries));
             }
             if (notice) this.s.error=notice;
-            this.save();
+            this.save(!folder && !apiPort);
             return true;
         } finally {if (active()) this.push({scanning:false});}
     }
@@ -1172,7 +1178,7 @@ class Backend {
         if (item.backend===API) {
             const found=await portsAPI.listeners();
             signal.throwIfAborted();
-            const matches=m=>m.id===item.name && localChat(m) && (item.owner===undefined || apiOwner(m)===item.owner);
+            const matches=m=>m.id===item.name && catalogChat(m) && (item.owner===undefined || apiOwner(m)===item.owner);
             const service=async (meta,listing)=>{
                 const port=meta.servicePort;
                 if (llamaAPI(item.apiEngine) && listing.models.length===1 &&
@@ -1314,6 +1320,8 @@ class Backend {
         const waking=!!track.closeLocal;
         if (!waking && item.backend!==GG) this.push({phase:'loading'});
         const plan=prepared || await this.resolveEngine(item,signal);
+        // A failed wake keeps this track for retries. Commit ownership only after validation.
+        let control;
         signal.throwIfAborted();
         if (plan.fresh || profileEngines.has(item.backend) && plan.exe) {
             if (plan.fresh) {
@@ -1340,7 +1348,7 @@ class Backend {
                     throw new NoticeError('本机引擎已变化 请刷新模型列表');
                 track.upstreamKey=await this.serviceKey(track.port,found);
                 if (authVariables.has(engine) || (engine==='mistralrs' && item.backend==='mistral.rs'))
-                    track.control=await acquireService(track,plan,engine);
+                    control=await acquireService(track,plan,engine);
             }
             if (!waking && !this.local && this.s.unifiedPort) await freePort(this.ports.ollama,track.clientPort,true,track.port);
             if (item.backend===GG || fileEngines.has(item.backend)) track.instance=plan.instance;
@@ -1363,7 +1371,7 @@ class Backend {
         const name=item.name;
         const warmProfile=profileEngines.has(item.backend) && (item.backend!==ST || !track.child || track.lazy);
         if (item.backend===API || managed.has(item.backend) || item.backend===GG || warmProfile) {
-            track.borrowed=!track.child && !track.control;
+            track.borrowed=!track.child && !control;
             if (item.backend===GG && track.child) {
                 const meta=await request(track.port,'/props',null,{signal,timeout:1500}).catch(()=>null);
                 signal.throwIfAborted();
@@ -1416,6 +1424,7 @@ class Backend {
             track.actual=model.context_length || null;
         }
         signal.throwIfAborted();
+        track.control=control;
     }
     async load(track,prepared) {
         const {item,signal}=track;
@@ -1468,11 +1477,7 @@ class Backend {
                 activate:(item,signal,generation,one)=>this.activateRequest(item,signal,generation,false,one),
                 imageSize:item=>this.mediaDefaults(item),
                 onUsage:(item,count)=>this.usage.record(item,'chat',count),
-                onActivity:active=>{
-                    if (!this.track || this.track.signal.aborted) return;
-                    this.track.localActive=active;
-                    this.syncDevices(true);
-                }
+                onActivity:()=>this.syncDevices(true)
             }));
             if (this.closed) {local();throw new NoticeError('软件正在退出');}
             return this.local=local;
@@ -1524,7 +1529,7 @@ class Backend {
             if (!available() || this.s.sleeping) throw new RequestError(503,'模型尚未就绪');
             return this.gateway(this.track);
         }
-        const change=one!==this.s.unifiedAccess;
+        const mode=this.s.unifiedAccess,change=one!==mode;
         if (this.activating) {
             if (this.activating.item!==item || this.activating.one!==one) busy();
             await this.activating.join(signal);
@@ -1537,6 +1542,15 @@ class Backend {
             const preparing=request.run(async()=>{
                 if (item===this.s.selected && !change)
                     return this.s.phase==='off' ? this.start(null,false,true):this.track.loading;
+                // A manual launch or auto-connect may already own the loader. Wait for that
+                // session only and recheck the client before switching the engine or mode.
+                const track=this.track;
+                if (track && (this.s.phase==='starting' || this.s.phase==='loading' || this.s.waking)) {
+                    await (track.wake || track.loading);
+                    if (!request.wanted() || this.closed || this.track!==track || track.signal.aborted ||
+                        this.s.phase!=='ready' || this.s.sleeping || this.s.unifiedAccess!==mode ||
+                        !this.s.models.includes(item) || (remote && remote!==this.lan)) return;
+                }
                 if (!['off','ready'].includes(this.s.phase) || this.s.generating || this.switchingBlocked(request)) busy();
                 if (!available()) return this.select(item.id,request);
                 if (this.s.sleeping) await this.wake(this.track);
@@ -1639,6 +1653,7 @@ class Backend {
             this.push({sleeping:false,waking:false,borrowed:track.borrowed,actualContext:track.actual,
                 readySince:track.borrowed ? null:Date.now()});
             this.armIdle(track);
+            if (track.control) this.watchControl(track);
         } catch (error) {
             if (!track.signal.aborted) {
                 await this.unload(track);
@@ -1648,8 +1663,9 @@ class Backend {
         }
     }
     watchControl(track) {
-        track.watch=setTimeout(async()=>{
-            const current=()=>this.track===track && this.s.phase==='ready' && !track.signal.aborted;
+        const watch=track.watch=setTimeout(async()=>{
+            // A failed stop may have restarted monitoring while the old owner check was pending.
+            const current=()=>track.watch===watch && this.track===track && this.s.phase==='ready' && !track.signal.aborted;
             if (!current()) return;
             // A zero signal tests process liveness without periodically launching PowerShell.
             let alive=true;

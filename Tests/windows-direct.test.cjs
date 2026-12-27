@@ -81,11 +81,11 @@ function engine(){
         } else json({model:id,choices:[{message:{content:'好'}}],usage});
     }).listen(port,'127.0.0.1');
 }
-function basaltFile(){
+function basaltFile(modelName='Qwen4-35B-A3B'){
     const page=2*1024*1024,buf=Buffer.alloc(3*page+1);
     buf.write('BASALTMF');buf.writeUInt32LE(2,8);buf.writeUInt32LE(3,12);
     buf.writeBigUInt64LE(BigInt(buf.length),16);
-    const meta=JSON.stringify({name:'Qwen4-35B-A3B',gguf_kv:{'general.architecture':'qwen4','qwen4.context_length':40960}});
+    const meta=JSON.stringify({name:modelName,gguf_kv:{'general.architecture':'qwen4','qwen4.context_length':40960}});
     for (const [i,name] of ['meta','tokenizer/vocab.json','gguf'].entries()) {
         const row=64+i*128;
         buf.write(name,row);
@@ -329,6 +329,17 @@ test('mistral.rs 进程更换、目录身份失效、变为多模型以及退出
     assert(!state.ops.includes('unload'));
     assert.equal(state.status,'loaded');
 });
+test('封装权重误将引擎写入标题时以文件名展示，启动别名不变',options,async t=>{
+    const {home,b,opts}=await fixture(t);
+    const dir=path.join(home,'extra');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir,'Qwen4-35B-A3B.basalt'),basaltFile('Basalt'));
+    const item=(await b.invoke('addFolder',dir)).models.find(m=>m.name==='Basalt');
+    assert.equal(item.modelName,'Qwen4-35B-A3B');
+    const cached=new Backend(opts);
+    try {assert.equal(cached.s.models.find(m=>m.id===item.id)?.modelName,item.modelName);}
+    finally {await cached.invoke('quit');}
+});
 test('通用目录优先使用配置中的展示名，保留 OpenVINO 启动 ID 与缓存',options,async t=>{
     const {home,b,models,opts}=await fixture(t);
     const dir=path.join(home,'extra','weights');
@@ -340,6 +351,10 @@ test('通用目录优先使用配置中的展示名，保留 OpenVINO 启动 ID 
     assert.deepEqual(item.capabilities,['文本','工具','思考']);
     assert.equal(item.modelName,'qwen3-8b-int4');
     assert.deepEqual(item.badges,['OpenVINO','INT4']);
+    const folder=path.join(home,'extra','LM Studio');
+    fs.cpSync(dir,folder,{recursive:true});
+    const alias=(await b.invoke('addFolder',folder)).models.find(m=>m.name==='LM-Studio');
+    assert.equal(alias.modelName,'qwen3-8b-int4');
     const cached=new Backend(opts);
     try {assert.equal(cached.s.models.find(m=>m.id===item.id)?.modelName,item.modelName);}
     finally {await cached.invoke('quit');}

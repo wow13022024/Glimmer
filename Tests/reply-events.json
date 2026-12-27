@@ -1,0 +1,23 @@
+{
+  "success": [
+    {"error": false},
+    {"error": null, "response": {"error": false}},
+    {"error": false, "response": {"error": null, "status": "completed"}}
+  ],
+  "failure": [
+    {"error": true},
+    {"error": 0},
+    {"error": "false"},
+    {"error": false, "response": {"error": {"message": "private-path"}}},
+    {"error": false, "status": "cancelled"},
+    {"response": {"error": false, "status": "failed"}},
+    {"error": false, "choices": [{"finish_reason": "error"}]}
+  ],
+  "events": [
+    {"responses": false, "bytes": 262144, "success": true},
+    {"responses": false, "bytes": 262145, "success": false},
+    {"responses": true, "bytes": 270197, "success": true},
+    {"responses": true, "bytes": 1048576, "success": true},
+    {"responses": true, "bytes": 1048577, "success": false}
+  ]
+}

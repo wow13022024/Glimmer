@@ -18,7 +18,7 @@ extension Model {
         let (code,reply)=try await response(route,["model_id":id],at:nil,timeout:unload ? 15:4)
         if code==409 {throw Issue("模型正在使用 请稍后停止")}
         if [401,403,404,405,501].contains(code) {return nil}
-        guard code==200,reply["error"]==nil || reply["error"] is NSNull,
+        guard code==200,!ReplyUsage.hasError(reply),
               reply["model_id"] as? String==id,let status=Catalog.status(reply)
         else{throw Issue("未确认引擎模型状态")}
         return status
@@ -34,7 +34,7 @@ extension Model {
         try await checkOwner()
         let model=chatName
         let listing=try await json("/v1/models",timeout:4)
-        guard listing["error"]==nil || listing["error"] is NSNull else{throw Issue("未确认引擎模型状态")}
+        guard !ReplyUsage.hasError(listing) else{throw Issue("未确认引擎模型状态")}
         let listed=listing["data"] as? [Object] ?? []
         let rows=control.engine == .mistralrs ? Catalog.mistralRows(listed):listed.filter{$0["alias_of"]==nil || $0["alias_of"] is NSNull}
         let matches=rows.filter{$0["id"] as? String==model}
@@ -66,7 +66,7 @@ extension Model {
             // The model may have changed while probing the unload endpoint.
             try await checkOwner()
             let fresh=try await json("/v1/models",timeout:4)
-            guard fresh["error"]==nil || fresh["error"] is NSNull,
+            guard !ReplyUsage.hasError(fresh),
                   let items=fresh["data"] as? [Object] else{throw Issue("未确认引擎模型状态")}
             let direct=items.filter{$0["alias_of"] as? String != model}
             guard direct.count==1,let row=direct.first,row["id"] as? String==model,
@@ -75,11 +75,11 @@ extension Model {
             guard await Task.detached(operation:{await control.stopWorker()}).value else{throw Issue("未确认引擎停止")}
             return
         }
-        guard code==200,reply["error"]==nil || reply["error"] is NSNull,(reply["model"] as? String ?? model)==model,
+        guard code==200,!ReplyUsage.hasError(reply),(reply["model"] as? String ?? model)==model,
               reply["success"] as? Bool==true || reply["unloaded"] as? Bool==true ||
                 ["unloaded","not loaded"].contains(Catalog.status(reply) ?? "") else{throw Issue("未确认引擎卸载模型")}
         let after=try await json("/v1/models",timeout:4)
-        guard after["error"]==nil || after["error"] is NSNull,
+        guard !ReplyUsage.hasError(after),
               let remaining=after["data"] as? [Object],remaining.allSatisfy({item in
             guard let id=item["id"] as? String else{return false}
             return id != model || ServiceCatalog.activity(item) == .unloaded

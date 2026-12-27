@@ -87,6 +87,31 @@ test('父目录扫描只替换能遍历到的模型，移除重叠目录按剩�
     await b.invoke('quit');
 });
 
+test('引擎名不是模型，真实模型保留服务 ID，已验证的本地权重不按名称删除',()=>{
+    const {combine}=require('../Windows/service-catalog.cjs');
+    const {rules}=require('../Windows/model-metadata.cjs');
+    const names=['Llama','Mistral','Qwen4-35B-MLX','mlx-community/Qwen4','OpenVINO/Qwen3-int4','Strata-Qwen4','default'];
+    const rows=[
+        ...rules.engineIdentifiers.map(id=>({id,object:'model'})),
+        ...rules.engineTasks.map(type=>({type,id:'fake-'+type})),
+        {id:'C:\\bin\\llama-server.EXE'},{id:'org/MLX_LM.Server.py'},{id:'  LM Studio.app  '},{id:'Ollama:latest'},
+        {id:'other-service',task:'  Backend '},{id:'qwen4',owned_by:'polystrata',display_name:'PolyStrata'},
+        {id:'Strata',display_name:'Qwen4'},{id:'llama.cpp',display_name:'default',is_loaded:true},
+        {id:'vLLM',display_name:'Qwen4-35B',size:'8'},{id:'vLLM',display_name:'MLX',size:128},
+        {id:'Basalt-Ada',display_name:'Qwen4-35B',is_ready:true},
+        {id:'mistral.rs',display_name:'Mistral Small',size_bytes:42},
+        ...names.map(id=>({id}))
+    ];
+    const models=combine([],null,null,{models:rows.map(m=>({...m,servicePort:15432}))});
+    assert.deepEqual(models.map(m=>m.name).sort(),[...names,'qwen4','Basalt-Ada','mistral.rs'].sort());
+    assert.equal(models.find(m=>m.name==='Basalt-Ada').modelName,'Qwen4-35B');
+    assert.equal(models.find(m=>m.name==='mistral.rs').modelName,'Mistral Small');
+    assert.equal(models.find(m=>m.name==='qwen4').modelName,undefined);
+    assert.deepEqual(combine([],{models:[{name:'Ollama',size:400},{name:'worker',size:400,type:'engine'}]},
+        {models:[{key:'LM Studio',type:'llm'},{key:'MLX',type:'llm',size_bytes:400},
+            {key:'runtime',type:'llm',task:'runtime'}]}).map(m=>m.name).sort(),['MLX','Ollama']);
+});
+
 test('相同名称的无效、嵌入或远程记录不遮挡后续本机对话模型',async t=>{
     const {combine,listServices}=require('../Windows/service-catalog.cjs');
     const {once}=require('node:events');
@@ -96,8 +121,8 @@ test('相同名称的无效、嵌入或远程记录不遮挡后续本机对话�
             {model:'same',size:20,capabilities:['completion']}]},
         '/api/v1/models':{models:[
             {key:'same',type:'embedding'},{key:'same',type:'llm',size_bytes:30}]},
-        '/v1/models':{data:[
-            {id:{toString:null}},{id:'other',state:{value:' FAILED '}},{id:'same',state:{value:'loaded'}}]}
+        '/v1/models':{error:false,data:[
+            {id:{toString:null}},{id:'other',state:{value:' FAILED '}},{id:'same',type:'engine'},{id:'same',state:{value:'loaded'}}]}
     };
     const service=require('node:http').createServer((req,res)=>res.end(JSON.stringify(lists[req.url])));
     service.listen(0,'127.0.0.1');
@@ -109,10 +134,20 @@ test('相同名称的无效、嵌入或远程记录不遮挡后续本机对话�
     assert.deepEqual(combine([],ollama).map(m=>m.size),[20]);
     assert.deepEqual(combine([],null,studio).map(m=>m.size),[30]);
     assert.deepEqual(combine([],null,null,api).map(m=>m.name),['same']);
+    assert.equal(api.models.find(m=>m.id==='same').state.value,'loaded');
+    lists['/v1/models'].data=[{id:'vllm'},{id:'vllm',is_loaded:true,display_name:'Qwen4'},{id:'llama-server'}];
+    const engines=await probe('compatible');
+    assert.equal(engines.models.length,2);
+    assert.equal(engines.ambiguous.size,1);
+    assert.deepEqual(combine([],null,null,engines).map(m=>m.modelName),['Qwen4']);
     lists['/v1/models'].data=[null,{id:'same'}];
     const incomplete=await probe('compatible');
     assert.equal(incomplete.models.length,2); // No proof of exclusive ownership.
     assert.deepEqual(combine([],null,null,incomplete).map(m=>m.name),['same']);
+    for (const error of [true,0,'failed',{message:'invalid'}]) {
+        lists['/v1/models'].error=error;
+        assert.equal((await probe('compatible')).models.length,0);
+    }
 });
 
 test('PolyStrata 改名目录只核对服务入口、解释器或紧随的模型配置',async()=>{

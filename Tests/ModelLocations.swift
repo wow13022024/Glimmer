@@ -1,4 +1,4 @@
-// cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/ModelLocations.swift | swift -
+// cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/ModelLocations.swift | swift -
 // 56-byte safetensors header and one U8 weight.
 private let mlxWeightFixture="8\0\0\0\0\0\0\0"+#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#+"   x"
 // GGUF v3 fixture with short text fields and optional uint16 split metadata.
@@ -66,6 +66,13 @@ func checkModelLocations() throws {
     try write(probe,ggufFixture(contexts:[("llama",96),("vision",64)]))
     let lateArch=LocalModel(backend:.gguf,name:"probe",path:probe.path)
     precondition(Catalog.inspectedGGUF(lateArch)?.maxContext==96)
+    try write(probe,ggufFixture(title:"llama.cpp"))
+    let named=Catalog.inspectedGGUF(.init(backend:.gguf,name:"DeepSeek-R1-Distill",path:probe.path))
+    precondition(named?.name=="DeepSeek-R1-Distill" && named?.modelName==nil)
+    let emptyEngine=base.appendingPathComponent("mlx_lm")
+    try write(emptyEngine.appendingPathComponent("mlx_lm.server"),"#!/bin/sh")
+    try write(emptyEngine.appendingPathComponent("config.json"),#"{"model_type":"llama"}"#)
+    precondition(manual(emptyEngine).isEmpty)
     try write(probe,ggufFixture(title:"Qwen4 35B Uncensored",format:15))
     let variant=Catalog.inspectedGGUF(.init(backend:.gguf,name:"qwen4-35b-a3b-abliterated",path:probe.path))!
     precondition(variant.title=="Qwen4 35B-A3B" && variant.badges==["GGUF","Q4_K_M","去审查"])
@@ -279,7 +286,7 @@ func checkForkKeys() throws {
 }
 try checkForkKeys()
 
-// Optional live check on an indexed Mac: cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/ModelLocations.swift | GLIMMER_TEST_SPOTLIGHT=1 swift -
+// Optional live check on an indexed Mac: cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/ModelLocations.swift | GLIMMER_TEST_SPOTLIGHT=1 swift -
 func checkSpotlightLocations() throws {
     let dir=URL(fileURLWithPath:"/Users/Shared").appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])

@@ -75,6 +75,17 @@ test('视频只让行一次，同模型对话可立即共用当前引擎，其�
     (await chat)();
 });
 
+test('空预载不占用视频为真实对话保留的让行机会',async()=>{
+    const queue=new OneQueue(),finish=await enter(queue,text);
+    const film=enter(queue,clip);
+    const preload=queue.enter(text,new AbortController().signal,undefined,true,false);
+    assert.equal(queue.running.size,1);
+    assert.equal(queue.waiting.length,2);
+    finish();
+    (await film)();
+    (await preload)();
+});
+
 test('视频只在连续的 One 请求中让行，不能改变切换单模型的顺序',async()=>{
     for (const requests of [
         [[clip,false],[text,true]],

@@ -393,6 +393,7 @@ private final class Client {
     var started:TimeInterval=0
     var received = false
     var responding = false
+    var sentResponse = false
     var finished = false
     var deadline = DispatchTime.now() + 15
     var waitLimit = DispatchTime.distantFuture
@@ -456,37 +457,7 @@ private struct LocalAPI {
         }
         // Keep the running engine's native validation for unusual clients, but never
         // wake it for malformed requests, preload probes or metadata queries.
-        return (try JSONSerialization.data(withJSONObject:body),Self.canActivate(input,route:route))
-    }
-
-    private static func canActivate(_ body:Object,route:String)->Bool {
-        guard body["model"] is String else{return false}
-        if let stream=body["stream"],CFGetTypeID(stream as CFTypeRef) != CFBooleanGetTypeID() {return false}
-        func text(_ value:Any?)->Bool {
-            (value as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty==false
-        }
-        func input(_ value:Any?)->Bool {text(value) || (value as? [Any])?.isEmpty==false}
-        switch route {
-        case "/v1/chat/completions","/api/chat":
-            guard let messages=body["messages"] as? [Object],!messages.isEmpty else{return false}
-            var calls=Set<String>()
-            return messages.allSatisfy { message in
-                guard let role=message["role"] as? String,text(role) else{return false}
-                if role=="assistant",let tools=message["tool_calls"] as? [Object],!tools.isEmpty {
-                    for tool in tools {if let id=tool["id"] as? String,text(id) {calls.insert(id)}}
-                    return true
-                }
-                // A successful tool can return no text. Only resume a matching call.
-                if role=="tool",let id=message["tool_call_id"] as? String,calls.remove(id) != nil,
-                   message["content"] is String {return true}
-                return input(message["content"])
-            }
-        case "/v1/completions","/api/generate":
-            return input(body["prompt"])
-        case "/v1/responses":
-            return input(body["input"]) || text((body["prompt"] as? Object)?["id"])
-        default:return false
-        }
+        return (try JSONSerialization.data(withJSONObject:body),LocalRouting.canActivate(input,route:route))
     }
 }
 
@@ -706,6 +677,7 @@ private struct ChatHeader {
             meter.includeUsage = (obj["stream_options"] as? JSON)?["include_usage"] as? Bool == true
             clean["stream_options"] = ["include_usage":true]
         }
+        guard LocalRouting.canActivate(clean,route:"/v1/chat/completions") else{throw Rejection.bad}
         return try JSONSerialization.data(withJSONObject: clean)
     }
 }
@@ -1109,12 +1081,18 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             c.body=try ChatHeader.payload(object,model:model,legacyID:nil,upstreamModel:engineID,meter:&c.meter,
                 vision:c.target?.capabilityLabels.contains("视觉")==true)
             c.mayWake=true
-        }else if let local {
+        }else {
             c.requestedOne=api.unified
             (c.body,c.mayWake)=try api.payload(object,route:header.route,model:engineID,meter:&c.meter)
-            if let routing=local.routing,header.generation,!c.mayWake,
-               c.target?.id != routing.current.id || c.requestedOne != local.unified {throw Rejection.bad}
+            if stalePreload(c) {throw Rejection.bad}
         }
+    }
+
+    // Empty local probes may use the current engine, never restore an old model
+    // or API mode after waiting for another request or the engine provider.
+    private func stalePreload(_ c:Client)->Bool {
+        guard !c.mayWake,c.header?.generation==true,let local,let routing=local.routing else{return false}
+        return c.target?.id != routing.current.id || c.requestedOne != local.unified
     }
 
     private func next() {
@@ -1152,6 +1130,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     private func prepare(_ c:Client) {
         guard c.waitLimit > .now() else{expireQueued(c);return}
+        guard !stalePreload(c) else{reject(c,.bad);return}
         c.waitLimit = .distantFuture
         c.renewDeadline()
         let provider:EngineProvider?
@@ -1176,6 +1155,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     private func forward(_ c:Client,to destination:EngineRoute?) {
         guard let session,listener != nil else{return}
         c.preparing=nil
+        guard !stalePreload(c) else{reject(c,.bad);return}
         let route=c.header!.route
         guard let destination,(1...65535).contains(destination.port),!destination.model.isEmpty else{
             if route=="/api/ps" {sendJSON(c,200,Data(#"{"models":[]}"#.utf8))}
@@ -1281,6 +1261,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                 return
             }
             guard n > 0 else { drop(c); return }
+            c.sentResponse = true
             c.writeDeadline = .distantFuture
             if c.isImage {c.deadline = .now() + EngineTimeout.writeIdle}
             c.output.removeFirst(n)
@@ -1313,7 +1294,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         if c.isImage || (requestedStream && !c.meter.streaming && c.countable) {completionHandler(.allow);return}
         begin(c,status,ndjson ? "application/x-ndjson" : c.meter.streaming ? "text/event-stream" : "application/json")
         completionHandler(.allow)
-        if !c.meter.holdingJSON {flush(c)}
+        if c.meter.streaming || !c.countable {flush(c)}
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1338,8 +1319,9 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                 c.input=Data()
             }
         }
-        c.output.append(c.meter.receive(data))
-        if c.meter.holdingJSON {return}
+        let output=c.meter.receive(data)
+        c.output.append(output)
+        if c.meter.holdingJSON || (!c.sentResponse && !c.meter.streaming && output.isEmpty && !c.meter.streamEnded) {return}
         // Clients may disconnect at [DONE] before URLSession sees HTTP EOF.
         if c.countable,let count=c.meter.terminalUsage {
             c.countable=false
@@ -1352,8 +1334,13 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let c=active.values.first(where:{$0.task === task}),!c.finished else { return }
+        // A partial JSON document must not become a successful reply, even if its prefix parses.
+        if error != nil {
+            if c.sentResponse {drop(c)} else {reject(c,.backend)}
+            return
+        }
         if c.isImage {
-            guard error==nil,c.countable,
+            guard c.countable,
                   let result=ImageResult(c.input,elapsed:ProcessInfo.processInfo.systemUptime-c.started,video:c.isVideo)
             else{reject(c,.backend);return}
             c.input=Data() // Discard the full worker reply before serializing the validated media.
@@ -1366,7 +1353,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         let result=c.meter.finish()
         if c.meter.emptyLimit {begin(c,422,"application/json")}
         c.output.append(result.tail)
-        if error==nil,c.countable,let count=result.usage { (c.record ?? onUsage)(count) }
+        if c.countable,let count=result.usage { (c.record ?? onUsage)(count) }
         c.finished = true
         flush(c)
     }

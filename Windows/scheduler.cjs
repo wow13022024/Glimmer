@@ -34,7 +34,7 @@ function takeNext(waiting,running) {
     if (head.one && !head.deferred && images.video(head.item)) {
         // A direct model ID can turn One off. Never pass that mode change.
         const chat=waiting.findIndex(job=>!job.one || !images.enabled(job.item));
-        if (chat>0 && waiting[chat].one && allowed(waiting[chat])) {
+        if (chat>0 && waiting[chat].one && waiting[chat].mayWake && allowed(waiting[chat])) {
             head.deferred=true;
             return waiting.splice(chat,1)[0];
         }
@@ -70,7 +70,7 @@ class OneQueue {
     acceptsChat(item,one) {
         return [...this.running,...this.waiting].every(job=>sameTarget(job,item,one));
     }
-    async enter(item,signal,remote,one=true) {
+    async enter(item,signal,remote,one=true,mayWake=true) {
         signal.throwIfAborted();
         const active=this.running.values().next().value;
         // Keep the immediate busy response for conflicting direct text clients.
@@ -88,7 +88,7 @@ class OneQueue {
         const occupied=peer && remote ? activeLAN(this.running):this.running.size;
         if (!(peer && !remote) && !firstSwitch && this.waiting.length && occupied+this.waiting.length>=maxJobs)
             throw new RequestError(429,'等待请求过多 请稍后重试');
-        const job={item,remote,one,...Promise.withResolvers()};
+        const job={item,remote,one,mayWake,...Promise.withResolvers()};
         const leave=()=>{
             signal.removeEventListener('abort',leave);
             if (!this.running.delete(job)) {

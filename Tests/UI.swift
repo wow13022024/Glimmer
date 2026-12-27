@@ -1,6 +1,61 @@
 import AppKit
 import SwiftUI
 
+func checkScrollOpacity() {
+    for height:CGFloat in [24,36,56,62,64,72,82,112,114,800] {
+        let distance=min(32,height/2)
+        func at(_ visible:CGFloat,fromTop:Bool)->Double {
+            let y=fromTop ? height-visible:visible-202
+            return ScrollEntry.opacity(height:height,viewport:CGRect(x:0,y:y,width:344,height:202))
+        }
+        for part:CGFloat in [0,0.1,0.5,1,0.8,0.35,0.1,0] {
+            for top in [true,false] {
+                let actual=at(distance*part,fromTop:top)
+                let expected=0.45+0.55*part*part*(3-2*part)
+                precondition(abs(actual-expected)<0.0001,"上下边缘与往返滚动应使用相同的渐显进度")
+            }
+        }
+        precondition(at(min(height,202),fromTop:false)==1)
+        precondition(ScrollEntry.opacity(height:height,viewport:nil)==1)
+    }
+}
+
+@MainActor func checkPickerRefresh() {
+    let m=Model()
+    let folder=m.portHome.path // isolated, empty test home
+    m.folders=[folder]
+    func footer()->Data {
+        let picker=ModelBrowser(m:m,progress:m.scanProgress)
+            .frame(width:390,height:336).frame(height:44,alignment:.bottom).clipped()
+            .environment(\.colorScheme,.dark)
+        let renderer=ImageRenderer(content:picker)
+        renderer.scale=2
+        return renderer.nsImage!.tiffRepresentation!
+    }
+    // Sample synchronously so even an instant scan cannot finish between frames.
+    let idle=footer()
+    m.scan(folder:folder)
+    precondition(m.scanning && !m.manageFolder(folder))
+    precondition(footer()==idle,"扫描期间目录按钮和硬件信息不应闪动")
+    m.folders=[] // discard the pending result
+}
+
+@MainActor func checkFeatureOverflow() {
+    let short="MLX · NVFP4"
+    precondition(ModelFeatureLine.fit(short,width:240)==(short,0))
+    for separator in [" · ","-","_","/",":","\\"," . ","–","—"] {
+        let value=Array(repeating:"DFLASH2",count:9).joined(separator:separator)
+        for width in stride(from:100,through:240,by:2) {
+            let fit=ModelFeatureLine.fit(value,width:CGFloat(width))
+            precondition(fit.travel>0 && value.hasPrefix(fit.prefix))
+            precondition(fit.prefix.last?.isLetter==true || fit.prefix.last?.isNumber==true)
+        }
+    }
+    for (time,offset) in [(0.0,0.0),(0.65,0),(1.15,-15),(1.65,-30),(2.2,-30),(2.8,-15),(3.3,0),(4.45,-15)] {
+        precondition(abs(ModelFeatureLine.offset(travel:30,elapsed:time)-offset)<0.001)
+    }
+}
+
 @MainActor private func checkPeriodTracking() {
     var period=0
     let picker=UsagePeriodPicker(period:Binding(get:{period},set:{period=$0}))
@@ -75,6 +130,8 @@ extension Delegate {
             checkPanelRecovery()
             checkPeriodTracking()
             checkPanelEdges()
+            checkScrollOpacity()
+            checkPickerRefresh()
             let w=window!
             precondition(w.mainPanel.layer?.cornerCurve == .continuous && w.mainPanel.layer?.masksToBounds==true)
             let originalMenu=status.menu!
@@ -160,12 +217,15 @@ extension Delegate {
                 // End a short trackpad gesture between rows, then reverse to the original position.
                 for sign in [direction,-direction] {
                     let target=clip.bounds.minY-31*CGFloat(sign)
-                    for (delta,phase) in [(4,1),(9,2),(9,2),(9,2),(0,4)] {
+                    var expected=clip.bounds.minY
+                    for (delta,phase) in [(4,1),(9,2),(9,2),(-5,2),(5,2),(9,2),(0,4)] {
                         let wheel=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,
                                           wheel1:sign*Int32(delta),wheel2:0,wheel3:0)!
                         wheel.setIntegerValueField(.scrollWheelEventScrollPhase,value:Int64(phase))
                         scroll.scrollWheel(with:NSEvent(cgEvent:wheel)!)
                         try? await Task.sleep(for:.milliseconds(22))
+                        expected-=CGFloat(sign)*CGFloat(delta)
+                        precondition(abs(clip.bounds.minY-expected)<1,"手势中途反向时应立即跟随")
                     }
                     for _ in 0..<6 {
                         try? await Task.sleep(for:.milliseconds(80))
@@ -769,6 +829,13 @@ extension Delegate {
                         precondition(w.firstResponder===reply && reply.selectedRange()==selection)
                         checkBottom()
                     }
+                    let reading=messages.contentView.bounds.minY-12
+                    messages.contentView.scroll(to:NSPoint(x:0,y:reading))
+                    messages.reflectScrolledClipView(messages.contentView)
+                    await pause()
+                    m.turns[1]["content"]! += String(repeating:"续写",count:30)
+                    await pause()
+                    precondition(abs(messages.contentView.bounds.minY-reading)<=1,"刚开始上翻时续写不能拉回底部")
                     messages.contentView.scroll(to:NSPoint(x:0,y:100))
                     messages.reflectScrolledClipView(messages.contentView)
                     await pause()
@@ -857,6 +924,7 @@ extension Delegate {
             }
             precondition(w.title=="Glimmer" && NSImage(named:"Share.svg") != nil && NSImage(named:"Usage.svg") != nil)
             precondition(NSImage(named:"UserAvatar.svg")?.isValid==true,"缺少用户头像")
+            checkFeatureOverflow()
             precondition(ModelBadges.visibleIndices([42,51,30],width:137,gap:7)==[0,1,2])
             precondition(ModelBadges.visibleIndices([42,51,30],width:136,gap:7)==[0,2])
             precondition(ModelBadges.visibleIndices([42,51,30,10],width:176,gap:7)==[0,1,2])

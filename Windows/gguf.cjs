@@ -4,7 +4,7 @@ const fsp=require('node:fs/promises');
 const path=require('node:path');
 const strata=require('./strata.cjs');
 const {localPath}=require('./discovery.cjs');
-const {GG,OL,readMetadata,detectTags,rules:{ggufTypes},entry,cleanName,key,validLimit}=require('./model-metadata.cjs');
+const {GG,OL,readMetadata,detectTags,rules:{ggufTypes},entry,cleanName,isEngineName,key,validLimit}=require('./model-metadata.cjs');
 
 // Only inspect a bounded GGUF header. Skip strings and arrays, including tokenizer data.
 async function ggufHeader(file,limit=1024*1024,metadataOnly=false) {
@@ -85,7 +85,7 @@ function readGGUF(buf,size,m,part=0,parts=1) {
                 // Keep the launch alias and usage ID stable when the file has a different name.
                 const title=str().trim();
                 const size=/(?:^|[\s_:-])\d+(?:\.\d+)?[bm](?=$|[\s_:-])/i;
-                if (title.length<=256 && cleanName(title) && !/[\p{Cc}\p{Bidi_Control}\uFFFD]/u.test(title) &&
+                if (title.length<=256 && cleanName(title) && !isEngineName(title) && !/[\p{Cc}\p{Bidi_Control}\uFFFD]/u.test(title) &&
                     !/^(?:trunk\d*|model|unknown|gguf)$/i.test(title) && (!size.test(m.name) || size.test(title)))
                     m.modelName=title;
                 continue;
