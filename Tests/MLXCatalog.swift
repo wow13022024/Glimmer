@@ -8,16 +8,38 @@ func checkMLXCatalog() throws {
     precondition(Catalog.features(["capabilities":["text","tool_use","tool_calling","function_calling"]])==["文本","工具"])
     precondition(Catalog.features(["capabilities":["tools":false,"tool_calling":true],
         "chat_template":"tools and tool_calls","supported_parameters":["tools"]])==["文本"])
+    var serviceInfo:Object=["name":"cached","size":Int64(42),"digest":"digest","servicePort":14210,
+                            "capabilities":["completion","tools","thinking"]]
+    let previous=Catalog.serviceModels(.external,["models":[serviceInfo]])
+    serviceInfo.removeValue(forKey:"capabilities")
+    let unchanged=Catalog.serviceModels(.external,["models":[serviceInfo]],previous:previous)
+    precondition(unchanged.first?.capabilities==["文本","工具","思考"])
+    for disabled:Object in [["tools":false],["reasoning":["enabled":false]]] {
+        serviceInfo["capabilities"]=disabled
+        let refreshed=Catalog.serviceModels(.external,["models":[serviceInfo]],previous:previous)
+        precondition(refreshed.first?.capabilities==["文本"])
+        var local=LocalModel(backend:.ollama,name:"local",capabilities:previous.first?.capabilities)
+        local.readMetadata(serviceInfo)
+        precondition(local.capabilities==["文本"])
+    }
     let api:[Object]=[
         ["id":"tools","capabilities":["input":["text","image"],"output":["text","video"]],"supported_parameters":["tools"]],
         ["id":"vision","modalities":["input":["text","image"],"output":["text"]]],
         ["id":"text","modalities":["text","image"],"input_modalities":["text"]],
         ["id":"film","task":"text-to-video"],["id":"video-worker","capabilities":["video_generation"]],
         ["id":"paint","capabilities":["input":["text"],"output":["image"]]],
-        ["id":"movie","modalities":["input":["text"],"output":["video"]]]]
+        ["id":"movie","modalities":["input":["text"],"output":["video"]]],
+        ["id":"draw","architecture":["output_modalities":[]],"output_modalities":["image"]],
+        ["id":"clip","output_modalities":[],"modalities":["output":["video"]]],
+        ["id":"edit","modalities":["output":[]],"capabilities":["output":["image"]]]]
     let endpoints=Catalog.serviceModels(.compatible,["models":api.map{$0.merging(["servicePort":14211]){a,_ in a}}])
     precondition(endpoints.map(\.name)==["tools","vision","text"])
     precondition(endpoints.map(\.capabilities)==[["文本","视觉","工具"],["文本","视觉"],["文本"]])
+    let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-capabilities.json"))) as! [String:[[Any]]]
+    let services=fixtures["services"]!
+    let rows=services.map{($0[1] as! Object).merging(["id":$0[0],"servicePort":14212]){a,_ in a}}
+    let accepted=Catalog.serviceModels(.compatible,["models":rows]).map(\.name)
+    precondition(accepted==services.filter{$0[2] as! Bool}.map{$0[0] as! String},"\(accepted)")
     let quantized=LocalModel(backend:.mlx,name:"qwen4-35b-a3b-mlx-4bit",notes:["4bit"])
     let service=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4")
     precondition(quantized.title=="Qwen4 35B-A3B" && quantized.title==service.title)

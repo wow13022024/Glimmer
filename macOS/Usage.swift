@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SQLite3
+import class AppKit.NSWorkspace
 
 // Input here excludes cache hits. Both Ollama and OpenAI include them in prompt tokens.
 struct UsageCount: Codable, Equatable {
@@ -67,13 +68,14 @@ struct ReplyUsage {
     private var first:TimeInterval?, last:TimeInterval?
 
     private var counts:UsageCount? {
-        guard prompt != nil || generated != nil || total != nil else{return breakdown}
+        guard prompt != nil || generated != nil || total != nil || breakdown != nil else{return nil}
         // A complete llama.cpp breakdown can fill gaps only when it agrees with the reply.
-        var input=prompt,output=generated,cache=hits ?? 0
+        var input=prompt,output=generated,cache=0
         if let t=breakdown,(prompt==nil || prompt==t.input+t.cache),(generated==nil || generated==t.output),
            (total==nil || total==t.total) {
-            input=t.input+t.cache; output=t.output; cache=hits ?? t.cache
+            input=t.input+t.cache; output=t.output; cache=t.cache
         }
+        if let hits,let input,hits<=input {cache=hits}
         var c=UsageCount(calls:1,reported:1,input:(input ?? 0)-cache,output:output ?? 0,cache:cache)
         if input==nil {c.missingInput=1}
         if output==nil {c.missingOutput=1}
@@ -129,15 +131,18 @@ struct ReplyUsage {
         let input=number(usage?["prompt_tokens"]) ?? number(usage?["input_tokens"]) ?? number(obj["prompt_eval_count"])
         let output=number(usage?["completion_tokens"]) ?? number(usage?["output_tokens"]) ?? number(obj["eval_count"])
         let sum=number(usage?["total_tokens"])
-        var reported=input != nil || output != nil || sum != nil
+        // Identify cache-only events for stream filtering even when a count is invalid.
+        let details=(usage?["prompt_tokens_details"] as? Object)?["cached_tokens"]
+        let alternate=(usage?["input_tokens_details"] as? Object)?["cached_tokens"]
+        let native=obj["prompt_eval_cached_count"]
+        var reported=input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil
         if reported {
-            if let input,let prompt,input != prompt {total=nil}
+            // A cache-only frame can precede the first prompt, but not carry across a revision.
+            if let input,let prompt,input != prompt {total=nil;hits=nil}
             if let output,let generated,output != generated {total=nil}
-            if let input,input != prompt {hits=nil}
             prompt=input ?? prompt; generated=output ?? generated; total=sum ?? total
-            let cached=number((usage?["prompt_tokens_details"] as? Object)?["cached_tokens"]) ??
-                number((usage?["input_tokens_details"] as? Object)?["cached_tokens"]) ?? number(obj["prompt_eval_cached_count"])
-            if let cached,let prompt,cached<=prompt {hits=cached}
+            let cached=number(details) ?? number(alternate) ?? number(native)
+            if let cached,cached<=(prompt ?? Int.max) {hits=cached}
         }
         if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
             // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
@@ -181,22 +186,34 @@ struct ReplyUsage {
     }
 }
 
-// Keep at most one bounded SSE line, or a bounded, non-streaming JSON reply.
+// Keep at most one bounded SSE event, NDJSON row or non-streaming JSON reply.
 // A client that didn't request usage must not receive an extra choices:[] event.
 struct ReplyMeter {
     var streaming=false, includeUsage=false, native=false
     var publicID:String?
+    static let outputLimitMessage="输出上限不足 请提高上限或关闭思考"
+    static let outputLimitError=Data(#"{"error":{"message":"\#(outputLimitMessage)","type":"invalid_request_error","code":"empty_output_limit"}}"#.utf8)
+    var checkChatLimit=false
+    private(set) var emptyLimit=false
+    var holdingJSON:Bool {checkChatLimit && !streaming && !overflow}
     private var buffer=Data(), overflow=false
     private var measured=ReplyUsage()
     private var finished=false, failed=false, terminal=false
     private var usage:UsageCount? {finished && !failed ? measured.result ?? UsageCount(calls:1):nil}
     var terminalUsage:UsageCount? {terminal ? usage:nil}
-    private var sawDone=false
+    private var lineHasContent=false
     private(set) var streamEnded=false
 
     mutating func receive(_ data:Data)->Data {
         let limit=streaming ? 262144:4194304
+        var output=Data()
         if !streaming {
+            // Pass large plain replies through before the pending HTTP write reaches its 4 MiB limit.
+            if holdingJSON && publicID==nil && buffer.count+data.count>limit/2 {
+                checkChatLimit=false
+                output=buffer
+                output.append(data)
+            }
             if buffer.count+data.count>limit {overflow=true;buffer.removeAll()}
             if !overflow {
                 buffer.append(data)
@@ -212,26 +229,33 @@ struct ReplyMeter {
                                 break
                             }
                             _=consume(obj)
+                            if let publicID {
+                                output.append(relabeled(obj,publicID))
+                                output.append(10)
+                            }
                         }
                         buffer.removeFirst(end-buffer.startIndex+1)
                     }
                 }
             }
-            return publicID==nil ? data:Data()
+            return publicID==nil && !holdingJSON && output.isEmpty ? data:output
         }
-        var output=Data()
         var remaining=data[...]
         while !remaining.isEmpty {
             let end=remaining.firstIndex(of:10).map{$0+1}
             let part=remaining[..<(end ?? remaining.endIndex)]
+            // NDJSON ends at LF. SSE needs a blank line, possibly split across reads.
+            if !native && !lineHasContent {lineHasContent=part.contains{$0 != 13 && $0 != 10}}
+            let complete=end != nil && (native || !lineHasContent)
+            if end != nil {lineHasContent=false}
             if overflow || buffer.count+part.count>limit {
                 if publicID==nil {output.append(buffer);output.append(part)}
                 else {failed=true}
-                buffer.removeAll();overflow=end==nil
+                buffer.removeAll();overflow = !complete
             }else{
                 buffer.append(part)
-                if end != nil {
-                    if !consumeLine() {output.append(buffer)}
+                if complete {
+                    output.append(consumeFrame())
                     buffer.removeAll(keepingCapacity:true)
                     if streamEnded {break}
                 }
@@ -241,8 +265,7 @@ struct ReplyMeter {
         return output
     }
 
-    // mistral.rs may use the full checkpoint path as its ID. Never substitute
-    // strings in generated content, tool arguments or user-provided data.
+    // One and managed mistral.rs expose public IDs only in protocol metadata.
     private func relabeled(_ object:Object,_ id:String)->Data {
         var obj=object
         if obj["model"] != nil {obj["model"]=id}
@@ -254,48 +277,78 @@ struct ReplyMeter {
         return Data(#"{"error":{"message":"本机模型服务不可用"}}"#.utf8)
     }
 
-    private mutating func consumeLine()->Bool {
-        if sawDone && buffer.last==10 && (buffer.count==1 || (buffer.count==2 && buffer.first==13)) {
-            streamEnded=true
-            return false
-        }
-        guard native || buffer.starts(with:"data:".utf8) else{
-            guard publicID != nil,buffer.count>2 else{return false}
-            let line=String(decoding:buffer,as:UTF8.self).trimmingCharacters(in:.newlines)
-            return line.wholeMatch(of:#/(?:event|id|retry):[A-Za-z0-9_. \-]*/#)==nil
-        }
-        let payload=buffer.dropFirst(native ? 0:5)
-        if !native,payload.drop(while:{$0==32 || $0==9}).first==91,
-           String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
-            sawDone=true;terminal=true;finished=true;return false
+    private mutating func consumeFrame()->Data {
+        var metadata=Data(),payload=Data()
+        if native {
+            guard !buffer.allSatisfy({$0==9 || $0==10 || $0==13 || $0==32}) else{return Data()}
+            payload=buffer
+        }else{
+            // Join data fields within one event. Preserve unmodified wire bytes for
+            // named clients, and only safe event metadata when relabeling for One.
+            for line in buffer.split(separator:10) {
+                if line.starts(with:"data:".utf8) {
+                    if !payload.isEmpty {payload.append(10)}
+                    payload.append(line.dropFirst(5))
+                }else if publicID != nil {
+                    let field=String(decoding:line,as:UTF8.self).trimmingCharacters(in:.newlines)
+                    if field.wholeMatch(of:#/(?:event|id|retry):[A-Za-z0-9_. \-]*/#) != nil {
+                        metadata.append(contentsOf:field.utf8)
+                        metadata.append(10)
+                    }
+                }
+            }
+            let first=payload.first{$0 != 32 && $0 != 9 && $0 != 13 && $0 != 10}
+            if first==nil {return publicID==nil ? buffer:metadata+Data([10])}
+            if first==91,String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
+                streamEnded=true;terminal=true;finished=true
+                return publicID==nil ? buffer:metadata+Data("data: [DONE]\n\n".utf8)
+            }
         }
         guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? Object else{
-            if publicID != nil {failed=true;return true}
-            return false
+            if publicID != nil {failed=true;return Data()}
+            return buffer
         }
-        if consume(obj) {return true}
-        if let publicID {
-            buffer=Data((native ? "":"data: ").utf8)+relabeled(obj,publicID)
-            buffer.append(10)
+        if consume(obj) {return Data()}
+        if emptyLimit {
+            emptyLimit=false
+            return metadata+Data("data: ".utf8)+Self.outputLimitError+Data([10,10])
         }
-        return false
+        guard let publicID else{return buffer}
+        if !native {metadata.append(contentsOf:"data: ".utf8)}
+        metadata.append(relabeled(obj,publicID))
+        metadata.append(10)
+        if !native {metadata.append(10)}
+        return metadata
     }
 
     private mutating func consume(_ obj:[String:Any],now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
         let response=obj["response"] as? [String:Any] ?? obj
         let status=response["status"] as? String ?? ""
         let event=obj["type"] as? String ?? ""
-        if ReplyUsage.failed(obj) || (obj["done"] as? Bool == true && ["load","unload"].contains(obj["done_reason"] as? String ?? "")) {
-            failed=true
-        }
+        if ReplyUsage.failed(obj) {failed=true}
         let choices=obj["choices"] as? [[String:Any]]
+        if checkChatLimit,let choices,let choice=choices.first {
+            // A tool call, refusal or earlier visible delta can be the entire result.
+            let msg=(choice["delta"] ?? choice["message"]) as? Object
+            let content=msg?["content"]
+            let text=(content as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+            if choices.count != 1 || (choice["index"] as? Int ?? 0)>0 || !(choice["text"] as? String ?? "").isEmpty ||
+                !text.isEmpty || (content as? [Any])?.isEmpty==false || (msg?["tool_calls"] as? [Any])?.isEmpty==false ||
+                msg?["function_call"] is Object || msg?["audio"] is Object || !(msg?["refusal"] as? String ?? "").isEmpty {
+                checkChatLimit=false
+            }else if !failed,choice["finish_reason"] as? String=="length" {emptyLimit=true}
+        }
         let hasCounts=measured.update(obj,now:now)
         // Responses can stop at the token limit without a separate [DONE] event.
         if status=="incomplete" || event=="response.incomplete" {
             if measured.result==nil {failed=true}
             terminal=true;finished=true
         }else if let done=obj["done"] as? Bool {
-            if done {terminal=true;finished=true}
+            if done {
+                terminal=true
+                // A successful preload is still a valid One response, but isn't a generation.
+                finished = !["load","unload"].contains(obj["done_reason"] as? String ?? "")
+            }
         }else if !streaming {
             finished=status != "queued" && status != "in_progress"
         }else if status=="completed" || event=="response.completed" {
@@ -306,9 +359,10 @@ struct ReplyMeter {
 
     mutating func finish()->(tail:Data,usage:UsageCount?) {
         var tail=Data()
+        if holdingJSON && publicID==nil {tail=buffer}
         if streaming {
-            if !buffer.isEmpty && !consumeLine() {tail=buffer}
-        }else if let publicID {
+            if !buffer.isEmpty {tail=consumeFrame()}
+        }else if let publicID,overflow || !native || !buffer.allSatisfy({$0==9 || $0==13 || $0==32}) {
             let object=overflow ? nil : (try? JSONSerialization.jsonObject(with:buffer)) as? Object
             if let object {_=consume(object)} else {failed=true}
             tail=relabeled(object ?? [:],publicID)
@@ -331,7 +385,7 @@ struct ReplyMeter {
             }
         }
         buffer.removeAll()
-        return (tail,usage)
+        return (emptyLimit ? Self.outputLimitError:tail,usage)
     }
 }
 
@@ -403,6 +457,7 @@ struct UsageSchedule:Equatable {
     private var reader:OpenCodeUsage?
     private var schedule=UsageSchedule(name:nil,visible:false)
     private var polling:Task<Void,Never>?
+    private var dateChanges:AnyCancellable?
 
     init(_ defaults:UserDefaults,reader:OpenCodeUsage?=nil) {
         self.defaults=defaults
@@ -458,6 +513,20 @@ struct UsageSchedule:Equatable {
 
     func watch(_ plan:UsageSchedule,manual:Bool=false) {
         polling?.cancel()
+        // The day can change without a request or an OpenCode import.
+        if plan.visible != schedule.visible {
+            dateChanges=nil
+            if plan.visible {
+                let center=NotificationCenter.default
+                dateChanges=Publishers.Merge4(
+                    center.publisher(for:.NSCalendarDayChanged),
+                    center.publisher(for:.NSSystemClockDidChange),
+                    center.publisher(for:.NSSystemTimeZoneDidChange),
+                    NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)
+                ).receive(on:DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }
+                objectWillChange.send()
+            }
+        }
         if plan.name != schedule.name && (external.unavailable || !external.rows.isEmpty) {
             external=OpenCodeUsage.Snapshot()
         }
@@ -518,7 +587,6 @@ actor OpenCodeUsage {
     struct Snapshot:Equatable {
         var rows=[UsageRow]()
         var unavailable=false
-        var day=UsageRow.day(Date())
     }
     private struct Stamp:Equatable {
         let file:UInt64, size:Int64, seconds:Int, nanoseconds:Int

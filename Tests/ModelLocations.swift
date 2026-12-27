@@ -32,6 +32,22 @@ func checkModelLocations() throws {
         try Data(text.utf8).write(to:file)
     }
     let probe=base.appendingPathComponent("probe.gguf")
+    let library=base.appendingPathComponent("手动添加")
+    let hidden=library.appendingPathComponent(".cache/hub")
+    let regular=library.appendingPathComponent("普通")
+    try write(hidden.appendingPathComponent("z.gguf"))
+    try write(regular.appendingPathComponent("a.gguf"))
+    func manual(_ folder:URL)->[LocalModel] {
+        Catalog.files([folder.path],defaults:false,environment:[:],userHome:user,useIndex:false)
+    }
+    let visible=manual(library),privateModels=manual(hidden)
+    precondition(visible.map(\.name)==["a"] && privateModels.map(\.name)==["z"])
+    let both=visible+privateModels
+    precondition(Catalog.excluding(library.path,from:both)==privateModels)
+    precondition(Catalog.excluding(library.path,from:both,keeping:[hidden.path,regular.path])==both)
+    precondition(Catalog.excluding(regular.path,from:both,keeping:[library.path])==both)
+    precondition(Catalog.excluding(hidden.path,from:both,keeping:[library.path])==visible)
+    precondition(fm.fileExists(atPath:hidden.appendingPathComponent("z.gguf").path))
     func accepted(_ contents:String)throws->Bool {
         try write(probe,contents)
         return Catalog.validGGUF(LocalModel(backend:.gguf,name:"probe",path:probe.path))
@@ -122,6 +138,9 @@ func checkModelLocations() throws {
     let after=try Data(contentsOf:db)
     precondition(original==after)
     let cached=models.first{$0.backend == .ollama}!
+    let manifests=ollama.appendingPathComponent("manifests").path
+    precondition(Catalog.excluding(ollama.path,from:[cached],keeping:[manifests])==[cached])
+    precondition(Catalog.excluding(manifests,from:[cached]).isEmpty)
     try write(weight,String(repeating:"X",count:ggufFixture().utf8.count))
     precondition(cached.verifiedRepository()==nil && !scan().contains{$0.backend == .ollama})
     try write(weight)

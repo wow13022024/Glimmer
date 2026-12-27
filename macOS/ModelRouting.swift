@@ -2,7 +2,8 @@ import Foundation
 
 // Image input may be vision, reference images for edits, or both. The two
 // image flags distinguish generation from an edit-only pipeline.
-func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions])->Object {
+func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions],
+                    localName:String?=nil,maxContext:Int?=nil)->Object {
     let generate=images.contains{!$0.isVideo && !$0.requiresInput},edit=images.contains{!$0.isVideo && $0.referenceLimit>0}
     let video=images.contains{$0.isVideo}
     let input=vision || images.contains(where:{$0.referenceLimit>0}) ? ["text","image"]:["text"]
@@ -12,9 +13,40 @@ func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions]
     var capabilities:Object=["input":input,"output":output,"tools":tools,
                              "image_generation":generate,"image_edit":edit]
     if video {capabilities["video_generation"]=true}
-    return ["id":id,"object":"model","created":0,"owned_by":"glimmer",
-            "input_modalities":input,"output_modalities":output,"capabilities":capabilities,
-            "architecture":architecture,"supported_parameters":tools ? ["tools"]:[]]
+    var row:Object=["id":id,"object":"model","created":0,"owned_by":"glimmer",
+                    "input_modalities":input,"output_modalities":output,
+                    "architecture":architecture,"supported_parameters":tools ? ["tools"]:[]]
+    if let localName {
+        row["name"]=localName
+        // Reference images for edits do not imply a vision-capable chat model.
+        capabilities["chat_vision"]=vision
+        if let maxContext,maxContext>0,maxContext<=Int32.max {row["max_context"]=maxContext}
+    }
+    row["capabilities"]=capabilities
+    return row
+}
+
+// Use the bound loopback address and public catalog, never Host or an engine URL.
+func localAgentInfo(baseURL:String,models:[Object],routed:Bool)->Object {
+    let one=models.first{$0["id"] as? String==LANAccess.alias}
+    let summary=one ?? models.first
+    let capabilities=summary?["capabilities"] as? Object
+    var routes=[String:[String:String]]()
+    func add(_ key:String,_ path:String,_ selector:String) {
+        routes[key]=["path":path]
+        if one != nil && routed {routes[key]?["selector"]=selector}
+    }
+    if (summary?["output_modalities"] as? [String])?.contains("text")==true {
+        add("chat","/chat/completions","text_model")
+    }
+    if capabilities?["image_generation"] as? Bool==true {add("image_generation","/images/generations","image_model")}
+    if capabilities?["image_edit"] as? Bool==true {add("image_edit","/images/edits","image_model")}
+    if capabilities?["video_generation"] as? Bool==true {add("video_generation","/videos/generations","video_model")}
+    var info:Object=["provider_id":"glimmer","provider_name":"Glimmer · Mac","platform":"macOS",
+                     "protocol":"openai-compatible","base_url":baseURL,"authentication":"none",
+                     "group_by":"base_url","routes":routes]
+    if one != nil {info["unified_model"]=LANAccess.alias}
+    return info
 }
 
 // Only public model names cross the wire. Keep the exact catalog identity with
@@ -54,7 +86,7 @@ struct LocalRouting {
     }
 
     static func ollama(_ model:LocalModel)->Bool {model.backend == .ollama || model.backend == .external}
-    func listing(_ ids:[String])->[Object] {
+    func listing(_ ids:[String],local:Bool=false)->[Object] {
         // Resolve detail requests without materializing every other catalog row.
         let groups=ids.count>1 ? Dictionary(grouping:choices,by:\.name):nil
         return ids.compactMap {id in
@@ -65,8 +97,28 @@ struct LocalRouting {
             guard !items.isEmpty else{return nil}
             let text=items.first{!$0.isImage && $0.capabilityLabels.contains("工具")} ?? items.first{!$0.isImage}
             let vision=items.contains{!$0.isImage && $0.capabilityLabels.contains("视觉")}
-            return publishedModel(id,chat:text?.capabilityLabels,vision:vision,images:items.compactMap{images[$0.id]})
+            var name=local ? id:nil
+            if local,id != LANAccess.alias,let item=text ?? items.first {
+                // Engine metadata sometimes contains a checkpoint path instead of a title.
+                let title=item.title
+                if !title.isEmpty,title.firstMatch(of:#/(?i)^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//#)==nil {
+                    name=title
+                }
+            }
+            return publishedModel(id,chat:text?.capabilityLabels,vision:vision,images:items.compactMap{images[$0.id]},
+                                  localName:name,maxContext:id==LANAccess.alias ? nil:text?.maxContext)
         }
+    }
+
+    private static func toolOutput(_ type:String?)->Bool {
+        type=="function_call_output" || type=="custom_tool_call_output"
+    }
+
+    private static func containsObject(_ value:Any?,matching test:(Object)->Bool={_ in true})->Bool {
+        (value as? [Any])?.contains { item in
+            guard let fields=item as? Object else{return false}
+            return test(fields)
+        }==true
     }
 
     private static func hasImage(_ body:Object,route:String)->Bool {
@@ -77,43 +129,62 @@ struct LocalRouting {
             (item["images"] as? [Any])?.contains(where:nonempty)==true
         }
         if route=="/api/generate" {return references(body)}
-        if route=="/api/chat" {return (body["messages"] as? [Object])?.contains(where:references)==true}
+        if route=="/api/chat" {return containsObject(body["messages"],matching:references)}
         guard route=="/v1/chat/completions" || route=="/v1/responses" else{return false}
         func picture(_ item:Object)->Bool {
             guard item["type"] as? String=="image_url" || item["type"] as? String=="input_image" else{return false}
             let image=item["image_url"]
             return nonempty((image as? Object)?["url"] ?? image) || nonempty(item["file_id"])
         }
-        let messages=body[route=="/v1/responses" ? "input":"messages"] as? [Object] ?? []
-        return messages.contains{picture($0) || ($0["content"] as? [Object])?.contains(where:picture)==true}
+        let responses=route=="/v1/responses"
+        return containsObject(body[responses ? "input":"messages"]) { item in
+            picture(item) || containsObject(item["content"],matching:picture) ||
+                (responses && toolOutput(item["type"] as? String) && containsObject(item["output"],matching:picture))
+        }
+    }
+
+    private static func firstValue(_ values:Any?...)->Any? {
+        values.lazy.compactMap{$0}.first{!($0 is NSNull)}
     }
 
     private static func usesTools(_ body:Object)->Bool {
-        if (body["tool_choice"] ?? body["function_call"]) as? String=="none" {return false}
-        if (body["tools"] as? [Object])?.isEmpty==false || (body["functions"] as? [Object])?.isEmpty==false {return true}
+        if firstValue(body["tool_choice"],body["function_call"]) as? String=="none" {return false}
+        if containsObject(body["tools"]) || containsObject(body["functions"]) {return true}
         // A follow-up may only supply tool results, without repeating the declarations.
-        let history=(body["messages"] ?? body["input"]) as? [Object] ?? []
-        return history.contains { message in
+        return containsObject(firstValue(body["messages"],body["input"])) { message in
             let role=message["role"] as? String,type=message["type"] as? String
-            if role=="tool" || role=="function" || type=="function_call_output" || type=="function_call" {return true}
-            return role=="assistant" && ((message["tool_calls"] as? [Object])?.isEmpty==false ||
+            if role=="tool" || role=="function" || toolOutput(type) || type=="function_call" || type=="custom_tool_call" {return true}
+            return role=="assistant" && (containsObject(message["tool_calls"]) ||
                 ((message["function_call"] as? Object)?["name"] as? String)?.isEmpty==false)
         }
     }
 
     private static func usesReasoning(_ body:Object)->Bool {
-        let preferences=[body["reasoning_effort"],(body["reasoning"] as? Object)?["effort"],body["think"],
-                         body["enable_thinking"],(body["chat_template_kwargs"] as? Object)?["enable_thinking"]]
-        guard let value=preferences.lazy.compactMap({$0}).first(where:{!($0 is NSNull)}) else{return false}
-        if let flag=value as? NSNumber {return CFGetTypeID(flag)==CFBooleanGetTypeID() && flag.boolValue}
-        return ["minimal","low","medium","high","xhigh"].contains(value as? String ?? "")
+        let reasoning=body["reasoning"] as? Object,template=body["chat_template_kwargs"] as? Object
+        let effort=firstValue(body["reasoning_effort"],reasoning?["effort"],body["think"],
+                              body["enable_thinking"],template?["enable_thinking"],template?["reasoning_effort"])
+        if let level=effort as? String {return ["minimal","low","medium","high","xhigh"].contains(level)}
+        guard let flag=(effort ?? firstValue(body["thinking"],reasoning?["enabled"])) as? NSNumber else{return false}
+        return CFGetTypeID(flag)==CFBooleanGetTypeID() && flag.boolValue
     }
 
     func target(_ id:String?,route:String,body:Object)throws->LocalModel {
         let image=ImageOptions.isMedia(route),video=route==ImageOptions.video
         guard body[video ? "image_model":"video_model"]==nil else{throw Rejection.bad}
+        if let requested=body["text_model"] {
+            guard route=="/v1/chat/completions",id==LANAccess.alias,body["image_model"]==nil,
+                  let name=requested as? String,name != LANAccess.alias,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+            else{throw Rejection.bad}
+            guard !ambiguousText.contains(name),let item=choices.first(where:{!$0.isImage && $0.name==name})
+            else{throw Rejection.route}
+            if Self.hasImage(body,route:route),item.capabilityLabels.contains("文本"),!item.capabilityLabels.contains("视觉") {
+                throw Rejection.route
+            }
+            return item
+        }
         if let requested=body[video ? "video_model":"image_model"] {
-            guard image,let name=requested as? String,name != LANAccess.alias else{throw Rejection.bad}
+            guard image,let name=requested as? String,name != LANAccess.alias,
+                  !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{throw Rejection.bad}
             let item=try namedImage(name,video:video,unique:true)
             if let id,id != LANAccess.alias,try namedImage(id,video:video).id != item.id {throw Rejection.bad}
             guard images[item.id]?.supports(body,route:route)==true else{throw Rejection.bad}

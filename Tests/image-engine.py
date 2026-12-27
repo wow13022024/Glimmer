@@ -891,6 +891,9 @@ shutil.copy(base/"fixture.png","out.png")
             if closing:
                 self.stop()
             conn.close()
+            if not closing:
+                # The relay can release its permit before the old subprocess exits.
+                self.assertEqual(self.call(route, request)[0], 200)
             for _ in range(100):
                 try:
                     os.kill(pid, 0)

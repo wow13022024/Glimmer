@@ -253,7 +253,8 @@ struct LocalModel:Identifiable,Equatable,Codable {
         return labels
     }
     mutating func readMetadata(_ info:Object) {
-        if let values=Catalog.features(info,chatService:backend == .compatible || backend == .external || backend == .studio) {capabilities=values}
+        let knownChat=backend == .compatible || backend == .external || backend == .studio || capabilities?.isEmpty==false
+        if let values=Catalog.features(info,chatService:knownChat) {capabilities=values}
         let details=info["details"] as? Object
         let quant=info["quantization"] as? Object
         if backend == .ollama || backend == .external {
@@ -326,6 +327,8 @@ struct ModelListItem:Identifiable {
 
 enum Catalog {
     static let inferSSDArchitectures=Set(ModelRules.shared.inferSSDArchitectures ?? [])
+    private static let maxFolderDepth=9
+    private static let skippedFolders:Set<String>=["blobs","node_modules","venv"]
     private static func manifestDigest(_ data:Data)->String {
         SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
     }
@@ -365,14 +368,15 @@ enum Catalog {
         var check=LocalModel(backend:.ollama,name:"")
         return manifestSize(manifest,root:root,model:&check) != nil
     }
+    // Accept booleans and {enabled: ...}. Foundation also bridges 0/1 to Bool.
+    private static func capabilityFlag(_ value:Any?)->Bool? {
+        let flag=(value as? Object)?["enabled"] ?? value
+        guard let n=flag as? NSNumber,CFGetTypeID(n)==CFBooleanGetTypeID() else{return nil}
+        return n.boolValue
+    }
     static func features(_ info:Object,chatService:Bool=false)->[String]? {
         func strings(_ value:Any?)->[String] {
             (value as? [Any] ?? []).compactMap{($0 as? String)?.lowercased()}
-        }
-        // JSON numbers 0/1 also bridge to Bool in Foundation. Only trust real booleans.
-        func boolean(_ value:Any?)->Bool? {
-            guard let n=value as? NSNumber,CFGetTypeID(n)==CFBooleanGetTypeID() else{return nil}
-            return n.boolValue
         }
         let caps=info["capabilities"] as? Object ?? [:]
         var flags=Set(strings(info["capabilities"])),disabled=Set<String>()
@@ -387,29 +391,31 @@ enum Catalog {
             }
             for (key,value) in caps {
                 let name=key.lowercased()
-                if boolean(value)==true || (name=="reasoning" && value is Object) {flags.insert(name)}
+                if capabilityFlag(value)==true || (name=="reasoning" && (value as? Object).map({$0["enabled"]==nil})==true) {
+                    flags.insert(name)
+                }
             }
         }
         // Only capability-bearing parameters imply support. Never display arbitrary API options.
         let params=strings(info["supported_parameters"])
         for pair in ModelRules.shared.capabilities where pair[1]=="工具" || pair[1]=="思考" {
             if params.contains(pair[0]) {flags.insert(pair[0])}
-            let value=caps[pair[0]]
-            if boolean(value)==false || boolean((value as? Object)?["enabled"])==false {disabled.insert(pair[1])}
+            if capabilityFlag(caps[pair[0]])==false {disabled.insert(pair[1])}
         }
         // A direct provider declaration takes precedence over a legacy alias.
-        if boolean(caps["tools"])==true {disabled.remove("工具")}
-        if boolean(caps["reasoning"])==true {disabled.remove("思考")}
+        if capabilityFlag(caps["tools"])==true {disabled.remove("工具")}
+        if capabilityFlag(caps["reasoning"])==true {disabled.remove("思考")}
         let input=[info["input_modalities"],(info["architecture"] as? Object)?["input_modalities"],
                    (info["modalities"] as? Object)?["input"],caps["input"]]
         let declared=input.compactMap{$0 as? [Any]}.first{!$0.isEmpty}
         let inputs=strings(declared ?? info["modalities"])
         flags.formUnion(inputs)
-        if boolean(info["language_model_only"])==true || boolean(caps["vision"])==false ||
+        if capabilityFlag(info["language_model_only"])==true || capabilityFlag(caps["vision"])==false ||
             (declared != nil && inputs.contains("text") && !inputs.contains("image") && !inputs.contains("vision")) {
             disabled.insert("视觉")
-            if chatService {flags.insert("text")}
         }
+        // Explicit limits must not be mistaken for omitted service metadata and filled from cache.
+        if chatService && !disabled.isEmpty {flags.insert("text")}
         var labels=[String]()
         for pair in ModelRules.shared.capabilities where flags.remove(pair[0]) != nil && !disabled.contains(pair[1]) && !labels.contains(pair[1]) {
             labels.append(pair[1])
@@ -979,7 +985,7 @@ enum Catalog {
             guard let e=fm.enumerator(at:root,includingPropertiesForKeys:[.fileSizeKey],options:[.skipsHiddenFiles,.skipsPackageDescendants]) else{continue}
             for case let u as URL in e.prefix(20000) {
                 if Task.isCancelled {return ([],false)}
-                if ["blobs","node_modules","venv"].contains(u.lastPathComponent) || e.level>9 {e.skipDescendants();continue}
+                if skippedFolders.contains(u.lastPathComponent) || e.level>maxFolderDepth {e.skipDescendants();continue}
                 if ["manifests","manifests-v2"].contains(u.lastPathComponent) {
                     inspect(u)
                     e.skipDescendants()
@@ -1021,21 +1027,24 @@ enum Catalog {
             switch value.lowercased().replacingOccurrences(of:"_",with:"-") {
             case "embedding","embeddings","text-embedding","text-embeddings","feature-extraction","decision",
                  "rerank","reranker","reranking","tts","asr","speech-to-text","automatic-speech-recognition",
-                 "text-to-speech","text-to-image","image-generation","transcription",
+                 "text-to-speech","text-to-image","image-generation","image-edit","image-editing","transcription",
                  "text-to-video","image-to-video","video-generation","image-to-image":return true
             default:return false
             }
         }
         if let state=status(item),["failed","error"].contains(state) {return false}
         if ["type","task"].contains(where:{(item[$0] as? String).map(excluded)==true}) {return false}
-        let declared=(item["architecture"] as? Object)?["output_modalities"] ?? item["output_modalities"]
-        let output=declared ?? (item["modalities"] as? Object)?["output"] ?? (item["capabilities"] as? Object)?["output"]
-        if let types=output as? [String],!types.isEmpty {
-            if !types.contains(where:{$0.lowercased()=="text"}) {return false}
-        }else if let caps=item["capabilities"] as? [String],!caps.isEmpty,caps.allSatisfy(excluded) {return false}
-        if let id=item["id"] as? String,nonChatName(id) {
-            let hints=[item["type"],item["task"]].compactMap{$0 as? String}+(item["capabilities"] as? [String] ?? [])
-            return hints.contains{["llm","chat","completion","chat-completion","text-generation"].contains($0.lowercased().replacingOccurrences(of:"_",with:"-"))}
+        let outputs=[(item["architecture"] as? Object)?["output_modalities"],item["output_modalities"],
+                     (item["modalities"] as? Object)?["output"],(item["capabilities"] as? Object)?["output"]]
+        let output=outputs.compactMap{$0 as? [Any]}.first{!$0.isEmpty}
+        if let output,!output.contains(where:{($0 as? String)?.lowercased()=="text"}) {return false}
+        let active=(item["capabilities"] as? [Any])?.compactMap{$0 as? String} ??
+            (item["capabilities"] as? Object)?.compactMap{capabilityFlag($0.value)==true ? $0.key:nil} ?? []
+        // A text prompt or a vision input is not evidence that a media worker can answer chats.
+        if (output==nil && active.contains(where:excluded)) ||
+            (item["id"] as? String).map(nonChatName)==true {
+            let hints=[item["type"],item["task"]].compactMap{$0 as? String}+active
+            return hints.contains{["llm","text","chat","completion","chat-completion","chat-completions","text-generation"].contains($0.lowercased().replacingOccurrences(of:"_",with:"-"))}
         }
         return true
     }
@@ -1176,14 +1185,23 @@ enum Catalog {
     }
 
     // Replacing one folder must not drop other libraries or the live endpoint's usage history.
-    static func excluding(_ folder:String,from models:[LocalModel],keeping folders:[String]=[],preserveHidden:Bool=false)->[LocalModel] {
+    static func excluding(_ folder:String,from models:[LocalModel],keeping folders:[String]=[])->[LocalModel] {
         func prefix(_ path:String)->String {URL(fileURLWithPath:path).resolvingSymlinksInPath().path+"/"}
+        // A parent cannot replace a separately added library that its enumerator skips.
+        func covers(_ root:String,_ file:String)->Bool {
+            guard file.hasPrefix(root) else{return false}
+            let parts=file.dropFirst(root.count).split(separator:"/")
+            for (depth,part) in parts.enumerated() {
+                if depth>=maxFolderDepth || part.hasPrefix(".") || skippedFolders.contains(String(part)) {return false}
+                // Ollama has its own enumerator rooted at the manifests directory.
+                if part=="manifests" || part=="manifests-v2" {return true}
+            }
+            return true
+        }
         let root=prefix(folder),retained=folders.map(prefix)
         return models.compactMap{model in
             let file=model.catalogPath+"/"
-            guard file.hasPrefix(root),!retained.contains(where:{file.hasPrefix($0)}) else{return model}
-            // A parent scan skips hidden subdirectories such as .cache/huggingface.
-            if preserveHidden && file.dropFirst(root.count-1).contains("/.") {return model}
+            guard covers(root,file),!retained.contains(where:{covers($0,file)}) else{return model}
             guard model.backend == .external else{return nil}
             var service=model
             service.repository=nil

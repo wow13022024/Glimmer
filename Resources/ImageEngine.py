@@ -951,7 +951,9 @@ class Handler(BaseHTTPRequestHandler):
         routes = ("/v1/videos/generations",) if video else ("/v1/images/generations", "/v1/images/edits")
         if self.path not in routes:
             return self.error(404, "Unknown endpoint")
-        if not self.server.busy.acquire(False):
+        # The relay may hand off a cancelled job before wait_for_job observes
+        # EOF and reaps its process. Allow that handoff without replaying a POST.
+        if not self.server.busy.acquire(timeout=0.5):
             return self.error(429, "Video engine is busy" if video else "Image engine is busy")
         try:
             require(self.headers.get_content_type() == "application/json" and "Transfer-Encoding" not in self.headers)
@@ -963,6 +965,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(413, "Video request too large" if video else "Image request too large")
             args = self.server.args
             req, sources = parameters(self.read_body(length), args.id, edit, self.server.pipeline)
+            if self.server.stopping.is_set() or select.select([self.connection], [], [], 0)[0]:
+                return
             output, usage = render(self.server, req, sources, self.connection)
         except (ValueError, RecursionError, TypeError, OverflowError):
             return self.error(400, "Invalid video request" if video else "Invalid image request")

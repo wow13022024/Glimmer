@@ -9,7 +9,7 @@ const portsAPI=require('./ports.cjs');
 const images=require('./images.cjs');
 const {localPath}=require('./discovery.cjs');
 const {GG,OL}=require('./model-metadata.cjs');
-const {NoticeError,multilineJSON}=require('./lan.cjs');
+const {NoticeError,multilineJSON,sseData}=require('./lan.cjs');
 const HOST='127.0.0.1';
 const interruptedReply='模型回复中断，请重试。';
 const authError='本机引擎拒绝接入 请选本地模型启动';
@@ -24,7 +24,20 @@ function request(port, route, body, {signal, timeout=240000, stream, upstreamKey
         }, async res=>{
             try {
                 const ok = res.statusCode === 200;
-                let buffer='',document;
+                let buffer='',document,event='';
+                function feed(line) {
+                    if (line.startsWith('data:')) {
+                        event+=line+'\n';
+                        if (event.length>images.responseLimit(route)) throw new NoticeError('本机服务返回内容过大。');
+                        return false;
+                    }
+                    if (event && (line==='' || line==='\r')) {
+                        const data=sseData(event.split(/\r?\n/));
+                        event='';
+                        return stream('data: '+data);
+                    }
+                    return stream(line);
+                }
                 res.setEncoding('utf8');
                 for await (const part of res) {
                     buffer += part;
@@ -35,11 +48,11 @@ function request(port, route, body, {signal, timeout=240000, stream, upstreamKey
                         document??=multilineJSON(buffer);
                         if (document!==false) continue;
                         const lines = buffer.split('\n'); buffer = lines.pop();
-                        for (const line of lines) if (stream(line)) return resolve();
+                        for (const line of lines) if (feed(line)) return resolve();
                     }
                 }
                 if (ok && stream) {
-                    if (buffer.trim() && stream(buffer)) return resolve();
+                    if ((buffer.trim() && feed(buffer)) || (event && feed(''))) return resolve();
                     if (stream.finished) return resolve();
                     throw new NoticeError(interruptedReply);
                 }

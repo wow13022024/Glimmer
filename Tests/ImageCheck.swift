@@ -396,9 +396,20 @@ import ImageIO
             m.reply?.cancel()
             await m.reply?.value
             precondition(m.turns==full && m.draft=="cancel" && m.imageInputs==[png])
+            m.send()
+            m.draft="next prompt"
+            m.reply?.cancel()
+            await m.reply?.value
+            guard m.turns==full,m.draft=="next prompt",m.imageInputs.isEmpty else{
+                throw Issue("Cancelled reference leaked into the next prompt")
+            }
+            m.imageInputs=[png]
             m.draft="new"
             m.send()
+            m.draft="after success"
             await m.reply?.value
+            precondition(m.draft=="after success" && m.imageInputs.isEmpty)
+            m.draft=""
             precondition(m.turns.count==100 && m.turns.first==full[3] && m.turns[98]["content"]=="new")
             precondition(!fm.fileExists(atPath:image) && !fm.fileExists(atPath:originals[0].path))
             try await wait("trim usage"){report().total.calls==4}
@@ -518,6 +529,11 @@ import ImageIO
             await m.reply?.value
             precondition(!m.error.isEmpty && m.turns.isEmpty && !m.imageStore(multi).hasResidualFiles)
             precondition(m.draft=="engine failure" && m.imageInputs.count==2)
+            m.send()
+            m.draft="new prompt after engine failure"
+            await m.reply?.value
+            precondition(!m.error.isEmpty && m.turns.isEmpty && !m.imageStore(multi).hasResidualFiles)
+            precondition(m.draft=="new prompt after engine failure" && m.imageInputs.isEmpty)
             m.imageInputs=Array(repeating:png,count:10)
             m.draft="one result"
             m.send()

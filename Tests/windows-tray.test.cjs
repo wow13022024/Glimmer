@@ -84,10 +84,12 @@ async function fixture({system={},execPath,backend,shell,dialog}={}) {
     const app=Object.assign(new EventEmitter(),{setName(){},setAppUserModelId(){},commandLine:{appendSwitch(){}},getPath(){return __dirname;},
         requestSingleInstanceLock:()=>true,quit(){calls.push('quit');},
         whenReady:()=>({then(f){return launch=f();}}),...system});
+    const powerMonitor=new EventEmitter();
     const screen=Object.assign(new EventEmitter(),{area:{...workArea},getDisplayMatching(){return {workArea:this.area};},
+        getAllDisplays(){return [{workArea:this.area}];},
         getCursorScreenPoint:()=>cursor,getDisplayNearestPoint(point){assert.equal(point,cursor);return {workArea};}});
     const nativeTheme=Object.assign(new EventEmitter(),{shouldUseDarkColorsForSystemIntegratedUI:false});
-    const electron={app,BrowserWindow,Tray,ipcMain,screen,nativeTheme,dialog,shell:shell || {openExternal:url=>calls.push(url)},clipboard:{writeText:t=>copies.push(t)},Menu:{setApplicationMenu(){},buildFromTemplate:rows=>rows},
+    const electron={app,BrowserWindow,Tray,ipcMain,screen,powerMonitor,nativeTheme,dialog,shell:shell || {openExternal:url=>calls.push(url)},clipboard:{writeText:t=>copies.push(t)},Menu:{setApplicationMenu(){},buildFromTemplate:rows=>rows},
         nativeImage:{createFromPath:()=>({resize(){}})}};
     vm.runInNewContext(fs.readFileSync(main,'utf8'),{
         require:m=>m==='electron'?electron:m==='./backend.cjs'?{Backend:backend || Backend}:require('node:module').createRequire(main)(m),
@@ -112,9 +114,126 @@ async function fixture({system={},execPath,backend,shell,dialog}={}) {
     const invoke=(key,arg,source=windows[0],target)=>handlers.get('glimmer:action')({senderFrame:source.webContents.mainFrame},key,arg,target);
     const command=(key,arg,source=windows[0])=>handlers.get('glimmer:window')({senderFrame:source.webContents.mainFrame},key,arg);
     return {open,rightClick,action,update,calls,copies,main:windows[0],get tray(){return tray;},trays,icons,nativeTheme,invoke,command,app,
-        windows,screen,instance,notify};
+        windows,screen,powerMonitor,instance,notify};
 }
 const latest=menu=>menu.sent.filter(([channel])=>channel==='tray:state').at(-1)[1];
+
+test('目录只随版本变动推送，窗口重载能重新获取，操作回执和对话窗口不影响目录同步',async()=>{
+    const {main,invoke,update,windows,command,instance}=await fixture();
+    const last=()=>main.sent.filter(([,event])=>event==='state').at(-1)[2];
+    const a={id:'a',name:'Gemma'},b={id:'b',name:'Qwen'};
+    main.emit('ready-to-show');
+    update({catalogRevision:1,models:[a],selected:a,phase:'ready',turns:[{content:'private'}]});
+    assert.deepEqual(last().models,[a]);
+    assert.equal(last().turns.length,0);
+    update({context:64});
+    assert(!('models' in last()));
+    assert(!('models' in await invoke('context',64)));
+    assert.deepEqual((await invoke('state')).models,[a]);
+    assert.deepEqual((await invoke('initialize')).models,[a]);
+    update({context:32});
+    assert.deepEqual(last().models,[a]);
+    // A response may arrive too late to be used by the renderer.
+    instance.snapshot().models=[a,b];
+    instance.snapshot().catalogRevision=2;
+    assert.deepEqual((await invoke('context',64)).models,[a,b]);
+    assert(await command('chat',true));
+    const child=windows[1];
+    child.emit('ready-to-show');
+    assert(!('models' in await invoke('state',null,child)));
+    update({selected:b});
+    assert.deepEqual(last().models,[a,b]);
+    assert(!('models' in child.sent.at(-1)[2]));
+    main.hide();
+    update({context:32});
+    assert(!('models' in last()));
+    update({catalogRevision:3,models:[b]});
+    main.show();
+    assert.deepEqual(last().models,[b]);
+    assert.deepEqual((await invoke('initialize')).models,[b]);
+});
+
+test('主窗口和对话跨屏时各自检测 DPI，仅缩放变化时推送重采样通知',async()=>{
+    const {main,screen,command,update,windows}=await fixture();
+    let top=1,bottom=1;
+    screen.getDisplayMatching=({height})=>({scaleFactor:height===350 ? bottom:top,workArea});
+    main.emit('ready-to-show');
+    update({phase:'ready'});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    const counts=()=>[main,child].map(w=>w.sent.filter(([,event])=>event==='displayScale').length);
+    assert.deepEqual(counts(),[0,0]);
+    bottom=1.25;
+    main.setBounds({x:20});
+    assert.deepEqual(counts(),[0,1]);
+    top=1.5;
+    for(let i=0;i<100;i++)main.setBounds({x:40+i});
+    assert.deepEqual(counts(),[1,1]);
+    top=bottom=2;
+    screen.emit('display-metrics-changed');
+    assert.deepEqual(counts(),[2,2]);
+});
+
+test('对话首次定位到另一块屏幕时立即同步该屏幕的 DPI',async()=>{
+    const {main,screen,command,update,windows}=await fixture();
+    screen.getDisplayMatching=({y})=>({scaleFactor:y<0 ? 1.25:1.5,workArea});
+    main.emit('ready-to-show');
+    update({phase:'ready'});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    assert(child.getBounds().y>0);
+    assert.equal(child.sent.filter(([,event])=>event==='displayScale').length,1);
+});
+
+test('断开副屏或系统唤醒时仅找回完全移出屏幕的主面板，保持对话、焦点和隐藏状态',async()=>{
+    const {main,screen,powerMonitor,command,update,windows}=await fixture();
+    main.emit('ready-to-show');
+    update({phase:'ready'});
+    await command('chat',true);
+    const child=windows[1];
+    child.emit('ready-to-show');
+    child.blur();
+    const origin={...main.getBounds()};
+    const restored=()=>{
+        const {x,y,width,height}=main.getBounds();
+        assert(x>=0 && y>=0 && x+width<=screen.area.width && y+height<=screen.area.height);
+        assert.deepEqual([width,height],[390,366]);
+        const chat=child.getBounds();
+        assert.deepEqual([chat.x,chat.y,chat.width,chat.height],[x,y+378,390,350]);
+        assert(!main.isFocused() && !child.isFocused());
+    };
+    screen.area={x:0,y:0,width:1280,height:720};
+    screen.getAllDisplays=()=>[{workArea:screen.area},{workArea}];
+    powerMonitor.emit('resume');
+    assert.deepEqual(main.getBounds(),origin);
+    screen.getAllDisplays=()=>[];
+    screen.emit('display-removed');
+    assert.deepEqual(main.getBounds(),origin,'系统仍在枚举显示器，保留原位置');
+    screen.getAllDisplays=()=>[{workArea:screen.area}];
+    screen.emit('display-removed');
+    restored();
+    main.setBounds({x:30,y:700});
+    powerMonitor.emit('resume');
+    assert.equal(main.getBounds().y,700,'正常拖动时允许对话移到屏幕外');
+    main.setBounds({x:30,y:-366});
+    assert.equal(child.getBounds().y,12);
+    powerMonitor.emit('resume');
+    restored();
+    main.hide();
+    main.setBounds({x:-1200});
+    powerMonitor.emit('resume');
+    assert(!main.isVisible() && !child.isVisible());
+    main.showInactive();
+    restored();
+    main.minimize();
+    main.setBounds({x:1500});
+    screen.emit('display-metrics-changed');
+    assert(main.isMinimized() && !child.isVisible());
+    main.restore();
+    restored();
+});
 
 test('主窗口从首次显示起固定为 390 × 366，页面、通知和旧高度请求均不能改变尺寸',async()=>{
     const {main,command,update,notify,screen}=await fixture();
@@ -270,7 +389,7 @@ test('内存压力由主进程转送主窗口预加载桥，子窗口不重复�
     const source=fs.readFileSync(path.join(path.dirname(main),'preload.cjs'),'utf8');
     const ipcRenderer=new EventEmitter(),events=[];
     const contextBridge={exposeInMainWorld(_name,bridge){bridge.on((...args)=>events.push(args));}};
-    vm.runInNewContext(source,{location:{hash:''},require:()=>({contextBridge,ipcRenderer})});
+    vm.runInNewContext(source,{window:{addEventListener(){}},location:{hash:''},require:()=>({contextBridge,ipcRenderer})});
     for (const value of ['low','','normal']) {
         notify('memoryPressure',value);
         const [channel,event,data]=desktop.sent.at(-1);
@@ -289,7 +408,7 @@ test('子窗口预加载脚本只转发对话请求，主窗口保留管理接�
             contextBridge:{exposeInMainWorld(name,value){assert.equal(name,'glimmer');api=value;}},
             ipcRenderer:{invoke(...args){calls.push(args);}}
         };
-        vm.runInNewContext(source,{location:{hash},require:()=>electron});
+        vm.runInNewContext(source,{window:{addEventListener(){}},location:{hash},require:()=>electron});
         return api;
     }
     const child=bridge('#chat');
@@ -389,6 +508,35 @@ test('离线图片历史可预览和另存，清空需确认，拒绝来自旧�
     dialog.showMessageBox=async()=>{update({replyId:2});return {response:1};};
     await invoke('clear',null,child,{...target,replyId:1});
     assert.deepEqual(calls,['state','state','clear']);
+});
+
+test('停止图片或视频模型后，只有当前会话的未发送草稿能单独打开对话',async()=>{
+    const {main,windows,update,command,invoke,instance}=await fixture();
+    main.show();
+    for (const imageMode of ['strength','video']) {
+        const selected={id:imageMode,name:'media',imageMode};
+        update({phase:'ready',selected,conversationId:'first',turns:[],imageHistory:false});
+        assert(await command('chat',true));
+        const child=windows[1];
+        if (!child.isVisible()) child.emit('ready-to-show');
+        await command('chatDraft',true,child);
+        await command('mediaDraft','first',child);
+        await command('chat',false,child);
+        update({phase:'off'});
+        assert((await invoke('state')).imageHistory);
+        assert(await command('chat',true));
+        await command('chat',false);
+        update({conversationId:'other'});
+        assert.equal(await command('chat',true),false,'不同会话不可借用草稿');
+        update({conversationId:'first'});
+        await command('mediaDraft',null,child);
+        assert(instance.chatDraft,'仍有其他窗口草稿');
+        assert.equal(main.sent.at(-1)[2].imageHistory,false);
+        assert.equal(await command('chat',true),false);
+    }
+    await command('mediaDraft','first',windows[1]);
+    windows[1].destroy();
+    assert.equal(await command('chat',true),false);
 });
 
 test('独立对话窗口只接收当前模型对话状态，不能触发管理、分享、复制、升级或调整主窗',async()=>{
@@ -496,56 +644,49 @@ test('共享开关仅接受当前模式的主窗口布尔值，拒绝过期操�
     assert.deepEqual(calls,['share','oneShare']);
 });
 
-test('重置统计仅主窗口可请求，默认取消，拒绝重复确认和过期窗口',async()=>{
-    let response=0,dialogs=0;
-    const {invoke,main,open,calls}=await fixture({dialog:{async showMessageBox(win,options){
-        dialogs++;
-        assert.equal(win,main);
-        assert.equal(options.message,'重置所有模型的用量统计？');
-        assert.equal(options.detail,'此操作无法撤销');
-        assert.equal(options.noLink,true);
-        assert.deepEqual([...options.buttons],['取消','重置']);
-        assert.equal(options.defaultId,0);
-        assert.equal(options.cancelId,0);
-        return {response};
-    }}});
+test('重置统计仅允许当前主窗明确确认一次，拒绝后台、重复确认和过期窗口',async()=>{
+    const {invoke,command,update,main,windows,open,calls}=await fixture();
+    main.show();
+    await invoke('resetUsage');
     await invoke('resetUsage',true,open());
-    assert.equal(dialogs,0);
     await invoke('resetUsage',true);
+    main.show();
+    const stale={webContents:{mainFrame:{...main.webContents.mainFrame}}};
+    await invoke('resetUsage',true,stale);
+    main.hide();
+    await invoke('resetUsage',true);
+    main.show();main.minimize();
+    await invoke('resetUsage',true);
+    main.restore();main.show();
+    update({phase:'ready'});
+    await command('chat',true);
+    const child=windows.at(-1);
+    child.emit('ready-to-show');
+    await invoke('resetUsage',true,child);
+    await command('chat',false);
     assert.deepEqual(calls,[]);
-    response=1;
-    const pending=invoke('resetUsage');
-    main.webContents.mainFrame={...main.webContents.mainFrame};
-    await pending;
-    assert.deepEqual(calls,[]);
-    await Promise.all([invoke('resetUsage'),invoke('resetUsage')]);
-    assert.equal(dialogs,3);
+    await Promise.all([invoke('resetUsage',true),invoke('resetUsage',true)]);
     assert.deepEqual(calls,['resetUsage']);
 });
 
-test('取消或隐藏设置页会撤回统计重置确认，延迟返回的确认失效',async()=>{
-    let signal,rejectOnCancel=false;
-    const {invoke,command,main,calls}=await fixture({dialog:{async showMessageBox(win,options){
-        signal=options.signal;
-        if(rejectOnCancel){
-            await Promise.resolve();
-            signal.throwIfAborted();
-        }
-        return {response:1};
-    }}});
-    main.show();
-    for(const cancel of [()=>command('cancelUsageReset'),()=>main.hide(),()=>main.minimize()]){
-        const pending=invoke('resetUsage');
-        assert(!signal.aborted);
-        cancel();
-        assert(signal.aborted);
-        await pending;
-        rejectOnCancel=true;
-        main.restore();main.show();
+test('预加载桥拒绝直接重置和合成点击，只在确认按钮的本次可信点击内授权一次',async()=>{
+    const source=fs.readFileSync(path.join(path.dirname(main),'preload.cjs'),'utf8');
+    let api,click;
+    const calls=[];
+    const electron={
+        contextBridge:{exposeInMainWorld(name,value){api=value;}},
+        ipcRenderer:{invoke(...args){calls.push(args);}}
+    };
+    const window={addEventListener(name,fn,capture){assert.equal(name,'click');assert(capture);click=fn;}};
+    vm.runInNewContext(source,{window,location:{hash:''},require:()=>electron});
+    const reset=()=>api.invoke('resetUsage',true);
+    await reset();
+    for(const [isTrusted,matching,eventPhase] of [[false,true,2],[true,false,2],[true,true,0],[true,true,2]]){
+        click({isTrusted,eventPhase,target:{matches:selector=>matching && selector==='#resetDialog:modal #confirmReset'}});
+        await reset();
+        await reset();
     }
-    assert.deepEqual(calls,[]);
-    await invoke('resetUsage');
-    assert.deepEqual(calls,['resetUsage']);
+    assert.deepEqual(calls,[['glimmer:action','resetUsage',true,undefined]]);
 });
 
 test('仅主窗口可操作当前共享模式，重置确认后须复核窗口与共享模式',async()=>{

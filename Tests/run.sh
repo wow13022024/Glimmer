@@ -8,10 +8,11 @@ trap 'rm -f "$d/Images" "$d/Tiny.gguf" "$d/Services" "$d/Test" "$d/Idle" "$d/OnD
 ln -s "$PWD/Resources/ChironGoRoundTCVF.ttf" "$d/"
 swiftc -O -parse-as-library macOS/Typography.swift Tests/ChatLayout.swift -o "$d/ChatLayout"
 "$d/ChatLayout"
+cat macOS/EngineScheduler.swift Tests/Scheduler.swift | swift -
 cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift Tests/ModelLocations.swift Tests/InferCheck.swift | swift -
 cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 Tests/tiny.py "$d/Tiny.gguf"
-core=(macOS/{Catalog,Strata,ImageModels,InferSSD,Images,Ports,Usage,ModelRouting,EngineScheduler,LAN,ChatStream,EngineProcess,Glimmer}.swift)
+core=(macOS/{Catalog,Strata,ImageModels,InferSSD,Images,Ports,Usage,ModelLibrary,ModelRouting,EngineScheduler,LAN,ChatStream,EngineProcess,ServiceControl,Glimmer}.swift)
 python3 -B Tests/image-engine.py
 swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/ImageCheck.swift -o "$d/Images"
 "$d/Images"
@@ -25,6 +26,7 @@ swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/ExternalAuth.swift -o "$d/Ex
 "$d/ExternalAuth"
 swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/Idle.swift -o "$d/Idle"
 "$d/Idle" "$d"
+if [[ "${GLIMMER_STRESS:-0}" == 1 ]]; then "$d/Idle" "$d" --cycles; fi
 swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/OnDemand.swift -o "$d/OnDemand"
 "$d/OnDemand" "$d"
 swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/Switch.swift -o "$d/Test"

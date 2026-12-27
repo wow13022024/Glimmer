@@ -54,6 +54,40 @@ test('保留部分用量和真实合计，合并分帧计数，忽略错误字�
     }
 });
 
+test('流式缓存明细可单独到达，命中只从对应的输入快照扣除一次',()=>{
+    const counts={usage:{prompt_tokens:12,completion_tokens:8}};
+    const detail=n=>({choices:[],usage:{prompt_tokens_details:{cached_tokens:n}}});
+    const result=frames=>{
+        const meter=new ReplyUsage();
+        for (const frame of frames) assert.equal(meter.update(frame),true);
+        return meter.result();
+    };
+    const hits=detail(10),expected=responseCounts({usage:{...counts.usage,...hits.usage}});
+    assert.equal(result([hits]),null);
+    const partial={usage:{completion_tokens:8,total_tokens:20}};
+    assert.deepEqual(result([hits,partial]),responseCounts(partial));
+    for (const frame of [hits,{response:{usage:{input_tokens_details:{cached_tokens:10}}}},
+        {prompt_eval_cached_count:10}]) {
+        for (const frames of [[frame,counts],[counts,frame],[frame,partial,counts,frame,counts]])
+            assert.deepEqual(result(frames),expected);
+    }
+    const timings={timings:{prompt_n:2,cache_n:10,predicted_n:8}};
+    for (const frames of [[detail(0),timings],[timings,detail(0)],[detail(0),timings,counts],[counts,hits,timings,detail(0)]])
+        assert.deepEqual(result(frames),responseCounts(counts));
+    const changed={usage:{prompt_tokens:15,completion_tokens:8}};
+    assert.deepEqual(result([counts,hits,changed]),responseCounts(changed));
+    assert.equal(result([counts,hits,{usage:{completion_tokens:9}}]).cache,10);
+    for (const invalid of [13,-1,true,3.5,'4']) {
+        const meter=new ReplyUsage();
+        assert.equal(meter.update(detail(invalid)),true);
+        meter.update(counts);
+        assert.deepEqual(meter.result(),responseCounts(counts));
+        meter.update(hits);
+        meter.update(detail(invalid));
+        assert.deepEqual(meter.result(),expected);
+    }
+});
+
 test('同一模型有无 Token 的图片记录混合保存，只有输出的计时参与速度',t=>{
     const {open}=profile(t),item={id:'mixed'};
     const book=open();
@@ -442,6 +476,32 @@ test('仅用总量和输出都吻合的计时帧补齐缓存，不覆盖明确�
         const totals={usage:{...usage,...extra}};
         assert.equal(result([totals,{timings}]).cache,0);
         assert.equal(result([{timings},totals]).cache,0);
+    }
+});
+
+test('时区切换后自动重算旧 OpenCode 的日期，数据库与时区不变时复用结果',async t=>{
+    const {open}=profile(t),book=open();
+    book.db=path.join(path.dirname(book.file),'opencode.db');
+    const db=new DatabaseSync(book.db);
+    try {
+        db.exec('CREATE TABLE session_message(type TEXT,time_created INTEGER,data TEXT)');
+        db.prepare("INSERT INTO session_message VALUES ('assistant',?,?)").run(Date.UTC(2026,0,1,3),
+            JSON.stringify({model:{id:'local',providerID:'ollama'},tokens:{input:4,output:2}}));
+    } finally {db.close();}
+    const previous=process.env.TZ;
+    try {
+        process.env.TZ='Asia/Shanghai';
+        const first=await book.readExternal('local','auto');
+        assert.equal(first.rows.length,1);
+        assert.equal(await book.readExternal('local','auto'),first);
+        process.env.TZ='America/Los_Angeles';
+        const next=await book.readExternal('local','auto');
+        assert.notEqual(next,first);
+        assert.deepEqual(next,await book.readExternal('local',true));
+        assert.deepEqual(next.rows[0].values,first.rows[0].values);
+    } finally {
+        if (previous===undefined) delete process.env.TZ;
+        else process.env.TZ=previous;
     }
 });
 

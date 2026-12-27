@@ -11,6 +11,19 @@ import ServiceManagement
         precondition(MemoryCondition.classify(.warning,available:gib,total:64*gib) == .low)
         precondition(MemoryCondition.classify(.critical,available:nil,total:64*gib) == .low)
         precondition(MemoryCondition.classify([],available:0,total:64*gib) == nil)
+        var readings=0
+        await MemoryCondition.waitForRelease(while:{true},read:{
+            readings+=1
+            return readings==1 ? .low:.normal
+        })
+        precondition(readings==2)
+        await MemoryCondition.waitForRelease(while:{false},read:{preconditionFailure("Cancelled switch sampled memory")})
+        readings=0
+        await MemoryCondition.waitForRelease(while:{true},read:{readings+=1;return nil})
+        precondition(readings==1)
+        readings=0
+        await MemoryCondition.waitForRelease(while:{true},read:{readings+=1;return .low})
+        precondition(readings==6)
 
         var pressure:MemoryCondition? = .normal
         model.readMemory={pressure}
@@ -213,6 +226,43 @@ import ServiceManagement
         // Identical names, different paths. Missing files must fail before running an engine.
         let a=LocalModel(backend:.gguf,name:"same",path:root.appendingPathComponent("a/same.gguf").path)
         let b=LocalModel(backend:.gguf,name:"same",path:root.appendingPathComponent("b/same.gguf").path)
+        let library=ModelLibrary(prefs)
+        let snapshot=ModelLibrary.Snapshot([a,b])
+        library.save([b,a],prepared:snapshot)
+        precondition(library.restore()?.models==[b,a],"Changed order must not persist a stale discovery snapshot")
+        library.save([a,b],prepared:snapshot)
+        precondition(library.restore()?.models==[a,b])
+        library.remember(b)
+        precondition(library.restore()?.selected==b)
+        let originalCatalog=prefs.data(forKey:"modelCatalog")
+        library.remember(a)
+        precondition(prefs.data(forKey:"modelCatalog")==originalCatalog)
+        prefs.set(Data([1]),forKey:"modelCatalog")
+        let fallbackLibrary=ModelLibrary(prefs)
+        precondition(fallbackLibrary.restore()?.selected==a && !fallbackLibrary.hasCatalog)
+        library.remember(nil)
+        for key in ["lastModel","lastName","modelCatalog","modelCatalogVersion","checkedModelEngines"] {
+            prefs.removeObject(forKey:key)
+        }
+        print("Catalog snapshot identity, selection and recovery OK")
+        let index=ModelPickerIndex()
+        index.prepare([a,b])
+        precondition(index.matches("",selectedID:b.id).map(\.id)==[b.id,a.id])
+        let repeated=index.matches("",selectedID:b.id)
+        for _ in 0..<100 {
+            let same=index.matches("",selectedID:b.id)
+            repeated.withUnsafeBufferPointer { first in
+                same.withUnsafeBufferPointer { next in precondition(first.baseAddress==next.baseAddress) }
+            }
+        }
+        precondition(index.matches("",selectedID:a.id).map(\.id)==[a.id,b.id])
+        index.prepare([b])
+        await Task.yield()
+        precondition(index.matches("",selectedID:a.id).map(\.id)==[b.id])
+        precondition(index.matches("no-such-test-model",selectedID:b.id).isEmpty)
+        index.prepare([])
+        precondition(index.matches("",selectedID:b.id).isEmpty)
+        print("Repeated picker searches reuse the current list and invalidate on selection or catalog changes")
         func cache(_ models:[LocalModel])throws {
             prefs.set(try JSONEncoder().encode(models),forKey:"modelCatalog")
             prefs.set(Model.catalogVersion,forKey:"modelCatalogVersion")

@@ -54,12 +54,21 @@ private func check(_ condition: Bool, _ description: String) throws {
         ])
     }
 
-    static func list(_ access: Client) async throws {
+    static func list(_ access: Client,local:Bool=false) async throws {
         let (status, data) = try await fetch(request(access.url + "/models", key: access.key))
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let rows = json?["data"] as? [[String: Any]]
         try check(status == 200 && rows?.count == 1 && rows?.first?["id"] as? String == access.model,
                   "expected only the shared model")
+        if local {
+            let info=json?["glimmer"] as? Object
+            let routes=info?["routes"] as? [String:[String:String]]
+            try check(info?["base_url"] as? String==access.url && info?["unified_model"]==nil &&
+                      routes==["chat":["path":"/chat/completions"]],"Single local listener advertised unavailable routing")
+        }else{
+            try check(json?["glimmer"] == nil && rows?.first?["name"] == nil,
+                      "local connection metadata leaked to a shared client")
+        }
     }
 
     static func queue(_ access: Client, backend: Int, server:LANServer) async throws {
@@ -107,7 +116,66 @@ private func check(_ condition: Bool, _ description: String) throws {
                       "private backend authorization leaked")
             if prompt=="strata" {
                 try check(http.statusCode==200 && response.mimeType=="text/event-stream" && text.contains("[DONE]") && !text.contains("usage"),"bad Strata stream")
+                try check(text.contains("event: message") && text.contains("id: 12") && text.contains("\"ok\""),"missing multiline event")
+                if client.model==LANAccess.alias {
+                    try check(text.contains(LANAccess.alias) && !text.contains("fixture-a"),"One exposed its local engine ID in SSE")
+                }
             } else {try check(http.statusCode==502,"backend auth failure exposed")}
+        }
+    }
+
+    @MainActor static func parallelQueue(port:Int,backend:Int,host:LANHost,verifier:LANVerifier,key:String) async throws {
+        let scheduler=EngineScheduler(queueLifetime:0.5)
+        let cases=[("local",LocalModel(backend:.studio,name:"fixture-a"),2),
+                   ("remote",LocalModel(backend:.compatible,name:"fixture-a",apiEngine:.vllm),2),
+                   ("single",LocalModel(backend:.strata,name:"fixture-a"),1)]
+        for (source,text,limit) in cases {
+            let server=LANServer()
+            defer {server.stop()}
+            var usage=UsageCount()
+            let routing=LocalRouting(current:text,models:[text],preferences:.standard,prepare:{id,wake,one in
+                guard id==text.id && wake && one else{return nil}
+                return EngineRoute(port:backend,model:text.name,key:nil)
+            },record:{count,target in
+                precondition(target.id==text.id)
+                usage.add(count)
+            })
+            let access:LANAccess
+            if source=="local" {
+                try server.startLocal(port:port,backendPort:backend,name:text.name,model:text.name,ollama:false,
+                                      unified:true,scheduler:scheduler,routing:routing,onUsage:{_ in})
+                access=LANAccess(url:"http://127.0.0.1:\(port)/v1",verifier:verifier,model:LANAccess.alias)
+            }else{
+                access=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:verifier,
+                                        one:true,scheduler:scheduler,routing:routing,onLoss:{})
+            }
+            let client=Client(access:access,key:key)
+            var streams=[URLSession.AsyncBytes]()
+            for i in 1...limit {
+                // Abort a second stream while the first is still waiting for
+                // its terminal frame. Its replacement must reuse only its slot.
+                if i==2 {
+                    let (cancelled,headers)=try await session.bytes(for:chat(client,"cancel-pair",stream:true))
+                    try check((headers as? HTTPURLResponse)?.statusCode==200,"Second stream blocked")
+                    cancelled.task.cancel()
+                }
+                let prompt="pair-\(source)-\(i)"
+                let (bytes,response)=try await session.bytes(for:chat(client,prompt,stream:true))
+                try check((response as? HTTPURLResponse)?.statusCode==200,"Parallel chat rejected")
+                var lines=bytes.lines.makeAsyncIterator()
+                let line=try await lines.next() ?? ""
+                try check(line.contains(prompt) && line.contains(LANAccess.alias) && !line.contains(text.name),"Mixed stream or private ID")
+                streams.append(bytes)
+            }
+            try check(try await fetch(chat(client,"expired")).0==503,"Queued chat did not expire independently")
+            try check(server.activity.generating && server.activity.count()==1,"Queue timeout interrupted a stream")
+            _ = try await fetch(request("http://127.0.0.1:\(backend)/\(source)"))
+            for bytes in streams {
+                var lines=bytes.lines.makeAsyncIterator()
+                try check(try await lines.next()=="data: [DONE]","Missing parallel stream terminator")
+            }
+            try check(!server.hasEngineRequests && usage.calls==limit && usage.input==limit*5 &&
+                      usage.output==(limit==2 ? 3:1),"Mixed or duplicate parallel usage")
         }
     }
 
@@ -209,6 +277,15 @@ private func check(_ condition: Bool, _ description: String) throws {
         let endpoint = a.url + "/chat/completions"
         let wrongModel = try request(endpoint, key: a.key, body: ["model": "other-model", "messages": [text]])
         try check((400..<500).contains(try await fetch(wrongModel).0), "wrong model accepted")
+        let invalidParameters:[Object]=[
+            ["max_tokens":true],["max_completion_tokens":"8"],["stream":1],["parallel_tool_calls":0],
+            ["temperature":-1],["top_p":1.5],["frequency_penalty":3],["presence_penalty":false],
+            ["stop":["ok",42] as [Any]],["tool_choice":"invalid"],["modalities":["audio"]]
+        ]
+        for fields in invalidParameters {
+            let body=fields.merging(["model":a.model,"messages":[text]]){v,_ in v}
+            try check(try await fetch(request(endpoint,key:a.key,body:body)).0==400,"Invalid parameter reached engine: \(fields)")
+        }
         let media: [String: Any] = ["type": "image_url", "image_url": ["url": "https://example.invalid/image.jpg"]]
         let badInput = try request(endpoint, key: a.key, body: [
             "model": a.model, "messages": [["role": "user", "content": [media]]]
@@ -244,6 +321,18 @@ private func check(_ condition: Bool, _ description: String) throws {
         var output=Data()
         for byte in metrics {output.append(probe.receive(Data([byte])))}
         try check(output==metrics && probe.finish().usage?.total==4,"split SSE usage")
+        let multi="event: message\r\ndata: {\"model\":\"local\",\r\ndata: \"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n" +
+                  "data: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":8,\ndata: \"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+        for include in [false,true] {
+            var one=ReplyMeter(streaming:true,includeUsage:include)
+            one.publicID=LANAccess.alias
+            var bytes=Data()
+            for byte in multi.utf8 {bytes.append(one.receive(Data([byte])))}
+            let text=String(decoding:bytes,as:UTF8.self)
+            try check(one.streamEnded && one.terminalUsage?.total==11,"multiline SSE usage")
+            try check(text.contains("你好") && !text.contains("local") && text.contains(LANAccess.alias) &&
+                      text.contains("usage")==include,"multiline SSE visibility")
+        }
         for stream in [false,true] {
             for error in ["null", #"{"message":"failed"}"#] {
                 var meter=ReplyMeter()
@@ -284,7 +373,19 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(try await fetch(request(b.url + "/models", key: a.key)).0 == 401, "stale key accepted")
         let saved = try await keys.keyForCopy(replacement)
         try check(LANVerifier(saved) == replacement, "new key not retained")
-        try await list(Client(access:b.access,key:saved))
+        let renewed=Client(access:b.access,key:saved)
+        try await list(renewed)
+        for stream in [false,true] {
+            for prompt in ["limit","partial","tool"] {
+                let (code,bytes)=try await fetch(chat(renewed,prompt,stream:stream))
+                let text=String(decoding:bytes,as:UTF8.self)
+                try check(code==(!stream && prompt=="limit" ? 422:200),"wrong chat limit status")
+                try check(text.contains("empty_output_limit") == (prompt=="limit"),"misclassified limited reply")
+                if !stream {try check(!text.contains("hidden"),"reasoning exposed in error")}
+                if stream {try check(text.contains("[DONE]"),"lost terminal event")}
+                if prompt != "limit" {try check(text.contains(prompt=="tool" ? "tool_calls":"answer"),"lost valid answer")}
+            }
+        }
         server.stop()
         do {
             _ = try await fetch(request(b.url + "/models", key: b.key))
@@ -324,7 +425,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         let current=Client(access:LANAccess(url:a.url,verifier:replacement,model:"Glimmer One"),key:"client-only")
         let legacy=Client(access:LANAccess(url:a.url,verifier:replacement,model:"Glimmer Current"),key:"client-only")
         let remote=Client(access:shared,key:saved)
-        try await list(original)
+        try await list(original,local:true)
         try check(try await fetch(chat(current,"strata")).0==404,"alias accepted while off")
         localServer.setUnifiedAccess(true)
         for (url,rows,key) in [(a.url+"/models","data","id"),(root+"api/tags","models","name")] {
@@ -359,7 +460,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         try await checkEngineRelay(current,engineKey:engineKey)
         try check(localServer.lastActivity != nil && wakes==3,"missing local activity")
         localServer.setUnifiedAccess(false)
-        try await list(original)
+        try await list(original,local:true)
         try check(try await fetch(chat(current,"strata")).0==404,"disabled alias accepted")
         try check(try await fetch(chat(legacy,"strata")).0==404,"legacy alias accepted while disabled")
 
@@ -391,8 +492,9 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(try await emptyResult("call1")==503 && wakes==7,"An empty tool result should resume its call")
         localServer.stop()
         server.stop()
+        try await parallelQueue(port:taken,backend:backend,host:host,verifier:rotated,key:next.key)
         try await mixedQueue(port:taken,backend:backend)
-        let plain=LocalModel(backend:.ollama,name:"text",capabilities:["text"])
+        let plain=LocalModel(backend:.ollama,name:"text",path:"/private/hidden.gguf",maxContext:32768,capabilities:["text"])
         let vision=LocalModel(backend:.ollama,name:"fixture-a",capabilities:["vision"])
         let routing=LocalRouting(current:plain,models:[plain,vision],preferences:.standard,prepare:{id,wake,one in
             guard id==vision.id && wake && one else{return nil}
@@ -400,6 +502,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         },record:{_,_ in})
         let one=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:rotated,one:true,routing:routing,onLoss:{})
         defer {server.stop()}
+        try await list(Client(access:one,key:next.key))
         try check(try await fetch(request(one.url+detail)).0==401,"Unauthenticated detail")
         try check(try await fetch(request(one.url+detail,key:next.key)).0==200,"Shared alias detail")
         try check(try await fetch(request(one.url+"/models/fixture-a",key:next.key)).0==404,"Shared catalog exposed upstream")
@@ -415,6 +518,57 @@ private func check(_ condition: Bool, _ description: String) throws {
         let (status,reply)=try await photo("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
         let visionAnswer=try JSONSerialization.jsonObject(with:reply) as? Object
         try check(status==200 && visionAnswer?["model"] as? String==LANAccess.alias,"One vision route or public ID")
+        try localServer.startLocal(port:taken,backendPort:backend,name:plain.name,model:plain.name,ollama:true,
+                                   routing:routing,onUsage:{_ in})
+        for path in [a.url+"/models",root+"models"] {
+            let (status,data)=try await fetch(request(path))
+            let json=try JSONSerialization.jsonObject(with:data) as? Object
+            let rows=json?["data"] as? [Object]
+            let info=json?["glimmer"] as? Object
+            let routes=info?["routes"] as? [String:[String:String]]
+            try check(status==200 && info?["provider_name"] as? String=="Glimmer · Mac" &&
+                      info?["provider_id"] as? String=="glimmer" && info?["platform"] as? String=="macOS" &&
+                      info?["base_url"] as? String==a.url && info?["authentication"] as? String=="none" &&
+                      info?["group_by"] as? String=="base_url" && info?["protocol"] as? String=="openai-compatible" &&
+                      info?["unified_model"] as? String==LANAccess.alias,"Missing local Agent configuration")
+            try check(routes==["chat":["path":"/chat/completions","selector":"text_model"]],"Unsupported media routes")
+            try check(rows?.compactMap{$0["id"] as? String}==[plain.name,vision.name,LANAccess.alias] &&
+                      rows?.first?["name"] as? String==plain.title && rows?.first?["max_context"] as? Int==32768 &&
+                      rows?.last?["max_context"]==nil && (rows?.last?["capabilities"] as? Object)?["chat_vision"] as? Bool==true &&
+                      !String(decoding:data,as:UTF8.self).contains("hidden.gguf"),"Wrong public Agent fields")
+        }
+        let picture:Object=["type":"image_url","image_url":["url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="]]
+        for (address,key) in [(endpoint,nil),(one.url+"/chat/completions",Optional(next.key))] {
+            func pinned(_ name:Any,_ overrides:Object=[:]) async throws->Int {
+                let body:Object=["model":LANAccess.alias,"text_model":name,"messages":[["role":"user","content":"pinned"]]]
+                return try await fetch(request(address,key:key,body:body.merging(overrides){_,v in v})).0
+            }
+            try check(try await pinned(vision.name)==200,"Explicit One text model was ignored")
+            for bad in [LANAccess.alias,"","  ",42,NSNull()] as [Any] {
+                try check(try await pinned(bad)==400,"Invalid text selector")
+            }
+            try check(try await pinned("missing")==404,"Unknown selector silently fell back")
+            for (path,keyName) in [(ImageOptions.generate,"image_model"),(ImageOptions.video,"video_model")] {
+                let url=String(address.dropLast("/v1/chat/completions".count))+path
+                let fields:Object=["model":LANAccess.alias,"prompt":"test"]
+                for (name,expected) in [("missing",404),(" ",400)] {
+                    let media=fields.merging([keyName:name]){_,v in v}
+                    try check(try await fetch(request(url,key:key,body:media)).0==expected,"Wrong status for \(keyName)")
+                }
+            }
+            try check(try await pinned(vision.name,["image_model":"image"])==400,"Mixed selectors")
+            try check(try await pinned(vision.name,["model":plain.name])>=400,"Bypassed One ID")
+            try check(try await pinned(plain.name,["messages":[["role":"user","content":[picture]] as Object]])==404,
+                      "Explicit text-only model accepted image input")
+        }
+        for address in [endpoint,root+"chat/completions"] {
+            let (localCode,localReply)=try await fetch(request(address,body:[
+                "model":LANAccess.alias,"messages":[["role":"user","content":[picture]] as Object]
+            ]))
+            try check(localCode==200,"One failed to route vision on \(address)")
+            let localAnswer=try JSONSerialization.jsonObject(with:localReply) as? Object
+            try check(localAnswer?["model"] as? String==LANAccess.alias,"One exposed its local auto-selected model ID")
+        }
         let exact=UsageCount(calls:1,reported:1,input:12,output:15,cache:18,timedTokens:15,seconds:0.25)
         try check(localUsage==exact && sharedUsage==exact,"split timing lost or response counted more than once")
     }

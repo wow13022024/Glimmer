@@ -24,6 +24,54 @@ import Foundation
         defer {try? fm.removeItem(at:config)}
         model.models=[a,b]
         model.apply(a)
+        if CommandLine.arguments.contains("--cycles") {
+            model.port=try freePort(0)
+            model.testIdleDelay = .milliseconds(15)
+            model.enableRouting()
+            defer { model.disableRouting() }
+            model.start()
+            func until(_ label:String,_ condition:()->Bool) async throws {
+                for _ in 0..<2000 {
+                    if condition() {return}
+                    try await Task.sleep(for:.milliseconds(10))
+                }
+                throw Issue("Timeout \(label): \(model.error)")
+            }
+            try await until("initial load"){model.phase == .ready}
+            let endpoint=model.endpoint
+            var baseline=0
+            for i in 1...100 {
+                let previous=model.process!
+                let next=i.isMultiple(of:2) ? a:b
+                model.select(next)
+                try await until("switch \(i)"){model.phase == .ready && model.selected?.id==next.id}
+                precondition(!previous.isRunning && model.process?.isRunning==true)
+                let worker=model.process!
+                model.setIdleEnabled(true)
+                try await until("sleep \(i)"){model.sleeping && model.process==nil}
+                precondition(!worker.isRunning && model.readySince==nil)
+                model.setIdleEnabled(false)
+                try await until("wake \(i)"){!model.sleeping && !model.waking && model.process?.isRunning==true}
+                precondition(model.endpoint==endpoint && model.readySince != nil && model.pending==nil)
+                if i.isMultiple(of:10) {
+                    let fds=try fm.contentsOfDirectory(atPath:"/dev/fd").count
+                    if i==10 {baseline=fds}
+                    print("Switch + sleep + wake",i,"FDs",fds)
+                    fflush(stdout)
+                    precondition(fds<=baseline+12)
+                }
+            }
+            // Only the private worker created by this test may be terminated.
+            model.process!.terminate()
+            try await until("unexpected exit"){model.phase == .off && model.process==nil}
+            model.start()
+            try await until("restart"){model.phase == .ready && model.process?.isRunning==true}
+            precondition(model.endpoint==endpoint)
+            model.stop()
+            try await until("cleanup"){model.phase == .off && model.process==nil}
+            print("100 switches, 100 sleeps/wakes and restart after worker exit passed")
+            return
+        }
         precondition(!model.unifiedAccess && model.unifiedPort==nil && !model.idleEnabled && model.idleMinutes==15)
         defaults.set(true,forKey:"unifiedAccess")
         defaults.set(11485,forKey:"unifiedPort")

@@ -36,6 +36,9 @@ function contextLimit(info) {
     return fields(info) ?? null;
 }
 
+// Some providers wrap a capability in {enabled: ...}. Never coerce 0, 1 or strings.
+const capabilityFlag=value=>typeof value==='boolean' ? value:value?.enabled;
+
 function features(info,chatService=false) {
     const object=v=>v!==null && typeof v==='object' && !Array.isArray(v);
     const strings=v=>Array.isArray(v)?v.filter(x=>typeof x==='string').map(x=>x.toLowerCase()):[];
@@ -54,7 +57,7 @@ function features(info,chatService=false) {
         }
         for (const [key,value] of Object.entries(caps)) {
             const name=key.toLowerCase();
-            if (value===true || (name==='reasoning' && object(value))) flags.add(name);
+            if (capabilityFlag(value)===true || (name==='reasoning' && object(value) && !Object.hasOwn(value,'enabled'))) flags.add(name);
         }
     }
     // Only capability-bearing parameters imply support. Never display arbitrary API options.
@@ -62,18 +65,19 @@ function features(info,chatService=false) {
     for (const [key,label] of rules.capabilities) {
         if (label!=='工具' && label!=='思考') continue;
         if (params.includes(key)) flags.add(key);
-        if (caps[key]===false || caps[key]?.enabled===false) disabled.add(label);
+        if (capabilityFlag(caps[key])===false) disabled.add(label);
     }
     // A direct provider declaration takes precedence over a legacy alias.
-    if (caps.tools===true) disabled.delete('工具');
-    if (caps.reasoning===true) disabled.delete('思考');
+    if (capabilityFlag(caps.tools)===true) disabled.delete('工具');
+    if (capabilityFlag(caps.reasoning)===true) disabled.delete('思考');
     const declared=[info.input_modalities,info.architecture?.input_modalities,info.modalities?.input,caps.input]
         .find(v=>Array.isArray(v) && v.length);
     const types=strings(declared ?? info.modalities);
     for (const type of types) flags.add(type);
-    if (info.language_model_only===true || caps.vision===false ||
+    if (capabilityFlag(info.language_model_only)===true || capabilityFlag(caps.vision)===false ||
         (declared && types.includes('text') && !types.includes('image') && !types.includes('vision'))) disabled.add('视觉');
-    if (chatService && disabled.has('视觉')) flags.add('text');
+    // Explicit limits must not be mistaken for omitted service metadata and filled from cache.
+    if (chatService && disabled.size) flags.add('text');
     const labels=new Set();
     for (const [flag,label] of rules.capabilities) {
         if (flags.delete(flag) && !disabled.has(label)) labels.add(label);
@@ -83,7 +87,8 @@ function features(info,chatService=false) {
 }
 const engineLabels=new Map(['polystrata','projectmaya','inferssd','basalt-ada'].map(id=>[id.replace('-',''),apiLabels.get(id)]));
 function readMetadata(m, info={}) {
-    const caps=features(info,m.backend===API || m.backend===LIVE || m.backend===LM);
+    const knownChat=m.backend===API || m.backend===LIVE || m.backend===LM || m.capabilities?.length>0;
+    const caps=features(info,knownChat);
     if (caps.length) m.capabilities=caps;
     const variant=typeof info.selected_variant==='string' && info.selected_variant.match(/@([a-z0-9_.-]{1,24})$/i);
     const quant=[info.details?.quantization_level,info.file_type,info.quantization?.name,variant?.[1]]
@@ -117,4 +122,4 @@ function entry(backend, name, file = '', size = 0) {
     return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
 }
 
-module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,readMetadata,rules,entry,cleanName,key,validLimit,contextLimit};
+module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,capabilityFlag,readMetadata,rules,entry,cleanName,key,validLimit,contextLimit};

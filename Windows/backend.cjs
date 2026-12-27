@@ -9,16 +9,18 @@ const os = require('node:os');
 const {randomBytes,createHash} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
-const {Activation,launchChild,stopChild}=require('./lifecycle.cjs');
+const {Activation,launchChild,stopChild,memoryPressure,waitForRelease}=require('./lifecycle.cjs');
 const {OneQueue}=require('./scheduler.cjs');
+const {ViewState}=require('./view-state.cjs');
 const strata=require('./strata.cjs');
-const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,entry,cleanName,key,validLimit,contextLimit,rules:{ggufTypes}}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,capabilityFlag,readMetadata,entry,cleanName,key,validLimit,contextLimit,rules:{ggufTypes}}=require('./model-metadata.cjs');
 const {ggufHeader,readGGUF,inspectGGUF,ggufTitle,nonChatName,auxiliary}=require('./gguf.cjs');
 const images=require('./images.cjs');
 const direct=require('./engines.cjs');
 const {locations,localPath}=require('./discovery.cjs');
-const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,network,sharePort}=require('./lan.cjs');
+const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,network,sharePort,outputLimitMessage}=require('./lan.cjs');
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
+const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
 const catalogVersion=6;
 const forks=require('./forks.cjs');
@@ -32,21 +34,10 @@ const saveError = '未能保存模型偏好，请检查应用数据目录权限�
 const authVariables=new Map([['polystrata','STRATA_API_KEY'],['projectmaya','MAYA_API_KEY'],
     ['basalt-ada','BASALT_ADA_API_KEY'],['inferssd','LLAMA_API_KEY']]);
 const validServiceKey=value=>typeof value==='string' && /^[!-~]{1,4096}$/.test(value);
-const serviceStatus=m=>String(m.status?.value ?? m.status ?? m.state ?? '').toLowerCase();
+const {serviceStatus,mistralModels,mistralOperation,unloadControlled}=require('./service-control.cjs');
 function loadedService(m) {
     return localChat(m) && !m.alias_of && m.is_loaded!==false && m.is_ready!==false &&
         ['','loaded','ready','running','active','serving'].includes(serviceStatus(m));
-}
-function mistralModels(items) {
-    // /v1/models lists a virtual "default" before the real ID, without an alias_of field.
-    if (!Array.isArray(items)) return [];
-    const models=items.filter(m=>m && !m.alias_of);
-    const named=models.filter(m=>m.id!=='default');
-    return named.length ? named:models;
-}
-async function mistralOperation(port,id,signal,operation='status') {
-    const result=await request(port,'/v1/models/'+operation,{model_id:id},{signal,timeout:operation==='status'?4000:15000});
-    return !result.error && result.model_id===id ? result.status:undefined;
 }
 async function mistralControl({port,signal,item},{instance,observed}) {
     const listing=await request(port,'/v1/models',null,{signal,timeout:2000});
@@ -61,18 +52,6 @@ async function mistralControl({port,signal,item},{instance,observed}) {
     const status=await mistralOperation(port,instance,signal).catch(()=>null);
     if (observed && (status==='unloaded' || status==='reloading')) throw new NoticeError('模型已停止运行');
     if (status==='loaded') return handle;
-}
-function memoryPressure() {
-    // On Windows libuv reports ullAvailPhys, including immediately reusable standby pages.
-    try {
-        const total=os.totalmem(),available=os.freemem();
-        if (Number.isSafeInteger(total) && Number.isSafeInteger(available) && available>0 && available<=total) {
-            const limit=Math.min(total*0.03,512*2**20);
-            if (available<=limit) return 'low';
-            if (available>=limit*2) return 'normal';
-        }
-    } catch {}
-    return '';
 }
 const modelOrder = new Intl.Collator('zh-CN',{numeric:true});
 // Only display our own short messages, never file paths or raw service errors.
@@ -131,6 +110,18 @@ function directModel(plan,gguf) {
         m.modelName=gguf.modelName;
     }
     return readMetadata(m);
+}
+
+const maxFolderDepth=10;
+const skipFolder=name=>name.startsWith('.') || ['blobs','venv','node_modules'].includes(key(name));
+
+// A separately added .cache library is not covered by scanning its parent.
+function folderCovers(folder,file) {
+    const root=key(folder),target=key(file);
+    if (target===root) return true;
+    if (!target.startsWith(root+path.sep)) return false;
+    const dirs=target.slice(root.length+1).split(path.sep).slice(0,-1);
+    return dirs.length<=maxFolderDepth && !dirs.some(skipFolder);
 }
 
 async function diskModels(roots, active, home, env, indexed, incomplete, installed) {
@@ -209,7 +200,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
         if (m) {seenFiles.add(identity);entries.set(m.id,m);}
     }
     async function walk(dir, depth, manifests) {
-        if (depth>10 || !active() || visited.size>=4096 || remaining<=0) return;
+        if (depth>maxFolderDepth || !active() || visited.size>=4096 || remaining<=0) return;
         const real=await fsp.realpath(dir).catch(()=>null);
         if (!localPath(real) || real===path.parse(real).root) return;
         const visitKey = key(real);
@@ -225,7 +216,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
             if (!active() || --remaining<0) return;
             const file = path.join(dir, child.name);
             if (child.isDirectory()) {
-                if (child.name.startsWith('.') || ['blobs','venv','node_modules'].includes(child.name)) continue;
+                if (skipFolder(child.name)) continue;
                 const base = /^manifests(-v2)?$/i.test(child.name) ? file : manifests;
                 await walk(file, depth+1, base).catch(()=>{});
                 continue;
@@ -330,18 +321,21 @@ async function localRepository(item,manifest,active=()=>true) {
 }
 
 function localChat(item) {
-    const output=item?.architecture?.output_modalities ?? item?.output_modalities ??
-        item?.modalities?.output ?? item?.capabilities?.output;
-    const declared=Array.isArray(output) && output.length>0;
-    if (declared && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
-    const excluded=/^(?:(?:text[-_])?embeddings?|feature[-_]extraction|decision|rerank(?:er|ing)?|tts|asr|speech[-_]to[-_]text|automatic[-_]speech[-_]recognition|text[-_]to[-_](?:speech|image|video)|image[-_]to[-_](?:image|video)|(?:image|video)[-_]generation|transcription)$/i;
+    const output=[item?.architecture?.output_modalities,item?.output_modalities,item?.modalities?.output,item?.capabilities?.output]
+        .find(v=>Array.isArray(v) && v.length);
+    if (output && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
+    const excluded=/^(?:(?:text[-_])?embeddings?|feature[-_]extraction|decision|rerank(?:er|ing)?|tts|asr|speech[-_]to[-_]text|automatic[-_]speech[-_]recognition|text[-_]to[-_](?:speech|image|video)|image[-_]to[-_](?:image|video)|(?:image|video)[-_]generation|image[-_]edit(?:ing)?|transcription)$/i;
     if (excluded.test(item?.type) || excluded.test(item?.task) ||
-        (!declared && Array.isArray(item?.capabilities) && item.capabilities.length && item.capabilities.every(c=>excluded.test(c))) ||
         /^(?:failed|error)$/i.test(item?.status?.value ?? item?.status ?? item?.state)) return false;
     if ((profileAPI(item?.apiEngine) || profileAPI(item?.owned_by)) && item.alias_of) return false;
-    if (typeof item?.id==='string' && nonChatName.test(path.win32.basename(item.id))) {
-        const hints=[item.type,item.task].concat(Array.isArray(item.capabilities) ? item.capabilities:[]);
-        if (!hints.some(v=>typeof v==='string' && /^(?:llm|chat|completion|chat[-_]completion|text[-_]generation)$/i.test(v))) return false;
+    const caps=item?.capabilities;
+    const active=Array.isArray(caps) ? caps:caps && typeof caps==='object' ?
+        Object.keys(caps).filter(k=>capabilityFlag(caps[k])===true):[];
+    // A text prompt or a vision input is not evidence that a media worker can answer chats.
+    if ((!output && active.some(c=>typeof c==='string' && excluded.test(c))) ||
+        (typeof item?.id==='string' && nonChatName.test(path.win32.basename(item.id)))) {
+        const hints=[item.type,item.task,...active];
+        if (!hints.some(v=>typeof v==='string' && /^(?:llm|text|chat|completion|chat[-_]completions?|text[-_]generation)$/i.test(v))) return false;
     }
     return item && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model &&
         item.owned_by!=='glimmer' && (!item.object || item.object==='model');
@@ -455,9 +449,12 @@ function combine(files, api, studio, compatible, previous=[]) {
 
 class Backend {
     oneJobs=new OneQueue();
-    constructor({dataDir, safeStorage, loginItem, resourcesDir=process.resourcesPath||__dirname, notify=()=>{},
+    get path() {return this.preferences.file;}
+    set path(file) {this.preferences=new Preferences(file);}
+    constructor({dataDir, safeStorage, loginItem, resourcesDir=process.resourcesPath||__dirname, notify=()=>{},forIPC=false,
         home=os.homedir(), env=process.env, ports={ollama:11434,studio:1234}}) {
         this.path=path.join(dataDir,'local-models.json');
+        if (forIPC) this.viewState=new ViewState();
         this.keyPath=path.join(dataDir,'share-key.bin');
         this.oneKeyPath=path.join(dataDir,'one-share-key.bin');
         this.safeStorage=safeStorage;
@@ -468,8 +465,7 @@ class Backend {
         this.home=home;
         this.env=env;
         this.ports=ports;
-        let saved;
-        try {saved=JSON.parse(fs.readFileSync(this.path,'utf8'));} catch {}
+        const saved=this.preferences.read();
         // Older preferences used zero for off and a positive duration for on.
         const hasIdleMinutes=idleOptions.includes(saved?.idleMinutes);
         this.imageSettings=new Map(Array.isArray(saved?.imageSettings) ? saved.imageSettings.filter(Array.isArray):[]);
@@ -502,7 +498,8 @@ class Backend {
             (!m.apiEngine || (m.backend===API && apiLabels.has(m.apiEngine))) &&
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
             Array.isArray(m.badges) && Array.isArray(m.capabilities))
-            ? saved.catalog.map(m=>readMetadata(m)):null;
+            ? saved.catalog:null;
+        if (catalog) for (const item of catalog) readMetadata(item);
         // Keep explicitly added ports even when a manual refresh finds their service offline.
         const portsSaved=Array.isArray(saved?.apiPorts) ? saved.apiPorts :
             (catalog || []).filter(m=>m.backend===API && !m.apiEngine).map(m=>m.servicePort);
@@ -545,7 +542,8 @@ class Backend {
     }
     snapshot() {
         // Keep the old catalogue for relinking preferences, never present stale entries during migration.
-        const state=structuredClone(this.s.catalogReady ? this.s:{...this.s,models:[]});
+        const data=this.s.catalogReady ? this.s:{...this.s,models:[]};
+        const state=this.viewState ? this.viewState.snapshot(data):structuredClone(data);
         if (this.track?.control) state.controlled=true;
         return state;
     }
@@ -798,7 +796,7 @@ class Backend {
         this.notify('state',this.snapshot());
     }
     save() {
-        const prefs={catalogVersion,catalog:this.s.catalogReady ? this.s.models:undefined,lastId:this.lastId,lastName:this.lastName,recentModels:this.recent,
+        const prefs={catalogVersion,lastId:this.lastId,lastName:this.lastName,recentModels:this.recent,
             autoCheckUpdates:this.s.autoCheckUpdates,
             idleEnabled:this.s.idleEnabled,idleMinutes:this.s.idleMinutes,
             glimmerOneEnabled:this.s.unifiedAccess || !!this.restoreOne,unifiedPort:this.restoreOne?.port ?? this.s.unifiedPort,pendingOnePort:this.pendingOnePort,
@@ -807,9 +805,7 @@ class Backend {
             autoConnect:this.s.autoConnect,contexts:[...this.contexts],imageSettings:[...this.imageSettings],folders:this.s.folders,
             apiPorts:[...this.apiPorts],apiRoutes:this.apiRoutes,legacyBefore:this.usage.legacyBefore,enginePort:this.enginePort,sharePort:this.sharePort,sharedModels:[...this.sharedModels],hasShareKey:this.hasShareKey};
         try {
-            fs.mkdirSync(path.dirname(this.path),{recursive:true});
-            fs.writeFileSync(this.path+'.tmp',JSON.stringify(prefs),{mode:0o600});
-            fs.renameSync(this.path+'.tmp',this.path);
+            this.preferences.write(prefs,this.s.catalogReady ? this.s.models:undefined);
             if (this.s.error===saveError) this.s.error='';
             this.savePending=false;
             return true;
@@ -886,10 +882,15 @@ class Backend {
         }
         return {models:[...byName.values()],fallback,native,denied};
     }
+    invalidateCatalog() {
+        this.preferences.invalidate();
+        this.viewState?.invalidate();
+    }
     async serviceDetails(item) {
         if (item?.backend!==LIVE || (item.maxContext && item.capabilities.length)) return;
         const show=await request(this.servicePort(item),'/api/show',{model:item.name},{timeout:1500}).catch(()=>null);
         if (show) {
+            this.invalidateCatalog();
             readMetadata(item,show);
             item.maxContext=contextLimit(show.model_info) ?? item.maxContext;
         }
@@ -1001,11 +1002,12 @@ class Backend {
             } else if (folder) {
                 if (remove) folders=folders.filter(p=>key(p)!==key(folder));
                 else if (!folders.some(p=>key(p)===key(folder))) folders=[...folders,folder];
-                const within=(file,dir)=>key(file)===key(dir) || key(file).startsWith(key(dir)+path.sep);
-                const removed=file=>remove && file && within(file,folder) && !folders.some(dir=>within(file,dir));
-                const retained=this.s.models.filter(m=>!m.path || (remove ? !removed(m.path):!within(m.path,folder)));
+                const replacing=file=>localPath(file) && folderCovers(folder,file) && (!remove || !folders.some(dir=>folderCovers(dir,file)));
+                // Match the file the scan would encounter, not just the model's repository.
+                const retained=this.s.models.filter(m=>!m.path || !replacing(m.backend==='Diffusers' ?
+                    path.join(m.path,'model_index.json'):m.manifest?.file || m.path));
                 for (const m of retained) {
-                    if (m.backend===LIVE && removed(m.manifest?.file)) delete m.manifest;
+                    if (remove && m.backend===LIVE && replacing(m.manifest?.file)) delete m.manifest;
                 }
                 const added=remove ? []:await disk([folder]);
                 if (!remove && !added.length && !notice && !missingStrata) notice='目录中未找到可加载的模型。';
@@ -1449,7 +1451,7 @@ class Backend {
         if (!only && candidates.length>1) {
             const additions=candidates.filter(({item})=>item.backend===API && !this.s.models.some(m=>m.id===item.id));
             if (additions.length) {
-                this.s.models.push(...additions.map(c=>c.item));
+                this.s.models=this.s.models.concat(additions.map(c=>c.item));
                 this.save();
                 this.push();
             }
@@ -1461,7 +1463,7 @@ class Backend {
         if (plan.meta.apiEngine===undefined) plan.meta={...plan.meta,apiEngine:portsAPI.apiEngine(found,plan.port)};
         return this.start({...plan,observed:true},true);
     }
-    async load(track,prepared) {
+    async prepareEngine(track,prepared) {
         const {item,signal}=track;
         const waking=!!track.closeLocal;
         if (!waking && item.backend!==GG) this.push({phase:'loading'});
@@ -1575,7 +1577,18 @@ class Backend {
             track.actual=model.context_length || null;
         }
         signal.throwIfAborted();
-        if (waking) return;
+    }
+    async load(track,prepared) {
+        const {item,signal}=track;
+        const before=JSON.stringify(item);
+        try {
+            await this.prepareEngine(track,prepared);
+        } finally {
+            // A wake or failed load can still have learned new engine metadata.
+            if (JSON.stringify(item)!==before) this.invalidateCatalog();
+        }
+        signal.throwIfAborted();
+        if (track.closeLocal) return;
         track.closeLocal=await this.ensureLocal(track.clientPort,track.client,track.port);
         signal.throwIfAborted();
         track.clientPort=track.closeLocal.port;
@@ -1657,7 +1670,7 @@ class Backend {
     switchingBlocked(request) {
         if (this.s.waking || this.local?.busy()) return true;
         if (!this.lan?.jobs.size || this.lan===request?.remote) return false;
-        if (request) return !(request.one && this.s.unifiedAccess && this.lan.oneJobs===this.oneJobs);
+        if (request) return !(request.one && this.s.unifiedAccess && this.lan.queue===this.oneJobs);
         return this.s.unifiedAccess || images.enabled(this.s.selected);
     }
     async activateRequest(item,signal,generation,remote,one=this.s.unifiedAccess) {
@@ -1679,7 +1692,7 @@ class Backend {
         } else if (!available() || change) {
             if (this.s.scanning || this.preflight || this.s.phase==='stopping') busy();
             const request=this.activating=new Activation(item,one);
-            // The LAN queue is serialized. Do not count its own waiting jobs as competing generation.
+            // Queued LAN clients do not hold an engine slot. OneQueue serializes engine changes.
             request.remote=remote;
             const first=request.join(signal);
             const preparing=request.run(async()=>{
@@ -1692,7 +1705,7 @@ class Backend {
                 if (!this.setMode(one,true)) throw new RequestError(503,saveError);
                 await this.openShare();
             },()=>{if (this.activating===request) this.activating=null;});
-            if (one) this.oneJobs.untilReady(preparing);
+            this.oneJobs.untilReady(preparing);
             await first;
         }
         signal.throwIfAborted();
@@ -1773,7 +1786,7 @@ class Backend {
         const first=clients.join(signal);
         // Shutdown waits for the engine itself, even if every caller has disconnected.
         track.wake=clients.run(()=>this.resume(track),()=>{track.wakeClients=track.wake=null;});
-        if (track.one) this.oneJobs.untilReady(track.wake);
+        this.oneJobs.untilReady(track.wake);
         this.push({waking:true,error:''});
         return first;
     }
@@ -1809,53 +1822,8 @@ class Backend {
         },10000).unref();
     }
     async stopControlled(track) {
-        const {control,port,upstreamKey}=track,model=track.instance || track.item.name;
-        const options={timeout:4000,upstreamKey};
-        if (!await portsAPI.verifyControl(control)) {
-            this.s.error='服务进程已变化 已断开连接';
-            return;
-        }
-        const listing=await request(port,'/v1/models',null,options);
-        const mistral=control.engine==='mistralrs';
-        const rows=mistral ? mistralModels(listing.data):listing.data?.filter(row=>row.alias_of!==model);
-        const matches=rows?.filter(row=>row.id===model);
-        if (matches?.length!==1 || (mistral && rows.length!==1)) {
-            this.s.error='运行模型已变化 已断开连接';
-            return;
-        }
-        if (serviceStatus(matches[0])==='unloaded' || matches[0].is_loaded===false) return;
-        try {
-            if (mistral) {
-                // Only unload the exact verified file. Never terminate an external mistral.rs server.
-                if (serviceStatus(matches[0])!=='loaded' ||
-                    await mistralOperation(port,model,track.signal).catch(()=>null)!=='loaded' ||
-                    !await portsAPI.verifyControl(control)) {
-                    this.s.error='运行模型已变化 已断开连接';
-                    return;
-                }
-                if (await mistralOperation(port,model,track.signal,'unload')!=='unloaded' ||
-                    await mistralOperation(port,model,track.signal)!=='unloaded') throw new NoticeError('未确认引擎卸载模型');
-                return;
-            }
-            const route=control.engine==='polystrata'?'/v1/unload':'/models/unload';
-            const result=await request(port,route,{model},{...options,timeout:15000});
-            if (result.error || result.model && result.model!==model || !(result.success===true || result.unloaded===true ||
-                ['unloaded','not loaded'].includes(serviceStatus(result)))) throw new NoticeError('未确认引擎卸载模型');
-        } catch (error) {
-            if (error.statusCode===409) throw new NoticeError('模型正在使用 请稍后停止');
-            if (mistral && [401,403,404,405,501].includes(error.statusCode)) {
-                this.s.error='引擎不允许卸载 已断开连接';
-                return;
-            }
-            if (control.engine!=='inferssd' || rows.length!==1 || ![404,405,501].includes(error.statusCode)) throw error;
-            // The single-model InferSSD worker has no router unload endpoint.
-            if (!await portsAPI.releaseControl(control)) throw new NoticeError('未确认引擎停止');
-            return;
-        }
-        const after=await request(port,'/v1/models',null,options);
-        if (!Array.isArray(after.data) || after.data.some(r=>r.id===model && (r.is_loaded===true ||
-            ['ready','loaded','running','active','serving'].includes(serviceStatus(r)))))
-            throw new NoticeError('未确认引擎卸载模型');
+        const notice=await unloadControlled(track);
+        if (notice && this.track===track) this.s.error=notice;
     }
     async stopModel(next=null) {
         const track=this.track;
@@ -1899,10 +1867,13 @@ class Backend {
     }
     async release(track) {
         await Promise.allSettled([track.loading,track.reply,track.parking,track.wake]);
-        await this.unload(track);
+        const owned=track.child || (track.loaded && !track.borrowed);
+        const switching=()=>track.next && !this.closed && !this.s.error && this.s.selected===track.item &&
+            (!track.next.request || track.next.request.wanted());
+        const released=await this.unload(track);
+        if (released && owned && switching()) await waitForRelease(switching);
         this.track=null;
-        if (track.next && !this.closed && !this.s.error && this.s.selected===track.item &&
-            (!track.next.request || track.next.request.wanted())) {
+        if (released && switching()) {
             // Change engines without publishing an idle frame or resetting the running clock.
             this.s.phase='off';
             this.s.borrowed=false;
@@ -2004,6 +1975,21 @@ class Backend {
             this.push();
         }
     }
+    async chatUpstream(track) {
+        const {signal}=track.chat;
+        track.leaveChat=await this.oneJobs.enter(track.item,signal,undefined,this.s.unifiedAccess);
+        // Aborting leaves the slot immediately. A model switch must also wait
+        // for the old conversation and its pending files to be rolled back.
+        this.oneJobs.untilReady(track.reply);
+        return this.gateway(track).upstream(signal);
+    }
+    finishChat(track,patch) {
+        track.chat=null;
+        this.push({generating:false,...patch});
+        this.armIdle(track);
+        track.leaveChat?.();
+        track.leaveChat=null;
+    }
     generate(input) {
         if (this.s.phase!=='ready' || this.s.generating || !this.album) return;
         const track=this.track,album=this.album;
@@ -2024,7 +2010,7 @@ class Backend {
         const route=video ? images.videoRoute:images.routes[refs.length ? 1:0];
         const turns=album.begin(data.prompt,refs);
         this.push({turns:turns.slice(-images.messageLimit),generating:true,error:'',replyId:this.s.replyId+1});
-        track.reply=this.gateway(track).upstream(chat.signal).then(async ({port,key})=>{
+        track.reply=this.chatUpstream(track).then(async ({port,key})=>{
             const started=performance.now();
             const raw=await request(port,route,data,{signal:chat.signal,timeout:video?videoIdleMs:generationIdleMs,upstreamKey:key});
             chat.signal.throwIfAborted();
@@ -2034,13 +2020,11 @@ class Backend {
             catch {throw new NoticeError((video?'视频':'图片')+'保存失败 请检查磁盘空间');}
             return true;
         }).catch(error=>{
-            if (!chat.signal.aborted) this.s.error=error instanceof NoticeError && !error.statusCode ? error.message:
+            if (!chat.signal.aborted) this.s.error=error instanceof RequestError || error instanceof NoticeError && !error.statusCode ? error.message:
                 error.statusCode===429?'引擎忙 请稍后重试':'未能生成'+(video?'视频':'图片')+' 请检查引擎和可用内存';
         }).finally(()=>{
             album.pending.clear();
-            track.chat=null;
-            this.push({turns:album.turns(),generating:false});
-            this.armIdle(track);
+            this.finishChat(track,{turns:album.turns()});
         });
         return track.reply;
     }
@@ -2087,7 +2071,7 @@ class Backend {
             return obj.done===true;
         };
         const route=ollama?'/api/chat':'/v1/chat/completions';
-        track.reply=this.gateway(track).upstream(chat.signal).then(({port,model,key})=>{
+        track.reply=this.chatUpstream(track).then(({port,model,key})=>{
             chat.signal.throwIfAborted();
             payload.model=model;
             if (ollama) {
@@ -2108,13 +2092,12 @@ class Backend {
             this.s.error=e instanceof SyntaxError || e.code==='ECONNRESET' ? interruptedReply : errorText(e);
         }).finally(()=>{
             clearTimeout(timer);
-            if (!answer.content) {
+            if (!answer.content.trim()) {
+                answer.content='';
                 this.s.turns=previous;
-                if (!chat.signal.aborted && !this.s.error) this.s.error='未收到文本回复，请重试。';
+                if (!chat.signal.aborted && !this.s.error) this.s.error=limit ? outputLimitMessage:'未收到文本回复，请重试。';
             }
-            track.chat=null;
-            this.push({generating:false});
-            this.armIdle(track);
+            this.finishChat(track);
         });
         return track.reply.then(()=>!!answer.content);
     }
@@ -2268,6 +2251,10 @@ class Backend {
                 case 'start':await this.start();break;
                 case 'stop':this.preflight?.abort();await this.stopModel();break;
                 case 'send':{
+                    if (this.s.selected && (this.preflight || !this.oneJobs.acceptsChat(this.s.selected,this.s.unifiedAccess))) {
+                        this.push({error:'模型正在切换 请稍后重试'});
+                        return {...this.snapshot(),chatRolledBack:true};
+                    }
                     // The renderer may have already moved on to another model by the time this resolves.
                     const success=await (this.album ? this.generate(arg):this.send(arg));
                     if (!success) return {...this.snapshot(),chatRolledBack:true};

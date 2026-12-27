@@ -1,9 +1,58 @@
 import AppKit
+import SwiftUI
+
+@MainActor private func checkPanelRecovery() {
+    let primary=NSRect(x:0,y:0,width:1280,height:720)
+    let side=NSRect(x:-1600,y:-50,width:1600,height:960)
+    let frame=NSRect(x:-920,y:80,width:390,height:729)
+    let target=NSPoint(x:445,y:544)
+    precondition(LauncherWindow.recoveryTopLeft(frame,in:[primary,side])==nil)
+    precondition(LauncherWindow.recoveryTopLeft(frame,in:[.zero])==nil)
+    precondition(LauncherWindow.recoveryTopLeft(frame,in:[primary])==target)
+    // The chat panel remains on the primary display while the main panel is fully above it.
+    let above=NSRect(x:60,y:358,width:390,height:729)
+    precondition(LauncherWindow.recoveryTopLeft(above,in:[primary])==target)
+    precondition(LauncherWindow.recoveryTopLeft(above.offsetBy(dx:0,dy:-1),in:[primary])==nil)
+    precondition(LauncherWindow.recoveryTopLeft(NSRect(x:60,y:-362,width:390,height:729),in:[primary])==nil)
+    precondition(LauncherWindow.recoveryTopLeft(NSRect(x:1800,y:20,width:390,height:367),in:[side])==NSPoint(x:-995,y:614))
+}
+
+// Render just the actual continuous shapes. No screen capture or foreground window.
+private func checkPanelEdges() {
+    for scale in [1,2] {
+        for (shape,w,h) in [(HaloShape.control,168,44),(HaloShape.panel,344,180),(HaloShape.row,338,62)] {
+            let width=w*scale,height=h*scale
+            let context=CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:width,
+                                  space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue)!
+            context.setFillColor(gray:0,alpha:1)
+            context.fill(CGRect(x:0,y:0,width:width,height:height))
+            context.scaleBy(x:CGFloat(scale),y:CGFloat(scale))
+            context.setFillColor(gray:1,alpha:1)
+            context.addPath(shape.path(in:CGRect(x:0,y:0,width:w,height:h)).cgPath)
+            context.fillPath()
+            let bytes=context.data!.assumingMemoryBound(to:UInt8.self)
+            var levels=Set<UInt8>(),difference=0
+            for y in 0..<height/2 {
+                for x in 0..<width/2 {
+                    let a=bytes[y*width+x],b=bytes[(y+1)*width-1-x],c=bytes[(height-y-1)*width+x]
+                    difference=max(difference,abs(Int(a)-Int(b)),abs(Int(a)-Int(c)))
+                    if a>0 && a<255 {levels.insert(a)}
+                }
+            }
+            precondition(bytes[0]==0 && bytes[height/2*width]==255 && bytes[width/2]==255)
+            precondition(levels.count>=5 && difference<=8,"Panel edges should be smooth and symmetric")
+        }
+    }
+}
+
 extension Delegate {
     func runUITest(){
         setbuf(stdout,nil)
         Task { [self] in
+            checkPanelRecovery()
+            checkPanelEdges()
             let w=window!
+            precondition(w.mainPanel.layer?.cornerCurve == .continuous && w.mainPanel.layer?.masksToBounds==true)
             let originalMenu=status.menu!
             let originalItems=originalMenu.items
             @MainActor func expectMenu(_ text:String){

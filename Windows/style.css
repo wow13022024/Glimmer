@@ -13,6 +13,8 @@
   --edge: rgb(255 255 255 / 11%);
   --base: #29282a;
   --curve: superellipse(1.35);
+  --window-curve: superellipse(1.6);
+  --window-radius: 22px;
   --tracking: .5pt;
   letter-spacing: var(--tracking);
   /* Chromium adds tracking after both the previous glyph and the space. */
@@ -31,10 +33,9 @@ body {
   contain: paint;
   overflow: clip;
   overflow-clip-margin: .5px;
-  border-radius: 18px;
-  corner-shape: var(--curve);
-  /* Guard against a stray compositor pixel outside the superellipse at fractional DPI. */
-  clip-path: inset(0 -.5px -.5px 0 round 12px);
+  /* Use one continuous contour across the title bar, content and chat. */
+  border-radius: var(--window-radius);
+  corner-shape: var(--window-curve);
 }
 body::before {
   content: "";
@@ -100,7 +101,8 @@ header { gap: 10px; -webkit-app-region: drag; }
 /* Keep border-radius as the fallback on engines without corner-shape. */
 .card, #shortcuts button { border-radius: 16px; corner-shape: var(--curve); }
 .entry, .folder, #sizes button, #imageSizes button, #imageOptions label, #shareControls, #shareFields, #idleOptions, #usageSummary, .preference, #projectAddress { border-radius: 12px; corner-shape: var(--curve); }
-#appIcon, #appIcon img, #updateDialog img, .preferenceIcon, .actions button, #composer, #searchRow, .bubble, #usagePeriod { border-radius: 10px; corner-shape: var(--curve); }
+#appIcon, #appIcon img, #updateDialog img, #aboutContent > img, .turn > img[src="Icon.png"] { border-radius: 16%; corner-shape: var(--curve); }
+.preferenceIcon, .actions button, #composer, #searchRow, .bubble, #usagePeriod { border-radius: 10px; corner-shape: var(--curve); }
 #status, #contextControl, #actual, .cube, #dismiss, #folderBack, #dismissContext, #dismissShare, #dismissUsage, #dismissShortcuts, #showSettings, #dismissSettings, #showAbout, #dismissAbout { border-radius: 7px; corner-shape: var(--curve); }
 #badges span, #count, #contextLimit { border-radius: 6px; corner-shape: var(--curve); }
 
@@ -226,12 +228,14 @@ body:has(#contextPicker:not([hidden]))::before { background: #303033; }
 @property --action-center { syntax: '<color>'; inherits: false; initial-value: #ffae4a; }
 @property --action-right { syntax: '<color>'; inherits: false; initial-value: #ff9b48; }
 #toggle {
+  border-color: transparent; backdrop-filter: none;
   transition: --action-left .28s ease, --action-center .28s ease, --action-right .28s ease, color .28s ease;
 }
 #toggle, #installUpdate {
   flex: 1;
   color: #211807;
-  background: linear-gradient(105deg, var(--action-left), var(--action-center) 53%, var(--action-right));
+  /* Cover the transparent border too, so the opposite end never tiles into it. */
+  background: linear-gradient(105deg, var(--action-left), var(--action-center) 53%, var(--action-right)) border-box no-repeat;
 }
 .actions img { width: 16px; height: 16px; filter: invert(1); -webkit-user-drag: none; }
 #toggle .play, #toggle:not([data-borrowed]) .stop { filter: none; }
@@ -314,7 +318,7 @@ header #dismissShortcuts, header #showSettings { margin-left: 0; }
 #showSettings img, #showAbout img, #folderBack img { width: 15px; height: 15px; filter: invert(80%); }
 #aboutPanel { gap: 0; overflow-y: auto; }
 #aboutContent, #teaContent { display: flex; flex-direction: column; align-items: center; margin-block: auto; flex: none; }
-#aboutContent > img, #teaContent img { border-radius: 12px; corner-shape: var(--curve); }
+#teaContent img { border-radius: 12px; corner-shape: var(--curve); }
 #aboutContent strong { margin-top: 9px; font-size: 21px; line-height: 27px; font-weight: 600; letter-spacing: .6px; }
 #aboutVersion, #teaContent span { line-height: 18px; font-size: 12px; color: var(--soft); }
 #aboutVersion { margin-top: 2px; }
@@ -365,12 +369,32 @@ header #dismissShortcuts, header #showSettings { margin-left: 0; }
 #idleOptions button[aria-pressed="false"] svg { visibility: hidden; }
 #resetUsage svg { transform: scaleX(-1); }
 #resetUsage > :last-child { flex: none; margin-left: auto; color: var(--gold); font-size: 13px; font-weight: 500; }
-#updateDialog::backdrop { background: #08070880; border-radius: 18px; corner-shape: var(--curve); }
-#updateDialog {
-  width: calc(100% - 46px); max-height: min(430px, 100vh - 66px); padding: 18px;
+dialog::backdrop { background: #08070880; border-radius: var(--window-radius); corner-shape: var(--window-curve); }
+/* A single alpha mask avoids a second hard clip along the gradient. */
+.smoothEdges body { inset: calc(-1 * var(--guard)); border: var(--guard) solid transparent; overflow-clip-margin: 0; }
+.smoothEdges body, .smoothEdges dialog::backdrop {
+  border-radius: 0;
+  mask: var(--window-mask) 0 0 / 100% 100% no-repeat;
+}
+.smoothEdges #toggle {
+  border-radius: 0;
+  /* Keep the gradient on the same layer while the refresh icon spins. */
+  transform: translateZ(0);
+  mask: var(--action-mask) 0 0 / 100% 100% no-repeat;
+}
+dialog {
+  padding: 18px; color: var(--text);
   border-radius: 16px; corner-shape: var(--curve); border: 1px solid var(--edge);
-  color: var(--text); background: linear-gradient(130deg, #463c33, #333235 60%);
   box-shadow: 0 5px 18px #0003;
+}
+#resetDialog::backdrop { background: rgb(0 0 0 / 28%); }
+#resetDialog { width: 260px; padding: 17px; text-align: center; background: #353436f7; backdrop-filter: blur(22px); }
+#resetWarning { margin: 6px 0 16px; color: var(--soft); }
+#resetDialog .actions button { flex: 1; height: 34px; font-size: 13px; }
+#confirmReset { background: #ff8778; color: #20120f; }
+#updateDialog {
+  width: calc(100% - 46px); max-height: min(430px, 100vh - 66px);
+  background: linear-gradient(130deg, #463c33, #333235 60%);
 }
 #updateDialog[open] { display: flex; flex-direction: column; gap: 15px; }
 #updateDialog .row { justify-content: start; gap: 12px; }

@@ -9,6 +9,23 @@ import Combine
     let mainPanel:NSView
     private(set) var chatPanel:NSView?
     private var chatChanges:AnyCancellable?
+    private var backingChanges:AnyCancellable?
+    private var screenChanges:AnyCancellable?
+
+    // A screen may still intersect the conversation but no longer contain the launcher.
+    static func recoveryTopLeft(_ frame:NSRect,in areas:[NSRect])->NSPoint? {
+        let panel=NSRect(x:frame.minX,y:frame.maxY-mainSize.height,width:frame.width,height:mainSize.height)
+        guard let target=areas.first(where:{!$0.isEmpty}),
+              areas.allSatisfy({panel.intersection($0).isEmpty}) else{return nil}
+        return NSPoint(x:target.minX+max(0,floor((target.width-panel.width)/2)),
+                       y:target.maxY-max(0,floor((target.height-panel.height)/2)))
+    }
+
+    func recoverIfOffscreen() {
+        guard isVisible,!isMiniaturized,
+              let point=Self.recoveryTopLeft(frame,in:NSScreen.screens.map(\.visibleFrame)) else{return}
+        setFrameTopLeftPoint(point)
+    }
 
     override func sendEvent(_ event:NSEvent) {
         // A held Escape must not dismiss the page that the first key press revealed.
@@ -41,6 +58,24 @@ import Combine
         isReleasedWhenClosed=false
         mainPanel.autoresizingMask=[.minYMargin]
         contentView?.addSubview(mainPanel)
+        // Never constrain normal dragging, including when the chat extends below the display.
+        screenChanges=NotificationCenter.default.publisher(for:NSApplication.didChangeScreenParametersNotification)
+            .merge(with:NotificationCenter.default.publisher(for:NSWindow.didDeminiaturizeNotification,object:self),
+                   NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification))
+            .receive(on:DispatchQueue.main)
+            .sink { [weak self] _ in self?.recoverIfOffscreen() }
+        // The frame can remain identical when crossing from a Retina display
+        // to a 1x monitor. Refresh both panel edges and their shared shadow.
+        backingChanges=NotificationCenter.default.publisher(for:NSWindow.didChangeBackingPropertiesNotification,object:self)
+            .map { [weak self] _ in self?.backingScaleFactor }
+            .prepend(backingScaleFactor)
+            .removeDuplicates().dropFirst()
+            .sink { [weak self] _ in
+                guard let self else{return}
+                self.mainPanel.needsDisplay=true
+                self.chatPanel?.needsDisplay=true
+                self.invalidateShadow()
+            }
         chatChanges=model.$chat.removeDuplicates().receive(on:DispatchQueue.main).sink { [weak self] open in
             guard let self,model.chat==open,open != (chatPanel != nil) else{return}
             if let chatPanel {
@@ -81,11 +116,11 @@ import Combine
         let visible=NotificationCenter.default.publisher(for:NSWindow.didChangeOcclusionStateNotification,object:window)
             .map { [weak window] _ in window?.occlusionState.contains(.visible)==true }
             .prepend(window.occlusionState.contains(.visible))
-        usageUpdates=m.$page.combineLatest(m.$selected,m.$models,visible)
-            .map {page,selected,models,shown in
-                let name=selected.flatMap {$0.readsOpenCode(in:models) ? $0.name:nil}
-                return UsageSchedule(name:name,visible:shown && page == .usage)
-            }
+        let source=m.$selected.combineLatest(m.$models)
+            .map {selected,models in selected.flatMap {$0.readsOpenCode(in:models) ? $0.name:nil}}
+            .removeDuplicates()
+        usageUpdates=source.combineLatest(m.$page,visible)
+            .map {name,page,shown in UsageSchedule(name:name,visible:shown && page == .usage)}
             .removeDuplicates()
             .sink { [weak self] plan in self?.m.usage.watch(plan) }
     }
@@ -221,6 +256,7 @@ import Combine
     @objc func show(){
         NSApp.activate(ignoringOtherApps:true)
         window.makeKeyAndOrderFront(nil)
+        window.recoverIfOffscreen()
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
     func applicationWillTerminate(_ notification:Notification) {m.cleanChatSession()}

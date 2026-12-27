@@ -32,14 +32,16 @@ function responseCounts(obj) {
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
+    // Expose a reported zero to the media gateway only with a known prompt.
+    get hits() {return this.cacheDetail<=this.prompt ? this.cacheDetail:undefined;}
     get counts() {
         const t=this.breakdown;
-        if (this.prompt==null && this.output==null && this.total==null) return t ?? null;
+        if (!t && this.prompt==null && this.output==null && this.total==null) return null;
         // Timings can fill gaps only when their complete breakdown agrees with the reply.
         const match=t && (this.prompt==null || this.prompt===t.input+t.cache) &&
             (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
         const prompt=this.prompt ?? (match ? t.input+t.cache:null), output=this.output ?? (match ? t.output:null);
-        const cache=this.hits ?? (match ? t.cache:0);
+        const cache=prompt!=null && this.cacheDetail<=prompt ? this.cacheDetail:(match ? t.cache:0);
         const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
         if (prompt==null) c.missingInput=1;
         if (output==null) c.missingOutput=1;
@@ -66,17 +68,22 @@ class ReplyUsage {
         const usage=obj?.usage ?? obj?.response?.usage;
         const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
         const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
-        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens);
+        // Identify cache-only events for stream filtering even when a count is invalid.
+        const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,
+            obj?.prompt_eval_cached_count];
+        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || details.some(n=>n!==undefined);
         if (explicit) {
-            if ((this.prompt!=null && prompt!=null && this.prompt!==prompt) ||
-                (this.output!=null && output!=null && this.output!==output)) this.total=undefined;
-            if (prompt!=null && prompt!==this.prompt) this.hits=undefined;
+            // A cache-only frame can precede the first prompt, but not carry across a revision.
+            if (this.prompt!=null && prompt!=null && this.prompt!==prompt) {
+                this.cacheDetail=undefined;
+                this.total=undefined;
+            }
+            if (this.output!=null && output!=null && this.output!==output) this.total=undefined;
             this.prompt=prompt ?? this.prompt;
             this.output=output ?? this.output;
             if (valid(usage?.total_tokens)) this.total=usage.total_tokens;
-            const hits=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,
-                obj.prompt_eval_cached_count].find(valid);
-            if (hits<=this.prompt) this.hits=hits;
+            const hits=details.find(valid);
+            if (hits!=null && (this.prompt==null || hits<=this.prompt)) this.cacheDetail=hits;
         }
         // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
         const {prompt_n:fresh,predicted_n:predicted,cache_n:cache=0}=obj?.timings ?? {};
@@ -475,7 +482,9 @@ class UsageBook {
         try {
             const db=stamp(this.db);
             if (!db) {this.external=null;return;}
-            signature=db+'|'+(stamp(this.db+'-wal') || '');
+            // SQLite groups by local calendar day. A time zone change can move
+            // old rows across day/month boundaries without changing either file.
+            signature=db+'|'+(stamp(this.db+'-wal') || '')+'|'+Intl.DateTimeFormat().resolvedOptions().timeZone;
         } catch {signature='unreadable';}
         const auto=refresh==='auto';
         if (auto && last?.signature===signature && (!last.retry || Date.now()<last.retry)) return last.data;

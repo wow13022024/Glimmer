@@ -204,7 +204,7 @@
           <span class="switchTrack" aria-hidden="true"><span></span></span>
         </button>
       </div>
-      <button id="resetUsage" class="glass preference" aria-labelledby="resetUsageTitle" aria-describedby="resetUsageHint" aria-haspopup="dialog">
+      <button id="resetUsage" class="glass preference" aria-labelledby="resetUsageTitle" aria-describedby="resetUsageHint" aria-haspopup="dialog" aria-controls="resetDialog">
         <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
         <span class="preferenceText"><strong id="resetUsageTitle">重置统计数据</strong><span id="resetUsageHint">清除所有模型的用量记录</span></span>
         <span aria-hidden="true">重置</span>
@@ -222,6 +222,14 @@
     </div>
     <div id="idleOptions" class="glass" role="group" aria-label="空闲时长" hidden></div>
   </section>
+  <dialog id="resetDialog" aria-labelledby="resetHeading" aria-describedby="resetWarning" closedby="any">
+    <h2 id="resetHeading">重置所有模型的用量统计？</h2>
+    <div id="resetWarning">此操作无法撤销</div>
+    <div class="actions">
+      <button id="cancelReset" class="glass" autofocus>取消</button>
+      <button id="confirmReset">重置</button>
+    </div>
+  </dialog>
   <dialog id="updateDialog" aria-labelledby="updateHeading updateVersion">
     <div class="row">
       <img src="Icon.png" alt="" width="42" height="42" draggable="false">

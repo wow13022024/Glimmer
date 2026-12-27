@@ -12,6 +12,52 @@ function fixture(t) {
     return home;
 }
 
+test('父目录扫描只替换能遍历到的模型，移除重叠目录按剩余搜索范围保留选择',async t=>{
+    const {Backend}=require('../Windows/backend.cjs');
+    const home=fixture(t),dir=path.join(home,'自选仓库'),child=path.join(dir,'.cache','hub'),visible=path.join(dir,'普通');
+    const b=new Backend({home,env:{},dataDir:path.join(home,'prefs'),resourcesDir:home});
+    b.listenWhileIdle=async()=>{};
+    const write=(folder,name,data)=>{
+        fs.mkdirSync(folder,{recursive:true});
+        fs.writeFileSync(path.join(folder,name),data,{mode:0o755});
+    };
+    write(path.join(home,'Engine'),'llama-server.exe','MZ');
+    const gguf=Buffer.alloc(128);
+    gguf.write('GGUF');gguf.writeUInt32LE(3,4);
+    for(const [offset,value] of [[8,1],[16,1],[24,20],[52,8],[56,5]]) gguf.writeUInt32LE(value,offset);
+    gguf.write('general.architecture',32);gguf.write('llama',64);
+    write(child,'z.gguf',gguf);
+    write(visible,'a.gguf',gguf);
+    const hidden=(await b.invoke('addFolder',child)).selected;
+    assert.equal(hidden.name,'z');
+    const added=await b.invoke('addFolder',dir);
+    assert.deepEqual(added.models.map(m=>m.name),['a','z']);
+    assert.equal(added.selected.id,hidden.id);
+    await b.invoke('addFolder',visible);
+    const kept=await b.invoke('removeFolder',dir);
+    assert.equal(kept.selected.id,hidden.id);
+    assert.equal(kept.models.length,2);
+    await b.invoke('addFolder',dir);
+    assert.equal((await b.invoke('removeFolder',visible)).models.length,2);
+    const removed=await b.invoke('removeFolder',child);
+    assert.deepEqual(removed.models.map(m=>m.name),['a']);
+    assert(fs.existsSync(path.join(child,'z.gguf')));
+    await b.invoke('removeFolder',dir);
+    // Ollama identifies a model by its repository, but a user can add just its manifests.
+    write(path.join(home,'Engine'),'ollama.exe','MZ');
+    const repo=path.join(home,'repo'),manifests=path.join(repo,'manifests'),digest='a'.repeat(64);
+    write(path.join(repo,'blobs'),'sha256-'+digest,gguf);
+    write(path.join(manifests,'registry.ollama.ai/library/test'),'latest',JSON.stringify({
+        layers:[{mediaType:'application/vnd.ollama.image.model',size:gguf.length,digest:'sha256:'+digest}]
+    }));
+    const model=(await b.invoke('addFolder',manifests)).selected;
+    assert.equal(model.name,'test:latest');
+    assert.equal((await b.invoke('addFolder',repo)).models.length,1);
+    assert.equal((await b.invoke('removeFolder',repo)).selected.id,model.id);
+    assert.equal((await b.invoke('removeFolder',manifests)).models.length,0);
+    await b.invoke('quit');
+});
+
 test('PolyStrata 改名目录只核对服务入口、解释器或紧随的模型配置',async()=>{
     const ports=require('../Windows/ports.cjs');
     await ports.listeners('C:\\Windows',async (_,args)=>{

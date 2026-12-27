@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.1/Glimmer-v1.1.1-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.1/Glimmer-v1.1.1-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.1">v1.1.1 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.2/Glimmer-v1.1.2-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.2/Glimmer-v1.1.2-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.2">v1.1.2 发布说明</a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   <a href="#快速上手">快速上手</a>&emsp;·&emsp;<a href="#功能截图">功能截图</a>&emsp;·&emsp;<a href="#glimmer-one">Glimmer One</a>&emsp;·&emsp;<a href="使用说明.md">使用说明</a>&emsp;·&emsp;<a href="版本更新.md">更新记录</a>
 </p>
 
-**v1.1.1 新增本地视频生成。** 写一段描述，或用一张图片作为首帧，生成 1 至 5 秒的短视频并另存为 MP4。Glimmer One 现在可按请求自动切换对话、图片和视频模型。[准备视频引擎](使用说明.md#准备视频引擎) · [查看视频 API](使用说明.md#视频-api)
+**v1.1.2 改进本机 Agent 接入。** 配置助手可以读取本机地址和模型能力，把 Glimmer One 与具体模型放在同一分组。对话时也能沿用统一 ID，指定要使用的文字模型。[接入方法](使用说明.md#agent-连接检查) · [本次更新](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.2)
 
 ## 快速上手
 
@@ -50,7 +50,7 @@ Glimmer 可识别 Ollama、GGUF、Strata、LM Studio、独立 MLX 目录和兼�
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.1)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.1/SHA256SUMS.txt)。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.2)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.2/SHA256SUMS.txt)。
 
 1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
@@ -58,7 +58,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ## 功能截图
 
-以下为 macOS v1.1.1 界面。模型、对话、地址和用量均为演示数据，点击图片可放大查看。
+以下截图来自 macOS 版 v1.1.1 和 v1.1.2。模型、对话、地址和用量均为演示数据，点击图片可放大查看。
 
 ### 选择模型与上下文
 
@@ -105,7 +105,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 | 任务 | 在 Base URL 后追加 | 模型选择 |
 | :--- | :--- | :--- |
-| 对话、读图与工具调用 | `/chat/completions` | 根据图片输入、工具调用等需求选择兼容的对话模型 |
+| 对话、读图与工具调用 | `/chat/completions` | 按图片输入、工具调用等需求选择对话模型，可用 `text_model` 指定 |
 | 生成图片 | `/images/generations` | 自动选择文生图模型，可用 `image_model` 指定 |
 | 编辑图片 | `/images/edits` | 根据编辑能力和参考图数量筛选 |
 | 生成短视频 | `/videos/generations` | 自动选择视频模型，可用 `video_model` 指定 |
@@ -150,7 +150,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 点击左上角应用图标或「功能」可查看网络共享与用量统计。右上角的书本图标打开「关于软件」，可查看版本、访问项目、反馈问题或请作者喝茶。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.1，包含项目地址、意见反馈和请我喝茶">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.2，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发

@@ -54,7 +54,10 @@ async function fixture(t,[engine,variable,owner],loaded=true) {
         }
         const status={value:state.loaded?'loaded':'unloaded'};
         const item={id:model,object:'model',owned_by:owner,status,context_length:8192};
-        if (req.url==='/v1/models') return json({object:'list',data:[item]});
+        if (req.url==='/v1/models') {
+            if (state.replaceDuringProbe) state.replaced=true;
+            return json({object:'list',data:[item]});
+        }
         if (req.url==='/v1/models/current' && engine==='basalt-ada') return json(item);
         if (req.url==='/props' && engine==='inferssd') return json({default_generation_settings:{n_ctx:8192}});
         if (req.url==='/v1/chat/completions' && body?.model===model && state.loaded)
@@ -136,6 +139,18 @@ test('仅独占的 InferSSD worker 在无卸载接口时走受控退出',async t
     state.unsupported=true;
     assert.equal((await b.invoke('stop')).phase,'off');
     assert.deepEqual(state.releases,[{port,engine:'inferssd'}]);
+});
+
+test('查询模型列表时进程发生变化，停止前再次核对归属',async t=>{
+    const {b,state,unload}=await fixture(t,engines[0]);
+    for (let n=0;n<300 && b.s.phase!=='ready';n++) await delay(10);
+    assert.equal(b.s.phase,'ready');
+    state.replaceDuringProbe=true;
+    const stopped=await b.invoke('stop');
+    assert(state.replaced);
+    assert.equal(stopped.phase,'off');
+    assert(!state.posts.some(p=>p.route===unload));
+    assert.match(stopped.error,/变化/);
 });
 
 test('只使用已确认的回环引擎凭据，不向重用代理端口或不同引擎转发',async t=>{

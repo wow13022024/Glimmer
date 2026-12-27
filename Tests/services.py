@@ -77,7 +77,7 @@ class Echo(BaseHTTPRequestHandler):
     self.answer('{"choices":[{"delta":{"content":"one"}}]}\n{"choices":[{"delta":{"content":"two"},"finish_reason":"stop"}]}\n{"usage":{"prompt_tokens":7,"completion_tokens":2}}\n',mime='application/json')
    elif body['messages'][-1]['content']=='pretty':
     self.answer('{\n  "choices":[{"message":{"content":"ok"}}],\n  "usage":{"prompt_tokens":1,"completion_tokens":1}\n}\n',mime='application/json')
-   else:self.answer(': heartbeat\nid: 1\nretry: 1000\nevent: message\ndata: {"choices":[{"delta":{"content":"test-ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
+   else:self.answer(': heartbeat\nid: 1\nretry: 1000\nevent: message\ndata: {"choices":[\ndata: {"delta":{"content":"test-ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],\ndata: "usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
   else:self.answer('{"instance_id":"test-instance"}')
  def answer(self,msg,status=200,mime=None):
   self.send_response(status)

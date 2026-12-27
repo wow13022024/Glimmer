@@ -126,6 +126,12 @@ class Control(BaseHTTPRequestHandler):
                 return self.respond({'status': 'unloaded'})
             external_state.write_text('unloaded')
             return self.respond({'status': 'unloaded'})
+        if self.path == '/v1/responses':
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if (request.get('model') != name or request.get('max_output_tokens') != 128
+                    or request.get('reasoning') != {'effort': 'none'} or 'reasoning_effort' in request):
+                return self.send_error(400)
+            return self.respond({'status': 'completed', 'output_text': 'ok', 'usage': {'input_tokens': 5, 'output_tokens': 2}})
         if self.path != '/v1/chat/completions':
             return self.send_error(404)
         if external_test:
@@ -138,6 +144,18 @@ class Control(BaseHTTPRequestHandler):
             Path('loaded').touch()
         usage = {'prompt_tokens': 8, 'completion_tokens': 3, 'total_tokens': 11,
                  'prompt_tokens_details': {'cached_tokens': 2}}
+        if request.get('messages') and request['messages'][-1].get('content') == 'budget':
+            caps = {k: request[k] for k in ('max_tokens', 'max_completion_tokens') if k in request}
+            effort = request.get('reasoning_effort', 'default')
+            # Simulate Qwen4 exhausting a short output budget before its first visible token.
+            exhausted = min(caps.values(), default=256) <= 128 and effort == 'default'
+            message = {'content': '' if exhausted else 'ok'}
+            stream = request.get('stream', False)
+            choice = {'delta' if stream else 'message': message, 'finish_reason': 'length' if exhausted else 'stop'}
+            result = {'choices': [choice], 'usage': usage, 'caps': caps, 'effort': effort}
+            if stream:
+                return self.respond('data: ' + json.dumps(result) + '\n\ndata: [DONE]\n\n', True)
+            return self.respond(result)
         if request.get('stream'):
             self.respond('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
                          '"timings":{"predicted_n":3,"predicted_ms":125}}\n\n'

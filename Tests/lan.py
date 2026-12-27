@@ -28,6 +28,9 @@ class Backend(BaseHTTPRequestHandler):
             self.reply({})
         elif self.path == '/v1/models':
             self.reply({'data': [{'id': 'fixture-a'}, {'id': 'other-model'}]})
+        elif self.path in ('/local', '/remote', '/single'):
+            self.server.pairs[self.path[1:]].set()
+            self.reply({})
         else:
             self.reply({}, 404)
 
@@ -37,9 +40,12 @@ class Backend(BaseHTTPRequestHandler):
             self.reply({}, 404)
             return
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if data.get('model') != 'fixture-a':
-            self.server.failures.append('unexpected upstream model')
+        if 'text_model' in data:
+            self.server.failures.append('routing hint forwarded to backend')
         prompt = data['messages'][-1]['content']
+        limited = prompt in ('limit', 'partial', 'tool')
+        if data.get('model') != ('fixture-b' if limited else 'fixture-a'):
+            self.server.failures.append('unexpected upstream model')
         if isinstance(prompt, list):
             image = prompt[0]['image_url']
             if set(image) != {'url'} or not image['url'].startswith('data:image/png;base64,') or self.headers.get('Authorization'):
@@ -54,7 +60,36 @@ class Backend(BaseHTTPRequestHandler):
             self.server.failures.append('unexpected reasoning effort')
         if prompt == '你好' and data.get('tools') != [{'type': 'function', 'function': {'name': 'get_time'}}]:
             self.server.failures.append('tool description missing')
-        self.server.calls.append(prompt)
+        if limited:
+            message = {'limit': {'content': ' ', 'reasoning_content': 'hidden'},
+                       'partial': {'content': 'answer'}, 'tool': {'tool_calls': [{'id': 'call'}]}}[prompt]
+            usage = {'prompt_tokens': 3, 'completion_tokens': 8}
+            if not data.get('stream'):
+                self.reply({'choices': [{'message': message, 'finish_reason': 'length'}], 'usage': usage})
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for event in [{'choices': [{'delta': message}]}, {'choices': [{'delta': {}, 'finish_reason': 'length'}]},
+                          {'choices': [], 'usage': usage}]:
+                self.wfile.write(b'data: ' + json.dumps(event).encode() + b'\n\n')
+            self.wfile.write(b'data: [DONE]\n\n')
+            return
+        if prompt.startswith('pair-'):
+            _, source, index = prompt.split('-')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            head = {'model': 'fixture-a', 'choices': [{'delta': {'content': prompt}}]}
+            self.wfile.write(b'data: ' + json.dumps(head).encode() + b'\n\n')
+            self.wfile.flush()
+            if not self.server.pairs[source].wait(8):
+                self.server.failures.append('same-model streams did not overlap')
+            tail = {'choices': [], 'usage': {'prompt_tokens': 5, 'completion_tokens': int(index)}}
+            self.wfile.write(b'data: ' + json.dumps(tail).encode() + b'\n\ndata: [DONE]\n\n')
+            return
+        if prompt != 'cancel-pair':
+            self.server.calls.append(prompt)
         if prompt == 'auth-error':
             self.reply({'error': expected}, 401)
             return
@@ -67,13 +102,14 @@ class Backend(BaseHTTPRequestHandler):
                 self.send_header('X-Backend-Auth', expected)
             self.end_headers()
             if prompt == 'strata':
-                self.wfile.write(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                self.wfile.write(b'event: message\r\nid: 12\r\ndata: {"model":"fixture-a",\r\n'
+                                 b': heartbeat\r\ndata: "choices":[{"delta":{"content":"ok"}}]}\r\n\r\n'
                                  b'data: {"choices":[{"finish_reason":"stop"}],"timings":{"predicted_n":15,"predicted_ms":250}}\n\n'
-                                 b'data: {"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":15,'
+                                 b'data: {"choices":[],\ndata: "usage":{"prompt_tokens":30,"completion_tokens":15,\ndata: '
                                  b'"prompt_tokens_details":{"cached_tokens":18}}}\n\ndata: [DONE]\n\n')
                 return
-            if prompt in ('cancel','early-close'):
-                self.wfile.write(b': waiting\n\n' if prompt == 'cancel' else
+            if prompt in ('cancel', 'cancel-pair', 'early-close'):
+                self.wfile.write(b': waiting\n\n' if prompt != 'early-close' else
                     b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n')
                 self.wfile.flush()
                 self.connection.settimeout(5)
@@ -108,6 +144,7 @@ def main():
                         ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:
             server.gate = threading.Event()
+            server.pairs = {name: threading.Event() for name in ('local', 'remote', 'single')}
             server.failures = []
             server.calls = []
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -122,7 +159,7 @@ def main():
             if server.failures:
                 raise RuntimeError(', '.join(server.failures))
             if (server.calls[:3] != ['你好', 'cancel', 'stream'] or
-                    server.calls[6:] != ['early-close'] + ['strata','auth-error']*2 + ['vision'] or len(set(server.calls[3:6])) != 3 or
+                    server.calls[6:] != ['early-close'] + ['strata','auth-error']*2 + ['vision','pinned','pinned','vision','vision'] or len(set(server.calls[3:6])) != 3 or
                     not all(s.startswith('queued-') for s in server.calls[3:6])):
                 raise RuntimeError('wrong number or order of forwarded requests')
     print('LAN loopback tests passed')

@@ -84,8 +84,7 @@ function preload(rules){
           state.oneShareURL=state.oneSharing ? 'http://192.168.111.233:11439/v1':'';
           break;
         case 'resetUsage':
-          if (window.holdReset) return new Promise(resolve=>window.releaseReset=resolve);
-          if (window.cancelReset) return;
+          if (window.holdReset) await new Promise(resolve=>window.releaseReset=resolve);
           return {...snapshot(),usageReset:!window.resetError};
         case 'resetOneShareKey':
           if (window.cancelReset) return;
@@ -130,13 +129,14 @@ function preload(rules){
         case 'clear':
           if (window.cancelClear) return;
           window.setState({turns:[],imageHistory:false,replyId:(state.replyId || 0)+1,error:''});
+          if (window.delayClear) await new Promise(resolve=>window.finishClear=resolve);
           return {...snapshot(),chatCleared:true};
       }
       window.setState({});
       return snapshot();
     },
     async window(action,arg){
-      if(child && !['chat','chatDraft'].includes(action))throw Error('子窗不应调用 '+action);
+      if(child && !['chat','chatDraft','mediaDraft'].includes(action))throw Error('子窗不应调用 '+action);
       if(action==='modelRules')return rules;
       window.calls.push([action,arg]);
       if(action==='chat'){
@@ -150,7 +150,6 @@ function preload(rules){
       if(action==='about' && window.delayAbout)await new Promise(resolve=>window.finishAbout=resolve);
       if(action==='about')return {version:window.previewVersion,project:'https://github.com/wow13022024/Glimmer',feedback:'mooebing@gmail.com'};
       if(action==='openFeedback')return window.delayMail ? new Promise(resolve=>window.finishMail=resolve):!window.mailUnavailable;
-      if (action==='cancelUsageReset') window.releaseReset?.();
       if (action==='checkUpdates') window.notify('update',{phase:'checking'});
       if (action==='dismissUpdate') window.notify('update',{phase:'idle'});
       if (action==='installUpdate') window.notify('update',{phase:'downloading',progress:0});
@@ -289,27 +288,56 @@ async function checkUpdates(page,view){
     return last[0].getBoundingClientRect().top===top && last.at(-1).getBoundingClientRect().bottom===bottom;
   }));
   const reset=page.getByRole('button',{name:'重置统计数据',exact:true});
+  const modal=page.locator('#resetDialog');
+  const countReset=()=>page.evaluate(()=>window.calls.filter(([op])=>op==='resetUsage').length);
   assert.equal(await reset.locator('#resetUsageHint').textContent(),'清除所有模型的用量记录');
-  await page.evaluate(()=>window.holdReset=true);
   await reset.click();
-  assert(await reset.isDisabled());
+  assert(await modal.isVisible(),'重置确认应居中显示在应用内');
+  assert(await modal.evaluate(el=>{
+    const r=el.getBoundingClientRect();
+    return el.matches(':modal') && Math.abs(r.x+r.width/2-innerWidth/2)<1 && Math.abs(r.y+r.height/2-innerHeight/2)<1 &&
+      r.width===260 && getComputedStyle(el).borderRadius==='16px' && document.activeElement.id==='cancelReset';
+  }));
+  await view('settings-reset');
+  await page.mouse.move(195,183);
+  await page.mouse.wheel(0,-25);
+  await modal.waitFor({state:'hidden'});
+  assert(await reset.evaluate(el=>document.activeElement===el));
+  await reset.click();
   await rows.evaluate(el=>el.scrollTop-=15);
-  await page.waitForFunction(()=>!document.getElementById('resetUsage').disabled);
+  await modal.waitFor({state:'hidden'});
   assert(await page.isVisible('#settingsPanel') && await page.isHidden('#notice'));
   await rows.evaluate(el=>el.scrollTop=el.scrollHeight);
   await reset.click();
   await page.keyboard.press('Escape');
-  assert(await page.isVisible('#settingsPanel') && await reset.isEnabled());
-  await page.evaluate(()=>{window.holdReset=false;window.cancelReset=true;});
+  assert(await modal.isHidden() && await page.isVisible('#settingsPanel') && await reset.isEnabled());
   await reset.click();
-  assert(await page.isHidden('#notice'));
-  await page.evaluate(()=>{window.cancelReset=false;window.resetError=true;});
+  await page.keyboard.press('Enter');
+  assert(await modal.isHidden() && await page.isHidden('#notice'));
+  await reset.click();
+  await page.mouse.click(icon.x+3,icon.y+3);
+  assert(await modal.isHidden() && await check.isEnabled(),'点击空白处应取消，不能点击到下层的检查更新');
+  await reset.click();
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
+  assert(await modal.isHidden());
+  await reset.click();
+  await page.evaluate(()=>document.getElementById('confirmReset').click());
+  assert(await modal.isVisible(),'脚本点击不可确认清除');
+  await page.click('#cancelReset');
+  assert.equal(await countReset(),0);
+  await page.evaluate(()=>window.resetError=true);
   await page.click('#resetUsageTitle');
+  await page.click('#confirmReset');
   assert.equal(await page.textContent('#notice'),'重置失败 请稍后重试');
-  await page.evaluate(()=>window.resetError=false);
+  await page.evaluate(()=>{window.resetError=false;window.holdReset=true;});
   await reset.getByText('重置',{exact:true}).click();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Space');
+  assert(await reset.isDisabled() && await modal.isHidden());
+  await page.evaluate(()=>{window.holdReset=false;window.releaseReset();});
+  await page.waitForFunction(()=>!document.getElementById('resetUsage').disabled);
   assert.equal(await page.textContent('#notice'),'统计数据已重置');
-  assert.equal(await page.evaluate(()=>window.calls.filter(([op])=>op==='resetUsage').length),5);
+  assert.equal(await countReset(),2);
   await page.click('#notice');
   await page.click('#updateTitle');
   assert.equal(await auto.getAttribute('aria-checked'),'false');
@@ -1265,6 +1293,7 @@ async function checkUsageUpdates(browser,url){
   await page.evaluate(()=>{
     for (const id of ['appIcon','showSettings','resetUsage']) document.getElementById(id).click();
   });
+  await page.click('#confirmReset');
   await page.evaluate(old=>window.releaseUsage(old),data(99));
   await page.evaluate(()=>{
     for (const id of ['notice','dismissSettings','showUsage']) document.getElementById(id).click();
@@ -1615,13 +1644,35 @@ async function checkImageBubbles(chat,picture,png) {
     {role:'user',content:'把这些图片做成一张海报'}];
   const file={name:'sample.png',mimeType:'image/png',buffer:png};
   await set({selected:picture,phase:'ready',turns:[],imageHistory:false});
+  const mediaDraft=()=>chat.evaluate(()=>window.calls.findLast(([op])=>op==='mediaDraft')?.[1]);
+  await chat.fill('#message','未发送的图片描述');
+  assert.equal(await mediaDraft(),picture.id);
+  await chat.evaluate(()=>window.notify('chat',false));
+  await set({phase:'off'});
+  await chat.evaluate(()=>window.notify('chat',true));
+  assert.equal(await chat.inputValue('#message'),'未发送的图片描述');
+  assert(await chat.isEnabled('#clear') && await chat.isDisabled('#message') && await chat.isDisabled('#send'));
+  await chat.click('#clear');
+  assert.equal(await mediaDraft(),null);
+  await set({phase:'ready'});
   await chat.setInputFiles('#imageFile',file);
   await chat.waitForSelector('#sourceImage:not([hidden])');
   const src=await chat.getAttribute('#sourceImage','src');
+  assert.equal(await mediaDraft(),picture.id,'仅有参考图时也可重新打开');
   const other={...picture,id:'other-video',imageMode:'video'};
   await set({selected:other});
+  assert.equal(await mediaDraft(),null,'其他会话有草稿不代表当前会话有草稿');
   await chat.setInputFiles('#imageFile',file);
   await chat.waitForSelector('#sourceImage:not([hidden])');
+  await chat.evaluate(()=>window.notify('chat',false));
+  await set({selected:picture,phase:'off'});
+  assert.equal(await mediaDraft(),picture.id);
+  await set({selected:other});
+  assert.equal(await mediaDraft(),other.id);
+  await chat.evaluate(()=>window.notify('chat',true));
+  assert(await chat.isDisabled('#attach') && await chat.isDisabled('#send') && await chat.isEnabled('#clear'));
+  assert.equal(await chat.getAttribute('#sourceImage','src'),src);
+  await set({phase:'ready'});
   await chat.hover('#attach');
   await chat.mouse.down();
   await set({selected:picture});
@@ -1669,11 +1720,34 @@ async function checkImageBubbles(chat,picture,png) {
   await chat.click('#send');
   await set({generating:true,turns:group(5)});
   assert(await chat.isHidden('#sourceImage'));
+  await chat.fill('#message','下一条纯文字');
   assert.deepEqual(await chat.locator('.turn > img').evaluateAll(rows=>rows.map(el=>el.alt)),['我','我']);
   await set({generating:false,turns:[...group(5),{role:'assistant',content:'',imageID:'generated'}]});
   await chat.evaluate(()=>{window.finishSend('success');window.delaySend=false;});
   await chat.waitForSelector('#sourceImage',{state:'hidden'});
+  assert.equal(await chat.inputValue('#message'),'下一条纯文字');
   assert.equal(await chat.locator('.bubble').count(),3);
+  for (const cancel of [true,false]) {
+    await chat.setInputFiles('#imageFile',file);
+    await chat.waitForSelector('#sourceImage:not([hidden])');
+    await chat.fill('#message','带参考图的描述');
+    await chat.evaluate(cancel=>{window.waitForCancel=cancel;window.delaySend=!cancel;},cancel);
+    await chat.keyboard.press('Enter');
+    if (!cancel) await set({generating:true});
+    assert(await chat.isHidden('#sourceImage'));
+    await chat.fill('#message','全新的文生图');
+    if (cancel) await chat.click('#send');
+    else {
+      await set({generating:false});
+      await chat.evaluate(()=>window.finishSend('chatRolledBack'));
+    }
+    assert.equal(await chat.inputValue('#message'),'全新的文生图');
+    assert(await chat.isHidden('#sourceImage'),'取消或失败不能将上一条的参考图转给新描述');
+    await chat.evaluate(()=>{window.waitForCancel=false;window.delaySend=true;});
+    await chat.keyboard.press('Enter');
+    assert.deepEqual(await chat.evaluate(()=>window.calls.findLast(([op])=>op==='send')[1]),{prompt:'全新的文生图'});
+    await chat.evaluate(()=>{window.finishSend('success');window.delaySend=false;});
+  }
   for (const n of [1,2,3,4,6,7,9,10]) {
     await set({turns:group(n)});
     const bubble=chat.locator('.user.imageBubble');
@@ -1734,6 +1808,69 @@ async function checkImageBubbles(chat,picture,png) {
   assert.equal(await chat.locator('.bubble').nth(98).textContent(),'第 101 条消息');
   assert.equal(await chat.inputValue('#message'),'');
 }
+async function checkScaleChange(page){
+  const session=await page.context().newCDPSession(page);
+  const chat=new URL(page.url()).hash==='#chat',masks=chat ? 1:2;
+  await page.evaluate(()=>{
+    // Block resize callbacks to exercise the DPI-only path of a fixed-size window.
+    window.blockResize=e=>e.stopImmediatePropagation();
+    window.addEventListener('resize',window.blockResize,true);
+    const encode=HTMLCanvasElement.prototype.toDataURL;
+    window.maskCount=0;
+    HTMLCanvasElement.prototype.toDataURL=function(...args){
+      window.maskCount++;
+      return encode.apply(this,args);
+    };
+  });
+  try {
+    for(const [index,scale] of [1.25,1.5,1.75,1].entries()){
+      await session.send('Emulation.setDeviceMetricsOverride',{...page.viewportSize(),mobile:false,deviceScaleFactor:scale});
+      await page.evaluate(()=>window.notify('displayScale'));
+      await page.waitForFunction(n=>window.maskCount>=n,(index+1)*masks,{timeout:3000});
+      assert.deepEqual(await page.evaluate(async chat=>{
+        const mask=async selector=>{
+          const image=new Image();
+          image.src=getComputedStyle(document.querySelector(selector)).maskImage.slice(5,-2);
+          await image.decode();
+          return image.naturalWidth;
+        };
+        return [devicePixelRatio,await mask('body'),chat ? null:await mask('#toggle')];
+      },chat),[scale,Math.round((390+(scale*2%1 ? 2:0))*scale),chat ? null:Math.round(168*scale)]);
+    }
+    assert.equal(await page.evaluate(()=>{
+      window.removeEventListener('resize',window.blockResize,true);
+      for(let i=0;i<100;i++)window.dispatchEvent(new Event('resize'));
+      return window.maskCount;
+    }),4*masks,'重复 resize 不应重绘蒙版');
+  } finally {
+    await session.send('Emulation.clearDeviceMetricsOverride');
+    await session.detach();
+  }
+}
+async function checkCatalogUpdates(page){
+  await page.evaluate(async()=>{
+    const full=await window.glimmer.invoke('state');
+    const {models,...rest}=full;
+    window.notify('state',{...full,catalogRevision:1,stateRevision:1});
+    for(let n=2;n<102;n++)window.notify('state',{...rest,catalogRevision:1,stateRevision:n});
+    window.notify('state',{...full,models:models.slice(0,2),catalogRevision:2,stateRevision:102});
+    window.notify('state',{...full,catalogRevision:1,stateRevision:101});
+    window.notify('state',{...rest,catalogRevision:2,stateRevision:103});
+  });
+  await page.click('#model');
+  assert.equal(await page.locator('#items .entry').count(),2,'旧通知不能覆盖新目录，省略目录时沿用对应版本');
+  await page.evaluate(async()=>{
+    const full=await window.glimmer.invoke('state');
+    const {models,...rest}=full;
+    const original=window.glimmer.invoke;
+    window.glimmer.invoke=async (action,...args)=>action==='state' ?
+      {...full,catalogRevision:3,stateRevision:105}:original(action,...args);
+    window.notify('state',{...rest,catalogRevision:3,stateRevision:104});
+    window.glimmer.invoke=original;
+  });
+  await page.waitForFunction(()=>document.querySelectorAll('#items .entry').length===3);
+  await page.keyboard.press('Escape');
+}
 async function checkWindowEdges(browser,url){
   for (const scale of [1,1.25,1.5,1.75,2]) {
     const page=await browser.newPage({viewport:{width:390,height:366},deviceScaleFactor:scale});
@@ -1741,25 +1878,50 @@ async function checkWindowEdges(browser,url){
       await page.addInitScript(preload,modelRules);
       await page.goto(url);
       await page.waitForFunction(initialized);
-      const checkEdges=async()=>{
+      const checkEdges=async(checkButton=false)=>{
         const png=await page.screenshot({omitBackground:true});
-        const edges=await page.evaluate(async data=>{
+        const edges=await page.evaluate(async ([data,checkButton])=>{
           const image=await createImageBitmap(new Blob([Uint8Array.fromBase64(data)],{type:'image/png'}));
           const {width:w,height:h}=image,ctx=new OffscreenCanvas(w,h).getContext('2d');
           ctx.drawImage(image,0,0);
           const pixels=ctx.getImageData(0,0,w,h).data;
+          if(checkButton){
+            const box=document.querySelector('#toggle').getBoundingClientRect();
+            const [left,top,right,bottom]=[box.left,box.top,box.right,box.bottom].map(n=>Math.round(n*devicePixelRatio));
+            const radius=Math.round(10*devicePixelRatio);
+            for(const [x,dx] of [[left,1],[right-1,-1]]){
+              const middle=(top+bottom)>>1;
+              const offset=i=>4*(middle*w+x+dx*i);
+              // Opposite ends of the gradient must not tile into either border.
+              if(pixels[offset(1)]<248 || pixels[offset(-1)]>128 ||
+                 (pixels[offset(1)+1]>180)!==(dx===1))throw Error('启动按钮两侧渐变或透明度异常');
+              for(const [y,dy] of [[top,1],[bottom-1,-1]]){
+                const partial=new Set();
+                for(let i=0;i<radius;i++) for(let j=0;j<radius;j++){
+                  const red=pixels[4*((y+j*dy)*w+x+i*dx)];
+                  if(red>80 && red<235)partial.add(red);
+                }
+                if(partial.size<4)throw Error('启动按钮圆角缺少抗锯齿过渡');
+              }
+            }
+          }
           const alpha=(x,y)=>pixels[4*(y*w+x)+3];
-          const r=Math.ceil(devicePixelRatio*18);
+          const r=Math.ceil(devicePixelRatio*22);
           return [[0,0],[w-1,0],[0,h-1],[w-1,h-1]].map(([x,y])=>{
             const a=(i,j)=>alpha(x?x-i:i,y?y-j:j);
-            let partial=0;
-            for(let i=0;i<r;i++) for(let j=0;j<r;j++) if(a(i,j)>0 && a(i,j)<255) partial++;
-            return [a(0,0),a(r+2,0),a(0,r+2),partial>0];
+            const partial=new Set();
+            for(let i=0;i<r;i++) for(let j=0;j<r;j++) if(a(i,j)>0 && a(i,j)<255) partial.add(a(i,j));
+            return [a(0,0),a(r+2,0),a(0,r+2),partial.size>=8];
           });
-        },png.toString('base64'));
+        },[png.toString('base64'),checkButton]);
         for(const edge of edges) assert.deepEqual(edge,[0,255,255,true],scale+'× 外角透明、直边无留白、弧线抗锯齿');
       };
-      await checkEdges();
+      await checkEdges(true);
+      if(scale===1){
+        await checkScaleChange(page);
+        await checkEdges(true);
+        await checkCatalogUpdates(page);
+      }
       // A square overlay touching the corners must follow the same curve as the backdrop.
       await page.evaluate(()=>{
         const overlay=document.createElement('div');
@@ -1771,6 +1933,10 @@ async function checkWindowEdges(browser,url){
       await page.setViewportSize({width:390,height:350});
       await page.goto(url+'#chat');
       await checkEdges();
+      if(scale===1){
+        await checkScaleChange(page);
+        await checkEdges();
+      }
       await checkComposerAlignment(page);
       await checkChatWrap(page);
       if (scale===1) {
@@ -1884,24 +2050,31 @@ async function run(){
     await view('main');
     assert(await page.evaluate(()=>{
       const edge=getComputedStyle(document.body);
-      return edge.borderRadius==='18px' && edge.cornerShape==='superellipse(1.35)' && edge.contain.includes('paint');
+      return edge.maskImage.startsWith('url(') && edge.maskSize==='100% 100%' && edge.clipPath==='none' && edge.contain.includes('paint');
     }),'Windows 外框应保持连续圆角');
     assert.deepEqual(await page.locator('#badges > span').allTextContents(),['OLLAMA','NVFP4','DFLASH2']);
     const checkCorners=async (groups,target=page)=>{
       for (const [radius,selector] of Object.entries(groups)) {
         assert(await target.locator(selector).evaluateAll((els,radius)=>els.length>0 && els.every(el=>{
           const style=getComputedStyle(el);
-          return style.borderRadius===radius+'px' && style.cornerShape==='superellipse(1.35)';
+          return style.borderRadius===(radius.endsWith('%')?radius:radius+'px') && style.cornerShape==='superellipse(1.35)';
         }),radius),selector+' 连续曲率圆角与 macOS 不一致');
       }
     };
     await checkCorners({
       16:'.card,#shortcuts button,#updateDialog',
       12:'#shareControls,#shareFields,#usageSummary,.preference',
-      10:'#appIcon,#appIcon img,.actions button,#composer,#searchRow,#usagePeriod,.preferenceIcon,#updateDialog img',
+      '16%':'#appIcon,#appIcon img,#updateDialog img,#aboutContent > img',
+      10:'.actions button:not(#toggle),#composer,#searchRow,#usagePeriod,.preferenceIcon',
       7:'#status,#contextControl,#actual,#dismiss,#folderBack,#dismissContext,#dismissShare,#dismissUsage,#dismissShortcuts,#showSettings,#dismissSettings',
       6:'#badges span,#count,#contextLimit'
     });
+    assert(await page.locator('#toggle').evaluate(button=>{
+      const style=getComputedStyle(button);
+      return style.maskImage.startsWith('url(') && style.maskSize==='100% 100%' &&
+        style.borderLeftColor==='rgba(0, 0, 0, 0)' && style.backdropFilter==='none' &&
+        style.backgroundOrigin==='border-box' && style.backgroundRepeat==='no-repeat';
+    }),'主按钮只用一层抗锯齿轮廓，渐变覆盖边框且不在两侧重复');
     const normalModel=await page.evaluate(async()=>(await window.glimmer.invoke('state')).selected);
     const normalModels=await page.evaluate(async()=>(await window.glimmer.invoke('state')).models);
     await page.evaluate(selected=>window.setState({selected,models:[selected]}),{id:'strata',backend:'Strata',
@@ -2960,7 +3133,7 @@ async function run(){
     assert.equal(await chat.locator('.bubble').count(),2);
     assert.equal(await chat.locator('.bubble.user').textContent(),draft);
     await checkTracking('.bubble',chat);
-    await checkCorners({8:'.turn img',10:'.bubble'},chat);
+    await checkCorners({8:'.turn > img[src="UserAvatar.svg"]','16%':'.turn > img[src="Icon.png"]',10:'.bubble'},chat);
     const avatars=await chat.locator('.turn').evaluateAll(rows=>Promise.all(rows.map(async row=>{
       const [image,message]=row.children;
       await image.decode();
@@ -3051,6 +3224,15 @@ async function run(){
     await chat.click('#clear');
     await reply(42,0,'旧消息');
     assert.equal(await chat.locator('.bubble').count(),0,'清空后不可恢复历史回复');
+    await chat.evaluate(()=>window.delayClear=true);
+    await chat.fill('#message','待清除的旧草稿');
+    await chat.click('#clear');
+    await chat.fill('#message','清空请求发出后输入的新草稿');
+    await chat.evaluate(()=>{window.delayClear=false;window.finishClear();});
+    assert.equal(await chat.inputValue('#message'),'清空请求发出后输入的新草稿','清空完成时保留后续输入');
+    assert(await chat.isEnabled('#clear'));
+    await chat.click('#clear');
+    assert.equal(await chat.inputValue('#message'),'');
     await chat.evaluate(()=>{window.failSend=true;});
     await chat.fill('#message','草稿内容\n第二行');
     await chat.keyboard.press('Enter');

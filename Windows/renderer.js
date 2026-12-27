@@ -1,4 +1,52 @@
 'use strict';
+// Sample one quadrant and mirror it. A single mask keeps the straight edges
+// seamless at fractional DPI, without softening text or rendering per frame.
+function cornerMask(width,height,radius,curve) {
+    const canvas=document.createElement('canvas'), scale=devicePixelRatio;
+    const w=canvas.width=Math.round(width*scale), h=canvas.height=Math.round(height*scale);
+    const r=Math.min(Math.round(radius*scale),w>>1,h>>1), samples=16;
+    const ctx=canvas.getContext('2d'), pixels=ctx.createImageData(r,r);
+    ctx.fillStyle='white';
+    ctx.fillRect(0,0,w,h);
+    const distance=Array.from({length:r*samples},(_,i)=>(1-(i+.5)/(r*samples))**(2**curve));
+    for(let y=0;y<r;y++) for(let x=0;x<=y;x++) {
+        let inside=0;
+        for(let i=0;i<samples;i++) for(let j=0;j<samples;j++)
+            if(distance[x*samples+i]+distance[y*samples+j]<=1) inside++;
+        pixels.data[4*(y*r+x)+3]=pixels.data[4*(x*r+y)+3]=Math.round(255*inside/(samples*samples));
+    }
+    ctx.putImageData(pixels,0,0);
+    for(const [x,y] of [[-1,1],[1,-1],[-1,-1]]) {
+        ctx.setTransform(x,0,0,y,x<0?w:0,y<0?h:0);
+        ctx.clearRect(0,0,r,r);
+        ctx.drawImage(canvas,0,0,r,r,0,0,r,r);
+    }
+    return 'url("'+canvas.toDataURL()+'")';
+}
+let maskGeometry;
+function applyCornerMasks() {
+    const root=document.documentElement;
+    if(!innerWidth || !innerHeight) return;
+    const toggle=location.hash==='#chat' ? null:document.getElementById('toggle');
+    const width=toggle?.offsetWidth,height=toggle?.offsetHeight;
+    const geometry=[devicePixelRatio,innerWidth,innerHeight,width,height].join('/');
+    if (geometry===maskGeometry) return;
+    // Give the compositor room to sample at fractional display scales.
+    const guard=Number.isInteger(devicePixelRatio*2) ? 0 : 1;
+    root.style.setProperty('--guard',guard+'px');
+    root.style.setProperty('--window-mask',cornerMask(innerWidth+2*guard,innerHeight+2*guard,22+2*guard,1.6));
+    if(width && height) root.style.setProperty('--action-mask',cornerMask(width,height,10,1.35));
+    root.classList.add('smoothEdges');
+    maskGeometry=geometry;
+}
+// Dragging between monitors need not change a fixed window's CSS dimensions.
+function watchScale() {
+    applyCornerMasks();
+    matchMedia('(resolution: '+devicePixelRatio+'dppx)').addEventListener('change',watchScale,{once:true});
+}
+watchScale();
+window.addEventListener('resize',applyCornerMasks);
+
 const api = window.glimmer;
 const $ = id => document.getElementById(id);
 const chatWindow = location.hash === '#chat';
@@ -411,11 +459,18 @@ const conversationId=selected=>selected?.conversationId ?? selected?.id;
 const transcript=chatWindow ? createChatTranscript({
   viewport:$('turns'),log:$('messages'),node,imageBubble,thumbnails,trackScrollEntries
 }) : null;
-let hasDraft = false;
+let hasDraft = false, mediaDraft=null;
 function syncDraft() {
   const typing=$('message').value.length>0;
-  const empty=!state.turns.length && !state.imageHistory && !typing && !attachments.has(conversationId(state.selected));
+  const id=conversationId(state.selected), current=typing || attachments.has(id);
+  const empty=!state.turns.length && !state.imageHistory && !current;
   $('clear').toggleAttribute('disabled',state.generating || empty);
+  // The updater needs to know about all drafts, but only this conversation can reopen offline.
+  const media=imageModel() && current ? id : null;
+  if (media!==mediaDraft) {
+    mediaDraft=media;
+    command('mediaDraft',media);
+  }
   const next = typing || drafts.size>0 || attachments.size>0;
   if (next===hasDraft) return;
   hasDraft=next;
@@ -588,11 +643,26 @@ function fitBadges() {
   setAttr($('model'),'aria-label',name);
   setText($('model'),fitName($('model'),name));
 }
+let restoringCatalog=false;
 function update(next) {
   const old = state;
-  state = next;
-  if (chatWindow) return updateChat(old);
-  const listChanged=modelDisplay.update(state.models);
+  if (chatWindow) {
+    state=next;
+    return updateChat(old);
+  }
+  if (next.stateRevision<=old.stateRevision) return;
+  const sameCatalog=next.catalogRevision!==undefined && old.catalogRevision===next.catalogRevision;
+  if (!sameCatalog && !next.models) {
+    // A reload or an out-of-order acknowledgment can precede the full notification.
+    if (!restoringCatalog) {
+      restoringCatalog=true;
+      api.invoke('state').then(full=>{if(full?.models)update(full);}).catch(failure)
+        .finally(()=>{restoringCatalog=false;});
+    }
+    return;
+  }
+  state = sameCatalog ? {...next,models:old.models}:next;
+  const listChanged=!sameCatalog && modelDisplay.update(state.models);
   setAttr($('close'),'aria-label',state.hideTrayIcon ? '关闭窗口并最小化到任务栏' : '关闭窗口');
   const {phase, selected, borrowed, actualContext, context, generating} = state;
   const off = phase === 'off';
@@ -987,22 +1057,40 @@ function renderUpdate(data) {
   setText($('dismissUpdate'),downloading ? '取消下载' : '稍后提醒');
   $('installUpdate').disabled=downloading || installing;
   setText($('installUpdate'),downloading ? Math.round(fraction*100)+'%' : installing ? '正在安装' : '立即更新');
-  if (!updateDialog.open) updateDialog.showModal();
+  if (!updateDialog.open) {
+    cancelUsageReset();
+    updateDialog.showModal();
+  }
 }
 document.addEventListener('focusout',()=>{
   if (deferredUpdate) requestAnimationFrame(()=>{if (deferredUpdate) renderUpdate(deferredUpdate);});
 });
+const resetDialog=$('resetDialog');
 function cancelUsageReset() {
-  if (!$('resetUsage').disabled) return false;
-  command('cancelUsageReset');
-  return true;
+  if (resetDialog.open) resetDialog.close();
 }
 $('settingRows').addEventListener('scroll',cancelUsageReset,{passive:true});
-$('resetUsage').onclick=async ({currentTarget:button})=>{
-  if (button.disabled) return;
+window.addEventListener('blur',cancelUsageReset);
+document.addEventListener('visibilitychange',()=>{if (document.hidden) cancelUsageReset();});
+resetDialog.addEventListener('wheel',e=>{
+  if (e.deltaY) {
+    e.preventDefault();
+    cancelUsageReset();
+  }
+},{passive:false});
+$('resetUsage').onclick=()=>{
+  if (resetDialog.open || updateDialog.open || $('settingsPanel').hidden || $('settingRows').hidden) return;
+  dismissNotice();
+  resetDialog.showModal();
+};
+$('cancelReset').onclick=cancelUsageReset;
+$('confirmReset').onclick=async e=>{
+  const button=$('resetUsage');
+  if (!e.isTrusted || !resetDialog.open || button.disabled || $('settingsPanel').hidden || $('settingRows').hidden) return;
+  cancelUsageReset();
   button.disabled=true;
   try {
-    const result=await invoke('resetUsage');
+    const result=await invoke('resetUsage',true);
     if (!result) return;
     if (!result.usageReset) return showNotice('重置失败 请稍后重试');
     invalidateUsage();
@@ -1457,7 +1545,7 @@ $('shareReset').onclick = async ({currentTarget:button}) => {
   }
   finally { button.disabled = false; }
 };
-let sending = false, clearing = false;
+let sending = false, clearing = null;
 async function submit() {
   if (state.phase !== 'ready' || state.generating || sending || clearing) return;
   if (readingImages) return showNotice('请等待参考图片读取完成');
@@ -1471,21 +1559,24 @@ async function submit() {
   if (useImage && state.selected.imageMode==='edit' && !sources) return showNotice('请先添加参考图片');
   if (sources && !canAddImages(sources.length)) return;
   if (useImage && [...text].length>4096) return showNotice('提示词请控制在 4096 字以内');
+  // Take the prompt and its references together so a later draft starts empty.
+  if (sources) attachments.delete(model);
   setInput(field,'');
+  if (sources) showAttachment();
   sending = true;
   try {
     const payload={prompt:text};
     if (sources?.length===1) payload.image=sources[0];
     else if (sources) payload.images=sources;
     const result=await invoke('send',useImage ? payload : text);
-    if (result && !result.chatStale && !result.chatRolledBack) {
-      if (sources && attachments.get(model)===sources) {
-        attachments.delete(model);
-        showAttachment();
-      }
-    } else if (conversationId(state.selected)===model) {
-      if (!field.value) setInput(field,draft);
-    } else if (model && !drafts.has(model)) {
+    if (result && !result.chatStale && !result.chatRolledBack) return;
+    const current=conversationId(state.selected)===model;
+    if (!model || attachments.has(model) || (current ? field.value : drafts.has(model))) return;
+    if (sources) attachments.set(model,sources);
+    if (current) {
+      setInput(field,draft);
+      if (sources) showAttachment();
+    } else {
       drafts.set(model,draft);
       syncDraft();
     }
@@ -1495,6 +1586,9 @@ async function submit() {
 $('model').onclick = openPicker;
 $('dismiss').onclick = closePicker;
 for (const field of [$('message'),$('search')]) field.addEventListener('input',()=>trackInput(field));
+$('message').addEventListener('input',()=>{
+  if (clearing && clearing.model===conversationId(state.selected)) clearing.edited=true;
+});
 $('search').oninput = renderPicker;
 $('erase').onclick = () => { setInput($('search'),''); renderPicker(); $('search').focus(); };
 $('manage').onclick = $('folderBack').onclick = () => {
@@ -1516,7 +1610,7 @@ document.addEventListener('keydown',e => {
     e.preventDefault();
     return;
   }
-  if (updateDialog.open) return;
+  if (updateDialog.open || resetDialog.open) return;
   if (chatWindow) {
     if (e.key==='Escape') { e.preventDefault(); previewID ? closePreview():command('chat',false); }
     return;
@@ -1530,9 +1624,7 @@ document.addEventListener('keydown',e => {
       e.preventDefault();
       if (switchDrag) finishSwitchDrag(false);
       else if (!$('aboutPanel').hidden) closeAbout();
-      else if (!$('settingsPanel').hidden) {
-        if (!cancelUsageReset()) closeSettings();
-      }
+      else if (!$('settingsPanel').hidden) closeSettings();
       else closeShare();
     }
     return;
@@ -1762,23 +1854,24 @@ $('composer').onclick = e => {
 $('clear').onclick = async () => {
   if (sending || clearing) return;
   focusMessage();
-  const model=conversationId(state.selected);
-  clearing=true;
+  const model=conversationId(state.selected), sources=attachments.get(model);
+  clearing={model,edited:false};
   try {
     const result=await invoke('clear');
     if (!result?.chatCleared) {
       if (!result?.chatStale && result?.error) showNotice(result.error);
       return;
     }
-    drafts.delete(model);
-    attachments.delete(model);
+    // A delayed reply must not erase input added since the click, even after switching models.
+    if (!clearing.edited) drafts.delete(model);
+    if (sources && attachments.get(model)===sources) attachments.delete(model);
     if (conversationId(state.selected)!==model) return syncDraft();
     closePreview();
     transcript.clear();
-    setInput($('message'),'');
+    if (!clearing.edited) setInput($('message'),'');
     showAttachment();
     focusMessage();
-  } finally { clearing=false; }
+  } finally { clearing=null; }
 };
 $('send').onclick = e => {
   focusMessage();
@@ -1799,6 +1892,7 @@ function refitNames() {
   if (!$('sharePanel').hidden) refreshShareInfo();
 }
 function receive(event,data) {
+  if (event === 'displayScale') requestAnimationFrame(applyCornerMasks);
   if (event === 'chat') setChatOpen(data);
   if (event === 'chatFailed') showNotice('对话窗口未能打开 请重试');
   if (event === 'update') renderUpdate(data);

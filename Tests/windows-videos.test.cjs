@@ -14,6 +14,18 @@ const {videoRoute:video,routes:[picture]}=media,chat='/v1/chat/completions';
 const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 // Structural MP4 sample with a 64-bit mdat box. UI tests exercise actual video decoding.
 const mp4=Buffer.from('000000106674797069736f6d00000001000000096d6f6f7600000000016d6461740000000000000011ff','hex').toString('base64');
+test('图片和视频响应保留经校验的缓存命中量，客户端与本机统计一致',()=>{
+    for (const [route,b64_json] of [[picture,png],[video,mp4]]) {
+        for (const cached of [3,0,11,undefined]) {
+            const usage={input_tokens:10,output_tokens:4,input_tokens_details:{cached_tokens:cached}};
+            const {body,counts}=media.result({data:[{b64_json}],usage},4,route);
+            assert.equal(body.usage.prompt_tokens_details?.cached_tokens,cached===11?undefined:cached);
+            assert.equal(body.usage.prompt_tokens,10);
+            assert.equal(body.usage.total_tokens,14);
+            assert.deepEqual([counts.input,counts.cache,counts.output],cached===3?[7,3,4]:[10,0,4]);
+        }
+    }
+});
 const post=(base,route,fields={},key,signal)=>fetch(base+route,{method:'POST',signal,
     headers:{'Content-Type':'application/json',...(key && {Authorization:'Bearer '+key})},
     body:JSON.stringify({model:alias,prompt:'scene',...fields})});
@@ -157,15 +169,21 @@ test('视频参数、MP4 内容和大小在派发与计量前验证',()=>{
     assert.throws(()=>result(mp4+'!'));
 });
 test('同名文本、图片和视频按接口区分，重复视频名称和无效提示不触发启动',async t=>{
-    const name='same',text={id:'txt',name,backend:'GGUF'},image={id:'pic',name,backend:'Diffusers',imageMode:'both'};
+    const name='same',text={id:'txt',name,backend:'GGUF',modelName:'qwen4-35b',maxContext:4096},image={id:'pic',name,backend:'Diffusers',imageMode:'both'};
     const film={...image,id:'vid',imageMode:'video'};
-    const state={selected:text,one:true,models:[text,image,film],recent:[]};
+    const state={selected:film,one:true,models:[text,image,film],recent:[]};
     const calls=[];
     const server=await openLocal({port:0,snapshot:()=>state,activate:async item=>{calls.push(item.id);throw Error();}});
     t.after(server);
     const base='http://127.0.0.1:'+server.port;
     const catalog=await (await fetch(base+'/v1/models')).json();
     assert.deepEqual(catalog.data.map(m=>m.output_modalities),Array(2).fill(['text','image','video']));
+    assert.equal(catalog.data[1].name,'Qwen4 35B');
+    assert.equal(catalog.data[1].max_context,4096);
+    assert.equal(catalog.data[1].capabilities.chat_vision,false);
+    assert.deepEqual(catalog.glimmer.routes.image_generation,{path:'/images/generations',selector:'image_model'});
+    assert.deepEqual(catalog.glimmer.routes.video_generation,{path:'/videos/generations',selector:'video_model'});
+    state.selected=text;
     for (const route of [chat,picture,video]) await post(base,route,{model:name,...(route===chat && {messages:[{role:'user',content:'hi'}]})});
     assert.deepEqual(calls,['txt','pic','vid']);
     state.models.push({...film,id:'duplicate'});
@@ -266,7 +284,8 @@ class Server(http.server.BaseHTTPRequestHandler):
             assert body['size']=='704x448'
             assert not body.get('image') or body['image']=='${png}'
             assert set(body)<=set(('model','prompt','seconds','size','image'))
-        self.send({'data':[{'b64_json':'${mp4}' if is_video and body['prompt']!='broken' else '${png}'}]})
+        self.send({'data':[{'b64_json':'${mp4}' if is_video and body['prompt']!='broken' else '${png}'}],
+                   'usage':{'prompt_tokens':12,'completion_tokens':5,'prompt_tokens_details':{'cached_tokens':4}}})
 assert arg('port')=='0'
 httpd=http.server.HTTPServer(('127.0.0.1',0),Server)
 sys.stdout.buffer.write(b"GLIMMER_PORT=%05d\\n" % httpd.server_port)
@@ -332,7 +351,10 @@ httpd.server_close()
     assert.equal(b.s.selected.name,'Picture');
     const response=await post(local,'/videos/generations',{video_model:film.name,image:png});
     assert.equal(response.status,200,b.s.error);
-    assert.equal((await response.json()).data[0].b64_json,mp4);
+    const videoResult=await response.json();
+    assert.equal(videoResult.data[0].b64_json,mp4);
+    assert.equal(videoResult.usage.prompt_tokens_details.cached_tokens,4);
+    assert.equal(b.usage.snapshot(film).periods[0].local.cache,4);
     assert.equal(b.s.selected.id,film.id);
     const sent=await b.invoke('send',{prompt:'scene',image:'data:image/png;base64,'+png});
     assert.equal(sent.turns.length,3,sent.error);
@@ -359,7 +381,9 @@ httpd.server_close()
     assert(one.capabilities.video_generation);
     assert.deepEqual(one.output_modalities,['text','image','video']);
     assert.equal((await post(remote,video,{},'bad')).status,401);
-    for (const [route,body] of [[video,{model:film.name}],[video,{video_model:'Picture'}],[picture,{video_model:film.name}],
+    assert.equal((await post(remote,video,{video_model:'missing'},key)).status,404);
+    assert.equal((await post(remote,video,{video_model:'Picture'},key)).status,404);
+    for (const [route,body] of [[video,{model:film.name}],[video,{video_model:' '}],[picture,{video_model:film.name}],
         [chat,{...msg,video_model:film.name}],[video,{image:'https://invalid'}]])
         assert.equal((await post(remote,route,body,key)).status,400);
     assert.equal(b.s.selected.name,'text');
@@ -417,7 +441,11 @@ httpd.server_close()
     }
     assert.equal((await post(remote,video,{},key)).status,200,b.s.error);
     assert.equal(b.s.selected.id,film.id);
-    assert.equal((await post(remote,picture,{},key)).status,200,b.s.error);
+    const remoteImage=await post(remote,picture,{},key);
+    assert.equal(remoteImage.status,200,b.s.error);
+    assert.equal((await remoteImage.json()).usage.prompt_tokens_details.cached_tokens,4);
+    const networkImages=b.usage.snapshot(b.s.selected).periods[0].lan;
+    assert.equal(networkImages.cache,networkImages.images*4);
     assert.equal(b.s.selected.name,'Picture');
     assert.equal((await post(remote,video,{video_model:'Film-A'},key)).status,200,b.s.error);
     assert.equal(b.s.selected.name,'Film-A');

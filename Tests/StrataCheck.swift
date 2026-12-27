@@ -317,6 +317,7 @@ import Foundation
         }
         try fm.removeItem(at:mode)
         print("Strata optional MTP, cancellation during load and authentication cleanup OK")
+        app.enableRouting()
         app.start()
         try await wait{app.phase == .ready}
         let session=try String(contentsOf:control.appendingPathComponent("started"),encoding:.utf8)
@@ -351,9 +352,62 @@ import Foundation
         let report=UsageReport(app.usage.rows,period:2,selected:app.selected,models:app.models)
         try check(report.lan==UsageCount(calls:1,reported:1,input:6,output:3,cache:2) && report.total.calls==3,
                   "shared usage was lost or duplicated")
+        func budget(_ caps:[String:Int],lan:Bool=false,stream:Bool=false,effort:String?=nil,flags:Object=[:],expect:String) async throws {
+            var input:Object=caps
+            input.merge(flags){v,_ in v}
+            input["messages"]=[["role":"user","content":"budget"]]
+            input["model"]=app.unifiedAccess ? LANAccess.alias:name
+            input["reasoning_effort"]=effort
+            input["stream"]=stream
+            var req=try app.request("/chat/completions",input,at:app.localAPIURL)
+            if lan {
+                guard let url=app.currentShare.access?.url,url.hasPrefix("http://127.0.0.1:"),
+                      let key=await app.shareKeyForCopy(one:app.unifiedAccess) else{throw Issue("Missing loopback share")}
+                req=try app.request("/chat/completions",input,at:url)
+                req.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")
+            }
+            let (data,response)=try await app.session.data(for:req)
+            let payload:Data
+            if stream {
+                try check(response.mimeType=="text/event-stream" && data.starts(with:"data: ".utf8) &&
+                          data.range(of:Data("data: [DONE]".utf8)) != nil,"missing stream or terminal frame")
+                payload=data.dropFirst(6).prefix(while:{$0 != 10})
+            }else{payload=data}
+            let result=try JSONSerialization.jsonObject(with:payload) as? Object
+            let choice=(result?["choices"] as? [Object])?.first
+            let message=choice?[stream ? "delta":"message"] as? Object
+            try check((response as? HTTPURLResponse)?.statusCode==200 && message?["content"] as? String=="ok" &&
+                      result?["caps"] as? [String:Int]==caps && result?["effort"] as? String==expect,
+                      "short reply or changed client settings \(caps) LAN=\(lan) One=\(app.unifiedAccess)")
+        }
+        try await budget(["max_tokens":8],expect:"none")
+        try await budget(["max_completion_tokens":64],lan:true,expect:"none")
+        try await budget(["max_tokens":8],lan:true,flags:["think":false],expect:"none")
+        try await budget(["max_tokens":129],expect:"default")
+        app.setUnifiedAccess(true)
+        try await wait{app.oneSharing.access != nil}
+        try await budget(["max_completion_tokens":64],expect:"none")
+        try await budget(["max_tokens":8],lan:true,stream:true,expect:"none")
+        let source=URL(fileURLWithPath:#filePath).deletingLastPathComponent().appendingPathComponent("model-capabilities.json")
+        let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:source)) as! [String:[[Any]]]
+        let shortReplies=fixtures["shortReplies"]!
+        for row in shortReplies {
+            try await budget(["max_tokens":8],lan:true,stream:true,flags:row[0] as! Object,expect:row[1] as! String)
+        }
+        try await budget(["max_tokens":64],lan:true,effort:"high",flags:["think":false],expect:"high")
+        try await budget([:],expect:"default")
+        try await wait{local().calls==6}
+        let final=UsageReport(app.usage.rows,period:2,selected:app.selected,models:app.models)
+        let expectedLAN=5+shortReplies.count
+        try check(final.lan.calls==expectedLAN && final.total.calls==expectedLAN+6 && final.total.output==(expectedLAN+6)*3,
+                  "duplicate or missing short reply usage")
+        print("Strata Qwen4 short replies preserve caps and explicit effort for local, LAN and One OK")
+        app.setSharing(false,one:true)
+        app.setUnifiedAccess(false)
         app.setSharing(false)
         app.stop()
         try await wait{app.phase == .off}
+        app.disableRouting()
         try check(app.process==nil && regularSize(control.appendingPathComponent("closed")) != nil,"owner pipe was not closed")
         try check(!fm.fileExists(atPath:session) && (try Data(contentsOf:relocated))==before,"private session cleanup")
         print("Strata relocated data and components, private launch, API, chat speed, LAN usage and owner cleanup OK")
@@ -379,7 +433,12 @@ import Foundation
         try await wait{app.phase == .ready}
         try check(app.borrowed && app.process==nil && app.port != port && app.actualContext==16384,"existing server was not borrowed")
         _=try await app.json("/v1/chat/completions",body,at:app.endpoint)
-        try await wait{local().calls==3}
+        try await wait{local().calls==7}
+        let responseBody:Object=["model":name,"input":"budget","max_output_tokens":128]
+        let short=try await app.json("/v1/responses",responseBody,at:app.endpoint)
+        try check(short["output_text"] as? String=="ok","Responses API short answer on borrowed Strata")
+        try await wait{local().calls==8}
+        try check(local().output==23,"Responses API usage")
         app.stop()
         try await wait{app.phase == .off}
         _=try await app.json("/v1/models",at:address,timeout:1)

@@ -1,4 +1,5 @@
 // cat macOS/Catalog.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
+import class AppKit.NSWorkspace
 func checkTimingCounts() {
     let counts:Object=["prompt_tokens":32,"completion_tokens":10,"avg_tok_per_sec":14,"total_time_sec":3]
     precondition(UsageCount.response(["usage":counts])?.speed==nil)
@@ -51,6 +52,49 @@ func checkPartialCounts() throws {
     precondition(stored.missingInput==2 && stored.missingOutput==2 && stored.speed==nil)
 }
 try checkPartialCounts()
+func checkSplitCacheHits() {
+    let counts:Object=["usage":["prompt_tokens":12,"completion_tokens":8]]
+    func detail(_ hits:Any)->Object {["choices":[],"usage":["prompt_tokens_details":["cached_tokens":hits]]]}
+    func result(_ frames:[Object])->UsageCount? {
+        var meter=ReplyUsage()
+        for frame in frames {precondition(meter.update(frame))}
+        return meter.result
+    }
+    let hits=detail(10),expected=UsageCount(calls:1,reported:1,input:2,output:8,cache:10)
+    precondition(result([hits])==nil)
+    let partial:Object=["usage":["completion_tokens":8,"total_tokens":20]]
+    precondition(result([hits,partial])==UsageCount.response(partial))
+    for frame:Object in [hits,["response":["usage":["input_tokens_details":["cached_tokens":10]]]],
+                         ["prompt_eval_cached_count":10]] {
+        for frames in [[frame,counts],[counts,frame],[frame,partial,counts,frame,counts]] {
+            precondition(result(frames)==expected)
+        }
+    }
+    let timing:Object=["timings":["prompt_n":2,"cache_n":10,"predicted_n":8]]
+    for frames in [[detail(0),timing],[timing,detail(0)],[detail(0),timing,counts],[counts,hits,timing,detail(0)]] {
+        precondition(result(frames)==UsageCount.response(counts))
+    }
+    let changed:Object=["usage":["prompt_tokens":15,"completion_tokens":8]]
+    precondition(result([counts,hits,changed])==UsageCount.response(changed))
+    precondition(result([counts,hits,["usage":["completion_tokens":9]]])?.cache==10)
+    for invalid:Any in [13,-1,true,3.5,"4"] {
+        var meter=ReplyUsage()
+        precondition(meter.update(detail(invalid)))
+        meter.update(counts)
+        precondition(meter.result==UsageCount.response(counts))
+        meter.update(hits)
+        meter.update(detail(invalid))
+        precondition(meter.result==expected)
+    }
+    for include in [true,false] {
+        var stream=ReplyMeter(streaming:true,includeUsage:include)
+        let event=Data("data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n".utf8)
+        precondition(String(decoding:stream.receive(event),as:UTF8.self).contains("cached_tokens")==include)
+        _=stream.receive(Data("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n".utf8))
+        precondition(stream.finish().usage==expected)
+    }
+}
+checkSplitCacheHits()
 func checkReplyUsage() throws {
     let counts:Object=["usage":["prompt_tokens":30,"completion_tokens":15,"prompt_tokens_details":["cached_tokens":18]]]
     let times:Object=["timings":["prompt_n":14,"cache_n":16,"predicted_n":15,"predicted_ms":250]]
@@ -149,6 +193,22 @@ func checkOllamaJSON() {
 }
 checkOllamaJSON()
 func checkPrivateID() throws {
+    let partial=#"{"model":"engine","message":{"content":"engine"},"done":false}"#
+    let final=#"{"model":"engine","done":true,"prompt_eval_count":4,"eval_count":2}"#
+    for streaming in [false,true] {
+        for suffix in ["","\n"] {
+            var native=ReplyMeter(),wire=Data()
+            native.native=true
+            native.streaming=streaming
+            native.publicID="Glimmer One"
+            for byte in (partial+"\r\n"+final+suffix).utf8 {wire+=native.receive(Data([byte]))}
+            if !suffix.isEmpty {precondition(native.terminalUsage?.total==6 && !wire.isEmpty)}
+            let result=native.finish()
+            let rows=try (wire+result.tail).split(separator:10).map{try JSONSerialization.jsonObject(with:Data($0)) as! Object}
+            precondition(rows.count==2 && rows.allSatisfy{$0["model"] as? String=="Glimmer One"})
+            precondition((rows[0]["message"] as? Object)?["content"] as? String=="engine" && result.usage?.total==6)
+        }
+    }
     let json=#"{"model":"/private/user/model","response":{"model":"/private/user/model","status":"completed","usage":{"input_tokens":2,"output_tokens":3}},"text":"保留 /private/user/model"}"#
     for streaming in [true,false] {
         var meter=ReplyMeter()
@@ -178,6 +238,32 @@ func checkPrivateID() throws {
     }
 }
 try checkPrivateID()
+// Hold only bounded chat replies. Never lose a prefix or charge the event twice.
+for stream in [false,true] {
+    for one in [false,true] {
+        var meter=ReplyMeter(streaming:stream)
+        meter.checkChatLimit=true
+        if one {meter.publicID="Glimmer One"}
+        let json=#"{"choices":[{"message":{"content":"","reasoning_content":"hidden"},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":8}}"#
+        let wire=stream ? "data: "+json+"\n\ndata: [DONE]\n\n":json
+        var output=Data()
+        for byte in wire.utf8 {output.append(meter.receive(Data([byte])))}
+        let result=meter.finish()
+        let text=String(decoding:output+result.tail,as:UTF8.self)
+        precondition(text.contains("empty_output_limit") && !text.contains("hidden"))
+        precondition(result.usage==UsageCount(calls:1,reported:1,input:3,output:8))
+    }
+}
+do {
+    var meter=ReplyMeter()
+    meter.checkChatLimit=true
+    let prefix=Data(repeating:32,count:2*1024*1024)
+    let tail=Data(#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#.utf8)
+    precondition(meter.receive(prefix).isEmpty)
+    let sent=meter.receive(tail.prefix(16))+meter.receive(tail.dropFirst(16))
+    let result=meter.finish()
+    precondition(sent==prefix+tail && result.tail.isEmpty && result.usage?.output==1)
+}
 for stream in [false,true] {
     for reason in ["load","unload","stop"] {
         var meter=ReplyMeter()
@@ -187,6 +273,13 @@ for stream in [false,true] {
         precondition(meter.receive(bytes)==bytes)
         if stream {precondition(meter.terminalUsage?.calls == (reason=="stop" ? 1:nil))}
         precondition(meter.finish().usage?.calls == (reason=="stop" ? 1:nil))
+        var one=ReplyMeter()
+        one.publicID="Glimmer One"
+        one.native=true
+        one.streaming=stream
+        let wire=one.receive(bytes),result=one.finish()
+        let event=try JSONSerialization.jsonObject(with:wire+result.tail) as! Object
+        precondition(event["done_reason"] as? String==reason && result.usage?.calls == (reason=="stop" ? 1:nil))
     }
 }
 @MainActor func checkHistoricalUsage() async throws {
@@ -320,3 +413,59 @@ do {try await checkHistoricalUsage()} catch {print("历史用量读取失败",er
     print("Incremental usage, legacy totals, reset, restarts, isolated damage and model separation OK")
 }
 try checkIncrementalUsage()
+
+@MainActor func checkUsageRollover() async {
+    let domain="local.mooebing.glimmer.usage-day."+UUID().uuidString
+    let prefs=UserDefaults(suiteName:domain)!
+    defer {prefs.removePersistentDomain(forName:domain)}
+    let book=UsageBook(prefs)
+    let model=LocalModel(backend:.gguf,name:"local")
+    let visible=UsageSchedule(name:nil,visible:true)
+    let calendar=Calendar(identifier:.gregorian)
+    let midnight=calendar.date(from:DateComponents(year:2027,month:1,day:1))!
+    var now=midnight.addingTimeInterval(-1)
+    book.record(UsageCount(calls:1),model:model,now:now)
+    book.watch(visible)
+    func totals()->[Int] {
+        [0,1,2].map{UsageReport(book.rows,period:$0,selected:model,models:[model],now:now).total.calls}
+    }
+    var shown=totals(),updates=0
+    let subscription=book.objectWillChange.sink{shown=totals();updates+=1}
+    defer {subscription.cancel()}
+    func notify(_ name:Notification.Name,_ center:NotificationCenter = .default) async {
+        center.post(name:name,object:nil)
+        await withCheckedContinuation { done in DispatchQueue.main.async {done.resume()} }
+    }
+    precondition(shown==[1,1,1])
+    now=midnight
+    await notify(.NSCalendarDayChanged)
+    precondition(shown==[0,0,1],"跨年后应立即刷新今日和本月，保留累计")
+    now=midnight.addingTimeInterval(-86401)
+    await notify(.NSSystemClockDidChange)
+    precondition(shown==[0,1,1])
+    now=midnight.addingTimeInterval(-1)
+    await notify(.NSSystemTimeZoneDidChange)
+    precondition(shown==[1,1,1])
+    now=midnight
+    await notify(NSWorkspace.didWakeNotification,NSWorkspace.shared.notificationCenter)
+    precondition(shown==[0,0,1])
+    book.watch(UsageSchedule(name:nil,visible:false))
+    now=midnight.addingTimeInterval(-1)
+    await notify(.NSCalendarDayChanged)
+    precondition(shown==[0,0,1])
+    book.watch(visible)
+    precondition(shown==[1,1,1] && !book.refreshing)
+    book.reset()
+    let noImport=UsageSchedule(name:"local",visible:true)
+    book.watch(noImport)
+    book.watch(noImport)
+    let before=updates
+    await notify(.NSCalendarDayChanged)
+    precondition(updates==before+1 && shown==[0,0,0] && !book.refreshing)
+    book.watch(UsageSchedule(name:"local",visible:false))
+    await notify(.NSCalendarDayChanged)
+    await notify(NSWorkspace.didWakeNotification,NSWorkspace.shared.notificationCenter)
+    precondition(updates==before+1)
+    print("Usage day/month rollover, clock, time zone, wake and reshow without polling OK")
+}
+await checkUsageRollover()

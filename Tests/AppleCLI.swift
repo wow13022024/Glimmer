@@ -505,7 +505,7 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
                 try check(app.turns.last?["content"]=="ok" && usage().calls==2,"lost multi-line JSON reply")
                 app.draft="limit";app.send()
                 try await wait(allowError:true){!app.generating}
-                try check(!app.error.isEmpty && app.turns.count==2 && app.draft=="limit","unexpected reasoning text")
+                try check(app.error.contains("输出上限") && app.turns.count==2 && app.draft=="limit","unexpected reasoning text or limit notice")
                 try check(usage().calls==3 && usage().output==6,"lost usage for exhausted reasoning budget")
                 app.error=""
                 try fm.removeItem(at:draftWeight)

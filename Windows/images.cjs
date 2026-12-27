@@ -9,7 +9,7 @@ const {cleanName,entry,readMetadata,rules}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 const {imageSizeChoices,createModelDisplay}=require('./model-display.js');
 const {displayTitle}=createModelDisplay(rules);
-const {responseCounts}=require('./usage.cjs');
+const {ReplyUsage}=require('./usage.cjs');
 const {tensorHeader,json,local,store}=require('./engines.cjs');
 
 const backends=['Diffusers','SD.cpp'];
@@ -464,7 +464,9 @@ function asVideo(raw) {
 function result(raw,elapsed,route) {
     const data=raw?.data?.[0]?.b64_json;
     const b64_json=route===videoRoute ? asVideo(data):asImage(data,true);
-    const counts=responseCounts(raw) || {calls:1,reported:0,input:0,cache:0,output:0,seconds:0,timedTokens:0};
+    const meter=new ReplyUsage();
+    meter.update(raw);
+    const counts=meter.result() || {calls:1,reported:0,input:0,cache:0,output:0,seconds:0,timedTokens:0};
     const duration=raw.usage?.generation_seconds;
     const timed=Number.isFinite(duration) && duration>0 && duration<86400;
     counts.images=1;
@@ -480,6 +482,9 @@ function result(raw,elapsed,route) {
         usage:{generation_seconds:counts.imageSeconds,estimated:counts.imageEstimate}};
     if (counts.reported) {
         if (!counts.missingInput) body.usage.prompt_tokens=counts.input+counts.cache;
+        // Preserve a reported zero without inventing a cache breakdown for other engines.
+        if (counts.cache || meter.hits===0)
+            body.usage.prompt_tokens_details={cached_tokens:counts.cache};
         if (!counts.missingOutput) body.usage.completion_tokens=counts.output;
         const total=counts.input+counts.output+counts.cache+(counts.unassigned ?? 0);
         if ((!counts.missingInput && !counts.missingOutput) || counts.unassigned || raw.usage?.total_tokens===total)

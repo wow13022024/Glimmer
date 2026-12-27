@@ -382,9 +382,9 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
             assert.equal(data.model,'new-instance');
             assert.equal(data.think,undefined);
             assert.equal(data.messages.length,1);
-            res.write('data: {"choices":[{"delta":{"content":"test');
+            res.write('data: {"choices":[\r\n: heartbeat\r\ndata: {"delta":{"content":"test');
             assert.equal(data.stream_options.include_usage,true);
-            res.end(' ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n');
+            res.end(' ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],\ndata: "usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n');
             return;
         }
         if(url==='/api/v1/models/unload') {
@@ -979,6 +979,165 @@ test('运行中只增量扫描新目录，不更换正在服务的模型和端�
     assert.equal(result.scanning,false);
 });
 
+test('窗口状态按目录版本复用，设置切换不遍历模型，元数据变化后快照隔离',async t=>{
+    const {opts}=await fixture(t);
+    const backend=new Backend({...opts,forIPC:true});
+    t.after(()=>backend.invoke('quit'));
+    const item={id:'local-a',name:'A',capabilities:['文本']};
+    const response={role:'assistant',content:'first'};
+    Object.assign(backend.s,{catalogReady:true,models:[item],selected:item,turns:[response],generating:true});
+    const first=backend.snapshot();
+    response.content+=' second';
+    assert.equal(first.turns[0].content,'first');
+    let visits=0;
+    Object.defineProperty(backend.s.models,0,{get(){visits++;return item;},enumerable:true});
+    for(let i=0;i<100;i++){
+        const next=await backend.invoke('hideTrayIcon',i%2===0);
+        assert.equal(next.catalogRevision,first.catalogRevision);
+        assert.equal(next.models,first.models);
+        assert(next.stateRevision>first.stateRevision);
+    }
+    assert.equal(visits,1,'only the first save serializes the new catalog');
+    backend.s.models=[item];
+    assert.equal(backend.snapshot().catalogRevision,first.catalogRevision);
+    item.capabilities.push('视觉');
+    backend.invalidateCatalog();
+    const changed=backend.snapshot();
+    assert(changed.catalogRevision>first.catalogRevision);
+    assert.deepEqual(first.models[0].capabilities,['文本']);
+    assert.deepEqual(changed.models[0].capabilities,['文本','视觉']);
+    backend.s.catalogReady=false;
+    assert.deepEqual(backend.snapshot().models,[]);
+});
+
+test('本机模拟 LM Studio 连续切换和休眠唤醒 100 轮，每个实例只卸载一次',async t=>{
+    const sessions=new Set();
+    let loads=0,unloads=0;
+    const {b}=await fixture(t,null,(url,data,json)=>{
+        if(url==='/api/v1/models') return json({models:['alpha','beta'].map(key=>({key,type:'llm',loaded_instances:[]}))});
+        if(url==='/api/v1/models/load') {
+            assert.equal(sessions.size,0);
+            const id=data.model+'-'+(++loads);
+            sessions.add(id);
+            return json({instance_id:id});
+        }
+        if(url==='/api/v1/models/unload') {
+            assert(sessions.delete(data.instance_id));
+            unloads++;
+            return json({});
+        }
+        assert.fail(url);
+    });
+    const ids=(await b.invoke('initialize')).models.filter(m=>m.backend==='LM Studio').map(m=>m.id);
+    assert.equal(ids.length,2);
+    await b.invoke('select',ids[0]);
+    await b.invoke('idleEnabled',true);
+    await b.invoke('unifiedAccess',true);
+    const {endpoint}=await b.invoke('start');
+    for(let i=1;i<=100;i++) {
+        const old=b.track;
+        const next=await b.invoke('select',ids[i%2]);
+        assert.equal(next.phase,'ready',next.error);
+        assert.equal(next.selected.id,ids[i%2]);
+        assert(old.signal.aborted);
+        assert.equal(next.endpoint,endpoint);
+        await b.sleep(b.track);
+        assert(b.s.sleeping && !sessions.size);
+        await Promise.all([b.wake(b.track),b.wake(b.track)]);
+        assert(!b.s.sleeping && !b.s.waking && !b.track.wakeClients);
+        assert.equal(sessions.size,1);
+        assert.equal(b.s.endpoint,endpoint);
+    }
+    assert.equal((await b.invoke('stop')).phase,'off');
+    assert.equal(loads,201);
+    assert.equal(unloads,loads);
+    assert.equal(sessions.size,0);
+    assert(!b.track && !b.memoryTimer && !b.oneJobs.preparing);
+});
+
+test('模型目录和偏好分开保存，升级、写盘失败及损坏缓存都保留用户设置',async t=>{
+    const {b,home,opts}=await fixture(t);
+    engineFile(home);
+    const dir=path.join(home,'manual');
+    file(dir,'original.gguf',gguf());
+    await b.invoke('initialize');
+    await b.invoke('addFolder',dir);
+    const prefs=()=>JSON.parse(fs.readFileSync(b.path));
+    const readCache=()=>JSON.parse(fs.readFileSync(path.join(opts.dataDir,'model-catalog-'+prefs().catalogSlot+'.json')));
+    const legacy={...prefs(),catalog:b.s.models};
+    delete legacy.catalogSlot;
+    fs.writeFileSync(b.path,JSON.stringify(legacy));
+    const boot=()=>{
+        const app=new Backend(opts);
+        t.after(()=>app.invoke('quit'));
+        return app;
+    };
+    const app=boot();
+    assert(app.s.catalogReady);
+    await app.invoke('initialize');
+    await app.invoke('context',app.s.contextOptions[0]);
+    assert.equal(prefs().catalog,undefined);
+    assert.equal(readCache()[0].name,'original');
+    const written=[],rename=fs.renameSync;
+    let blocked=false;
+    const watch=t.mock.method(fs,'renameSync',(from,to)=>{
+        if (blocked && to===b.path) throw Error('busy');
+        written.push(path.basename(to));
+        return rename(from,to);
+    });
+    await app.invoke('hideTrayIcon',true);
+    await app.invoke('context',app.s.contextOptions.at(-1));
+    assert.deepEqual(written,['local-models.json','local-models.json']);
+    file(dir,'new.gguf',gguf());
+    blocked=true;
+    await app.invoke('addFolder',dir);
+    assert(app.savePending);
+    assert.equal(readCache().length,1);
+    assert.equal(boot().s.models.length,1);
+    blocked=false;
+    assert(app.save());
+    watch.mock.restore();
+    assert.equal(readCache().length,2);
+    assert.equal(boot().s.models.length,2);
+    fs.writeFileSync(path.join(opts.dataDir,'model-catalog-'+prefs().catalogSlot+'.json'),'{');
+    const recovered=boot();
+    assert(!recovered.s.catalogReady && recovered.s.hideTrayIcon);
+    const state=await recovered.invoke('initialize');
+    assert.equal(state.models.length,2);
+    assert.deepEqual(state.folders,[dir]);
+    assert.equal(readCache().length,2);
+});
+
+test('唤醒或加载中止仍保存探测到的新元数据，普通设置不再序列化模型库',async t=>{
+    const {b,home,opts}=await fixture(t);
+    engineFile(home);
+    const dir=path.join(home,'manual');
+    file(dir,'first.gguf',gguf());
+    await b.invoke('addFolder',dir);
+    const app=new Backend(opts);
+    t.after(()=>app.invoke('quit'));
+    await app.invoke('initialize');
+    const item=app.s.selected;
+    let reads=0;
+    const name=item.name;
+    Object.defineProperty(item,'name',{enumerable:true,get(){reads++;return name;}});
+    assert(app.save());
+    assert.equal(reads,0);
+    const track={item,signal:new AbortController().signal,closeLocal:()=>{}};
+    for(const limit of [8192,16384]) {
+        app.prepareEngine=async()=>{
+            item.maxContext=limit;
+            if(limit===16384) throw Error('load cancelled');
+        };
+        if(limit===8192) await app.load(track);
+        else await assert.rejects(app.load(track),/cancelled/);
+        assert(app.save());
+        const fresh=new Backend(opts);
+        t.after(()=>fresh.invoke('quit'));
+        assert.equal(fresh.s.models[0].maxContext,limit);
+    }
+});
+
 test('首次扫描后缓存空列表，仅手动刷新重新发现，单独添加目录不查询服务',async t=>{
     let queries=0;
     const {b,home,opts}=await fixture(t,(_url,_data,json)=>{queries++;json({models:[]});});
@@ -1510,9 +1669,11 @@ test('非默认服务端口贯穿发现、启动、缓存和服务改址，更�
     assert.equal((await b.invoke('start')).endpoint,started.endpoint);
     await b.invoke('stop');
     await b.invoke('select',models.find(m=>m.name==='local').id);
-    const cached=JSON.parse(fs.readFileSync(b.path,'utf8'));
-    cached.catalog.find(m=>m.name==='local').servicePort=opts.ports.ollama;
-    fs.writeFileSync(b.path,JSON.stringify(cached));
+    const {catalogSlot}=JSON.parse(fs.readFileSync(b.path,'utf8'));
+    const cacheFile=path.join(opts.dataDir,'model-catalog-'+catalogSlot+'.json');
+    const cached=JSON.parse(fs.readFileSync(cacheFile,'utf8'));
+    cached.find(m=>m.name==='local').servicePort=opts.ports.ollama;
+    fs.writeFileSync(cacheFile,JSON.stringify(cached));
     await b.invoke('quit');
     const restored=new Backend(opts);
     await restored.invoke('initialize');
@@ -2268,6 +2429,26 @@ test('明确禁用的能力优先于模板、通用模态和架构提示',()=>{
     assert.deepEqual(features({vision_config:{},input_modalities:['text']}),['文本']);
 });
 
+test('服务省略能力时复用缓存，明确禁用时不能恢复旧的工具和思考标签',async t=>{
+    const model={name:'cached',size:42,digest:'a'.repeat(64),max_context_length:8192,capabilities:['completion','tools','thinking']};
+    const {b}=await fixture(t,(route,_,json)=>json(route==='/api/tags' ? {models:[model]}:{}));
+    assert.deepEqual((await b.invoke('initialize')).selected.capabilities,['文本','工具','思考']);
+    delete model.capabilities;
+    assert.deepEqual((await b.invoke('scan')).selected.capabilities,['文本','工具','思考']);
+    model.capabilities={tools:false};
+    assert.deepEqual((await b.invoke('scan')).selected.capabilities,['文本']);
+    model.capabilities=['completion','thinking'];
+    assert.deepEqual((await b.invoke('scan')).selected.capabilities,['文本','思考']);
+    model.capabilities={reasoning:{enabled:false}};
+    assert.deepEqual((await b.invoke('scan')).selected.capabilities,['文本']);
+    const {entry,readMetadata}=require('../Windows/model-metadata.cjs');
+    for (const backend of ['Ollama','OpenVINO']) {
+        const local=readMetadata(entry(backend,'local'),{capabilities:['text','tools']});
+        readMetadata(local,{capabilities:{tools:false}});
+        assert.deepEqual(local.capabilities,['文本']);
+    }
+});
+
 test('统一接入兼容多轮函数调用和推理请求，视觉与工具能力优先，指定模型不被改写',()=>{
     const {localTarget,alias}=require('../Windows/model-routing.cjs');
     const models=[['vision','视觉'],['tool','工具'],['reasoner','思考'],['agent','视觉','工具']]
@@ -2302,13 +2483,26 @@ test('本机 API 识别嵌套模态和工具声明，过滤纯视频与纯图片
         {id:'language',language_model_only:true,capabilities:{tools:true}},
         {id:'film',task:'text-to-video'}, {id:'video-worker',capabilities:['video_generation']},
         {id:'paint',capabilities:{input:['text'],output:['image']}},
-        {id:'movie',modalities:{input:['text'],output:['video']}}
+        {id:'movie',modalities:{input:['text'],output:['video']}},
+        {id:'draw',architecture:{output_modalities:[]},output_modalities:['image']},
+        {id:'clip',output_modalities:[],modalities:{output:['video']}},
+        {id:'edit',modalities:{output:[]},capabilities:{output:['image']}}
     ]}:{choices:[{}]}));
     opts.env.GLIMMER_API_PORTS=String(p);
     const {models}=await b.invoke('initialize');
     assert.deepEqual(Object.fromEntries(models.map(m=>[m.name,m.capabilities])),{
         tools:['文本','视觉','工具'],vision:['文本','视觉'],text:['文本'],disabled:['文本'],language:['文本','工具']
     });
+});
+
+test('本机 API 过滤仅生成图像、视频或向量的能力对象，保留混合输出及未声明能力的服务',async t=>{
+    const {b,opts}=await fixture(t);
+    const {services}=require('./model-capabilities.json');
+    const data=services.map(([id,info])=>({id,...info}));
+    const p=await service(t,(url,_,json)=>json(url==='/v1/models' ? {data}:{choices:[{}]}));
+    opts.env.GLIMMER_API_PORTS=String(p);
+    const {models}=await b.invoke('initialize');
+    assert.deepEqual(models.map(m=>m.name).sort(),services.filter(row=>row[2]).map(row=>row[0]).sort());
 });
 
 test('识别 LM Studio 的实际格式和变体，过滤非对话模型，区分服务上下文和训练上限',async t=>{

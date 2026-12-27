@@ -97,6 +97,20 @@ test('仅在模型活动时采集实际内存，压力持续才提醒，恢复�
     assert.equal(read.mock.callCount(),quit);
 });
 
+test('切换只在旧模型释放后内存仍紧张时短暂等待，恢复、取消和未知读数均不阻塞',async()=>{
+    const {waitForRelease}=require('../Windows/lifecycle.cjs');
+    let count=0;
+    await waitForRelease(()=>true,()=>++count<2?'low':'normal');
+    assert.equal(count,2);
+    await waitForRelease(()=>false,()=>assert.fail('用户已取消切换'));
+    count=0;
+    await waitForRelease(()=>true,()=>{count++;return '';});
+    assert.equal(count,1);
+    count=0;
+    await waitForRelease(()=>true,()=>{count++;return 'low';});
+    assert.equal(count,6);
+});
+
 test('默认不开启，选择模型后下次冷启动只触发一次且可取消', {timeout:3000},async t=>{
     const {first,models,loads,boot}=fixture(t);
     const initial=await first.invoke('initialize');

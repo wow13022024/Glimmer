@@ -1,5 +1,5 @@
 'use strict';
-const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, dialog, nativeImage, safeStorage, shell}=require('electron');
+const {app, BrowserWindow, Menu, Tray, ipcMain, clipboard, nativeTheme, screen, powerMonitor, dialog, nativeImage, safeStorage, shell}=require('electron');
 const path=require('node:path');
 const {existsSync,readFileSync}=require('node:fs');
 const {pathToFileURL}=require('node:url');
@@ -18,7 +18,7 @@ const chatHeight=350;
 const chatActions=new Set(['state','send','cancel','clear','readImage','thumbnail','saveImage']);
 const actions=new Set(['state','initialize','scan','addService','select','context','imageSettings','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','resetUsage','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
 let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
-let chat=null,chatOpen=false,chatReady=false,confirmingReset;
+let chat=null,chatOpen=false,chatReady=false,mediaDraft=null,resettingUsage=false;
 let trayIcon, trayPhase='', trayStatus='', trayBorrowed=false, trayStopTimer, popup, taskbarHidden=false;
 const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
 function loginItem(enabled){
@@ -37,7 +37,7 @@ function show(){
     if(win.isMinimized())win.restore();
     win.show();
     win.focus();
-    placeChat();
+    restorePanels();
 }
 function closeWindow(){
     chat?.hide();
@@ -48,18 +48,59 @@ function chatState({phase,selected,conversationId,turns,imageHistory,replyId,gen
     return {phase,selected:selected && {id:selected.id,name:selected.name,conversationId,imageMode:selected.imageMode,imageLimit:selected.imageLimit},
         turns,...(imageHistory && {imageHistory}),replyId,generating,error};
 }
-// Only the chat renderer needs conversation text and streamed tokens.
-function mainState(state){
-    if(!state.turns?.length)return state;
-    return state.selected?.imageMode ? {...state,turns:[],imageHistory:true}:{...state,turns:[]};
+// Full snapshots bootstrap a fresh renderer. Only pushed states acknowledge
+// a catalog change — an async action's return value may be discarded.
+let sentCatalog;
+function mainState(state,full=false){
+    const draft=mediaDraft && mediaDraft===(state.conversationId ?? state.selected?.id);
+    const output={...state,turns:[]};
+    if(state.selected?.imageMode && (state.turns?.length || draft))output.imageHistory=true;
+    if(!full && sentCatalog!==undefined && sentCatalog===state.catalogRevision)delete output.models;
+    return output;
+}
+function sendMainState(state){
+    win.webContents.send('glimmer:update','state',mainState(state));
+    sentCatalog=state.catalogRevision;
+}
+function setMediaDraft(id){
+    if(id===mediaDraft || !(id===null || typeof id==='string'))return;
+    mediaDraft=id;
+    if(!shuttingDown && !win.isDestroyed())sendMainState(backend.snapshot());
 }
 function emit(event,data){
-    if(event!=='reply' && win && !win.isDestroyed())
-        win.webContents.send('glimmer:update',event,event==='state'?mainState(data):data);
+    if(event!=='reply' && win && !win.isDestroyed()){
+        if(event==='state')sendMainState(data);
+        else win.webContents.send('glimmer:update',event,data);
+    }
     if(chatReady && chat && !chat.isDestroyed() && ['state','reply','chat'].includes(event))
         chat.webContents.send('glimmer:update',event,event==='state'?chatState(data):data);
 }
+// A DPI transition can leave the fixed-size CSS viewport unchanged, with no
+// resize or media-query event. Each panel may be on a different monitor.
+const displayScales=new WeakMap();
+function syncScale(panel){
+    const scale=screen.getDisplayMatching(panel.getBounds()).scaleFactor;
+    if(!scale || displayScales.get(panel)===scale)return;
+    if(displayScales.has(panel))panel.webContents.send('glimmer:update','displayScale');
+    displayScales.set(panel,scale);
+}
+// A detached monitor can leave the main panel unreachable even when chat is
+// still visible. Never constrain a drag or move a partially visible panel.
+function restorePanels(){
+    if(shuttingDown || win.isDestroyed() || !win.isVisible() || win.isMinimized())return;
+    const {x,y,width,height}=win.getBounds();
+    const areas=screen.getAllDisplays().map(d=>d.workArea).filter(a=>a.width>0 && a.height>0);
+    if(!areas.length)return;
+    if(!areas.some(a=>x<a.x+a.width && x+width>a.x && y<a.y+a.height && y+height>a.y)){
+        const area=areas[0];
+        win.setBounds({x:area.x+Math.max(0,Math.floor((area.width-width)/2)),
+                       y:area.y+Math.max(0,Math.floor((area.height-height)/2))});
+    }
+    placeChat();
+}
 function placeChat(focus=false){
+    if(shuttingDown || win.isDestroyed())return;
+    syncScale(win);
     if(!chatReady || !chat || chat.isDestroyed())return;
     if(!chatOpen || !win.isVisible() || win.isMinimized()){
         if(chat.isVisible())chat.hide();
@@ -69,6 +110,7 @@ function placeChat(focus=false){
     const bounds={x,y:y+height+12,width,height:chatHeight};
     const current=chat.getBounds();
     if(Object.keys(bounds).some(key=>bounds[key]!==current[key]))chat.setBounds(bounds);
+    syncScale(chat);
     if(focus && win.isFocused()){
         chat.show();
         chat.focus();
@@ -77,8 +119,8 @@ function placeChat(focus=false){
 function setChat(open){
     if(typeof open!=='boolean' || chatOpen===open || shuttingDown)return chatOpen;
     if(open){
-        const current=backend.snapshot();
-        if(current.phase!=='ready' && !(current.phase==='off' && current.selected?.imageMode && (current.turns?.length || current.imageHistory)))return false;
+        const current=mainState(backend.snapshot());
+        if(current.phase!=='ready' && !(current.phase==='off' && current.selected?.imageMode && current.imageHistory))return false;
     }
     chatOpen=open;
     emit('chat',open);
@@ -101,6 +143,7 @@ function setChat(open){
         chat=null;
         chatReady=false;
         backend.chatDraft=false;
+        setMediaDraft(null);
         if(!shuttingDown)setChat(false);
     });
     const failed=()=>{
@@ -113,6 +156,7 @@ function setChat(open){
     child.once('ready-to-show',()=>{
         if(child!==chat || shuttingDown)return;
         chatReady=true;
+        syncScale(child); // Capture the original scale before attaching to the main panel.
         child.webContents.send('glimmer:update','state',chatState(backend.snapshot()));
         child.webContents.send('glimmer:update','chat',chatOpen);
         placeChat(true);
@@ -284,24 +328,15 @@ function bind(){
             return next;
         }
         if(!trusted(e) || !actions.has(action) || shuttingDown)return;
+        if(action==='initialize')sentCatalog=undefined;
         if(['share','oneShare','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','unifiedAccess'].includes(action) && typeof arg!=='boolean')return;
         if((action==='share' || action==='oneShare') && (action==='oneShare')!==backend.snapshot().unifiedAccess)return;
         if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
         if(action==='resetUsage'){
-            if(confirmingReset)return;
-            const pending=confirmingReset=new AbortController();
-            try{
-                const {response}=await dialog.showMessageBox(win,{
-                    type:'warning',title:'重置统计数据',message:'重置所有模型的用量统计？',detail:'此操作无法撤销',noLink:true,
-                    buttons:['取消','重置'],defaultId:0,cancelId:0,signal:pending.signal
-                });
-                // Even if a native confirmation arrives late, a dismissed page cannot clear data.
-                if(response!==1 || pending.signal.aborted || shuttingDown || !trusted(e))return;
-                return mainState(await backend.invoke(action));
-            }catch(error){
-                if(pending.signal.aborted && error?.name==='AbortError')return;
-                throw error;
-            }finally{confirmingReset=null;}
+            if(arg!==true || resettingUsage || !win.isVisible() || !win.isFocused() || win.isMinimized())return;
+            resettingUsage=true;
+            try{return mainState(await backend.invoke(action));}
+            finally{resettingUsage=false;}
         }
         if(action==='resetShareKey' || action==='resetOneShareKey'){
             const one=action==='resetOneShareKey';
@@ -319,12 +354,13 @@ function bind(){
         }
         const state=await backend.invoke(action,arg);
         if(action==='autoCheckUpdates')updater?.schedule();
-        return mainState(state);
+        return mainState(state,action==='initialize' || action==='state');
     });
     ipcMain.handle('glimmer:window',async(e,cmd,value)=>{
         if(trusted(e,chat,chatURL)){
             if(shuttingDown)return;
             if(cmd==='chatDraft' && typeof value==='boolean')backend.chatDraft=value;
+            if(cmd==='mediaDraft')setMediaDraft(value);
             if(cmd==='close' || (cmd==='chat' && value===false))return setChat(false);
             if(cmd==='minimize')win.minimize();
             return;
@@ -332,7 +368,6 @@ function bind(){
         if(!trusted(e))return;
         switch(cmd){
             case 'chat':return setChat(value);
-            case 'cancelUsageReset':return confirmingReset?.abort();
             case 'modelRules':return require('./model-metadata.cjs').rules;
             case 'about':return {version:appVersion(),project,feedback};
             case 'openProject':return shell.openExternal(project);
@@ -403,19 +438,18 @@ async function launch(){
     Menu.setApplicationMenu(null);
     const icon=nativeImage.createFromPath(path.join(__dirname,'Icon.png'));
     trayIcon=icon.resize({width:32,height:32});
-    backend=new Backend({dataDir:app.getPath('userData'),resourcesDir:process.resourcesPath,safeStorage,loginItem,
+    backend=new Backend({dataDir:app.getPath('userData'),resourcesDir:process.resourcesPath,safeStorage,loginItem,forIPC:true,
         notify(event,data){emit(event,data);if(event==='state')syncTray(data);}});
     win=new BrowserWindow({...panelOptions(),width:390,height:366,title:name,icon});
     protect(win);
     win.webContents.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
     win.on('close',e=>{if(!finished){e.preventDefault();closeWindow();}});
     win.on('focus',()=>{backend.syncLoginItem();updater?.replay();});
-    for(const event of ['move','resize','restore','show'])win.on(event,()=>placeChat());
-    for(const event of ['hide','minimize'])win.on(event,()=>{
-        confirmingReset?.abort();
-        chat?.hide();
-    });
-    for(const event of ['display-metrics-changed','display-removed'])screen.on(event,()=>placeChat());
+    for(const event of ['move','resize'])win.on(event,()=>placeChat());
+    for(const event of ['restore','show'])win.on(event,restorePanels);
+    for(const event of ['hide','minimize'])win.on(event,()=>chat?.hide());
+    for(const event of ['display-metrics-changed','display-removed','display-added'])screen.on(event,restorePanels);
+    powerMonitor.on('resume',restorePanels);
     win.once('ready-to-show',show);
     nativeTheme.on('updated',updatePopup);
     syncTray(backend.snapshot());

@@ -60,7 +60,12 @@ import Foundation
         let tagged=try conflict.target("same:latest",route:chat,body:[:])
         let shorthand=try routing([text,fallback]).target("same",route:chat,body:[:])
         precondition(chosen.id==twin.id && tagged.id==fallback.id && shorthand.id==fallback.id)
+        precondition((try? routing([twin,other]).target(one,route:chat,body:["text_model":twin.name]))==nil)
         let catalog=routing([text,vision,editor,h3,both])
+        let explicit=try catalog.target(one,route:chat,body:["text_model":text.name])
+        precondition(explicit.id==text.id)
+        precondition((try? catalog.target(one,route:chat,body:["text_model":editor.name]))==nil)
+        precondition((try? catalog.target(one,route:ImageOptions.generate,body:["text_model":text.name]))==nil)
         let rows=catalog.listing([one,text.name,vision.name,editor.name,h3.name])
         let mixed=["text","image"]
         for (i,row) in rows.enumerated() {
@@ -77,6 +82,19 @@ import Foundation
         precondition(catalog.listing([text.name]).first?["output_modalities"] as? [String]==mixed)
         let editOnly=routing([editor]).listing([one])[0]
         precondition(editOnly["output_modalities"] as? [String]==["image"] && (editOnly["capabilities"] as? Object)?["image_generation"] as? Bool==false)
+        let base="http://127.0.0.1:11744/v1"
+        let editInfo=localAgentInfo(baseURL:base,models:[editOnly],routed:true)
+        precondition(editInfo["routes"] as? [String:[String:String]]==["image_edit":["path":"/images/edits","selector":"image_model"]])
+        let qwen=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4",maxContext:131072)
+        let local=routing([editor,qwen]).listing([editor.name,qwen.name,one],local:true)
+        precondition(local[1]["name"] as? String=="Qwen4 35B-A3B" && local[1]["max_context"] as? Int==131072)
+        precondition(local[2]["name"] as? String==one && local[2]["max_context"]==nil)
+        precondition((local[2]["capabilities"] as? Object)?["chat_vision"] as? Bool==false)
+        for privateName in ["/private/a","file:///private/a","C:\\private\\a","../private/a","~/private/a"] {
+            var item=qwen
+            item.modelName=privateName
+            precondition(routing([item]).listing([item.name],local:true)[0]["name"] as? String==item.name)
+        }
         let messages:Object=["messages":[["role":"user","content":[["type":"image_url","image_url":["url":"data:image/png;base64,AA=="]]]]]]
         let requests:[(String,Object)]=[(chat,messages),("/v1/responses",["input":[["content":[["type":"input_image","file_id":"test-image"]]]]]),
                                       ("/api/chat",["messages":[["images":["AA=="]]]]),("/api/generate",["images":["AA=="]])]
@@ -143,7 +161,17 @@ import Foundation
         let models=[text,image,movie]
         for current in models {
             let catalog=LocalRouting(current:current,models:models,preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
-            let listing=catalog.listing([one,name])
+            let listing=catalog.listing([one,name],local:true)
+            let info=localAgentInfo(baseURL:"http://127.0.0.1:11744/v1",models:listing,routed:true)
+            let routes=info["routes"] as! [String:[String:String]]
+            precondition(routes.count==4)
+            for (kind,target) in [("chat",text),("image_generation",image),("image_edit",image),("video_generation",movie)] {
+                // A client should be able to request a specific model using the returned route alone.
+                let route=routes[kind]!
+                let choice=try catalog.target(info["unified_model"] as? String,route:"/v1"+route["path"]!,
+                                              body:[route["selector"]!:name])
+                precondition(choice.id==target.id)
+            }
             for row in listing {
                 precondition(row["output_modalities"] as? [String]==["text","image","video"])
                 precondition((row["capabilities"] as? Object)?["video_generation"] as? Bool==true)
@@ -249,6 +277,7 @@ import Foundation
         #!/bin/sh
         dir=$(dirname "$0")
         case " $* " in *" -W 1536 -H 1536 "*) ;; *) exit 1 ;; esac
+        touch "$dir/rendering"
         i=0
         while [ ! -f "$dir/finish" ] && [ "$i" -lt 80 ]; do
             i=$((i+1))
@@ -324,9 +353,10 @@ import Foundation
             let result=try JSONSerialization.jsonObject(with:data) as? Object
             return (result?["data"] as? [Object] ?? []).compactMap{$0["id"] as? String}
         }
-        func chat(_ id:String?,_ base:String,_ key:String?=nil,messages:[Object]=[["role":"user","content":"Hi"]]) async throws ->Int {
+        func chat(_ id:String?,_ base:String,_ key:String?=nil,messages:[Object]=[["role":"user","content":"Hi"]],hint:String?=nil) async throws ->Int {
             var body:Object=["messages":messages,"max_tokens":1,"stream":false]
             body["model"]=id
+            body["text_model"]=hint
             var req=try m.request("/chat/completions",body,at:base)
             req.timeoutInterval=30
             if let key {req.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")}
@@ -618,8 +648,12 @@ import Foundation
                 try await wait("LAN queue cancellation"){!m.oneSharing.activity.local}
             }
             let queued=Task {try await chat(one,localFirst ? remote:local,localFirst ? token:nil)}
-            try await Task.sleep(for:.milliseconds(100))
+            try await wait("Text admitted behind image"){localFirst ? m.oneSharing.activity.local:m.localInUse}
             try check(m.selected?.isImage==true && m.processingRequest,"Interrupted active One generation")
+            m.draft="keep this draft"
+            m.send()
+            try check(!m.generating && m.draft=="keep this draft","Conversation displaced the queued model change")
+            m.draft=""
             try check(await ids(remote,token)==[one],"Queued switch blocked discovery")
             try Data().write(to:marker)
             try check(await active.value==200,"Cross-listener image response")
@@ -672,6 +706,13 @@ import Foundation
         try check(await chat(one,remote,token)==200 && m.selected?.id==textModel.id,"Video to text")
         try check(m.unifiedAccess && m.localAPIURL==local && m.oneSharing.id==listener,"Video moved listener")
         print("Video discovery, One LAN text to video to image, image to video to text, chat cleanup and usage OK")
+        let otherText=textModel.id==a.id ? b:a
+        let before=calls(otherText,"lan")
+        try check(await chat(one,remote,"wrong",hint:otherText.name)==401 && m.selected?.id==textModel.id,"Unauthorized text switch")
+        try check(await chat(one,remote,token,hint:otherText.name)==200 && m.selected?.id==otherText.id,"One LAN named text switch")
+        try await wait("Named text usage"){calls(otherText,"lan")==before+1}
+        try check(await chat(one,local,hint:textModel.name)==200 && m.selected?.id==textModel.id,"One local named text switch")
+        try check(m.unifiedAccess && m.oneSharing.id==listener && m.oneSharing.access?.url==remote,"Text selector moved listener")
         m.setSharing(false,one:true)
         m.stop()
         try await wait("LAN One stop"){m.phase == .off}
@@ -693,6 +734,66 @@ import Foundation
         print("Single video, preferences, authenticated sharing and One restoration OK")
         print("One LAN cold text, automatic generation, explicit multipart edit, text return, stable authorization and usage OK")
         print("Cold image launch, multipart validation, two image engines, stable address, One and usage OK")
+        // A single-model LAN request has no routing target. It must still share
+        // the worker with a named local client and the built-in conversation.
+        try check(await picture(payload)==200 && !m.unifiedAccess,"Named image startup")
+        m.setSharing(true)
+        try await wait("Single image standby"){m.access != nil}
+        guard let shared=m.access?.url,let secret=await m.shareKeyForCopy() else{throw Issue("Missing image credential")}
+        let finish=temp.appendingPathComponent("finish"),rendering=temp.appendingPathComponent("rendering")
+        for localFirst in [true,false] {
+            let localBefore=calls(image),remoteBefore=calls(image,"lan")
+            try fm.removeItem(at:finish)
+            try fm.removeItem(at:rendering)
+            let active=Task {try await picture(payload,base:localFirst ? local:shared,key:localFirst ? nil:secret)}
+            try await wait("Named image in worker"){fm.fileExists(atPath:rendering.path)}
+            try check(await picture(payload,base:shared,key:"invalid")==401,"Unauthorized image joined queue")
+            let queued:Task<Int,Error>?
+            if localFirst {
+                queued=Task {try await picture(payload,base:shared,key:secret)}
+                try await wait("Named LAN client admitted"){m.sharing.activity.local}
+                try check(!m.sharing.activity.generating,"Named LAN generation overlapped local worker")
+            }else {
+                m.draft="hello"
+                m.send()
+                queued=nil
+                try await wait("Conversation admitted"){m.localInUse}
+            }
+            try check(await ids(shared,secret)==[image.name],"Discovery blocked by queued image")
+            try Data().write(to:finish)
+            try check(await active.value==200,"Interrupted image")
+            if let queued {try check(await queued.value==200,"Waiting image failed")}
+            else {
+                try await wait("Waiting conversation finished"){!m.generating}
+                try check(m.turns.last?["image"] != nil,"Conversation image lost")
+                m.clearChat()
+            }
+            try await wait("Single image accounting"){calls(image)==localBefore+1 && calls(image,"lan")==remoteBefore+1}
+        }
+        m.setSharing(false)
+        m.stop()
+        try await wait("Named image stop"){m.phase == .off}
+        print("Named images, LAN and built-in conversation serialized with independent usage OK")
+        // The relay can finish writing its response before the UI saves the
+        // image. A subsequent model switch must let the conversation settle.
+        for cancel in [false,true] {
+            try check(await picture(payload)==200,"Image before queued switch")
+            try fm.removeItem(at:finish)
+            try fm.removeItem(at:rendering)
+            let baseline=calls(image)
+            m.draft="interactive"
+            m.send()
+            try await wait("Conversation worker active"){fm.fileExists(atPath:rendering.path)}
+            let next=Task {try await chat(one,local)}
+            try await Task.sleep(for:.milliseconds(80))
+            if cancel {m.reply?.cancel()}
+            try Data().write(to:finish)
+            let result=try await next.value
+            try check(result==200 && m.selected?.isImage==false && !m.generating,"Post-conversation switch returned \(result)")
+            try check(calls(image)==baseline+(cancel ? 0:1),"Wrong conversation usage")
+        }
+        m.stop()
+        try await wait("Final cleanup"){m.phase == .off}
         m.disableRouting()
         do {
             _=try await ids(local)

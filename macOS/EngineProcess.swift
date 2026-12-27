@@ -1,5 +1,53 @@
 import Foundation
 
+enum MemoryCondition {
+    case normal, elevated, low
+
+    static func current()->Self? {
+        var level:Int32=0
+        var length=MemoryLayout.size(ofValue:level)
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level",&level,&length,nil,0)==0,level>0 else{return nil}
+        let pressure=DispatchSource.MemoryPressureEvent(rawValue:UInt(level))
+        return classify(pressure,available:pressure == .warning ? availableBytes():nil,
+                        total:ProcessInfo.processInfo.physicalMemory)
+    }
+
+    static func classify(_ pressure:DispatchSource.MemoryPressureEvent,available:UInt64?,total:UInt64)->Self? {
+        if pressure == .normal {return .normal}
+        if pressure == .critical {return .low}
+        guard pressure == .warning else{return nil}
+        guard let available,total>0,available<=min(total/20,2<<30) else{return .elevated}
+        return .low
+    }
+
+    // Sample only during a handover. Normal or unavailable readings never delay a load.
+    @MainActor static func waitForRelease(while wanted:()->Bool,read:()->Self?) async {
+        for _ in 0..<6 {
+            guard !Task.isCancelled,wanted(),read() == .low else{return}
+            do {try await Task.sleep(for:.milliseconds(100))} catch {return}
+        }
+    }
+
+    private static func availableBytes()->UInt64? {
+        let host=mach_host_self()
+        defer {mach_port_deallocate(mach_task_self_,host)}
+        var stats=vm_statistics64_data_t()
+        let capacity=MemoryLayout.size(ofValue:stats)/MemoryLayout<integer_t>.stride
+        var count=mach_msg_type_number_t(capacity)
+        let result=withUnsafeMutablePointer(to:&stats) {p in
+            p.withMemoryRebound(to:integer_t.self,capacity:capacity) {
+                host_statistics64(host,HOST_VM_INFO64,$0,&count)
+            }
+        }
+        guard result==KERN_SUCCESS else{return nil}
+        // free_count already includes speculative pages. Allow for reclaimable file cache.
+        let speculative=UInt64(stats.speculative_count)
+        let cached=min(UInt64(stats.external_page_count),UInt64(stats.inactive_count)+speculative)
+        guard stats.free_count>=stats.speculative_count else{return nil}
+        return (UInt64(stats.free_count)-speculative+cached)*UInt64(vm_kernel_page_size)
+    }
+}
+
 // Only processes spawned here have an owner pipe, exit continuation or private
 // process group. Attached services remain outside this lifecycle.
 @MainActor final class EngineProcess {

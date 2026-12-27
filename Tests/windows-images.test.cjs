@@ -256,7 +256,7 @@ test('One 声明接口能力 按任务和指定模型选择引擎 且不把路�
     const {base,calls,activated}=await localServer(t,{models,selected:text,one:false,recent:['b'],ready:false});
     const catalog=(await (await fetch(base+'/v1/models')).json()).data;
     const one=catalog.find(m=>m.id===alias),both=['text','image'];
-    assert.deepEqual(one.capabilities,{input:both,output:both,tools:true,image_generation:true,image_edit:true});
+    assert.deepEqual(one.capabilities,{input:both,output:both,tools:true,chat_vision:true,image_generation:true,image_edit:true});
     assert.deepEqual(one.architecture,{input_modalities:both,output_modalities:both});
     assert.deepEqual(one.supported_parameters,['tools']);
     assert.equal(catalog.find(m=>m.id==='editor').capabilities.image_generation,false);
@@ -769,17 +769,28 @@ test('真实 Python 适配器 + 模拟 sd-cli 接通对话、休眠唤醒、本�
     assert.equal(next.s.endpoint,base);
     const firstWorker=next.track.child;
     const held=post(base,generate,'sd_test',{prompt:'hold'});
+    const waitForQueue=async count=>{
+        for (let n=0;n<100 && next.oneJobs.waiting.length!==count;n++) await new Promise(done=>setTimeout(done,10));
+        assert.equal(next.oneJobs.waiting.length,count);
+    };
+    let second,switched;
     try {
         for (let i=0;i<200 && !fs.existsSync(path.join(home,'started'));i++)
             await new Promise(resolve=>setTimeout(resolve,10));
         assert(fs.existsSync(path.join(home,'started')));
-        assert.equal((await post(base,generate,'example')).status,409);
+        second=post(base,generate,'sd_test');
+        await waitForQueue(1);
+        switched=post(base,generate,'example');
+        await waitForQueue(2);
+        const late=await next.invoke('send',{prompt:'late'});
+        assert(late.chatRolledBack && !late.generating);
+        assert.equal(next.track.child,firstWorker);
+        fs.renameSync(image.path,image.path+'.moved');
     } finally {fs.writeFileSync(path.join(home,'finish'),'');}
-    assert.equal((await held).status,200);
-    assert.equal(next.track.child,firstWorker);
-    fs.renameSync(image.path,image.path+'.moved');
     try {
-        assert.equal((await post(base,generate,'example')).status,502);
+        assert.equal((await held).status,200);
+        assert.equal((await second).status,200);
+        assert.equal((await switched).status,502);
         assert.equal(next.track.child,firstWorker);
     } finally {fs.renameSync(image.path+'.moved',image.path);}
     assert.equal((await post(base,generate,'example')).status,200);
@@ -787,7 +798,7 @@ test('真实 Python 适配器 + 模拟 sd-cli 接通对话、休眠唤醒、本�
     assert.equal(next.s.selected.name,'example');
     assert.equal((await post(base,generate,'sd-test')).status,200);
     assert(next.s.selected===other && !next.s.unifiedAccess);
-    assert.equal(next.usage.snapshot(other).periods[0].local.images,3);
+    assert.equal(next.usage.snapshot(other).periods[0].local.images,4);
     assert.equal(next.usage.snapshot(image).periods[0].total.images,11);
     await next.invoke('stop');
     assert(next.s.unifiedAccess && next.s.phase==='off');
@@ -810,7 +821,8 @@ test('真实 Python 适配器 + 模拟 sd-cli 接通对话、休眠唤醒、本�
     assert.deepEqual(list.data[0].output_modalities,['text','image']);
     assert.equal((await post(remote,generate,alias,{},'bad')).status,401);
     assert.equal((await post(remote,generate,other.name,{},token)).status,400);
-    assert.equal((await post(remote,generate,alias,{image_model:'missing'},token)).status,400);
+    assert.equal((await post(remote,generate,alias,{image_model:'missing'},token)).status,404);
+    assert.equal((await post(remote,generate,alias,{image_model:' '},token)).status,400);
     assert.equal((await post(remote,edit,alias,{image:'file:///tmp/a'},token)).status,400);
     assert.equal(next.s.phase,'off');
     assert.equal((await remoteChat()).status,200);

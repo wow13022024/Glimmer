@@ -16,6 +16,30 @@ struct ChatStream {
     }
     static let interrupted="模型回复中断，请重试。"
 
+    // Foundation's .lines drops the blank lines that separate SSE events.
+    // Keep those boundaries, even when CR and LF arrive in different reads.
+    private struct Lines {
+        var bytes:URLSession.AsyncBytes.AsyncIterator
+        private var afterCR=false
+        init(_ stream:URLSession.AsyncBytes) {bytes=stream.makeAsyncIterator()}
+        mutating func next() async throws -> String? {
+            var line=[UInt8]()
+            while let byte=try await bytes.next() {
+                if afterCR {
+                    afterCR=false
+                    if byte==10 {continue}
+                }
+                if byte==10 || byte==13 {
+                    afterCR=byte==13
+                    return String(decoding:line,as:UTF8.self)
+                }
+                guard line.count<16*1024*1024 else{throw Issue(ChatStream.interrupted)}
+                line.append(byte)
+            }
+            return line.isEmpty ? nil:String(decoding:line,as:UTF8.self)
+        }
+    }
+
     static func serviceError(_ obj:Object?)->Issue? {
         // Backends may echo prompts, tokens or private paths in their errors.
         let text=(obj?["error"] as? Object)?["message"] as? String ?? obj?["error"] as? String
@@ -58,12 +82,23 @@ struct ChatStream {
             }
             var complete=false, limit=false
             var measured=ReplyUsage()
-            var lines=stream.lines.makeAsyncIterator()
+            var lines=Lines(stream)
             while let line=try await lines.next() {
                 try Task.checkCancellation()
                 if line.isEmpty || line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {continue}
                 let event=line.hasPrefix("data:")
-                let raw=event ? String(line.dropFirst(5)).trimmingCharacters(in:.whitespaces) : line
+                var raw=line
+                if event {
+                    raw=String(line.dropFirst(5))
+                    while let field=try await lines.next(),!field.isEmpty {
+                        try Task.checkCancellation()
+                        guard field.hasPrefix("data:") else{continue}
+                        guard raw.utf8.count+field.utf8.count<16*1024*1024 else{throw Issue(Self.interrupted)}
+                        raw.append("\n")
+                        raw.append(contentsOf:field.dropFirst(5))
+                    }
+                    raw=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                }
                 if raw=="[DONE]" {complete=true;break}
                 if raw.isEmpty {continue}
                 var data=Data(raw.utf8)
@@ -102,10 +137,11 @@ struct ChatStream {
             guard complete else{throw Issue(Self.interrupted)}
             try Task.checkCancellation()
             // A reasoning-only response can consume the entire output budget without visible text.
+            if answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {answer=""}
             let counts=measured.result
             let recorded = !answer.isEmpty || (limit && (counts?.output ?? 0)>0)
             return Result(answer:answer,usage:recorded ? counts ?? UsageCount(calls:1):nil,
-                          issue:answer.isEmpty ? Issue("未收到文本回复，请重试。"):nil)
+                          issue:answer.isEmpty ? Issue(limit ? ReplyMeter.outputLimitMessage:"未收到文本回复，请重试。"):nil)
         } catch {
             return Result(answer:answer,usage:nil,issue:(error as? Issue) ?? Issue(Self.interrupted))
         }

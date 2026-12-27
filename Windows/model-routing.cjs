@@ -1,7 +1,8 @@
 'use strict';
 
 const images=require('./images.cjs');
-const {OL,LIVE}=require('./model-metadata.cjs');
+const {OL,LIVE,rules,validLimit}=require('./model-metadata.cjs');
+const {displayTitle}=require('./model-display.js').createModelDisplay(rules);
 
 class Invalid extends Error {}
 function requireValid(ok) {if (!ok) throw new Invalid();}
@@ -34,18 +35,23 @@ function preferred(state,choices) {
 }
 const vision=m=>!images.enabled(m) && m.capabilities?.includes('视觉');
 const toolModel=m=>!images.enabled(m) && m.capabilities?.includes('工具')===true;
+const toolOutput=type=>type==='function_call_output' || type==='custom_tool_call_output';
+const hasObjects=items=>Array.isArray(items) && items.some(v=>v && typeof v==='object' && !Array.isArray(v));
 function usesTools(body) {
-    if (body.tool_choice==='none' || (body.tool_choice===undefined && body.function_call==='none')) return false;
-    if (Array.isArray(body.tools) && body.tools.length || Array.isArray(body.functions) && body.functions.length) return true;
+    if ((body.tool_choice ?? body.function_call)==='none') return false;
+    if (hasObjects(body.tools) || hasObjects(body.functions)) return true;
     // A follow-up can contain just the result of the previous tool call.
     const history=body.messages ?? body.input;
     return Array.isArray(history) && history.some(m=>m?.role==='tool' || m?.role==='function' ||
-        m?.type==='function_call_output' || m?.type==='function_call' ||
-        (m?.role==='assistant' && (m.function_call?.name || Array.isArray(m.tool_calls) && m.tool_calls.length)));
+        toolOutput(m?.type) || m?.type==='function_call' || m?.type==='custom_tool_call' ||
+        (m?.role==='assistant' && (hasObjects(m.tool_calls) ||
+            typeof m.function_call?.name==='string' && m.function_call.name.length>0)));
 }
 function usesReasoning(body) {
+    const template=body.chat_template_kwargs;
     const effort=body.reasoning_effort ?? body.reasoning?.effort ?? body.think ??
-        body.enable_thinking ?? body.chat_template_kwargs?.enable_thinking;
+        body.enable_thinking ?? template?.enable_thinking ?? template?.reasoning_effort;
+    if (effort==null) return (body.thinking ?? body.reasoning?.enabled)===true;
     return effort===true || ['minimal','low','medium','high','xhigh'].includes(effort);
 }
 function visualInput(route,body) {
@@ -56,7 +62,9 @@ function visualInput(route,body) {
     const parts=route==='/v1/responses' ? body.input:route==='/v1/chat/completions' ? body.messages:null;
     const picture=p=>['input_image','image_url'].includes(p?.type) &&
         (nonempty(p.image_url?.url ?? p.image_url) || nonempty(p.file_id));
-    return Array.isArray(parts) && parts.some(m=>picture(m) || Array.isArray(m?.content) && m.content.some(picture));
+    const hasPicture=v=>Array.isArray(v) && v.some(picture);
+    return Array.isArray(parts) && parts.some(m=>picture(m) || hasPicture(m?.content) ||
+        route==='/v1/responses' && toolOutput(m?.type) && hasPicture(m.output));
 }
 function modelInfo(id,choices,chat,remote=false) {
     const video=choices.some(images.video);
@@ -72,10 +80,21 @@ function modelInfo(id,choices,chat,remote=false) {
         architecture,supported_parameters:tools ? ['tools']:[],capabilities:{input,output,tools,image_generation,image_edit,
             ...(video && {video_generation:true})}};
 }
-function localCatalog(state,native=false,requested) {
+function localCatalog(state,native=false,requested,{agent=false}={}) {
     const choices=localChoices(state).filter(m=>!native || ollama(m));
     if (!choices.length) return [];
-    const row=(id,items)=>native ? {name:id,model:id}:modelInfo(id,items,items.some(m=>!images.enabled(m)));
+    function row(id,items) {
+        if (native) return {name:id,model:id};
+        const text=items.find(m=>!images.enabled(m));
+        const info=modelInfo(id,items,!!text);
+        if (!agent) return info;
+        // The engine's optional display name may contain a private file path.
+        const title=id===alias ? id:displayTitle(text || items[0]);
+        info.name=!title || /^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//i.test(title) ? id:title;
+        info.capabilities.chat_vision=items.some(vision);
+        if (id!==alias && validLimit(text?.maxContext)) info.max_context=text.maxContext;
+        return info;
+    }
     // Agent detail queries and the One LAN listing need only one public row.
     if (requested!==undefined) {
         const items=requested===alias ? choices:choices.filter(m=>m.name===requested);
@@ -111,6 +130,17 @@ function localTarget(state,route,body) {
     if (native && body.name!==undefined && body.name!==id) return;
     const hint=video ? 'video_model':'image_model';
     requireValid(!Object.hasOwn(body,video ? 'image_model':'video_model'));
+    if (Object.hasOwn(body,'text_model')) {
+        const name=body.text_model;
+        requireValid(route==='/v1/chat/completions' && body.model===alias && !Object.hasOwn(body,'image_model') &&
+            typeof name==='string' && name.trim() && name!==alias);
+        // A saved client choice must not depend on which duplicate is currently selected.
+        const matches=state.models.filter(m=>m.name===name && compatible(m));
+        if (matches.length!==1 || !localChoices(state).includes(matches[0])) return;
+        const item=matches[0];
+        if (visualInput(route,body) && item.capabilities?.includes('文本') && !vision(item)) return;
+        return item;
+    }
     if (Object.hasOwn(body,hint)) {
         requireValid(image);
         // A hint names one public catalog entry. Never fall back to another

@@ -2,6 +2,28 @@
 
 const {spawn,execFile}=require('node:child_process');
 const path=require('node:path');
+const os=require('node:os');
+const {setTimeout:delay}=require('node:timers/promises');
+
+function memoryPressure() {
+    // On Windows libuv reports ullAvailPhys, including immediately reusable standby pages.
+    try {
+        const total=os.totalmem(),available=os.freemem();
+        if (Number.isSafeInteger(total) && Number.isSafeInteger(available) && available>0 && available<=total) {
+            const limit=Math.min(total*0.03,512*2**20);
+            if (available<=limit) return 'low';
+            if (available>=limit*2) return 'normal';
+        }
+    } catch {}
+    return '';
+}
+
+// Give the OS a short, bounded window to reclaim the outgoing model's pages.
+// Missing readings and normal pressure never impose a fixed switch delay.
+async function waitForRelease(wanted,read=memoryPressure) {
+    for (let i=0;i<6 && wanted() && read()==='low';i++) await delay(100);
+}
+
 
 // Share one preflight/load, not one uninterruptible wait. A disconnected client
 // should release its request body even while other clients still need the engine.
@@ -86,4 +108,4 @@ async function stopChild(track,stopTree) {
     }
 }
 
-module.exports={Activation,waitForExit,launchChild,stopChild};
+module.exports={memoryPressure,waitForRelease,Activation,waitForExit,launchChild,stopChild};
