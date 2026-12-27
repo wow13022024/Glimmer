@@ -74,6 +74,17 @@ import SQLite3
                        "capabilities":["vision":true,"trained_for_tool_use":true,"reasoning":["options":["on","off"]]]]
         precondition(Catalog.features(["capabilities":["tools","completion","thinking","vision","tools","audio"]]) == ["文本","视觉","工具","思考","音频"])
         precondition(Catalog.features(["capabilities":["vision":false,"trained_for_tool_use":false]])==nil)
+        let blocked:Object=["vision_config":Object(),"input_modalities":["text","image"],"supported_parameters":["tools"],
+                            "capabilities":["vision":false,"trained_for_tool_use":false,"reasoning":false],
+                            "chat_template":"tools tool_calls enable_thinking"]
+        precondition(Catalog.features(blocked)==["文本"])
+        precondition(Catalog.features(["language_model_only":true,"capabilities":["text","vision"]])==["文本"])
+        precondition(Catalog.features(["vision_config":Object(),"input_modalities":["text"]])==["文本"])
+        var language=LocalModel(backend:.compatible,name:"language")
+        language.readMetadata(["capabilities":["vision":false]])
+        precondition(language.capabilities==["文本"])
+        language.readMetadata(["language_model_only":true,"capabilities":["tools":true]])
+        precondition(language.capabilities==["文本","工具"])
         let merged=Catalog.merge(disk,api,["models":[lm,lm]])
         precondition(merged.filter{$0.name=="local:a"}.map{$0.backend} == [.external])
         precondition(merged.first{$0.name=="local:a"}?.usageID==disk.first{$0.name=="local:a"}?.usageID)
@@ -219,6 +230,12 @@ import SQLite3
     static func checkPorts(_ root:URL)throws {
         let ports=LocalPorts.parseListeners("p1\ncollama\nn127.0.0.1:15101\np2\ncLM Studio\nn*:15102\np3\ncother\nn127.0.0.1:15103\n")
         precondition(ports.byKind == [.external:[15101],.studio:[15102]])
+        let collision=LocalPorts.parseListeners("p7\ncollama\nn*:12001\np8\ncinferssd-server\nn127.0.0.1:12001\np9\ncvllm\nn*:12002\np10\ncsglang\nn*:12002\np11\ncvllm\nn*:12003\n")
+        precondition(collision.engines==[12003:.vllm])
+        let pinned=Array(12100...12111)
+        precondition(LocalPorts.candidates(.compatible,env:[:],entries:[],found:[.compatible:[12003]],cached:pinned)==pinned)
+        let saturated=LocalPorts.candidates(.external,env:[:],entries:[],found:[.external:[12003]],cached:pinned)
+        precondition(saturated.count==12 && saturated.contains(12003))
         let detected=LocalPorts.parseListeners("p4\ncPython\nn127.0.0.1:15104\np5\ncPython3.12\nn*:15105\np6\ncllama-server\nn*:15106\np7\ncPython\nn192.168.0.2:15107\n") {pid in
             precondition(pid==4 || pid==5)
             return LocalPorts.pythonEngine(pid==4 ? "/opt/bin/python3 -u -m mlx_lm.server --model x":"python -m http.server")
@@ -337,6 +354,11 @@ import SQLite3
         let original=read()!
         precondition(original.port==11434 && original.sync(to:11435))
         precondition(read()?.port==11435 && !original.sync(to:11436))
+        let escaped=#"{"providers":{"a":{"settings":{"baseURL":"http:\/\/localhost:08123\/v1"},"models":{"a":{}}},"b":{"settings":{"baseURL":"http:\/\/localhost:08123\/v1"},"models":{"qwen:4b":{}}}}}"#
+        try Data(escaped.utf8).write(to:config)
+        precondition(read()?.port==8123 && read()?.sync(to:12009)==true)
+        let revised=try String(contentsOf:config,encoding:.utf8)
+        precondition(revised==escaped.replacingOccurrences(of:":08123",with:":12009",options:.backwards,range:escaped.range(of:":08123",options:.backwards)))
         let shared=#"{"provider":{"x":{"options":{"baseURL":"http://localhost:12000/v1"},"models":{"qwen:4b":{},"other":{}}}}}"#
         try Data(shared.utf8).write(to:config)
         let compatible=LocalPorts.candidates(.compatible,env:env,entries:OpenCodeEndpoint.read(home:root,env:env),
@@ -347,6 +369,59 @@ import SQLite3
         precondition(unmodified==shared)
         try Data(shared.replacingOccurrences(of:"localhost",with:"example.com").utf8).write(to:config)
         precondition(read()==nil)
+        let override=#"{"providers":{"local":{"settings":{"baseURL":"http://localhost:11434/v1","apiKey":"provider"},"models":{"short":{"modelID":"qwen","settings":{"baseURL":"http://127.0.0.1:12002/v1","apiKey":"local"}}}}}}"#
+        try Data(override.utf8).write(to:config)
+        let latest=LocalModel(backend:.ollama,name:"qwen:latest")
+        let entries=OpenCodeEndpoint.read(home:root,env:env)
+        precondition(entries.map(\.port)==[12002])
+        precondition(OpenCodeEndpoint.localAPIKey(entries,port:12002,routes:[],engine:.inferSSD)=="local")
+        precondition(OpenCodeEndpoint.localAPIKey(entries,port:11434,routes:[],engine:.inferSSD)==nil)
+        // A scan shares its initial snapshot. Activation must recheck the file and the listener.
+        func credential(_ snapshot:[OpenCodeEndpoint]?,_ owners:[Int:APIEngine]=[12002:.inferSSD])->String? {
+            LocalPorts.serviceKey(12002,engines:owners,entries:snapshot,home:root,env:env,routes:[])
+        }
+        let updated=override.replacingOccurrences(of:#""apiKey":"local""#,with:#""apiKey":"changed""#)
+        try Data(updated.utf8).write(to:config)
+        precondition(credential(entries)=="local" && credential(nil)=="changed")
+        precondition(credential(entries,[:])==nil && credential([], [12002:.inferSSD])==nil)
+        precondition(credential(entries,[12002:.llama])==nil)
+        precondition(OpenCodeEndpoint.match(entries,latest)?.sync(to:12003)==false)
+        try Data(override.utf8).write(to:config)
+        let other=LocalModel(backend:.gguf,name:"qwen")
+        precondition(OpenCodeEndpoint.match(entries,latest,catalog:[latest,other])==nil)
+        precondition(OpenCodeEndpoint.match(entries,LocalModel(backend:.gguf,name:latest.name))==nil && read()==nil)
+        precondition(OpenCodeEndpoint.match(entries,latest)?.sync(to:12003)==true)
+        let changed=try String(contentsOf:config,encoding:.utf8)
+        precondition(changed==override.replacingOccurrences(of:"12002",with:"12003"))
+        let mixed=changed.replacingOccurrences(of:#""short":"#,with:#""chat":{},"short":"#)
+            .replacingOccurrences(of:#","apiKey":"local""#,with:"")
+        try Data(mixed.utf8).write(to:config)
+        let providers=OpenCodeEndpoint.read(home:root,env:env)
+        precondition(OpenCodeEndpoint.localAPIKey(providers,port:12003,routes:[],engine:.inferSSD)==nil)
+        precondition(OpenCodeEndpoint.match(providers,latest)?.sync(to:12004)==false)
+        try Data(mixed.replacingOccurrences(of:"127.0.0.1",with:"example.com").utf8).write(to:config)
+        precondition(OpenCodeEndpoint.match(OpenCodeEndpoint.read(home:root,env:env),latest)==nil)
+        let legacy=#"{"provider":{"local":{"models":{"short":{"id":"qwen:latest","options":{"baseURL":"http://localhost:12005/v1"}}}}}}"#
+        try Data(legacy.utf8).write(to:config)
+        let nested=OpenCodeEndpoint.match(OpenCodeEndpoint.read(home:root,env:env),LocalModel(backend:.external,name:"qwen"))
+        precondition(nested?.port==12005 && nested?.sync(to:12006)==true)
+        precondition(OpenCodeEndpoint.read(home:root,env:env).first?.port==12006)
+        let source=root.appendingPathComponent("opencode.json"),extra=root.appendingPathComponent("opencode.jsonc")
+        let first=#"{"providers":{"shared":{"settings":{"baseURL":"http://localhost:12001/v1","apiKey":"old"},"models":{"a":{}}},"independent":{"settings":{"baseURL":"http://localhost:12002/v1","apiKey":"keep"},"models":{"b":{}}}}}"#
+        let second=#"{"provider":{"shared":{"options":{"baseURL":"https://remote.invalid/v1"}}}}"#
+        func verifySources() {
+            let items=OpenCodeEndpoint.read(home:root,env:["OPENCODE_CONFIG_DIR":root.path])
+            precondition(items.map(\.key)==["independent"])
+            precondition(OpenCodeEndpoint.localAPIKey(items,port:12001,routes:[],engine:.inferSSD)==nil)
+            precondition(OpenCodeEndpoint.localAPIKey(items,port:12002,routes:[],engine:.inferSSD)=="keep")
+        }
+        try Data(first.utf8).write(to:source)
+        try Data(second.utf8).write(to:extra)
+        verifySources()
+        try fm.removeItem(at:extra)
+        let both=String(first.dropLast())+","+String(second.dropFirst())
+        try Data(both.utf8).write(to:source)
+        verifySources()
         print("OpenCode default, conflict, edit protection, shared/remote exclusions and listener filters OK")
     }
     @MainActor static func checkAPIRoutes(_ root:URL,ports:[Int])async throws {
@@ -357,7 +432,7 @@ import SQLite3
         try Data(initial.utf8).write(to:config)
         let m=Model()
         m.portHome=home
-        let (_,listing)=await m.studioAndAPI([],[ports[0]])
+        let (_,_,listing)=await m.serviceCatalog([],[],[ports[0]])
         m.models=Catalog.serviceModels(.compatible,listing)
         precondition(m.models.count==1)
         let selected=m.models[0]
@@ -437,7 +512,12 @@ import SQLite3
         let studioTests=CommandLine.arguments.dropFirst(6).compactMap{Int($0)}
         try await checkAPIRoutes(signals,ports:studioTests)
         let studioProbe=Model()
-        let (native,compat)=await studioProbe.studioAndAPI(studioTests,[studioTests[3],studioTests[4],studioTests.last!])
+        let known=[studioTests[3],studioTests[4],studioTests.last!]
+        let (tags,_,ollamaCompat)=await studioProbe.serviceCatalog(studioTests,[],known)
+        let replacements=Catalog.merge([],tags,nil,ollamaCompat)
+        precondition(replacements.count==3 && replacements.allSatisfy{$0.backend == .compatible && $0.name=="other-model"})
+        precondition(Set(replacements.compactMap(\.servicePort))==Set(studioTests.prefix(3)))
+        let (_,native,compat)=await studioProbe.serviceCatalog([],studioTests,known)
         let fallback=Catalog.merge([],nil,native,compat)
         precondition(fallback.count==3 && fallback.allSatisfy{$0.backend == .compatible && $0.name=="other-model"})
         precondition(Set(fallback.compactMap(\.servicePort))==Set(studioTests.prefix(3)))

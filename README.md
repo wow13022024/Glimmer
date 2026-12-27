@@ -5,144 +5,152 @@
 <h1 align="center">Glimmer</h1>
 
 <p align="center">
-  <strong>适用于 macOS 和 Windows 的本地模型启动器</strong><br>
-  发现并启动本机模型，在窗口里对话，或让编辑器和局域网设备调用。<br>Glimmer One 可根据本机和已授权局域网设备的请求，自动切换对话、视觉和图片模型。
+  <strong>在 Mac 和 Windows 上运行你的本地模型</strong><br>
+  对话、读图、生成图片和短视频。用 Glimmer One 接入编辑器，切换模型时沿用同一个 ID。
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.0/Glimmer-v1.1.0-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.0/Glimmer-v1.1.0-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.0">v1.1.0 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.1/Glimmer-v1.1.1-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.1/Glimmer-v1.1.1-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.1">v1.1.1 发布说明</a>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/mac-main.png" width="45%" alt="macOS 主窗口，选择模型和上下文后启动模型">&emsp;<img src="docs/screenshots/usage.png" width="45%" alt="macOS 用量统计，查看当前模型的输入、输出、缓存命中和调用来源">
+  <img src="docs/screenshots/mac-main.png" width="45%" alt="运行中的模型、上下文、本地服务地址和运行时长">&emsp;<img src="docs/screenshots/usage.png" width="45%" alt="当前模型的 Token 用量、输出速度、本机和网络调用明细">
 </p>
 
 <p align="center">
-  <a href="#快速上手">快速上手</a>&emsp;·&emsp;<a href="#功能截图">功能截图</a>&emsp;·&emsp;<a href="使用说明.md">使用说明</a>&emsp;·&emsp;<a href="版本更新.md">更新记录</a>
+  <a href="#快速上手">快速上手</a>&emsp;·&emsp;<a href="#功能截图">功能截图</a>&emsp;·&emsp;<a href="#glimmer-one">Glimmer One</a>&emsp;·&emsp;<a href="使用说明.md">使用说明</a>&emsp;·&emsp;<a href="版本更新.md">更新记录</a>
 </p>
 
-## 1.1.0 新功能
-
-- **生成与编辑图片**　在「对话」中发送描述或参考图，也可以通过 [OpenCode](使用说明.md#在-opencode-中生成图片) 和 [图像 API](使用说明.md#图像-api) 调用。支持 Diffusers、sd-cli，以及 Mac 上的 MFLUX 和 h3-image-mlx。需自行准备[图像引擎和模型](使用说明.md#准备引擎和模型)。
-- **按任务切换模型**　Glimmer One 可在文本对话、读图和生成图片之间切换。本机和已授权的局域网客户端可沿用各自的地址和同一个模型 ID。
-- **更多本地引擎**　新增 [mistral.rs](使用说明.md#使用-mistral-模型)、PolyStrata、Project Maya、InferSSD 和 Windows 版 Basalt-Ada 支持。可复用已运行的兼容服务。[查看运行条件](使用说明.md#新增引擎的接入方式) · [了解接管范围](使用说明.md#接管已运行的模型)
+**v1.1.1 新增本地视频生成。** 写一段描述，或用一张图片作为首帧，生成 1 至 5 秒的短视频并另存为 MP4。Glimmer One 现在可按请求自动切换对话、图片和视频模型。[准备视频引擎](使用说明.md#准备视频引擎) · [查看视频 API](使用说明.md#视频-api)
 
 ## 快速上手
 
-安装包附带运行组件，**模型权重需自行准备**。如果电脑上已有模型，先安装 Glimmer，再从列表中选择。
+**安装包不含模型权重。** 如果电脑上已有模型，安装后就可以从列表里查找。图片和视频生成还需准备兼容的引擎。
 
-| 平台 | 安装方式 | 运行条件 |
+| 平台 | 安装 | 运行条件 |
 | :--- | :--- | :--- |
-| **macOS 14+** · Apple Silicon | 打开 DMG，将 Glimmer 拖入「应用程序」 | 内置 Ollama 和 GGUF 引擎需要 macOS 27+。较早系统可使用已安装的兼容引擎或本机服务。 |
-| **Windows** · x64 | 运行 EXE，按中文向导安装 | 可使用已安装的 Ollama 或随附的 CPU 运行组件。无法直接加载独立的 Apple MLX 模型目录。 |
+| Apple 芯片 Mac | 打开 DMG，将 Glimmer 拖入「应用程序」 | macOS 14 起可安装。内置 Ollama 和 GGUF 引擎需要 macOS 27 或更高版本，较早系统可接入已有的兼容引擎或本机服务。 |
+| Windows x64 | 运行 EXE，按中文向导安装 | 可使用已有的 Ollama 或随附的 CPU 运行组件。独立的 Apple MLX 模型目录需在 Mac 上加载。 |
+
+1. **选择模型。** 首次打开会自动扫描本机。点击模型名或「选择本机模型」，按名称、格式或能力搜索。
+2. **调整参数。** 在模型停止时点击「上下文」右侧的数值。Glimmer 会记住每个模型的选择。显示「引擎管理」时沿用服务端设置。
+3. **启动并使用。** 点击「启动模型」，等右上角显示「运行中」，再打开「对话」。需要换模型时，等生成结束后点击模型名。
+
+<details>
+<summary>升级后找不到新模型，或模型放在其他目录</summary>
+
+扫描结果会保存在本机。升级 Glimmer、移动模型或安装新引擎后，停下当前模型，点击模型名右侧的圆箭头刷新。自定义目录可在模型列表左下角添加。扫描时不会试跑模型，启动时仍需检查内存、模型文件和引擎兼容性。
+
+Glimmer 可识别 Ollama、GGUF、Strata、LM Studio、独立 MLX 目录和兼容的本机服务。支持的操作取决于引擎实际提供的功能。
+
+[扫描范围](使用说明.md#扫描模型) · [引擎与平台支持](使用说明.md#新增引擎的接入方式) · [接管已运行的模型](使用说明.md#接管已运行的模型) · [手动接入本机服务](使用说明.md#接入其他本机引擎)
+
+</details>
 
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[官方发布页](https://github.com/wow13022024/Glimmer/releases)下载安装包并核对 SHA-256 校验值。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.1)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.1/SHA256SUMS.txt)。
 
-从 1.0.6 或更早版本升级时，请手动安装一次。自 1.0.7 起，Glimmer 默认自动检查新版，也可在「功能 → 设置」中[手动检查更新](使用说明.md#更新-glimmer)。确认下载后，应用会验证更新并提示重启安装。
-
-升级会中断模型服务和共享连接。手动升级前请保存需要保留的对话和草稿，再从菜单栏或系统托盘选择「退出软件」。从「微光智能」迁移时，若要沿用共享密钥，请保留原钥匙串条目和用户数据。详见[安装与升级](使用说明.md#安装与升级)。
-
-</details>
-
-1. **选择模型**　首次打开时，Glimmer 会查找本机模型、匹配引擎并读取已运行的本机服务。点击模型名或「选择本机模型」，按名称、格式或能力搜索。
-2. **设置上下文**　首次使用默认选择最高档，之后按模型记住你的选择。内存紧张时，在模型停止后点击上下文数字调低档位。显示「引擎管理」时，沿用服务端设置。
-3. **启动并对话**　点击「启动模型」，等状态变为「运行中」，打开「对话」即可发送消息。要换模型，等回复结束后再点模型名。
-
-<details>
-<summary>列表里找不到模型，或想连接其他引擎？</summary>
-
-Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其他本机服务后，请先停止或断开当前模型，再点模型名右侧的刷新按钮。
-
-| 模型或服务 | 如何接入 |
-| :--- | :--- |
-| Ollama、GGUF、LM Studio | 自动查找常用模型库和本机服务。自定义位置可用「添加目录」补充。[查看扫描范围](使用说明.md#扫描模型) |
-| 独立 MLX 模型 | Mac 版会匹配本机已有的 MLX-LM 环境，包括 uv 虚拟环境。也可使用兼容的本机服务。[指定 MLX 环境](使用说明.md#使用独立-mlx-模型) |
-| Strata | 先通过 Strata 安装模型，保留配置、运行组件和整套权重。刷新后选择带有 `STRATA` 标签的模型。 |
-| Basalt、Splash、Seppia、OpenVINO | 安装对应引擎并准备完整模型后，Mac 可直接启动 Basalt 和 Splash，Windows 可直接启动 Basalt、Seppia 和 OpenVINO Model Server。[查看运行条件](使用说明.md#直接启动-basaltseppiaopenvino-和-splash) |
-| 其他本机 API | 将可信本机服务地址（例如 `http://127.0.0.1:8000/v1`）粘贴到模型搜索框，点击「接入本机」。[查看接口与鉴权要求](使用说明.md#接入其他本机引擎) |
+1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
 </details>
 
 ## 功能截图
 
-<sub>以下截图来自 macOS 原生界面。模型列表、对话、连接信息和用量均为演示数据。</sub>
+以下为 macOS v1.1.1 界面。模型、对话、地址和用量均为演示数据，点击图片可放大查看。
 
-### 识别模型与选择上下文
+### 选择模型与上下文
 
-模型卡片将名称、技术标签和支持的能力分行显示。同名模型可通过引擎或量化方式区分。识别到上下文上限时，选择页会标出最高档位。实际可用长度还取决于本机内存。
-
-<p align="center">
-  <img src="docs/screenshots/picker.png" width="45%" alt="选择模型，查看引擎、量化格式和能力标签">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="上下文选择，查看模型上限和当前档位">
-</p>
-
-### 本地对话与用量统计
-
-对话区在主界面下方展开，两块界面同宽，一起移动。你可以在上方查看用量，在下方继续对话。收起对话后，回答会继续生成。直接切换由 Glimmer 加载的模型时，运行时长会连续计时。切回原模型后，当前会话中的对话和草稿仍在。退出软件前请保存需要的内容。
+看卡片第三行就能区分对话、图片和视频模型。对话模型可选择支持的上下文长度。处理长文档时可以调高，内存紧张时可以调低。
 
 <p align="center">
-  <img src="docs/screenshots/chat.png" width="40%" alt="本地对话，左侧显示 Glimmer 图标和模型回复，右侧显示用户头像和提问">
+  <img src="docs/screenshots/picker.png" width="45%" alt="选择模型，查看 Qwen4、Qwen-Image 和 LTX 的格式、能力与电脑配置">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="对话模型的上下文选项，当前选中 64 K">
 </p>
 
-在「功能 → 用量统计」中，按今日、本月或累计查看当前模型的输入、输出、缓存命中和平均生成速度。本机与网络调用分别列出，切换模型后各自保留记录。
+### 图片与视频参数
 
-<details>
-<summary>为什么有些调用没有计入用量？</summary>
-
-内置对话和经过 Glimmer 本机或共享地址的请求会在完成后更新用量，客户端不限于 OpenCode。直接访问另一引擎的端口会绕过统计。图片模型优先显示 Token 用量，没有可用数据时显示图片张数和每秒生成张数。
-
-用量记录保存在本机，不包含对话正文、访问密钥或设备地址。详见[统计口径及旧版 OpenCode 记录](使用说明.md#查看用量统计)。
-
-</details>
-
-### 本机接入与网络共享
-
-打开「功能 → 网络共享」，本机客户端复制「本机 API」，局域网设备复制「网络 API」。两个地址都已包含 `/v1`。点击模型 ID 或密钥圆点可复制完整内容。主界面「本地服务」提供不带 `/v1` 的本机地址。
-
-**按需启动**　Glimmer 在后台运行时，本机软件可通过 `GET /v1/models` 查询模型，直接发送生成请求即可启动、唤醒或切换模型。退出软件后停止监听。[查看接入说明](使用说明.md#本机软件)
-
-| 本机请求 | 填写的模型 ID | Glimmer 的处理方式 |
-| --- | --- | --- |
-| 跟随启动器 | `Glimmer One` | 自动打开 Glimmer One，优先使用当前模型 |
-| 指定模型 | 目标模型的原始 ID | 切换到该模型。若临时关闭了 Glimmer One，模型停止后自动恢复 |
-| [生成或编辑图片](使用说明.md#图像-api) | 图片模型的原始 ID、`Glimmer One` 或省略 `model` | 自动选择兼容的本机模型，使用 `image_model` 可保留统一 ID 并指定图片模型 |
-
-**本机请求不会自动打开「启用共享」。** 普通共享仅开放当前模型。One 共享允许已授权设备按任务切换模型，网络请求的 `model` 始终填 `Glimmer One`。两种模式的网络地址和密钥各自独立，请在「网络共享」页面查看和复制。
-
-从 1.0.8 的「统一接入」升级后，请在设置中开启 Glimmer One，并把客户端的模型 ID 从 `Glimmer Current` 改为 `Glimmer One`。如果只供本机使用，请先关闭「启用共享」。
-
-共享页底部显示正在使用的设备数。本机的多个客户端和内置对话合计为一台，其他设备按来源 IP 去重。
+**图片**可选分辨率，部分模型还可调整步数和编辑强度。**视频**按可用画幅显示比例和分辨率，超过三行时在卡片区滚动，时长滑杆始终留在下方。
 
 <p align="center">
-  <img src="docs/screenshots/unified.png" width="45%" alt="Glimmer One 的本机与网络 API、模型 ID 和独立密钥">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="网络共享，复制局域网连接信息并查看当前连接的设备数">
+  <img src="docs/screenshots/image-options.png" width="45%" alt="图片模型的分辨率、步数和强度">&emsp;<img src="docs/screenshots/video-options.png" width="45%" alt="视频模型的横屏、竖屏、方形等画幅与时长选择">
 </p>
+
+| 用途 | Apple 芯片 Mac | Windows x64 |
+| :--- | :--- | :--- |
+| [生成与编辑图片](使用说明.md#准备引擎和模型) | Diffusers、stable-diffusion.cpp、MFLUX、h3-image-mlx | Diffusers、stable-diffusion.cpp |
+| [生成短视频](使用说明.md#准备视频引擎) | LTX-2.5 MLX，需 ltx-2-mlx 和 FFmpeg | Diffusers 格式的 LTX-Video 或 LTX-2 |
+
+### 本地对话
+
+对话区在主窗口下方展开。选择图片或视频模型后，可以直接写描述，也可以添加参考图再说明想要的变化。视频只接受一张首帧图片。
+
+<p align="center">
+  <img src="docs/screenshots/chat.png" width="40%" alt="主窗口下方展开本地对话，显示文字提问和回答">&emsp;<img src="docs/screenshots/video-chat.png" width="40%" alt="使用 LTX 模型，把光环图片作为首帧并描述运动方式">
+</p>
+
+每个模型在本次运行中保留最近 100 条消息。**清空对话或退出软件前，请另存需要的图片和视频。** 导入的原图和另存的副本会保留。[对话与文件保留规则](使用说明.md#对话和草稿会保留多久)
+
+## Glimmer One
+
+让编辑器和其他客户端使用同一个模型 ID。比如先请对话模型写分镜，再用视频接口生成短片，最后回到对话接口写字幕。只要本机装有相应模型，Glimmer One 会按请求选择模型。若上一个任务仍在生成，需要切换模型的 One 请求会排队等待。
+
+1. 在「功能 → 设置」中开启 **Glimmer One**。
+2. 打开「功能 → 网络共享」，点击对应的值复制。**本机使用无需开启共享，也无需访问密钥。**
+3. 客户端的 Base URL 填入复制的地址，模型 ID 填 `Glimmer One`，保留中间的空格。两个 API 地址都已包含 `/v1`。
+
+<p align="center">
+  <img src="docs/screenshots/unified.png" width="45%" alt="Glimmer One 模式，共用统一模型 ID">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="单模型共享，使用当前模型的原始 ID">
+</p>
+
+| 任务 | 在 Base URL 后追加 | 模型选择 |
+| :--- | :--- | :--- |
+| 对话、读图与工具调用 | `/chat/completions` | 根据图片输入、工具调用等需求选择兼容的对话模型 |
+| 生成图片 | `/images/generations` | 自动选择文生图模型，可用 `image_model` 指定 |
+| 编辑图片 | `/images/edits` | 根据编辑能力和参考图数量筛选 |
+| 生成短视频 | `/videos/generations` | 自动选择视频模型，可用 `video_model` 指定 |
+
+客户端需要实际调用相应接口。在普通聊天中写「生成视频」仍会发送文本请求。
+
+**本机接入**　Glimmer 在后台运行时，生成请求可自动启动或唤醒模型。通过 `GET /v1/models` 查询可用 ID。指定具体模型时可临时退出 One 模式，停止该模型后恢复原设置。彻底退出软件后停止监听。
+
+**局域网共享**　开启「启用共享」后，设备使用「网络 API」和当前模式的访问密钥。点击密钥圆点即可复制。只想开放一个模型时，关闭 Glimmer One，改用该模型的原始 ID。两种模式的网络地址和密钥相互独立。
 
 > [!IMPORTANT]
-> 网络共享默认关闭。One 密钥可触发主机加载未单独共享的模型。如需限制为一个模型，请使用普通共享。共享使用明文 HTTP，请仅在可信局域网中开启。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
+> 共享默认关闭，使用明文 HTTP，请只在可信局域网内开启。持有 One 密钥的设备可以请求主机加载未单独共享的模型。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
 
-[使用原始模型 ID](使用说明.md#本机软件) · [在 OpenCode 中生成图片](使用说明.md#在-opencode-中生成图片) · [端口与 OpenCode 同步](使用说明.md#端口与-opencode-同步) · [局域网连接及限制](使用说明.md#局域网设备)
+[配置 OpenCode 生图](使用说明.md#在-opencode-中生成图片) · [Agent 连接检查](使用说明.md#agent-连接检查) · [图像 API](使用说明.md#图像-api) · [视频 API](使用说明.md#视频-api) · [端口同步](使用说明.md#端口与-opencode-同步) · [局域网权限](使用说明.md#局域网设备)
 
-### 启动设置与智能休眠
+## 用量统计与设置
 
-点击「功能」或左上角的应用图标，再点齿轮打开设置。可分别控制登录后启动 Glimmer、启动后自动连接上次选择的模型，以及自动检查更新。向下滚动可重置所有模型的用量统计，或点击「自动检查更新」开关左侧的圆箭头立即检查更新。
+「功能 → 用量统计」按当前模型显示今日、本月和累计用量，区分本机与网络请求。通过 Glimmer One 发起的请求计入实际运行的模型。直接连接其他引擎端口的调用不会经过 Glimmer。
 
-- **图标显隐**　Mac 可隐藏菜单栏或程序坞图标，Windows 可隐藏托盘或任务栏图标。两个隐藏选项互斥，也可都保留。关闭窗口后，仍能从保留的图标重新打开。
-- **智能休眠**　选择空闲 5、15、30 或 60 分钟后卸载由 Glimmer 加载的模型。对话和接入地址保留，下次生成请求会自动唤醒模型。只连接到其他软件已加载的模型时，不会将它卸载。
+优先显示 Token。图片或视频没有可用的 Token 数据时，分别按张数或部数统计，并显示每秒生成速度。缺少的分项显示为「—」。[用量与速度的计算方式](使用说明.md#如何看懂数字)
 
 <p align="center">
-  <img src="docs/screenshots/mac-settings.png" width="29%" alt="设置中的开机自启、自动连接及图标显隐">&emsp;<img src="docs/screenshots/mac-settings-more.png" width="29%" alt="向下滚动查看自动检查更新、智能休眠和 Glimmer One">&emsp;<img src="docs/screenshots/idle.png" width="29%" alt="智能休眠的四档空闲时长">
+  <img src="docs/screenshots/image-usage.png" width="45%" alt="没有可用 Token 数据时的图片张数和每秒生成张数">&emsp;<img src="docs/screenshots/video-usage.png" width="45%" alt="视频生成部数、速度和调用来源">
 </p>
 
-[查看启动和图标设置](使用说明.md#启动和图标设置) · [了解休眠与唤醒](使用说明.md#智能休眠) · [停止、断开与退出](使用说明.md#停止断开与退出)
+### 启动、休眠与更新
+
+点击「功能」右上角的齿轮进入设置。「开机自启」控制登录后打开软件，「自动连接」控制打开软件后启动上次选择的模型。「智能休眠」会在空闲 5、15、30 或 60 分钟后释放由 Glimmer 加载的模型，收到请求时再唤醒。
+
+<p align="center">
+  <img src="docs/screenshots/mac-settings.png" width="30%" alt="开机自启、自动连接、Glimmer One 和隐藏菜单栏图标">&ensp;<img src="docs/screenshots/mac-settings-more.png" width="30%" alt="隐藏程序坞图标、智能休眠、重置统计数据和自动检查更新">&ensp;<img src="docs/screenshots/idle.png" width="30%" alt="智能休眠的四个时长选项">
+</p>
+
+- 两个隐藏图标选项互斥。关闭窗口后，仍可从保留的图标打开软件。
+- 「重置统计数据」会清除所有模型的用量，保留对话、图片和模型设置。
+- 「自动检查更新」开关左侧的圆箭头可立即检查更新。
+
+[启动和图标设置](使用说明.md#启动和图标设置) · [智能休眠](使用说明.md#智能休眠) · [更新 Glimmer](使用说明.md#更新-glimmer) · [停止、断开与退出](使用说明.md#停止断开与退出)
 
 ### 功能与关于软件
 
-「功能」页可直接打开网络共享和用量统计。点击右上角的书本图标进入「关于软件」，查看版本、打开项目主页或通过「请我喝茶」支持作者。点击「意见反馈」会打开邮件草稿，标题已包含平台和版本号。
+点击左上角应用图标或「功能」可查看网络共享与用量统计。右上角的书本图标打开「关于软件」，可查看版本、访问项目、反馈问题或请作者喝茶。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页，含关于软件、设置、网络共享和用量统计入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于软件，含版本、项目地址、意见反馈和请我喝茶入口">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.1，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发
@@ -156,7 +164,7 @@ Glimmer 会保存扫描结果。安装或移动模型、更换引擎、启动其
 | :--- | :--- |
 | [macOS](macOS) | SwiftUI 与 AppKit 界面、模型管理、共享服务和 DMG 布局 |
 | [Windows](Windows) | Electron 界面、Node.js 后端和 NSIS 安装程序 |
-| [Resources](Resources) | 跨平台模型命名规则、图像引擎适配脚本、字体、图标与插图 |
+| [Resources](Resources) | 跨平台模型命名规则、图像与视频引擎适配脚本、字体、图标与插图 |
 | [Tests](Tests) · [BuildTools](BuildTools) | 回归测试、依赖清单及校验工具 |
 
 克隆后可进行类型检查和多项测试。制作完整离线安装包需要按[构建说明](构建说明.md)准备外部运行组件。

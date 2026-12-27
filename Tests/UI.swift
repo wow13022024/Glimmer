@@ -153,6 +153,59 @@ extension Delegate {
                     m.folders=[]
                     m.phase = .off
                     escape();await pause()
+                    var video=LocalModel(backend:.image,name:"LTX-2.5",capabilities:["文生视频","图生视频"],modelFormat:"MLX",
+                                         imagePipeline:"ltx-mlx",videoSizes:["512x320","704x448","768x512","0x0","invalid"])
+                    await hold(300,222) {m.apply(video)}
+                    precondition(!m.choosingContext,"松开旧模型的尺寸按钮不应打开新模型的选择页")
+                    precondition(m.imageSize=="704x448" && m.videoSeconds==3 && video.referenceLimit==1)
+                    click(300,222);await pause()
+                    precondition(m.choosingContext && w.frame==initial)
+                    guard let short=scrollView(in:w.mainPanel,height:210) else{fatalError("少于三行仍应预留三行位置")}
+                    precondition(short.documentView?.frame.height==64)
+                    snapshot("VideoOptionsShort")
+                    click(75,185);await pause()
+                    precondition(m.choosingContext && m.imageSize=="704x448","视频尺寸下方留白不应穿透")
+                    click(306,112);await pause()
+                    precondition(m.imageSize=="768x512")
+                    @MainActor func dragDuration(from:CGFloat,to:CGFloat,seconds:Int) async {
+                        mouse(.leftMouseDown,from,324,queuedClick:1)
+                        mouse(.leftMouseDragged,to,324,queuedClick:1)
+                        mouse(.leftMouseUp,to,324,queuedClick:1)
+                        await pause()
+                        precondition(m.videoSeconds==seconds,"时长滑块应固定在三行下方")
+                    }
+                    await dragDuration(from:185,to:290,seconds:5)
+                    m.setVideoSeconds(6)
+                    escape();await pause()
+                    m.apply(photo)
+                    let choices=Array(ImageOptions.videoSizes.prefix(11))
+                    video.videoSizes=choices
+                    m.apply(video)
+                    precondition(m.imageSize=="768x512" && m.videoSeconds==5 && !m.choosingContext)
+                    click(300,222);await pause()
+                    guard let grid=scrollView(in:w.mainPanel,height:210) else{fatalError("多于三行应在尺寸区内滚动")}
+                    precondition(grid.documentView?.frame.height==283 && w.frame==initial)
+                    snapshot("VideoOptions")
+                    await verifyPartialScroll(grid)
+                    grid.contentView.scroll(to:NSPoint(x:0,y:73))
+                    grid.reflectScrolledClipView(grid.contentView)
+                    await pause()
+                    await dragDuration(from:284,to:185,seconds:3)
+                    click(190,258);await pause()
+                    precondition(m.imageSize==choices.last && m.videoSeconds==3)
+                    escape();await pause()
+                    m.apply(photo)
+                    m.apply(video)
+                    click(300,222);await pause()
+                    precondition(m.imageSize==choices.last && m.videoSeconds==3 && w.frame==initial)
+                    precondition(scrollView(in:w.mainPanel,height:210)?.contentView.bounds.minY==73,"重新打开应显示已选择的视频尺寸")
+                    snapshot("VideoOptionsScrolled")
+                    video.videoSizes=["576x576"]
+                    m.apply(video);await pause()
+                    precondition(m.choosingContext && m.imageSize=="576x576" && m.videoSeconds==3)
+                    let narrowed=scrollView(in:w.mainPanel,height:210)
+                    precondition(narrowed?.documentView?.frame.height==64 && narrowed?.contentView.bounds.minY==0)
+                    escape();await pause()
                     let h3=LocalModel(backend:.image,name:ImageCatalog.h3ID,capabilities:["文生图","图像编辑"],modelFormat:"MLX")
                     precondition(ImageOptions.sizes.allSatisfy{ImageOptions.validSize($0)})
                     precondition(ImageOptions.h3Sizes.allSatisfy{ImageOptions.validSize($0,h3:true)})
@@ -195,7 +248,7 @@ extension Delegate {
                     m.phase = .loading
                     await pause();await pause();snapshot("ImageLoading")
                     m.phase = .ready
-                    try? await Task.sleep(for:.milliseconds(95));snapshot("ImageTransition")
+                    try? await Task.sleep(for:.milliseconds(55));snapshot("ImageTransition")
                     await pause();snapshot("ImageReady")
                     m.choosingContext=true;await pause()
                     m.generating=true;await pause()
@@ -207,7 +260,7 @@ extension Delegate {
                     m.generating=false
                     m.pending=(photo,nil)
                     m.phase = .stopping
-                    try? await Task.sleep(for:.milliseconds(95));snapshot("ImageSwitch")
+                    try? await Task.sleep(for:.milliseconds(55));snapshot("ImageSwitch")
                     m.phase = .off
                     m.pending=nil
                     m.phase = .starting
@@ -231,6 +284,14 @@ extension Delegate {
                     paste.releaseGlobally()
                     await pause()
                     precondition(m.draft=="更换背景")
+                    await hold(42,chat.frame.height-43,in:chat) {
+                        m.apply(video)
+                        m.imageInputs=[bytes]
+                        m.draft="云层移动"
+                    }
+                    precondition(m.imageInputs==[bytes] && m.draft=="云层移动","切换模型后松开按钮不应移除新会话的参考图")
+                    m.apply(photo);await pause()
+                    precondition(m.imageInputs==[bytes] && m.draft=="更换背景")
                     ChatAttachment.attach([bytes,bytes],to:m)
                     precondition(m.imageInputs==[bytes] && m.notice != nil,"单图引擎不能静默丢图")
                     m.notice=nil
@@ -254,7 +315,7 @@ extension Delegate {
                     click(42,chat.frame.height-43,in:chat);await pause()
                     precondition(m.imageInputs.isEmpty && m.draft=="更换背景")
                     m.chat=false;m.phase = .off
-                    try? await Task.sleep(for:.milliseconds(95));snapshot("ImageStop")
+                    try? await Task.sleep(for:.milliseconds(55));snapshot("ImageStop")
                     await pause()
                     precondition(w.frame==initial)
                     m.apply(flux)
@@ -275,13 +336,13 @@ extension Delegate {
                     let bitmap=NSBitmapImageRep(data:capture)!
                     let middle=bitmap.pixelsHigh*373/Int(expanded.height)
                     precondition(bitmap.colorAt(x:bitmap.pixelsWide/2,y:middle)!.alphaComponent==0,"对话间隔必须保持透明")
-                    @MainActor func confirm(_ view:AnyObject)->Bool {
-                        if view.accessibilityRole?()?.rawValue=="AXButton",view.accessibilityLabel?()=="清空" {
+                    @MainActor func confirm(_ view:AnyObject,_ label:String)->Bool {
+                        if view.accessibilityRole?()?.rawValue=="AXButton",view.accessibilityLabel?()==label {
                             return view.accessibilityPerformPress?()==true
                         }
-                        return (view.accessibilityChildren?() ?? []).contains{confirm($0 as AnyObject)}
+                        return (view.accessibilityChildren?() ?? []).contains{confirm($0 as AnyObject,label)}
                     }
-                    precondition(confirm(popup))
+                    precondition(confirm(popup,"清空"))
                     await pause()
                     precondition(!m.hasChatContent && !fm.fileExists(atPath:store.directory.path) && w.frame==expanded)
                     m.chat=false
@@ -290,7 +351,8 @@ extension Delegate {
                     for (name,model,count) in [
                         ("Tokens",photo,UsageCount(calls:1,reported:1,input:44,output:4096,timedTokens:4096,seconds:5,estimated:true,images:1,imageSeconds:5,estimatedImageTokens:true)),
                         ("Prompt",flux,UsageCount(calls:1,reported:1,input:44,images:1,imageSeconds:5)),
-                        ("NoTokens",sd,UsageCount(calls:1,images:1,imageSeconds:5))
+                        ("NoTokens",sd,UsageCount(calls:1,images:1,imageSeconds:5)),
+                        ("Video",video,UsageCount(calls:1,images:1,imageSeconds:90))
                     ] {
                         m.selected=model
                         m.usage.record(count,model:model)
@@ -300,7 +362,46 @@ extension Delegate {
                         precondition(w.frame==initial)
                         snapshot("ImageUsage"+name)
                     }
-                    print("Image settings, three cards, text/image paste, history and attachment removal OK")
+                    m.page = .settings;await pause()
+                    guard let settings=scrollView(in:w.contentView!,height:254) else{fatalError("Missing settings")}
+                    settings.contentView.scroll(to:NSPoint(x:0,y:264))
+                    settings.reflectScrolledClipView(settings.contentView)
+                    await pause()
+                    let resetY=w.frame.height-settings.convert(settings.bounds,to:nil).maxY+28+66*6-settings.contentView.bounds.minY
+                    @MainActor func resetCard(_ view:AnyObject)->NSRect? {
+                        if view.accessibilityIdentifier?()=="usageResetConfirmation" {return view.accessibilityFrame?()}
+                        for child in view.accessibilityChildren?() ?? [] {
+                            if let frame=resetCard(child as AnyObject) {return frame}
+                        }
+                        return nil
+                    }
+                    let idle=m.idleEnabled
+                    for action in ["滚动","框内滚轮","空白","Esc","取消","重置"] {
+                        precondition(!m.usage.rows.isEmpty)
+                        click(322,resetY);await pause()
+                        if action=="滚动" {snapshot("GlimmerUsageReset")}
+                        guard let card=resetCard(w) else{fatalError("Missing inline usage confirmation")}
+                        let panel=w.convertToScreen(w.mainPanel.convert(w.mainPanel.bounds,to:nil))
+                        precondition(abs(card.midX-panel.midX)<=1 && abs(card.midY-panel.midY)<=1,"重置确认框需在主面板中间")
+                        precondition(!NSApp.windows.contains{$0.isVisible && $0.accessibilityRole()?.rawValue=="AXPopover"})
+                        switch action {
+                        case "滚动":await verifyPartialScroll(settings)
+                        case "框内滚轮":
+                            let wheel=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:8,wheel2:0,wheel3:0)!
+                            wheel.location=CGPoint(x:card.midX,y:NSScreen.screens[0].frame.maxY-card.midY)
+                            NSApp.sendEvent(NSEvent(cgEvent:wheel)!)
+                        case "空白":
+                            click(195,145);await pause()
+                            precondition(resetCard(w) != nil,"点确认框内的标题不应触发背景操作")
+                            click(329,resetY-66)
+                        case "Esc":escape()
+                        default:precondition(confirm(w,action))
+                        }
+                        await pause()
+                        precondition(resetCard(w)==nil && m.page == .settings && w.frame==initial)
+                        precondition(m.idleEnabled==idle && m.usage.rows.isEmpty==(action=="重置"))
+                    }
+                    print("Image settings, three cards, text/image paste, history, attachment removal and usage reset OK")
                     NSApp.terminate(nil)
                     return
                 }
@@ -914,6 +1015,7 @@ extension Delegate {
             precondition(!m.browsing);print("selected",!m.browsing,m.selected?.title ?? "")
             // Use a fixed range here so this UI test does not depend on the first installed model.
             precondition(ModelName.variants("DeepSeek-R1-Distill-Qwen 14B").first=="DeepSeek-R1…Qwen 14B")
+            precondition(ModelName.variants("AMD Ryzen Threadripper PRO 9995WX").first=="AMD Ryzen…PRO 9995WX")
             let original=m.selected
             let previous=m.context
             var fixture=LocalModel(backend:.ollama,name:"context:fixture",maxContext:1048576)

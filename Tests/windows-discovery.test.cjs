@@ -82,7 +82,8 @@ test('Windows 索引和常用目录匹配引擎特征以及待校验的图片权
     fs.mkdirSync(at('Downloads/本地权重'),{recursive:true});
     fs.writeFileSync(at('Downloads/本地权重/model.safetensors'),'');
     const {roots,files}=await locations(home,{},()=>true,()=>hits.map(at));
-    assert.deepEqual(files.sort(),['a/config.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia','f/arbitrary.safetensors','g/model_index.json','Downloads/本地权重/config.json'].map(at).sort());
+    assert.deepEqual(files.sort(),['a/model.safetensors','a/config.json','b/OPENVINO_MODEL.XML','c/Qwen.BASALT','c/Local.seppia',
+        'f/arbitrary.safetensors','g/model_index.json','Downloads/本地权重/model.safetensors','Downloads/本地权重/config.json'].map(at).sort());
     for (const dir of ['a','b','c','Downloads/本地权重']) assert(!roots.includes(at(dir)));
 });
 
@@ -158,4 +159,35 @@ test('Windows 用户目录占位符、引号及带 BOM 的设置仍可发现模�
     assert(roots.includes(path.join(home,'绘图/图库')));
     assert.deepEqual(files,[path.join(home,'单文件/甲.gguf')]);
     assert(!roots.some(dir=>dir.includes('OneDrive') || dir.includes('server')));
+});
+
+test('精简环境也读取 LM Studio、Ollama 与 Jan 模型库，跳过重复的磁盘根目录',async t=>{
+    const home=fixture(t),at=name=>path.join(home,name);
+    const local=at('AppData/Local'),roaming=at('AppData/Roaming');
+    fs.mkdirSync(path.join(local,'Ollama'),{recursive:true});
+    fs.mkdirSync(path.join(roaming,'LM Studio'),{recursive:true});
+    fs.writeFileSync(path.join(local,'Ollama/config.json'),JSON.stringify({settings:{Models:'%LOCALAPPDATA%/定制库'}}));
+    fs.writeFileSync(path.join(roaming,'LM Studio/settings.json'),JSON.stringify({downloadsFolder:'%APPDATA%/大模型'}));
+    const drive=path.parse(home).root,io=require('node:fs/promises'),opened=[];
+    t.mock.method(io,'opendir',async dir=>{opened.push(dir);return [];});
+    const {roots}=await locations(home,{},()=>true,()=>[drive,drive]);
+    for (const dir of [path.join(local,'定制库'),path.join(roaming,'大模型'),at('.jan/models')]) assert(roots.includes(dir),dir);
+    assert.equal(opened.filter(d=>d===drive).length,1);
+});
+
+test('同次扫描复用解释器探测，模型目录排除不影响其他模型，下次扫描重新检查',
+    {skip:process.platform==='win32'?'该隔离脚本使用 Unix 解释器入口':false},async t=>{
+    const home=fixture(t),images=require('../Windows/images.cjs'),cache=new Map();
+    const env={PIPX_HOME:path.join(home,'自定义工具')},bad=path.join(env.PIPX_HOME,'venvs/diffusers');
+    const other=path.join(home,'other'),exe=path.join(bad,'Scripts/python.exe');
+    fs.mkdirSync(other);
+    fs.mkdirSync(path.dirname(exe),{recursive:true});
+    fs.writeFileSync(exe,'#!/bin/sh\necho hit >> "$0.log"\n',{mode:0o700});
+    const find=(folder,scan=cache)=>images.runtime(home,env,'Diffusers',undefined,{path:folder,scan});
+    assert.equal(await find(bad),undefined);
+    for(let i=0;i<12;i++) assert.equal((await find(other))?.exe,exe);
+    assert.equal(await find(bad),undefined);
+    assert.equal(fs.readFileSync(exe+'.log','utf8'),'hit\n');
+    assert.equal((await find(other,new Map()))?.exe,exe);
+    assert.equal(fs.readFileSync(exe+'.log','utf8'),'hit\nhit\n');
 });

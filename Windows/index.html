@@ -2,7 +2,7 @@
 <html lang="zh-Hans">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Glimmer</title>
   <link rel="stylesheet" href="style.css">
@@ -99,6 +99,7 @@
   </section>
   <section id="preview" role="dialog" aria-label="图片预览" hidden>
     <img id="previewImage" alt="图片预览" draggable="false">
+    <video id="previewVideo" aria-label="视频预览" controls controlslist="nodownload" disablepictureinpicture disableremoteplayback hidden></video>
     <div class="actions">
       <button id="editImage" class="glass">再次编辑</button>
       <button id="saveImage" class="glass">保存图片</button>
@@ -263,6 +264,7 @@
       <div id="imageSizes" role="group" aria-label="图片尺寸"></div>
       <label class="glass">步数<input type="range" min="1" max="80" id="imageSteps"><output for="imageSteps"></output></label>
       <label class="glass">强度<input type="range" min="10" max="100" id="imageStrength"><output for="imageStrength"></output></label>
+      <label class="glass" hidden>时长<input type="range" min="1" max="5" id="videoSeconds"><output for="videoSeconds"></output></label>
     </div>
     <div id="sizes"><div id="contextGrid"></div></div>
   </section>

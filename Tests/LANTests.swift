@@ -74,7 +74,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         var lines = stream.lines.makeAsyncIterator()
         let first = try await lines.next()
         try check(first?.contains("first") == true, "missing first streamed chunk")
-        try check(server.hasRequests, "update must wait for active requests")
+        try check(server.hasRequests && server.hasEngineRequests, "update and switching must wait for active requests")
         // The stream is deliberately held open. Exactly three of four further
         // requests should wait, with the fourth refused before we release it.
         try await withThrowingTaskGroup(of: Int.self) { group in
@@ -106,9 +106,64 @@ private func check(_ condition: Bool, _ description: String) throws {
             try check(!text.contains(engineKey) && http.value(forHTTPHeaderField:"X-Backend-Auth")==nil,
                       "private backend authorization leaked")
             if prompt=="strata" {
-                try check(http.statusCode==200 && text.contains("[DONE]") && !text.contains("usage"),"bad Strata stream")
+                try check(http.statusCode==200 && response.mimeType=="text/event-stream" && text.contains("[DONE]") && !text.contains("usage"),"bad Strata stream")
             } else {try check(http.statusCode==502,"backend auth failure exposed")}
         }
+    }
+
+    @MainActor static func mixedQueue(port:Int,backend:Int) async throws {
+        let server=LANServer(),one=LANAccess.alias
+        let text=LocalModel(backend:.ollama,name:"text",capabilities:["text"])
+        let clip=LocalModel(backend:.image,name:"clip",path:"fixture",imagePipeline:"ltx-mlx")
+        var order=[String](),release=false
+        let routing=LocalRouting(current:text,models:[text,clip],preferences:.standard,prepare:{id,_,_ in
+            order.append(id)
+            while !release && !Task.isCancelled {try? await Task.sleep(for:.milliseconds(5))}
+            return nil // Observe scheduling without starting an engine.
+        },record:{_,_ in preconditionFailure("failed activation counted")})
+        try server.startLocal(port:port,backendPort:backend,name:text.name,model:text.name,ollama:true,
+                              unified:true,routing:routing,onUsage:{_ in})
+        defer {release=true;server.stop()}
+        let base="http://127.0.0.1:\(port)/v1"
+        let video=try request(base+"/videos/generations",body:["model":one,"prompt":"clip"])
+        // Incomplete media bodies already consume memory, even before they join the engine queue.
+        do {
+            var uploads=[FileHandle]()
+            defer {for file in uploads {try? file.close()}}
+            var address=sockaddr_in()
+            address.sin_len=UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family=sa_family_t(AF_INET)
+            address.sin_addr.s_addr=inet_addr("127.0.0.1")
+            address.sin_port=UInt16(port).bigEndian
+            for _ in 0..<4 {
+                let fd=socket(AF_INET,SOCK_STREAM,0)
+                try check(fd>=0,"upload socket")
+                let file=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+                uploads.append(file)
+                let code=withUnsafePointer(to:&address){p in
+                    p.withMemoryRebound(to:sockaddr.self,capacity:1){connect(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))}
+                }
+                try check(code==0,"upload connection")
+                let head="POST /v1/videos/generations HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{"
+                try file.write(contentsOf:Data(head.utf8))
+            }
+            try await Task.sleep(for:.milliseconds(60))
+            try check(try await fetch(video).0==429 && order.isEmpty,"Slow uploads bypassed queue limit")
+            try check(try await fetch(request(base+"/models")).0==200,"Slow uploads blocked model listing")
+        }
+        try await Task.sleep(for:.milliseconds(60))
+        let chat=try request(base+"/chat/completions",body:["model":one,"messages":[["role":"user","content":"hi"]]])
+        var jobs=[Task<Int,Error>]()
+        for req in [video,video,chat,chat] {
+            jobs.append(Task {try await fetch(req).0})
+            try await Task.sleep(for:.milliseconds(60))
+        }
+        try check(order==[clip.id],"Video was interrupted or ran in parallel")
+        try check(try await fetch(request(base+"/models")).0==200,"Busy worker blocked catalog")
+        try check(try await fetch(chat).0==429,"Queue limit was bypassed")
+        release=true
+        for job in jobs {try check(try await job.value==503,"Unexpected activation result")}
+        try check(order==[clip.id,text.id,clip.id,text.id],"Short request blocked or video starved")
     }
 
     @MainActor static func run() async throws {
@@ -173,8 +228,10 @@ private func check(_ condition: Bool, _ description: String) throws {
         let (early,_) = try await session.bytes(for: chat(a,"early-close",stream:true))
         var final=early.lines.makeAsyncIterator()
         try check(try await final.next()=="data: [DONE]", "missing terminal frame")
-        try check(server.activity.count()==1 && server.activity.generating,"open stream not tracked")
-        early.task.cancel()
+        // The model sent a complete event, but the upstream fixture keeps its socket open.
+        for _ in 0..<100 where server.hasEngineRequests {try await Task.sleep(for:.milliseconds(10))}
+        try check(!server.hasEngineRequests && !server.activity.generating,"finished SSE still blocks a switch")
+        try check(try await final.next()==nil,"SSE did not finish")
         server.stop()
         try check(!server.hasRequests, "stopped relay blocks updates")
         try check(server.activity.count()==0 && !server.activity.generating && devices.last==0 && devices.allSatisfy{(0...1).contains($0)},
@@ -276,6 +333,12 @@ private func check(_ condition: Bool, _ description: String) throws {
             let ids=(listing?[rows] as? [[String:Any]])?.compactMap{$0[key] as? String}
             try check(status==200 && ids==[current.model],"unified listing leaked a raw ID")
         }
+        let detail="/models/Glimmer%20One"
+        let (detailCode,modelDetails)=try await fetch(request(a.url+detail))
+        let info=try JSONSerialization.jsonObject(with:modelDetails) as? Object
+        try check(detailCode==200 && info?["id"] as? String==current.model,"Alias detail probe failed")
+        try check(try await fetch(request(root+"models")).0==200,"Root local catalog missing")
+        try check(try await fetch(request(a.url+"/models/missing")).0==404,"Unknown model detail")
         try check(try await fetch(request(root+"api/ps")).0==200,"sleeping status unavailable")
         try check(try await fetch(request(root+"api/show",body:["model":current.model])).0==503,"metadata woke engine")
         for raw in [legacy.model,original.model,"old-instance",current.model+":latest",""] {
@@ -304,7 +367,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         pause=true
         let pending=Task {try? await fetch(chat(remote,"revoked"))}
         for _ in 0..<100 where hold==nil {try await Task.sleep(for:.milliseconds(10))}
-        try check(hold != nil && server.hasRequests && server.activity.count()==1 && !server.activity.generating,"pending wake not tracked")
+        try check(hold != nil && server.hasRequests && server.hasEngineRequests && server.activity.count()==1 && !server.activity.generating,"pending wake not tracked")
         try check(localServer.activity.count()==0,"local listener counted as a shared device")
         let rotated=try await keys.reset()
         server.replaceKey(rotated)
@@ -312,13 +375,23 @@ private func check(_ condition: Bool, _ description: String) throws {
         pause=false
         hold?.resume()
         try check(await pending.value==nil,"revoked generation resumed")
-        try check(!server.hasRequests && server.lastActivity != nil,"cancelled wake not released")
+        try check(!server.hasRequests && !server.hasEngineRequests && server.lastActivity != nil,"cancelled wake not released")
         let oldClient=LANAccess(url:shared.url,verifier:rotated,model:"old-instance")
         let next=Client(access:oldClient,key:try await keys.keyForCopy(rotated))
         try await checkEngineRelay(next,engineKey:engineKey)
         try check(wakes==6,"unauthorized or metadata request woke engine")
+        localServer.setUnifiedAccess(true)
+        available=false
+        func emptyResult(_ id:String)async throws->Int {
+            let assistant:Object=["role":"assistant","content":NSNull(),"tool_calls":[["id":"call1"]]]
+            let output:Object=["role":"tool","content":"","tool_call_id":id]
+            return try await fetch(request(endpoint,body:["model":current.model,"messages":[assistant,output]])).0
+        }
+        try check(try await emptyResult("missing")==400 && wakes==6,"Unrelated tool result woke engine")
+        try check(try await emptyResult("call1")==503 && wakes==7,"An empty tool result should resume its call")
         localServer.stop()
         server.stop()
+        try await mixedQueue(port:taken,backend:backend)
         let plain=LocalModel(backend:.ollama,name:"text",capabilities:["text"])
         let vision=LocalModel(backend:.ollama,name:"fixture-a",capabilities:["vision"])
         let routing=LocalRouting(current:plain,models:[plain,vision],preferences:.standard,prepare:{id,wake,one in
@@ -327,10 +400,13 @@ private func check(_ condition: Bool, _ description: String) throws {
         },record:{_,_ in})
         let one=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:rotated,one:true,routing:routing,onLoss:{})
         defer {server.stop()}
+        try check(try await fetch(request(one.url+detail)).0==401,"Unauthenticated detail")
+        try check(try await fetch(request(one.url+detail,key:next.key)).0==200,"Shared alias detail")
+        try check(try await fetch(request(one.url+"/models/fixture-a",key:next.key)).0==404,"Shared catalog exposed upstream")
         func photo(_ url:String)async throws->(Int,Data) {
             let image:Object=["type":"image_url","image_url":["url":url,"extra":true] as Object]
             return try await fetch(request(one.url+"/chat/completions",key:next.key,body:[
-                "model":LANAccess.alias,"messages":[["role":"user","content":[image]] as Object]
+                "model":LANAccess.alias,"stream":true,"messages":[["role":"user","content":[image]] as Object]
             ]))
         }
         for bad in ["file:///tmp/a.png","https://example.org/img.png","data:image/jpeg;base64,QQ=="] {

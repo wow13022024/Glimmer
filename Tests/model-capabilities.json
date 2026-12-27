@@ -1,0 +1,26 @@
+{
+  "models": [
+    ["plain", {"type":"llm","vision_config":{},"capabilities":{"vision":false,"reasoning":{"enabled":false},"tool_calling":false},"chat_template":"tools tool_calls enable_thinking"}, ["文本"]],
+    ["reader", {"input_modalities":["text","image"]}, ["文本","视觉"]],
+    ["agent", {"capabilities":{"input":["text","image"],"tools":true}}, ["文本","视觉","工具"]],
+    ["reasoner", {"type":"llm","supported_parameters":["reasoning_effort"]}, ["文本","思考"]],
+    ["all", {"input_modalities":null,"architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools","reasoning"]}, ["文本","视觉","工具","思考"]],
+    ["legacy", {"capabilities":["text","function_call","tool_call","trained_for_tool_use"]}, ["文本","工具"]],
+    ["disabled", {"input_modalities":["text"],"capabilities":{"vision":true,"thinking":false,"tool_use":false},"supported_parameters":["tools","reasoning_effort"]}, ["文本"]],
+    ["unknown", {"vision_config":"false","audio_config":[],"capabilities":{"reasoning":"false","trained_for_tool_use":"false","vision":1}}, []],
+    ["direct", {"type":"llm","capabilities":{"tools":true,"trained_for_tool_use":false,"reasoning":true,"thinking":false}}, ["文本","工具","思考"]],
+    ["mixed", {"capabilities":["text",null,"vision"],"supported_parameters":[null,"functions"]}, ["文本","视觉","工具"]]
+  ],
+  "requests": [
+    ["/v1/chat/completions", {"messages":[{"role":"user","content":"hi"}]}, "plain"],
+    ["/v1/chat/completions", {"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}, "reader"],
+    ["/v1/responses", {"input":[{"type":"input_image","file_id":"file-1"}],"tools":[{"type":"function","name":"read"}]}, "agent"],
+    ["/v1/responses", {"input":[{"type":"input_image","file_id":"file-2"}],"tools":[{"type":"function","name":"read"}],"reasoning":{"effort":"high"}}, "all"],
+    ["/v1/chat/completions", {"model":"reader","tools":[{"type":"function"}],"think":true}, "reader"],
+    ["/v1/chat/completions", {"tools":[{"type":"function"}],"tool_choice":"none","reasoning_effort":"medium"}, "reasoner"],
+    ["/api/generate", {"images":["  "],"prompt":"hi"}, "plain"],
+    ["/api/chat", {"messages":[{"role":"user","images":["AA=="]}],"think":true}, "all"],
+    ["/v1/chat/completions", {"messages":[{"role":"user","content":"hi"}],"images":["auxiliary"]}, "plain"],
+    ["/v1/responses", {"input":[{"type":"function_call_output","output":"ok"}],"reasoning_effort":null,"reasoning":{"effort":"low"}}, "all"]
+  ]
+}

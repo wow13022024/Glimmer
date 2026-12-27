@@ -39,6 +39,27 @@ import Foundation
         func routing(_ models:[LocalModel])->LocalRouting {
             LocalRouting(current:models[0],models:models,preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
         }
+        let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-capabilities.json"))) as! [String:[[Any]]]
+        let shared=routing(fixtures["models"]!.map {row in
+            var item=LocalModel(backend:.external,name:row[0] as! String)
+            item.readMetadata(row[1] as! Object)
+            precondition((item.capabilities ?? [])==row[2] as! [String],item.name)
+            return item
+        })
+        for row in fixtures["requests"]! {
+            let body=row[1] as! Object
+            let item=try shared.target(body["model"] as? String ?? one,route:row[0] as! String,body:body)
+            precondition(item.name==row[2] as! String,"\(body) → \(item.name)")
+        }
+        let twin=LocalModel(backend:.gguf,name:"same",path:"a")
+        let other=LocalModel(backend:.gguf,name:"same",path:"b")
+        let fallback=LocalModel(backend:.ollama,name:"same:latest")
+        let conflict=routing([text,twin,other,fallback])
+        precondition((try? conflict.target("same",route:chat,body:[:]))==nil)
+        let chosen=try routing([twin,other,fallback]).target("same",route:chat,body:[:])
+        let tagged=try conflict.target("same:latest",route:chat,body:[:])
+        let shorthand=try routing([text,fallback]).target("same",route:chat,body:[:])
+        precondition(chosen.id==twin.id && tagged.id==fallback.id && shorthand.id==fallback.id)
         let catalog=routing([text,vision,editor,h3,both])
         let rows=catalog.listing([one,text.name,vision.name,editor.name,h3.name])
         let mixed=["text","image"]
@@ -52,16 +73,52 @@ import Foundation
             precondition(caps["tools"] as? Bool==(i<2) && row["supported_parameters"] as? [String]==(i<2 ? ["tools"]:[]))
             precondition(caps["image_generation"] as? Bool==(i<2 || i==4) && caps["image_edit"] as? Bool==(i<2 || i==3))
         }
+        precondition(catalog.listing(["missing"]).isEmpty)
+        precondition(catalog.listing([text.name]).first?["output_modalities"] as? [String]==mixed)
         let editOnly=routing([editor]).listing([one])[0]
         precondition(editOnly["output_modalities"] as? [String]==["image"] && (editOnly["capabilities"] as? Object)?["image_generation"] as? Bool==false)
         let messages:Object=["messages":[["role":"user","content":[["type":"image_url","image_url":["url":"data:image/png;base64,AA=="]]]]]]
-        let requests:[(String,Object)]=[(chat,messages),("/v1/responses",["input":[["content":[["type":"input_image"]]]]]),
+        let requests:[(String,Object)]=[(chat,messages),("/v1/responses",["input":[["content":[["type":"input_image","file_id":"test-image"]]]]]),
                                       ("/api/chat",["messages":[["images":["AA=="]]]]),("/api/generate",["images":["AA=="]])]
+        let unknown=LocalModel(backend:.ollama,name:"unreported")
         for (route,body) in requests {
+            let pick=try? routing([text,h3]).target(one,route:route,body:body)
+            precondition(pick==nil,"生成图片和纯文本模型都不能替代视觉模型")
+            let fallback=try routing([text,unknown]).target(one,route:route,body:body)
+            precondition(fallback.id==unknown.id)
             let picked=try catalog.target(one,route:route,body:body)
             let named=try catalog.target(text.name,route:route,body:body)
             precondition(picked.id==vision.id && named.id==text.id)
         }
+        let agent=LocalModel(backend:.gguf,name:"agent",capabilities:["vision","tools"])
+        let agentRouting=routing([vision,text,agent])
+        let agentBody:Object=["tools":[["type":"function","function":["name":"read"]] as Object]]
+        let oneListing=agentRouting.listing([one,vision.name])
+        precondition(oneListing[0]["supported_parameters"] as? [String]==["tools"])
+        precondition(oneListing[1]["supported_parameters"] as? [String]==[])
+        func pick(_ body:Object,_ id:String=one,_ route:String=chat)->String? {
+            try? agentRouting.target(id,route:route,body:body).name
+        }
+        precondition(pick(agentBody)==text.name && pick(agentBody,vision.name)==vision.name)
+        precondition(pick(agentBody.merging(messages){v,_ in v})==agent.name)
+        precondition(pick(["tools":[]])==vision.name && pick(agentBody.merging(["tool_choice":"none"]){v,_ in v})==vision.name)
+        precondition(pick(agentBody,one,"/api/chat")==text.name)
+        precondition(pick(["input":[["type":"function_call_output","call_id":"a","output":"ok"]]],one,"/v1/responses")==text.name)
+        precondition(pick(["messages":[["role":"tool","content":"ok"]]])==text.name)
+        precondition(pick(["functions":[["name":"read"]]])==text.name)
+        precondition(pick(["functions":[["name":"read"]],"function_call":"none"])==vision.name)
+        precondition(pick(["messages":[["role":"function","name":"read","content":"ok"]]])==text.name)
+        precondition(pick(["input":[["type":"function_call","name":"read"]]],one,"/v1/responses")==text.name)
+        let reasoning=LocalModel(backend:.ollama,name:"reasoner",capabilities:["text","thinking"])
+        let smart=routing([vision,text,reasoning,agent])
+        func select(_ body:Object,_ name:String=one)->String? {
+            try? smart.target(name,route:chat,body:body).name
+        }
+        precondition(select(["reasoning_effort":"high"])==reasoning.name && select(["think":true])==reasoning.name)
+        precondition(select(["reasoning":["effort":"medium"]])==reasoning.name && select(["think":false])==vision.name)
+        precondition(select(["reasoning_effort":"none"])==vision.name && select(["think":true],text.name)==text.name)
+        precondition(select(messages.merging(["think":true]){v,_ in v})==vision.name)
+        precondition(select(agentBody.merging(["think":true]){v,_ in v})==text.name)
         func image(_ body:Object,_ route:String=ImageOptions.generate,_ models:LocalRouting=catalog)->String? {
             try? models.target(one,route:route,body:body).id
         }
@@ -77,6 +134,103 @@ import Foundation
         precondition((try? catalog.target(h3.name,route:ImageOptions.generate,body:["image_model":both.name]))==nil)
         print("Model capabilities, vision selection, image generation/edit constraints and explicit overrides OK")
     }
+    // The same ID on all three endpoints must never route to a different modality.
+    static func videoSelection(_ prefs:UserDefaults)throws {
+        let name="same",one=LANAccess.alias
+        let text=LocalModel(backend:.gguf,name:name)
+        let image=LocalModel(backend:.image,name:name,path:"image",capabilities:["文生图","图像编辑"])
+        let movie=LocalModel(backend:.image,name:name,path:"movie",capabilities:["文生视频","图生视频"],imagePipeline:"ltx-mlx")
+        let models=[text,image,movie]
+        for current in models {
+            let catalog=LocalRouting(current:current,models:models,preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+            let listing=catalog.listing([one,name])
+            for row in listing {
+                precondition(row["output_modalities"] as? [String]==["text","image","video"])
+                precondition((row["capabilities"] as? Object)?["video_generation"] as? Bool==true)
+            }
+            for id in [one,name] {
+                for (path,target) in [("/v1/chat/completions",text),(ImageOptions.generate,image),
+                                      (ImageOptions.edit,image),(ImageOptions.video,movie)] {
+                    let choice=try catalog.target(id,route:path,body:[:])
+                    precondition(choice.id==target.id)
+                }
+            }
+        }
+        let options=ImageOptions(movie)!
+        func valid(_ params:Object)->Bool {
+            let body=params.merging(["model":one,"prompt":"dawn"]){v,_ in v}
+            return (try? options.payload(body,route:ImageOptions.video,publicID:one,engineID:name)) != nil
+        }
+        precondition(valid([:]) && valid(["seconds":5,"size":"768x512"]))
+        for params:Object in [["seconds":0],["seconds":true],["seconds":2.5],["size":"1024x1024"],["n":2],
+                              ["steps":2],["image":"https://example.invalid"],["images":[]],["path":"/tmp/movie.mp4"]] {
+            precondition(!valid(params))
+        }
+        precondition(!ImageResult.mp4(Data("not a video".utf8)))
+        let short=LocalModel(backend:.image,name:"short",path:"other",imagePipeline:"ltx-mlx",videoSizes:["512x512"])
+        prefs.set(["size":"704x448","seconds":4],forKey:"imageOptions."+short.usageID)
+        defer{prefs.removeObject(forKey:"imageOptions."+short.usageID)}
+        let narrowed=ImageOptions(short,preferences:prefs)!
+        precondition(narrowed.defaultSize=="512x512" && narrowed.seconds==4)
+        let routing=LocalRouting(current:short,models:[short,movie],preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+        let target=try routing.target(one,route:ImageOptions.video,body:["size":"576x1024"])
+        precondition(target.id==movie.id)
+        precondition((try? routing.target(one,route:ImageOptions.video,body:["size":"576x1024","video_model":short.name]))==nil)
+        let bad:Object=["size":"704x448","model":one,"prompt":"dawn"]
+        precondition((try? narrowed.payload(bad,route:ImageOptions.video,publicID:one,engineID:short.name))==nil)
+        precondition(ImageCatalog.videoSizes([["supported_aspect_ratios":["16:9","1:1","7:4"],"max_width":768]])==["576x576","448x256"])
+        precondition(ImageCatalog.videoSizes([["max_width":512,"max_height":512]]).contains("512x512"))
+        precondition(ImageCatalog.videoSizes([["vae":["spatial_compression_ratio":64],
+            "supported_sizes":["704x448","768x512","576x1024"]]])==["768x512"])
+    }
+
+    @MainActor static func videoFixture(_ dir:URL,_ m:Model)throws->LocalModel {
+        let pack=dir.appendingPathComponent("ltx-2.5-mlx-q8")
+        try fm.createDirectory(at:pack,withIntermediateDirectories:true)
+        for key in ["split_model","embedded_config","text_encoder_config","tokenizer"] {
+            try Data("{}".utf8).write(to:pack.appendingPathComponent(key+".json"))
+        }
+        let header=Data(#"{"tensor":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#.utf8)
+        let fixture=withUnsafeBytes(of:UInt64(header.count).littleEndian){Data($0)}+header+Data([1])
+        for name in ["transformer-distilled","connector","text_encoder","audio_vae","vocoder",
+                     "vae_decoder_conv","vae_encoder_conv","spatial_upscaler_x2_v1_0"] {
+            try fixture.write(to:pack.appendingPathComponent(name+".safetensors"))
+        }
+        // Stub only the heavy inference tool. The launcher, worker, API and usage store run unchanged.
+        let script=#"""
+        #!/bin/sh
+        set -eu
+        case " $* " in
+          *" -W 704 -H 448 -f 73 "*) ;;
+          *" -W 512 -H 320 -f 25 "*) test -s source.png ;;
+          *) exit 1 ;;
+        esac
+        printf '\000\000\000\020ftypisom0000\000\000\000\014moovAAAA\000\000\000\001mdat\000\000\000\000\000\000\000\024BBBB' > out.mp4
+        """#
+        let tool=dir.appendingPathComponent("ltx-2-mlx")
+        for url in [tool,dir.appendingPathComponent("ffmpeg")] {
+            try script.write(to:url,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:url.path)
+        }
+        m.portEnvironment["GLIMMER_LTX_CLI"]=tool.path
+        m.portEnvironment["GLIMMER_VIDEO_PYTHON"]="/usr/bin/python3"
+        let models=Catalog.files([pack.path],defaults:false,environment:m.portEnvironment,userHome:m.portHome,useIndex:false)
+        guard models.count==1,let movie=models.first,movie.isVideo,movie.referenceLimit==1 else{throw Issue("Video model discovery")}
+        precondition(movie.videoSizes==ImageOptions.videoSizes && ImageOptions.videoSizes.count>9)
+        let config=pack.appendingPathComponent("embedded_config.json")
+        let restricted=#"{"transformer":{"supported_resolutions":["512x512","704x480","512x512",[640,512],{"width":576,"height":1024},"1024x1024","bad"],"supported_aspect_ratios":["5:4","9:16","11:7"]}}"#
+        try Data(restricted.utf8).write(to:config)
+        precondition(ImageCatalog.inspect(pack,env:m.portEnvironment,user:m.portHome)?.0.videoSizes==["640x512","576x1024"])
+        try Data(#"{"supported_sizes":["704x480"]}"#.utf8).write(to:config)
+        precondition(ImageCatalog.inspect(pack,env:m.portEnvironment,user:m.portHome)==nil)
+        try Data("{}".utf8).write(to:config)
+        let part=pack.appendingPathComponent("vocoder.safetensors")
+        try Data([1]).write(to:part)
+        precondition(ImageCatalog.inspect(pack,env:m.portEnvironment,user:m.portHome)==nil)
+        try fixture.write(to:part)
+        return movie
+    }
+
     // A sparse checkpoint and an sd-cli stand-in exercise the worker without user weights.
     @MainActor static func imageFixture(_ dir:URL,_ m:Model)throws->LocalModel {
         let file=dir.appendingPathComponent("sd-test.safetensors"),cli=dir.appendingPathComponent("sd-cli")
@@ -117,6 +271,7 @@ import Foundation
         let defaults=UserDefaults(suiteName:domain)!
         try imageNames(defaults)
         try modalities(defaults)
+        try videoSelection(defaults)
         let config=root.appendingPathComponent(UUID().uuidString+".json")
         let client=#"{"providers":{"glimmer":{"settings":{"baseURL":"http://127.0.0.1:11744/v1"},"models":{"chat":{"modelID":"Glimmer One"},"image":{"modelID":"Glimmer One","type":"image"}}}}}"#
         try Data(client.utf8).write(to:config)
@@ -135,11 +290,12 @@ import Foundation
             try? fm.removeItem(at:temp)
             defaults.removePersistentDomain(forName:domain)
         }
-        let first=temp.appendingPathComponent("Tiny.gguf"),second=temp.appendingPathComponent("Demand.gguf")
+        // Services scans running llama.cpp aliases while checking its own Tiny.gguf.
+        let first=temp.appendingPathComponent("DemandAlt.gguf"),second=temp.appendingPathComponent("Demand.gguf")
         try fm.copyItem(at:root.appendingPathComponent("Tiny.gguf"),to:first)
         try fm.copyItem(at:first,to:second)
         let a=LocalModel(backend:.gguf,name:"Demand",path:second.path)
-        let b=LocalModel(backend:.gguf,name:"Tiny",path:first.path)
+        let b=LocalModel(backend:.gguf,name:"DemandAlt",path:first.path)
         m.base=URL(fileURLWithPath:ProcessInfo.processInfo.environment["HALO_TEST_ENGINE"]!)
         m.portHome=root
         m.portEnvironment=["OPENCODE_CONFIG":root.appendingPathComponent("unused.json").path]
@@ -202,6 +358,16 @@ import Foundation
         try check(await chat(b.name,local,messages:[[:]])>=400,"Malformed chat")
         try check(m.phase == .off && m.selected?.id==a.id && m.usage.rows.isEmpty,"Unexpected cold start")
 
+        // A worker can exit between Process.run and its first readiness response.
+        // A waiting Agent needs a retryable HTTP status and an intact listener.
+        m.models.append(image)
+        m.portEnvironment["GLIMMER_IMAGE_PYTHON"]="/usr/bin/false"
+        try check(await picture(["model":image.name,"prompt":"hello"])==503,"Cold worker failure dropped the request")
+        try await wait("Failed worker released"){m.phase == .off}
+        m.portEnvironment["GLIMMER_IMAGE_PYTHON"]="/usr/bin/python3"
+        m.models.removeAll{$0.id==image.id}
+        m.apply(a)
+        try check(await ids(local)==[a.name,b.name,one] && calls(image)==0,"Failed start affected the catalog or usage")
         try check(await chat(b.name,local)==200,"Cold start with a different selection")
         guard let original=m.process,original.isRunning,m.selected?.id==b.id else{throw Issue("Wrong engine")}
         m.models.append(image)
@@ -353,7 +519,7 @@ import Foundation
             try await wait("Repeated stop"){m.phase == .off && m.process==nil}
             try check(await ids(local).contains(a.name),"Listener lost after repeated stop")
         }
-        print("12 concurrent cold-start requests and repeated stops passed")
+        print("3 rounds of 4 concurrent cold-start requests and repeated stops passed")
         // Call the same address from an external client while alternating two image engines.
         let next=temp.appendingPathComponent("sd-second.safetensors")
         try fm.linkItem(at:URL(fileURLWithPath:image.path),to:next)
@@ -415,14 +581,116 @@ import Foundation
         try check(await chat(one,remote,token)==200,"One LAN cold switch to text")
         guard let textModel=m.selected,!textModel.isImage else{throw Issue("LAN text target")}
         try check(await picture(body,base:remote,key:token)==200 && m.selected?.id==image.id,"One LAN auto image")
-        try check(await multipart(one,bytes:Data(base64Encoded:ref)!,hint:secondImage.name,base:remote,key:token)==200 && m.selected?.id==secondImage.id,"One LAN edit target")
+        // A different local client may preconnect without sending an HTTP request.
+        do {
+            let fd=socket(AF_INET,SOCK_STREAM,0)
+            try check(fd>=0,"Local preconnection socket")
+            defer {close(fd)}
+            var peer=sockaddr_in()
+            peer.sin_len=UInt8(MemoryLayout<sockaddr_in>.size)
+            peer.sin_family=sa_family_t(AF_INET)
+            peer.sin_port=UInt16(m.port).bigEndian
+            peer.sin_addr.s_addr=inet_addr("127.0.0.1")
+            let result=withUnsafePointer(to:&peer) {$0.withMemoryRebound(to:sockaddr.self,capacity:1) {
+                Darwin.connect(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))
+            }}
+            try check(result==0,"Local preconnection failed")
+            // A second connection returning its catalog confirms the relay accepted the first one.
+            try check(await ids(local).contains(one),"Local catalog unavailable during preconnect")
+            try check(m.updateBusy,"Update must still respect a preconnected client")
+            let status=try await multipart(one,bytes:Data(base64Encoded:ref)!,hint:secondImage.name,base:remote,key:token)
+            try check(status==200 && m.selected?.id==secondImage.id,"One LAN edit with a local preconnection returned \(status)")
+        }
         try check(await chat(one,remote,token)==200 && m.selected?.id==textModel.id,"One LAN return to text")
         try await wait("One LAN statistics"){calls(image,"lan")==1 && calls(secondImage,"lan")==1 && calls(textModel,"lan")==previousLAN[textModel.id,default:0]+2}
         try check(m.unifiedAccess && m.oneSharing.id==listener && m.oneSharing.access?.url==remote,"One LAN listener changed")
         try check(await ids(remote,token)==[one],"One LAN leaked catalog")
+        for localFirst in [true,false] {
+            let marker=temp.appendingPathComponent("finish")
+            try fm.removeItem(at:marker)
+            let active=Task {try await picture(body,base:localFirst ? local:remote,key:localFirst ? nil:token)}
+            try await wait("Cross-listener image activation"){m.processingRequest && m.selected?.isImage==true}
+            if localFirst {
+                let cancelled=Task {try await chat(one,remote,token)}
+                try await wait("LAN text queued"){m.oneSharing.activity.local && !m.oneSharing.activity.generating}
+                cancelled.cancel()
+                _=try? await cancelled.value
+                try await wait("LAN queue cancellation"){!m.oneSharing.activity.local}
+            }
+            let queued=Task {try await chat(one,localFirst ? remote:local,localFirst ? token:nil)}
+            try await Task.sleep(for:.milliseconds(100))
+            try check(m.selected?.isImage==true && m.processingRequest,"Interrupted active One generation")
+            try check(await ids(remote,token)==[one],"Queued switch blocked discovery")
+            try Data().write(to:marker)
+            try check(await active.value==200,"Cross-listener image response")
+            let code=try await queued.value
+            try check(code==200 && m.selected?.id==textModel.id,"Queued One text returned \(code)")
+        }
+        try await wait("Cancelled request excluded from usage"){calls(textModel,"lan")==previousLAN[textModel.id,default:0]+3}
+        print("One local/LAN switches, queue cancellation and usage OK")
+        let interrupted=Task {try await picture(body,base:remote,key:token)}
+        try await wait("In-flight engine startup"){m.selected?.isImage==true && (m.phase == .starting || m.phase == .loading)}
+        interrupted.cancel()
+        _=try? await interrupted.value
+        try await wait("Disconnected during startup"){!m.oneSharing.activity.local}
+        let retry=try await chat(one,local)
+        try check(retry==200 && m.selected?.id==textModel.id,"Request after cancelled activation returned \(retry)")
+        print("One can switch after a disconnected loading client OK")
+        let movie=try videoFixture(temp,m)
+        m.models.append(movie)
+        func video(_ body:Object,base:String?=nil,key:String?=nil)async throws->Int {
+            var req=try m.request("/videos/generations",body,at:base ?? local)
+            if let key {req.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")}
+            let (data,res)=try await m.session.data(for:req)
+            let status=(res as! HTTPURLResponse).statusCode
+            if status==200 {
+                try check(ImageResult(data,elapsed:1,video:true) != nil && ImageResult(data,elapsed:1)==nil,"Video response")
+            }
+            return status
+        }
+        let clip:Object=["model":one,"prompt":"dawn"]
+        try check(await video(clip,base:remote,key:"wrong")==401,"Unauthorized LAN video")
+        try check(await video(["model":movie.name,"prompt":"x"],base:remote,key:token)>=400,"Single ID on One LAN")
+        try check(await video(["model":one,"prompt":"x","video_model":image.name])>=400,"Wrong video hint")
+        try check(await video(["model":one,"prompt":"x","image_model":image.name])>=400,"Image hint on video")
+        try check(await picture(["model":one,"prompt":"x","video_model":movie.name])>=400,"Video hint on image")
+        try check(await video(["model":one,"prompt":"x","seconds":6])>=400 && m.selected?.id==textModel.id,"Invalid video changed model")
+        try check(await video(clip,base:remote,key:token)==200 && m.selected?.id==movie.id,"One LAN auto video")
+        try check(await picture(body,base:remote,key:token)==200 && m.selected?.isVideo==false,"Video to image")
+        try check(await video(["model":one,"video_model":movie.name,"prompt":"move","image":ref,
+                               "seconds":1,"size":"512x320"])==200 && m.selected?.id==movie.id,"Image to explicit video")
+        try await wait("Video attribution"){calls(movie)==1 && calls(movie,"lan")==1}
+        m.imageSize="512x320"
+        m.setVideoSeconds(1)
+        m.draft="dawn"
+        m.imageInputs=[Data(base64Encoded:ref)!]
+        m.send()
+        try await wait("Chat movie"){!m.generating}
+        guard let path=m.turns.last?["image"],path.hasSuffix(".mp4"),fm.fileExists(atPath:path) else{throw Issue("Video chat "+m.error)}
+        m.clearChat()
+        try check(!fm.fileExists(atPath:path),"Cleared movie left on disk")
+        try check(await chat(one,remote,token)==200 && m.selected?.id==textModel.id,"Video to text")
+        try check(m.unifiedAccess && m.localAPIURL==local && m.oneSharing.id==listener,"Video moved listener")
+        print("Video discovery, One LAN text to video to image, image to video to text, chat cleanup and usage OK")
         m.setSharing(false,one:true)
         m.stop()
         try await wait("LAN One stop"){m.phase == .off}
+        let named:Object=["model":movie.name,"prompt":"move","image":ref]
+        try check(await video(named)==200 && !m.unifiedAccess && m.selected?.id==movie.id,"Single video cold start")
+        try check(m.imageSize=="512x320" && m.videoSeconds==1,"Per-model video preferences")
+        m.setSharing(true)
+        try await wait("Single video standby"){m.access != nil}
+        guard let single=m.access?.url,let singleKey=await m.shareKeyForCopy() else{throw Issue("Missing video credential")}
+        try check(await ids(single,singleKey)==[movie.name],"Single video exposed catalog")
+        try check(await chat(one,single,singleKey)>=400,"Switched out of single video via LAN")
+        try check(await picture(named,base:single,key:singleKey)>=400,"Picture route accepted video")
+        try check(await video(clip,base:single,key:singleKey)>=400,"One ID accepted by single video")
+        try check(await video(named,base:single,key:singleKey)==200,"Authenticated single video")
+        try await wait("Single video statistics"){calls(movie,"lan")==2 && calls(movie)==3}
+        m.setSharing(false)
+        m.stop()
+        try await wait("Video stop restores One"){m.phase == .off && m.unifiedAccess}
+        print("Single video, preferences, authenticated sharing and One restoration OK")
         print("One LAN cold text, automatic generation, explicit multipart edit, text return, stable authorization and usage OK")
         print("Cold image launch, multipart validation, two image engines, stable address, One and usage OK")
         m.disableRouting()

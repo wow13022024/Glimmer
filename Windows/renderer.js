@@ -25,7 +25,8 @@ function guardPress(...ids) {
   return ()=>{pointer=space=null;};
 }
 const cancelTogglePress=guardPress('toggle');
-const cancelChatPress=guardPress('clear','send');
+const cancelContextPress=guardPress('contextControl');
+const cancelChatPress=guardPress('clear','send','attach','addImage');
 const cancelSharePress=guardPress('shareToggle','shareReset','shareLocalURL','shareURL','shareModel','shareKeyMask');
 
 function setText(el, text) {
@@ -187,12 +188,18 @@ for (const button of document.querySelectorAll('#copy, [data-copy]')) {
 const drafts = new Map();
 const attachments=new Map();
 const imageModel=()=>!!state.selected?.imageMode;
+const videoModel=()=>state.selected?.imageMode==='video';
 const canChat=()=>state.phase==='ready' || (state.phase==='off' && state.imageHistory===true);
 const imageLimit=()=>state.selected?.imageLimit ?? 1;
 let readingImages=false;
 function showAttachment() {
   const sources=state.generating ? null : attachments.get(conversationId(state.selected));
   const count=sources?.length ?? 0;
+  const hint=state.phase!=='ready' ? '模型就绪后可输入' :
+    videoModel() ? (count?'输入画面变化要求':'输入视频描述') :
+    !imageModel() ? '输入消息' : count ? '输入修改要求' :
+    state.selected.imageMode==='edit' ? '请先添加参考图' : '输入提示词';
+  setAttr($('message'),'placeholder',hint);
   const disabled=readingImages || state.generating || state.phase!=='ready';
   $('attach').toggleAttribute('hidden',!imageModel());
   $('attach').toggleAttribute('disabled',disabled);
@@ -285,9 +292,17 @@ let previewID,previewRequest=0;
 function closePreview() {
   previewRequest++;
   if (!previewID) return;
+  // Drop any delayed visibility changes caused by hiding the chat behind the player.
+  thumbnails.takeRecords();
   previewID=null;
   $('preview').hidden=true;
   $('previewImage').removeAttribute('src');
+  const player=$('previewVideo');
+  if (player.hasAttribute('src')) {
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+  }
   $('chat').hidden=!chatOpen;
   if (chatOpen) focusMessage();
 }
@@ -296,9 +311,16 @@ async function previewImage(id) {
   const request=++previewRequest;
   const src=await invoke('readImage',id);
   if (request!==previewRequest || !chatOpen || !inHistory(id)) return;
-  if (typeof src!=='string') return showNotice('无法读取图片');
+  const video=state.turns.some(turn=>turn.imageID===id && turn.video);
+  if (typeof src!=='string' || !src.startsWith(video?'data:video/mp4;base64,':'data:image/'))
+    return showNotice(video?'无法读取视频':'无法读取图片');
   previewID=id;
-  $('previewImage').src=src;
+  $('previewImage').hidden=video;
+  $('previewVideo').hidden=!video;
+  $('editImage').hidden=video;
+  setAttr($('preview'),'aria-label',video?'视频预览':'图片预览');
+  setText($('saveImage'),video?'保存视频':'保存图片');
+  $(video?'previewVideo':'previewImage').src=src;
   $('chat').hidden=true;
   $('preview').hidden=false;
   $('closeImage').focus();
@@ -308,7 +330,7 @@ function inHistory(id) {
 }
 $('closeImage').onclick=closePreview;
 $('editImage').onclick=()=>{
-  if (!previewID || !imageModel() || state.phase!=='ready' || state.generating || readingImages) return;
+  if (!previewID || $('editImage').hidden || !imageModel() || state.phase!=='ready' || state.generating || readingImages) return;
   const id=conversationId(state.selected),sources=attachments.get(id) || [];
   if (!canAddImages(sources.length+1) || !validImageBytes(sources,imageBytes($('previewImage').src))) return;
   attachments.set(id,[...sources,$('previewImage').src]);
@@ -318,7 +340,7 @@ $('editImage').onclick=()=>{
 $('saveImage').onclick=async()=>{
   const id=previewID;
   const ok=await invoke('saveImage',id);
-  if (id===previewID && typeof ok==='boolean') showNotice(ok?'图片已保存':'图片保存失败 请检查目录权限');
+  if (id===previewID && typeof ok==='boolean') showNotice(($('previewVideo').hidden?'图片':'视频')+(ok?'已保存':'保存失败 请检查目录权限'));
 };
 const nearbyThumbnails=new WeakSet(), pendingThumbnails=new WeakSet();
 function releaseThumbnail(image) {
@@ -350,6 +372,17 @@ const thumbnails=new IntersectionObserver(entries=>{
 function imageBubble(bubble,turn) {
   const ids=turn.imageIDs || [turn.imageID];
   bubble.classList.add('imageBubble');
+  if (turn.video) {
+    // Defer MP4 transfer until opened. A long history must not load every clip into the renderer.
+    const button=node('button','videoResult','预览视频');
+    const play=new Image();
+    play.src='Lucide/play.svg';
+    play.alt='';
+    button.prepend(play);
+    button.onclick=()=>previewImage(turn.imageID);
+    bubble.append(button);
+    return;
+  }
   bubble.classList.toggle('imageGrid',ids.length>1);
   for (const [index,id] of ids.slice(0,9).entries()) {
     const button=node('button','imageResult');
@@ -408,7 +441,6 @@ function updateChat(old) {
 }
 function renderChat() {
   if (!chatOpen) return;
-  setAttr($('message'),'placeholder',imageModel()?'输入提示词':'输入消息');
   showAttachment();
   transcript.render(state.turns);
   $('editImage').toggleAttribute('disabled',state.phase!=='ready' || state.generating);
@@ -488,15 +520,15 @@ function paintPhase(phase) {
 // Measure in the rendered font without changing the layout while trying candidates.
 const titleMeasure=document.createElement('canvas').getContext('2d');
 const graphemes=new Intl.Segmenter(undefined,{granularity:'grapheme'});
-function fitName(el,name) {
-  if (!el.clientWidth || !name) return name;
+function fitName(el,name,available=el.clientWidth) {
+  if (!available || !name) return name;
   const style=getComputedStyle(el);
   titleMeasure.font=style.fontWeight+' '+style.fontSize+' '+style.fontFamily;
   titleMeasure.letterSpacing=style.letterSpacing;
   titleMeasure.wordSpacing=style.wordSpacing;
   const width=text=>titleMeasure.measureText(text).width;
   const icon=el.querySelector('img');
-  const room=el.clientWidth-(icon ? icon.offsetWidth+parseFloat(getComputedStyle(icon).marginRight):0);
+  const room=available-(icon ? icon.offsetWidth+parseFloat(getComputedStyle(icon).marginRight):0);
   if (width(name)<=room) return name;
 
   // Prefer whole components on both sides, keeping decimal versions intact.
@@ -566,6 +598,7 @@ function update(next) {
   const off = phase === 'off';
   const ready = phase === 'ready';
   const changed = old.selected?.id !== selected?.id;
+  const mediaChanged=old.selected?.imageMode!==selected?.imageMode;
   if (changed || displayPhase(old.phase)!==displayPhase(phase) || !!old.borrowed!==!!borrowed)
     cancelTogglePress();
   if (changed || old.unifiedAccess!==state.unifiedAccess || old.shareEnabled!==state.shareEnabled ||
@@ -590,11 +623,15 @@ function update(next) {
   const allowContext=!$('contextControl').hidden && !generating && (off || (imageModel() && ready));
   const contextText=!selected ? '—':imageModel()?state.imageSettings.size.replace('x',' × '):contextLabel(context);
   $('contextControl').classList.toggle('imageSize',imageModel());
+  if (changed || mediaChanged || !allowContext) cancelContextPress();
   $('contextControl').toggleAttribute('disabled',!allowContext || !selected);
-  setAttr($('contextControl'),'aria-label',selected ? '选择上下文，当前 '+contextText:'尚未选择模型');
+  setAttr($('contextControl'),'aria-label',videoModel() ? '选择尺寸和时长，当前 '+contextText+'，'+state.imageSettings.seconds+' 秒':
+    selected ? '选择上下文，当前 '+contextText:'尚未选择模型');
   if (!$('contextPicker').hidden) {
     if (!allowContext || changed) closeContext();
-    else if (old.selected?.maxContext !== selected?.maxContext || old.context !== context) openContext();
+    else if (mediaChanged || old.selected?.maxContext !== selected?.maxContext || old.context !== context ||
+      Number.isInteger(old.imageSettings?.steps)!==Number.isInteger(state.imageSettings?.steps) ||
+      (videoModel() && JSON.stringify(old.selected?.videoSizes)!==JSON.stringify(selected.videoSizes))) openContext();
   }
   setContextValue($('contextText'),contextText);
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
@@ -610,7 +647,7 @@ function update(next) {
            (old.oneShareError && !state.oneShareError && noticeSource===old.oneShareError)) dismissNotice();
   checkMemoryWarning();
   $('chatToggle').toggleAttribute('disabled',!canChat() && !chatOpen);
-  const usageChanged=changed || old.selected?.usageID!==selected?.usageID || old.selected?.modelName!==selected?.modelName;
+  const usageChanged=changed || mediaChanged || old.selected?.usageID!==selected?.usageID || old.selected?.modelName!==selected?.modelName;
   if (usageChanged) invalidateUsage();
   if (usageVisible() && (usageChanged || old.scanning && !state.scanning)) {
     if (usageChanged) renderUsage();
@@ -632,6 +669,16 @@ function update(next) {
     }
   }
 }
+function fitHardware() {
+  const processor=state.hardware || '';
+  const memory=state.memoryGB ? (processor ? ' · ' : '')+state.memoryGB+' GB' : '';
+  setText($('infoMemory'),memory);
+  // Measure the entire slot so the full name can return when a folder button disappears.
+  const room=$('info').clientWidth-$('infoMemory').getBoundingClientRect().width;
+  setText($('infoText'),fitName($('infoText'),processor,room));
+  setAttr($('infoText'),'aria-label',processor);
+  setAttr($('info'),'title',processor+memory);
+}
 function renderPicker() {
   const focusedModel=document.activeElement?.modelId;
   folders = folders && state.folders.length > 0;
@@ -645,9 +692,7 @@ function renderPicker() {
   $('add').disabled=!!state.scanning;
   $('manage').hidden = folders || !state.folders.length;
   $('folderBack').hidden = !folders;
-  setText($('infoText'),state.hardware || '');
-  setText($('infoMemory'),state.memoryGB ? (state.hardware ? ' · ' : '')+state.memoryGB+' GB' : '');
-  $('info').title=$('info').textContent;
+  fitHardware();
   $('footer').querySelector('.refresh').title=off ? '刷新本机模型':'停止模型后可刷新全部目录';
   if (folders) {
     $('items').replaceChildren(...state.folders.map(path => {
@@ -867,6 +912,7 @@ async function setPreference(key,enabled) {
 }
 let settingsTop;
 $('showIdle').onclick=()=>{
+  cancelUsageReset();
   finishSwitchDrag(false);
   clearFeedback();
   settingsTop=$('settingRows').scrollTop;
@@ -888,6 +934,7 @@ $('showSettings').onclick = () => {
   $('dismissSettings').focus({preventScroll:true});
 };
 function closeSettings(back=true) {
+  cancelUsageReset();
   finishSwitchDrag(false);
   clearFeedback();
   if (!idleOptions.hidden) {
@@ -945,6 +992,12 @@ function renderUpdate(data) {
 document.addEventListener('focusout',()=>{
   if (deferredUpdate) requestAnimationFrame(()=>{if (deferredUpdate) renderUpdate(deferredUpdate);});
 });
+function cancelUsageReset() {
+  if (!$('resetUsage').disabled) return false;
+  command('cancelUsageReset');
+  return true;
+}
+$('settingRows').addEventListener('scroll',cancelUsageReset,{passive:true});
 $('resetUsage').onclick=async ({currentTarget:button})=>{
   if (button.disabled) return;
   button.disabled=true;
@@ -1101,11 +1154,12 @@ function renderUsage() {
   if (!periodPress) positionPeriod(usagePeriod);
   const empty={input:0,output:0,cache:0,calls:0};
   const {total=empty,local=empty,lan=empty,openCode=empty}=usageData?.periods[usagePeriod] ?? {};
-  const pictures=imageModel() && total.images>0 && !total.reported;
+  const video=videoModel(),unit=video?'Video':'Picture',quantity=video?' 部':' 张';
+  const pictures=imageModel() && (video || total.images>0) && !total.reported;
   if (pictures) {
-    setText($('tokenSum'),total.images>=1e6?compactCalls.format(total.images):display(total.images));
-    setText($('tokenUnit'),'Picture');
-    setAttr($('tokenSum'),'aria-description',display(total.images)+' 张');
+    setText($('tokenSum'),total.images>=1e6?compactCalls.format(total.images):display(total.images || 0));
+    setText($('tokenUnit'),unit);
+    setAttr($('tokenSum'),'aria-description',display(total.images || 0)+quantity);
   } else tokenValue($('tokenSum'),total);
   setAttr($('usageDial'),'aria-label','用量分布，'+display(total.calls)+' 次调用');
   renderUsageRing(total);
@@ -1115,11 +1169,11 @@ function renderUsage() {
   const speed=duration && amount ? amount/duration:null;
   const speedValue=$('usageSpeed'),speedRow=speedValue.parentElement;
   setText($('speedMark'),speed===null?'—':'');
-  setText(speedValue.nextElementSibling,pictures?'Picture / s':'Token / s');
-  setAttr(speedRow,'aria-label',pictures?'每秒生成图片数':'平均生成速度');
+  setText(speedValue.nextElementSibling,pictures?unit+' / s':'Token / s');
+  setAttr(speedRow,'aria-label',pictures?(video?'每秒生成视频数':'每秒生成图片数'):'平均生成速度');
   const digits=pictures && speed ? Math.min(6,Math.max(2,1-Math.floor(Math.log10(speed)))):1;
   setText(speedValue,speed===null ? '' : speed>=1e10 ? scientific.format(speed):speed.toFixed(digits));
-  const speedHint=pictures?'生成总张数除以累计耗时':imageModel() ?
+  const speedHint=pictures?(video?'视频总数除以累计耗时':'生成总张数除以累计耗时'):imageModel() ?
     (speed===null?'未提供图像输出 Token':estimate || total.imageEstimate ?
       '按图像输出 Token 和累计生成耗时估算':'图像输出 Token 除以累计生成耗时'):
     (estimate?'平均生成速度，含按流式输出时间估算的结果':'平均生成速度，仅统计有生成时长的请求');
@@ -1138,7 +1192,7 @@ function renderUsage() {
     const calls=node('span','',n<1e8 ? display(n).padStart(2,'0'):(n>=1e15 ? scientific:compactCalls).format(n));
     calls.setAttribute('aria-label',display(n)+' 次调用');
     const picturesUsed=count.images || 0;
-    const amount=pictures || (picturesUsed && !count.reported) ? node('span','',(picturesUsed>=1e6?compactCalls.format(picturesUsed):display(picturesUsed))+' 张'):
+    const amount=pictures || (picturesUsed && !count.reported) ? node('span','',(picturesUsed>=1e6?compactCalls.format(picturesUsed):display(picturesUsed))+quantity):
       tokenValue(node('span',''),count);
     el.append(label,calls,amount);
     list.append(el);
@@ -1408,7 +1462,10 @@ async function submit() {
   if (state.phase !== 'ready' || state.generating || sending || clearing) return;
   if (readingImages) return showNotice('请等待参考图片读取完成');
   const field = $('message'), draft = field.value, text = draft.trim();
-  if (!text) return;
+  if (!text) {
+    if (imageModel()) showNotice(videoModel()?'请输入视频描述':'请输入图片描述');
+    return;
+  }
   const model = conversationId(state.selected);
   const sources=attachments.get(model),useImage=imageModel();
   if (useImage && state.selected.imageMode==='edit' && !sources) return showNotice('请先添加参考图片');
@@ -1473,7 +1530,9 @@ document.addEventListener('keydown',e => {
       e.preventDefault();
       if (switchDrag) finishSwitchDrag(false);
       else if (!$('aboutPanel').hidden) closeAbout();
-      else if (!$('settingsPanel').hidden) closeSettings();
+      else if (!$('settingsPanel').hidden) {
+        if (!cancelUsageReset()) closeSettings();
+      }
       else closeShare();
     }
     return;
@@ -1518,19 +1577,34 @@ function closeContext() {
 }
 $('dismissContext').onclick = closeContext;
 $('contextControl').onclick = openContext;
+function aspectRatio(width,height) {
+  let a=width,b=height;
+  while (b) [a,b]=[b,a%b];
+  return width/a+':'+height/a;
+}
 function openImageOptions() {
   const settings={...state.imageSettings,id:state.selected.id};
   $('main').inert=true;
   $('contextLimit').hidden=true;
   $('contextPicker').hidden=false;
   const check=icon('ok','check');
-  $('imageSizes').replaceChildren(...imageSizeChoices.map(size=>{
+  const video=videoModel();
+  $('imageOptions').classList.toggle('video',video);
+  setAttr($('imageSizes'),'aria-label',video?'视频尺寸':'图片尺寸');
+  const sizes=video ? state.selected.videoSizes ?? modelDisplay.videoSizes:imageSizeChoices;
+  $('imageSizes').replaceChildren(...sizes.map(size=>{
     const button=node('button','glass',size.replace('x',' × '));
-    const [width,height]=size.split('x').map(Number),scale=30/Math.max(width,height);
+    const [width,height]=size.split('x').map(Number);
+    const scale=video ? Math.min(28/width,24/height):30/Math.max(width,height);
     const shape=document.createElement('i');
     shape.style.width=width*scale+'px';
     shape.style.height=height*scale+'px';
-    button.prepend(shape);
+    if (video) {
+      const ratio=node('span','',aspectRatio(width,height));
+      button.setAttribute('aria-label',ratio.textContent.replace(':',' 比 ')+'，'+button.textContent);
+      ratio.prepend(shape);
+      button.prepend(ratio);
+    } else button.prepend(shape);
     button.setAttribute('aria-pressed',String(size===settings.size));
     if (size===settings.size) button.append(check);
     button.onclick=()=>{
@@ -1541,15 +1615,17 @@ function openImageOptions() {
     };
     return button;
   }));
-  $('imageSteps').parentElement.hidden=!Number.isInteger(settings.steps);
+  $('imageSteps').parentElement.hidden=video || !Number.isInteger(settings.steps);
   $('imageStrength').parentElement.hidden=state.selected.imageMode!=='strength';
-  for (const [id,key,factor] of [['imageSteps','steps',1],['imageStrength','strength',100]]) {
+  $('videoSeconds').parentElement.hidden=!video;
+  $('imageOptions').classList.toggle('singleSlider',video || $('imageSteps').parentElement.hidden!==$('imageStrength').parentElement.hidden);
+  for (const [id,key,factor] of [['imageSteps','steps',1],['imageStrength','strength',100],['videoSeconds','seconds',1]]) {
     const range=$(id);
     if (range.parentElement.hidden) continue;
     range.value=Math.round(settings[key]*factor);
     range.oninput=()=>{
       settings[key]=Number(range.value)/factor;
-      range.nextElementSibling.value=key==='steps' ? range.value.padStart(2,'0'):range.value+'%';
+      range.nextElementSibling.value=key==='seconds' ? range.value+' 秒':key==='steps' ? range.value.padStart(2,'0'):range.value+'%';
     };
     range.oninput();
     range.onchange=()=>invoke('imageSettings',settings);
@@ -1719,6 +1795,7 @@ $('message').onkeydown = e => {
 function refitNames() {
   fitBadges();
   fitPanelNames();
+  if (!$('picker').hidden) fitHardware();
   if (!$('sharePanel').hidden) refreshShareInfo();
 }
 function receive(event,data) {
@@ -1761,6 +1838,10 @@ function receive(event,data) {
 let modelDisplay;
 if (chatWindow) {
   document.title='Glimmer · 本地对话';
+  // Minimizing or hiding the parent does not collapse the chat window.
+  document.addEventListener('visibilitychange',()=>{
+    if (document.hidden && previewID) $('previewVideo').pause();
+  });
   $('titlebar').hidden=$('homeViewport').hidden=true;
   const viewport=$('turns');
   let oldHeight=0;

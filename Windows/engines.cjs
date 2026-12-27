@@ -227,15 +227,16 @@ async function mistralTemplate(dir,config) {
 async function safetensors(dir,config,active,mistral) {
     const name=folderName(dir);
     const arch=[config.model_type,config.text_config?.model_type,config.architectures?.[0]].join(' ');
-    let capabilities=config.vision_config?['文本','视觉']:['文本'];
+    let capabilities;
     if (mistral) {
         if (auxiliary.test(name)) return;
         const template=await mistralTemplate(dir,config);
         if (!template) return;
-        capabilities=features({chat_template:template,vision_config:config.vision_config});
+        capabilities=features({...config,chat_template:template});
     } else if (!seppiaModel([name,config._name_or_path,config.name_or_path]) ||
         !/qwen4|qwen3[._]?[56]_?moe|nemochonk|inkling|muse|glimmer/i.test(arch) ||
         config.quantization?.group_size) return;
+    else capabilities=features({type:'llm',...config});
     if (!await size(path.join(dir,'tokenizer.json'))) return;
     const index=await optionalJSON(path.join(dir,'model.safetensors.index.json'),16*MiB);
     const map=index?.weight_map;

@@ -1568,6 +1568,38 @@ test('本机客户端读到流式结束标记即关闭连接时仍计量一次�
     }
 });
 
+for (const shared of [false,true]) test((shared?'共享':'本机')+'完整 SSE 结束事件释放等待队列，不等上游关闭 HTTP',async t=>{
+    let ended=false,release;
+    const {b,chat}=await local(t,({stream},res)=>{
+        if (!stream) return res.end('{"choices":[{"message":{"content":"next"}}]}');
+        res.on('close',()=>ended=true);
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        res.write('data: {"choices":[{"finish_reason":"stop"}]}\r\n\r\n');
+        release=()=>{
+            res.write('data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\r\n\r\ndata: [DO');
+            setImmediate(()=>res.write('NE]\r\n\r\n'));
+        };
+        // The engine has finished but deliberately never sends HTTP EOF.
+    });
+    if (shared) await b.invoke('share',true);
+    const signal=AbortSignal.timeout(2000);
+    const first=await (shared ? chat({stream:true},{signal}):fetch(b.s.endpoint+'/v1/chat/completions',{
+        method:'POST',headers:{'Content-Type':'application/json'},signal,
+        body:JSON.stringify({model:'local-a',messages:[{role:'user',content:'hi'}],stream:true})}));
+    assert.equal(first.status,200);
+    const behind=shared ? chat({},{signal}):null;
+    release();
+    const text=await first.text();
+    assert.match(text,/finish_reason/);
+    assert.match(text,/data: \[DONE\]\r\n\r\n$/);
+    assert(!text.includes('usage'));
+    await wait(()=>ended);
+    const next=await (behind || localPost(b.s.endpoint,'local-b'));
+    assert.equal((await next.json()).choices[0].message.content,'next');
+    const counts=b.usage.rows.find(r=>r.source===(shared?'lan':'chat')).values;
+    assert.deepEqual([counts.reported,counts.input,counts.output],[1,7,2]);
+});
+
 test('首次成功共享后独立保存端口，重启复用，已固定的端口被占用时不漂移',async t=>{
     const {b,make,attempts,conflict,dir}=await local(t);
     conflict();
@@ -1621,6 +1653,32 @@ function localPost(base,model,fields={},route='/v1/chat/completions',headers={})
     return fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json',...headers},
         body:JSON.stringify({model,messages:[{role:'user',content:'hello'}],...fields})});
 }
+
+for (const shared of [false,true]) test((shared?'共享':'本机')+'回复已发送但连接延迟关闭时可切换模型，计量仅一次',async t=>{
+    const {b,chat,base}=await local(t);
+    if (shared) await b.invoke('share',true);
+    const endpoint=b.s.endpoint,original=b.s.selected;
+    const port=Number(new URL(shared ? base():endpoint).port);
+    const emit=http.ServerResponse.prototype.emit;
+    let close;
+    t.mock.method(http.ServerResponse.prototype,'emit',function(event,...args) {
+        if (!close && event==='close' && this.writableFinished && this.req.socket.localPort===port) {
+            close=()=>emit.call(this,event,...args);
+            return true;
+        }
+        return emit.call(this,event,...args);
+    });
+    try {
+        const reply=await (shared ? chat():localPost(endpoint,'local-a'));
+        assert.equal((await reply.json()).choices[0].message.content,'ok');
+        await wait(()=>!!close);
+        assert.equal((await localPost(endpoint,'local-b')).status,200);
+        assert.equal(b.s.selected.name,'local-b');
+    } finally {close?.();}
+    const counts=b.usage.snapshot(original).periods[0];
+    assert.equal(counts[shared?'lan':'local'].calls,1);
+    assert.equal(counts.total.calls,1);
+});
 
 test('冷启动只接受有效的生成请求 同一 ID 共用一次加载 切换保留首个请求与启动偏好',async t=>{
     const gate=Promise.withResolvers(),owned={events:[],wait:gate.promise};
@@ -1803,6 +1861,171 @@ test('启动失败或引擎退出后恢复 One 预检失败保留已有模式',a
     assert(!b.s.unifiedAccess);
     await b.stop(null,true);
     assert(b.s.unifiedAccess && b.s.phase==='off' && b.s.endpoint===base);
+});
+
+test('Agent 的空工具结果可唤醒模型，缺失或不匹配的调用 ID 不唤醒',async t=>{
+    const {b,calls}=await local(t,null,false);
+    const assistant={role:'assistant',content:null,tool_calls:[{id:'call1',type:'function',function:{name:'run',arguments:'{}'}}]};
+    const post=tool_call_id=>localPost(b.s.endpoint,'Glimmer One',{
+        messages:[assistant,{role:'tool',content:'',tool_call_id}]});
+    assert.equal((await post('missing')).status,400);
+    assert.equal((await post(undefined)).status,400);
+    assert.equal(b.s.phase,'off');
+    assert.equal((await post('call1')).status,200);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].payload.messages[1].content,'');
+});
+
+test('Agent 可预检 Glimmer One 并按工具需求选模型，局域网不暴露单模型',async t=>{
+    const {b,send,chat,calls}=await local(t);
+    const model='Glimmer One',detail='/v1/models/Glimmer%20One',base=b.s.endpoint;
+    const {features}=require('../Windows/model-metadata.cjs');
+    assert.deepEqual(features({capabilities:{tools:false,tool_calling:true},supported_parameters:['tools'],
+        chat_template:'tools and tool_calls'}),['文本']);
+    b.s.models.find(m=>m.name==='local-b').capabilities=features({capabilities:['text','tool_use','tool_calling','function_calling']});
+    const tools=[{type:'function',function:{name:'read',parameters:{type:'object'}}}];
+    const request=async extra=>fetch(base+'/v1/chat/completions',{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({model,messages:[{role:'user',content:'check'}],...extra})});
+    const catalog=await (await fetch(base+'/v1/models')).json();
+    const one=catalog.data.find(m=>m.id===model);
+    assert.equal(one.capabilities.tools,true);
+    assert.deepEqual(await (await fetch(base+detail)).json(),one);
+    for (const row of catalog.data) {
+        assert.deepEqual(await (await fetch(base+'/v1/models/'+encodeURIComponent(row.id))).json(),row);
+    }
+    assert.equal((await fetch(base+'/v1/models/%FF')).status,404);
+    assert.deepEqual((await (await fetch(base+'/models')).json()).data,catalog.data);
+    assert.equal((await fetch(base+'/v1/models/missing')).status,404);
+    assert.equal(b.s.unifiedAccess,false);
+    assert.equal(calls.length,0);
+    assert.equal((await request({tools,model:'local-a'})).status,200);
+    assert.equal((await request({tools,tool_choice:'none'})).status,200);
+    assert.equal((await request({tools:[]})).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a','local-a','local-a']);
+    await b.invoke('oneShare',true);
+    const token=b.shareKey(true);
+    assert.equal((await send(detail,{token:'wrong'})).status,401);
+    assert.equal((await send('/v1/models/local-b',{token})).status,404);
+    assert.deepEqual((await (await send(detail,{token})).json()).supported_parameters,['tools']);
+    assert.equal(b.s.selected.name,'local-a');
+    assert.equal((await chat({model,tools},{token})).status,200);
+    assert.equal(calls.at(-1).payload.model,'local-b');
+    assert.deepEqual(calls.at(-1).payload.tools,tools);
+    assert.equal(b.s.selected.name,'local-b');
+});
+
+test('本机流式回复即使漏报类型也要及时输出首帧，并正确识别实际为 JSON 的回复',{timeout:8000},async t=>{
+    const {b}=await local(t,({type},res)=>{
+        if (type==='json') return res.end(JSON.stringify({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:1,completion_tokens:2}}));
+        if (type) res.setHeader('Content-Type',type);
+        res.write('da');
+        setImmediate(()=>res.write('ta: {"choices":[{"delta":{"content":"开始"}}]}\n\n'));
+    });
+    for (const type of [null,'application/json','text/plain','json']) {
+        const res=await fetch(b.s.endpoint+'/v1/chat/completions',{method:'POST',signal:AbortSignal.timeout(1500),
+            headers:{'Content-Type':'application/json'},body:JSON.stringify({type,stream:true})});
+        if (type==='json') {
+            assert.equal((await res.json()).usage.completion_tokens,2);
+        } else {
+            assert.match(res.headers.get('content-type'),/event-stream/);
+            const reader=res.body.getReader();
+            assert.match(Buffer.from((await reader.read()).value).toString(),/开始/);
+            await reader.cancel();
+        }
+    }
+    assert.equal((await b.usageReport(false)).periods[2].local.calls,1);
+});
+
+test('One 同一文本模型可并发，排队后失效的空请求不能切回旧模型',{timeout:6000},async t=>{
+    const {alias,openLocal}=require('../Windows/lan.cjs');
+    const text={id:'t',name:'text',backend:'Ollama'},film={id:'v',name:'clip',backend:'Diffusers',imageMode:'video'};
+    const state={models:[text,film],selected:text,one:true,recent:[],ready:true};
+    const batch=Promise.withResolvers(),video=Promise.withResolvers(),calls=[];
+    const close=await openLocal({port:0,snapshot:()=>state,activate:async item=>{
+        calls.push(item.id);
+        if (item===text) await batch.promise;
+        else {await video.promise;state.selected=film;}
+        throw Error('probe');
+    }});
+    t.after(()=>{batch.resolve();video.resolve();close();});
+    const send=(route,body)=>fetch('http://127.0.0.1:'+close.port+'/v1/'+route,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:alias,...body})
+    });
+    const chats=Array.from({length:6},()=>send('chat/completions',{messages:[{role:'user',content:'hi'}]}));
+    await wait(()=>calls.length===chats.length);
+    batch.resolve();
+    assert((await Promise.all(chats)).every(res=>res.status===502));
+    const pending=send('videos/generations',{prompt:'clip'});
+    await wait(()=>calls.at(-1)==='v');
+    const empty=send('chat/completions',{messages:[]});
+    await delay(40);
+    video.resolve();
+    assert.equal((await pending).status,502);
+    assert.equal((await empty).status,400);
+    assert.deepEqual(calls,['t','t','t','t','t','t','v']);
+});
+
+test('One 视频任务不重叠，短对话可提前一次，连续对话不会饿死视频',{timeout:6000},async t=>{
+    const {alias,openLocal}=require('../Windows/lan.cjs');
+    const text={id:'t',name:'text',backend:'Ollama'},film={id:'v',name:'clip',backend:'Diffusers',imageMode:'video'};
+    const state={models:[text,film],selected:text,one:true,recent:[]};
+    const gate=Promise.withResolvers(),calls=[];
+    const close=await openLocal({port:0,snapshot:()=>state,activate:async item=>{
+        calls.push(item.id);
+        await gate.promise;
+        throw Error('probe');
+    }});
+    t.after(()=>{gate.resolve();close();});
+    const base='http://127.0.0.1:'+close.port+'/v1';
+    const send=video=>fetch(base+(video?'/videos/generations':'/chat/completions'),{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:alias,...(video?{prompt:'clip'}:{messages:[{role:'user',content:'hi'}]})})
+    });
+    const pending=[send(true)];
+    await wait(()=>calls.length>0);
+    pending.push(send(true));
+    await delay(40);
+    pending.push(send(false),send(false));
+    await delay(40);
+    assert.deepEqual(calls,['v']);
+    assert.equal((await fetch(base+'/models')).status,200);
+    assert.equal((await send(false)).status,429);
+    gate.resolve();
+    assert((await Promise.all(pending)).every(res=>res.status===502));
+    assert.deepEqual(calls,['v','t','v','t']);
+});
+
+test('One 带图提问在唤醒前跳过纯文本和生图模型，保留能力未知的本机模型与显式选择',async t=>{
+    const {alias,openLocal}=require('../Windows/lan.cjs');
+    const text={id:'t',name:'text',backend:'Ollama',capabilities:['文本','工具']};
+    const unknown={...text,id:'u',name:'unknown',capabilities:[]};
+    const visual={...text,id:'v',name:'vision',capabilities:['视觉']};
+    const models=[text,{id:'g',name:'gen',backend:'Diffusers',imageMode:'both'}];
+    const calls=[];
+    const stop=await openLocal({port:0,snapshot:()=>({models,selected:text,one:true,recent:[]}),
+        activate:async item=>{calls.push(item.id);throw Error('probe');}});
+    t.after(stop);
+    const url='data:image/png;base64,AA==';
+    const requests=[
+        ['/v1/chat/completions',{messages:[{role:'user',content:[{type:'image_url',image_url:{url}}]}]}],
+        ['/v1/responses',{input:[{type:'input_image',image_url:url}]}],
+        ['/api/chat',{messages:[{role:'user',content:'看图',images:['AA==']}]}],
+        ['/api/generate',{prompt:'看图',images:['AA==']}]
+    ];
+    async function send([route,body],model=alias) {
+        const res=await fetch('http://127.0.0.1:'+stop.port+route,{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model,...body})});
+        await res.text();
+        return res.status;
+    }
+    for (const req of requests) assert.equal(await send(req),404);
+    assert.deepEqual(calls,[]);
+    models.push(unknown);
+    for (const req of requests) await send(req);
+    models.push(visual);
+    for (const req of requests) await send(req);
+    await send(requests[0],text.name);
+    assert.deepEqual(calls,['u','u','u','u','v','v','v','v','t']);
 });
 
 test('One 局域网带图对话仅允许内嵌图片 优先视觉模型 不暴露内部名称',async t=>{

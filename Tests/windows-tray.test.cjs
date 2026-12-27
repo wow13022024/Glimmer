@@ -91,7 +91,7 @@ async function fixture({system={},execPath,backend,shell,dialog}={}) {
         nativeImage:{createFromPath:()=>({resize(){}})}};
     vm.runInNewContext(fs.readFileSync(main,'utf8'),{
         require:m=>m==='electron'?electron:m==='./backend.cjs'?{Backend:backend || Backend}:require('node:module').createRequire(main)(m),
-        __dirname:path.dirname(main),process:{resourcesPath:__dirname,execPath},setTimeout,clearTimeout
+        __dirname:path.dirname(main),process:{resourcesPath:__dirname,execPath},setTimeout,clearTimeout,AbortController
     },{filename:main});
     await launch;
     const rightClick=(x=-100,y=720)=>{
@@ -503,6 +503,7 @@ test('重置统计仅主窗口可请求，默认取消，拒绝重复确认和�
         assert.equal(win,main);
         assert.equal(options.message,'重置所有模型的用量统计？');
         assert.equal(options.detail,'此操作无法撤销');
+        assert.equal(options.noLink,true);
         assert.deepEqual([...options.buttons],['取消','重置']);
         assert.equal(options.defaultId,0);
         assert.equal(options.cancelId,0);
@@ -519,6 +520,31 @@ test('重置统计仅主窗口可请求，默认取消，拒绝重复确认和�
     assert.deepEqual(calls,[]);
     await Promise.all([invoke('resetUsage'),invoke('resetUsage')]);
     assert.equal(dialogs,3);
+    assert.deepEqual(calls,['resetUsage']);
+});
+
+test('取消或隐藏设置页会撤回统计重置确认，延迟返回的确认失效',async()=>{
+    let signal,rejectOnCancel=false;
+    const {invoke,command,main,calls}=await fixture({dialog:{async showMessageBox(win,options){
+        signal=options.signal;
+        if(rejectOnCancel){
+            await Promise.resolve();
+            signal.throwIfAborted();
+        }
+        return {response:1};
+    }}});
+    main.show();
+    for(const cancel of [()=>command('cancelUsageReset'),()=>main.hide(),()=>main.minimize()]){
+        const pending=invoke('resetUsage');
+        assert(!signal.aborted);
+        cancel();
+        assert(signal.aborted);
+        await pending;
+        rejectOnCancel=true;
+        main.restore();main.show();
+    }
+    assert.deepEqual(calls,[]);
+    await invoke('resetUsage');
     assert.deepEqual(calls,['resetUsage']);
 });
 

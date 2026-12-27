@@ -18,7 +18,7 @@ const chatHeight=350;
 const chatActions=new Set(['state','send','cancel','clear','readImage','thumbnail','saveImage']);
 const actions=new Set(['state','initialize','scan','addService','select','context','imageSettings','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','resetUsage','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
 let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
-let chat=null,chatOpen=false,chatReady=false,confirmingReset=false;
+let chat=null,chatOpen=false,chatReady=false,confirmingReset;
 let trayIcon, trayPhase='', trayStatus='', trayBorrowed=false, trayStopTimer, popup, taskbarHidden=false;
 const phases={off:'已停止',loading:'正在加载',ready:'运行中',stopping:'正在停止'};
 function loginItem(enabled){
@@ -252,16 +252,18 @@ function bind(){
                 try{
                     const bytes=await album.read(arg);
                     if(stale())return;
+                    const video=current.turns.some(t=>t.imageID===arg && t.video);
                     if(action==='thumbnail'){
+                        if(video)return;
                         const image=nativeImage.createFromBuffer(bytes);
                         const {width,height}=image.getSize();
                         return image.resize(width>=height ? {width:336}:{height:336}).toDataURL();
                     }
                     const jpeg=bytes[0]===255 && bytes[1]===216;
-                    if(action==='readImage')return 'data:image/'+(jpeg?'jpeg':'png')+';base64,'+bytes.toString('base64');
-                    const extensions=jpeg?['jpg','jpeg']:['png'];
-                    const save=await dialog.showSaveDialog(chat,{title:'保存图片',defaultPath:'Glimmer-'+arg.slice(0,8)+'.'+extensions[0],
-                        filters:[{name:jpeg?'JPEG 图片':'PNG 图片',extensions}]});
+                    if(action==='readImage')return 'data:'+(video?'video/mp4':jpeg?'image/jpeg':'image/png')+';base64,'+bytes.toString('base64');
+                    const extensions=video?['mp4']:jpeg?['jpg','jpeg']:['png'];
+                    const save=await dialog.showSaveDialog(chat,{title:video?'保存视频':'保存图片',defaultPath:'Glimmer-'+arg.slice(0,8)+'.'+extensions[0],
+                        filters:[{name:video?'MP4 视频':jpeg?'JPEG 图片':'PNG 图片',extensions}]});
                     if(save.canceled || stale())return null;
                     if(!extensions.some(ext=>save.filePath?.toLowerCase().endsWith('.'+ext)))return false;
                     await require('node:fs/promises').writeFile(save.filePath,bytes);
@@ -270,8 +272,8 @@ function bind(){
             }
             if(action==='clear' && album && !current.generating){
                 const {response}=await dialog.showMessageBox(chat,{
-                    type:'warning',title:'清空对话',message:'清空此模型的对话和图片？',
-                    detail:'将删除本次会话和旧版保存的图片记录、临时文件及草稿。导入的原图和另存副本会保留。',buttons:['取消','清空'],defaultId:0,cancelId:0
+                    type:'warning',title:'清空对话',message:current.selected.imageMode==='video'?'清空此模型的对话和视频？':'清空此模型的对话和图片？',
+                    detail:'将删除本次会话和旧版记录、临时文件及草稿。导入的原图和另存副本会保留。',buttons:['取消','清空'],defaultId:0,cancelId:0
                 });
                 if(response!==1 || stale())return;
             }
@@ -287,14 +289,19 @@ function bind(){
         if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
         if(action==='resetUsage'){
             if(confirmingReset)return;
-            confirmingReset=true;
+            const pending=confirmingReset=new AbortController();
             try{
                 const {response}=await dialog.showMessageBox(win,{
-                    type:'warning',title:'重置统计数据',message:'重置所有模型的用量统计？',detail:'此操作无法撤销',
-                    buttons:['取消','重置'],defaultId:0,cancelId:0
+                    type:'warning',title:'重置统计数据',message:'重置所有模型的用量统计？',detail:'此操作无法撤销',noLink:true,
+                    buttons:['取消','重置'],defaultId:0,cancelId:0,signal:pending.signal
                 });
-                if(response!==1 || shuttingDown || !trusted(e))return;
-            }finally{confirmingReset=false;}
+                // Even if a native confirmation arrives late, a dismissed page cannot clear data.
+                if(response!==1 || pending.signal.aborted || shuttingDown || !trusted(e))return;
+                return mainState(await backend.invoke(action));
+            }catch(error){
+                if(pending.signal.aborted && error?.name==='AbortError')return;
+                throw error;
+            }finally{confirmingReset=null;}
         }
         if(action==='resetShareKey' || action==='resetOneShareKey'){
             const one=action==='resetOneShareKey';
@@ -325,6 +332,7 @@ function bind(){
         if(!trusted(e))return;
         switch(cmd){
             case 'chat':return setChat(value);
+            case 'cancelUsageReset':return confirmingReset?.abort();
             case 'modelRules':return require('./model-metadata.cjs').rules;
             case 'about':return {version:appVersion(),project,feedback};
             case 'openProject':return shell.openExternal(project);
@@ -403,7 +411,10 @@ async function launch(){
     win.on('close',e=>{if(!finished){e.preventDefault();closeWindow();}});
     win.on('focus',()=>{backend.syncLoginItem();updater?.replay();});
     for(const event of ['move','resize','restore','show'])win.on(event,()=>placeChat());
-    for(const event of ['hide','minimize'])win.on(event,()=>chat?.hide());
+    for(const event of ['hide','minimize'])win.on(event,()=>{
+        confirmingReset?.abort();
+        chat?.hide();
+    });
     for(const event of ['display-metrics-changed','display-removed'])screen.on(event,()=>placeChat());
     win.once('ready-to-show',show);
     nativeTheme.on('updated',updatePopup);

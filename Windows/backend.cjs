@@ -6,23 +6,21 @@ const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const os = require('node:os');
-const http = require('node:http');
-const net = require('node:net');
 const {randomBytes,createHash} = require('node:crypto');
-const {spawn,execFile} = require('node:child_process');
 const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
-const {Activation,waitForExit}=require('./lifecycle.cjs');
+const {Activation,launchChild,stopChild}=require('./lifecycle.cjs');
+const {OneQueue}=require('./scheduler.cjs');
 const strata=require('./strata.cjs');
 const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,entry,cleanName,key,validLimit,contextLimit,rules:{ggufTypes}}=require('./model-metadata.cjs');
 const {ggufHeader,readGGUF,inspectGGUF,ggufTitle,nonChatName,auxiliary}=require('./gguf.cjs');
 const images=require('./images.cjs');
 const direct=require('./engines.cjs');
 const {locations,localPath}=require('./discovery.cjs');
-const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,alias,network,sharePort,multilineJSON}=require('./lan.cjs');
+const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,network,sharePort}=require('./lan.cjs');
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
-const HOST = '127.0.0.1';
-const catalogVersion=5;
+const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
+const catalogVersion=6;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
 const profileEngines=new Map([[ST,strata],['PolyStrata',forks],['ProjectMaya',forks]]);
@@ -31,8 +29,6 @@ const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
 const fileEngines=new Set(['InferSSD','Basalt-Ada','mistral.rs']);
 const saveError = '未能保存模型偏好，请检查应用数据目录权限。';
-const interruptedReply = '模型回复中断，请重试。';
-const authError='本机引擎拒绝接入 请选本地模型启动';
 const authVariables=new Map([['polystrata','STRATA_API_KEY'],['projectmaya','MAYA_API_KEY'],
     ['basalt-ada','BASALT_ADA_API_KEY'],['inferssd','LLAMA_API_KEY']]);
 const validServiceKey=value=>typeof value==='string' && /^[!-~]{1,4096}$/.test(value);
@@ -148,7 +144,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
         const m=entry(plan.backend,plan.name,plan.file,plan.size);
         m.maxContext=plan.maxContext;
         m.quant=plan.quant;
-        entries.set(m.id,readMetadata(m,{type:'llm',vision_config:plan.vision}));
+        entries.set(m.id,readMetadata(m,{type:'llm',capabilities:{vision:plan.vision}}));
     }
     let remaining=100000;
     const imageRuntimes=new Map();
@@ -165,6 +161,13 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
     async function add(file) {
         const leaf=path.basename(file),kind=candidate(leaf);
         if (!active() || !headers[kind]) return;
+        // A standalone SD.cpp checkpoint can share its filename with an LLM or a pipeline component.
+        if (/^model\.safetensors$/i.test(leaf)) {
+            const dir=path.dirname(file);
+            if (/^(?:transformer|unet|text_encoders?(?:_[23])?|vae|loras|diffusion_models|blobs)$/i.test(path.basename(dir)) ||
+                await fsp.lstat(path.join(dir,'config.json')).catch(()=>null) ||
+                await fsp.lstat(file+'.index.json').catch(()=>null)) return;
+        }
         const real=await fsp.realpath(file).catch(()=>null);
         if (!localPath(real)) return;
         // Two HF snapshots can link to the same config blob but different weights.
@@ -178,14 +181,13 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
         if (kind==='image') {
             m=await images.inspect(file,active);
             if (!m || !active()) return;
-            if (!imageRuntimes.has(m.backend))
-                imageRuntimes.set(m.backend,await images.runtime(home,env,m.backend));
-            if (!imageRuntimes.get(m.backend)) return incomplete(m.backend);
+            const kind=images.runtimeKey(m);
+            if (!await images.runtime(home,env,kind,undefined,{path:m.path,scan:imageRuntimes})) return incomplete(kind);
         } else if (plan) {
             m=entry(ST,plan.name,file,plan.size);
             m.maxContext=plan.maxContext;
             m.quant=plan.quant;
-            readMetadata(m,{type:'llm',vision_config:plan.vision});
+            readMetadata(m,{type:'llm',capabilities:{vision:plan.vision}});
         } else if (plan===null || strata.prepared.test(real) || /\.strata$/i.test(file)) {
             return incomplete();
         } else {
@@ -232,7 +234,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
                 // Match the indexer: only probe a config next to weights or a shard index.
                 if (safetensors && /^model\.safetensors(?:\.index\.json)?$/i.test(child.name))
                     await add(path.join(dir,'config.json'));
-                else if (!/^config\.json$/i.test(child.name) && candidate(child.name)) await add(file);
+                if (!/^config\.json$/i.test(child.name) && candidate(child.name)) await add(file);
                 continue;
             }
             if (!child.isFile()) continue;
@@ -328,11 +330,13 @@ async function localRepository(item,manifest,active=()=>true) {
 }
 
 function localChat(item) {
-    const output=item?.architecture?.output_modalities ?? item?.output_modalities;
-    if (Array.isArray(output) && output.length && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
-    const excluded=/^(?:(?:text[-_])?embeddings?|feature[-_]extraction|decision|rerank(?:er|ing)?|tts|asr|speech[-_]to[-_]text|automatic[-_]speech[-_]recognition|text[-_]to[-_](?:speech|image)|image[-_]generation|transcription)$/i;
+    const output=item?.architecture?.output_modalities ?? item?.output_modalities ??
+        item?.modalities?.output ?? item?.capabilities?.output;
+    const declared=Array.isArray(output) && output.length>0;
+    if (declared && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
+    const excluded=/^(?:(?:text[-_])?embeddings?|feature[-_]extraction|decision|rerank(?:er|ing)?|tts|asr|speech[-_]to[-_]text|automatic[-_]speech[-_]recognition|text[-_]to[-_](?:speech|image|video)|image[-_]to[-_](?:image|video)|(?:image|video)[-_]generation|transcription)$/i;
     if (excluded.test(item?.type) || excluded.test(item?.task) ||
-        (Array.isArray(item?.capabilities) && item.capabilities.length && item.capabilities.every(c=>excluded.test(c))) ||
+        (!declared && Array.isArray(item?.capabilities) && item.capabilities.length && item.capabilities.every(c=>excluded.test(c))) ||
         /^(?:failed|error)$/i.test(item?.status?.value ?? item?.status ?? item?.state)) return false;
     if ((profileAPI(item?.apiEngine) || profileAPI(item?.owned_by)) && item.alias_of) return false;
     if (typeof item?.id==='string' && nonChatName.test(path.win32.basename(item.id))) {
@@ -449,104 +453,8 @@ function combine(files, api, studio, compatible, previous=[]) {
     return [...models.values()].sort((a,b)=>modelOrder.compare(a.modelName || a.name,b.modelName || b.name) || a.backend.localeCompare(b.backend));
 }
 
-// Each request owns a fresh socket. Never follow redirects, proxy, or trust model-provided hosts.
-function request(port, route, body, {signal, timeout=240000, stream, upstreamKey}={}) {
-    return new Promise((resolve,reject)=>{
-        const headers=body ? {'Content-Type':'application/json'} : {};
-        if (upstreamKey) headers.Authorization='Bearer '+upstreamKey;
-        const req = http.request({host:HOST, family:4, port, path:route, agent:false, signal,
-            method: body ? 'POST':'GET', headers
-        }, async res=>{
-            try {
-                const ok = res.statusCode === 200;
-                let buffer='',document;
-                res.setEncoding('utf8');
-                for await (const part of res) {
-                    buffer += part;
-                    if (buffer.length > 16*1024*1024) throw new NoticeError('本机服务返回内容过大。');
-                    // Inspect the first complete line only. Engines can label NDJSON as JSON
-                    // or ignore stream:true and send a pretty-printed object without a MIME type.
-                    if (ok && stream && !document && part.includes('\n')) {
-                        document??=multilineJSON(buffer);
-                        if (document!==false) continue;
-                        const lines = buffer.split('\n'); buffer = lines.pop();
-                        for (const line of lines) if (stream(line)) return resolve();
-                    }
-                }
-                if (ok && stream) {
-                    if (buffer.trim() && stream(buffer)) return resolve();
-                    if (stream.finished) return resolve();
-                    throw new NoticeError(interruptedReply);
-                }
-                let parsed;
-                try {parsed = JSON.parse(buffer);} catch {}
-                if (!ok || !parsed) throw Object.assign(new NoticeError([401,403].includes(res.statusCode) ? authError:
-                    '本机服务未正常响应，请检查模型与引擎。'),{statusCode:res.statusCode});
-                resolve(parsed);
-            } catch (e) {reject(e);}
-        });
-        req.setTimeout(timeout,()=>req.destroy(new NoticeError('本机模型响应超时。')));
-        req.on('error',reject);
-        req.end(body ? JSON.stringify(body) : undefined);
-    });
-}
-
-async function freePort(start,preferred,locked,excluding) {
-    const reserved=port=>excluding instanceof Set ? excluding.has(port):port===excluding;
-    if (locked && reserved(preferred)) throw new NoticeError('本地端口 '+preferred+' 被占用 请释放后重试');
-    const candidates=new Set([preferred,...Array.from({length:91},(_,i)=>start+i)]);
-    for (const port of candidates) {
-        if (reserved(port) || !portsAPI.valid(port)) continue;
-        const available = await new Promise(resolve=>{
-            const server=net.createServer();
-            server.once('error',()=>resolve(false));
-            server.listen(port,HOST,()=>server.close(()=>resolve(true)));
-        });
-        if (available) return port;
-        if (locked) throw new NoticeError('本地端口 '+port+' 被占用，请释放后重试。');
-    }
-    throw new NoticeError('没有可用的本地端口。');
-}
-
-function findEngine(backend, resources, env) {
-    const exe=backend===GG ? 'llama-server.exe':'ollama.exe';
-    const packaged=[path.join(resources,'Engine'),path.join(resources,'Engine',backend===GG?'llama.cpp':'Ollama')];
-    if (backend===GG) {
-        packaged.push(path.join(resources,'Engine','Ollama','lib','ollama'));
-        if (env.LOCALAPPDATA) packaged.push(path.join(env.LOCALAPPDATA,'Programs','Ollama','lib','ollama'));
-        if (env.ProgramFiles) packaged.push(path.join(env.ProgramFiles,'Ollama','lib','ollama'));
-    }
-    const dirs=backend===GG ? packaged : [];
-    const product=backend===GG ? 'llama.cpp':'Ollama';
-    if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA,'Programs',product));
-    if (env.ProgramFiles) dirs.push(path.join(env.ProgramFiles,product));
-    const scoop=env.SCOOP || (env.USERPROFILE && path.join(env.USERPROFILE,'scoop'));
-    if (scoop) dirs.push(path.join(scoop,'apps',product,'current'));
-    for (const folder of (env.PATH || env.Path || '').split(path.delimiter)) {
-        dirs.push(folder.replace(/^"|"$/g,''));
-    }
-    if (env.LOCALAPPDATA) dirs.push(path.join(env.LOCALAPPDATA,'Microsoft','WinGet','Links'));
-    if (backend===OL) dirs.push(...packaged);
-    for (const dir of dirs) {
-        if (!localPath(dir)) continue;
-        const full=path.join(dir,exe);
-        try {
-            const stat=fs.statSync(full);
-            if (!stat.isFile() || stat.size<2) continue;
-            fs.accessSync(full,fs.constants.X_OK);
-            if (process.platform==='win32') {
-                const fd=fs.openSync(full,'r'),signature=Buffer.alloc(2);
-                try {fs.readSync(fd,signature);} finally {fs.closeSync(fd);}
-                if (signature.toString()!=='MZ') continue;
-            }
-            return full;
-        } catch {}
-    }
-    if (backend===GG) throw new NoticeError('未找到 llama-server.exe，请检查 llama.cpp。');
-    throw new NoticeError('未找到 Ollama，请安装或启动后刷新。');
-}
-
 class Backend {
+    oneJobs=new OneQueue();
     constructor({dataDir, safeStorage, loginItem, resourcesDir=process.resourcesPath||__dirname, notify=()=>{},
         home=os.homedir(), env=process.env, ports={ollama:11434,studio:1234}}) {
         this.path=path.join(dataDir,'local-models.json');
@@ -556,7 +464,7 @@ class Backend {
         this.loginItem=loginItem;
         this.resources=resourcesDir;
         this.notify=notify;
-        this.usage=new UsageBook(dataDir,home,env,notify);
+        this.usage=new UsageBook(dataDir,home,env,notify,{background:true});
         this.home=home;
         this.env=env;
         this.ports=ports;
@@ -586,6 +494,8 @@ class Backend {
         const catalog=Array.isArray(saved?.catalog) && saved.catalog.every(m=>m && cleanName(m.name) &&
             (m.modelName===undefined || ([GG,API,'Seppia','OpenVINO','InferSSD','mistral.rs'].includes(m.backend) && cleanName(m.modelName) && m.modelName.length<=512)) &&
             (m.ggufQuant===undefined || ggufTypes.includes(m.ggufQuant)) &&
+            (!images.video(m) || (Array.isArray(m.videoSizes) && m.videoSizes.length>0 && m.videoSizes.length<=128 &&
+                m.videoSizes.every(size=>typeof size==='string' && /^[1-9]\d{2,3}x[1-9]\d{2,3}$/.test(size)))) &&
             [LIVE,OL,GG,...profileEngines.keys(),LM,API,...managed,...images.backends].includes(m.backend) && (m.backend!==API || portsAPI.valid(m.servicePort)) &&
             ([GG,OL,...profileEngines.keys(),...managed,...images.backends].includes(m.backend) ? localPath(m.path):m.path==='') &&
             (!m.scoped || ([LIVE,LM,API].includes(m.backend) && portsAPI.valid(m.servicePort))) &&
@@ -835,10 +745,10 @@ class Backend {
         const model=one ? alias:item.name;
         // Older clients copied the LM Studio instance ID. Never expose a file's engine alias.
         const legacyID=!one && item.backend===LM ? track?.instance:undefined;
-        const share=this.lan=new LANShare({model,legacyID,secret,item,
+        const share=this.lan=new LANShare({model,legacyID,secret,item,oneJobs:this.oneJobs,
             snapshot:one ? ()=>this.routingSnapshot():undefined,
             activate:(signal,target)=>this.activateRequest(target,signal,true,share,one),
-            imageSize:target=>images.savedOptions(this.imageSettings.get(target.id)).size,
+            imageSize:target=>this.mediaDefaults(target),
             onUsage:(count,target)=>this.usage.record(target,'lan',count),
             onDevices:()=>{if (this.lan===share) this.syncDevices(true);},
             onLost:()=>{
@@ -905,8 +815,7 @@ class Backend {
             return true;
         } catch {this.savePending=true;this.s.error=saveError;return false;}
     }
-    clientFor(item) {
-        const entries=portsAPI.configs(this.home,this.env);
+    clientFor(item,entries=portsAPI.configs(this.home,this.env)) {
         if (!this.s.unifiedAccess) return portsAPI.binding(entries,item,this.s.models);
         // Keep dedicated provider addresses independent of automatic model requests.
         const clients=entries.filter(e=>e.models.length===1 && e.models[0]===alias);
@@ -923,7 +832,7 @@ class Backend {
         return portsAPI.valid(item.servicePort)?item.servicePort:(item.backend===LM?this.ports.studio:this.ports.ollama);
     }
     // Only use credentials for a verified local listener, never an advertised owner or model ID.
-    async serviceKey(port,found) {
+    async serviceKey(port,found,entries) {
         found ??= await portsAPI.listeners();
         const engine=portsAPI.apiEngine(found,port);
         const variable=authVariables.get(engine);
@@ -932,29 +841,28 @@ class Backend {
         let raw=other ? undefined:this.env[variable]?.split(',')[0];
         if (!raw && (engine==='polystrata' || engine==='projectmaya'))
             raw=await forks.configuredKey(apiLabels.get(engine),port,this.home,this.env);
-        if (!raw) raw=portsAPI.localAPIKey(this.home,this.env,port,this.apiRoutes,engine);
+        if (!raw) raw=portsAPI.localAPIKey(entries ?? portsAPI.configs(this.home,this.env),port,this.apiRoutes,engine);
         const value=typeof raw==='string' && raw.trim();
         if (validServiceKey(value) && !/^(?:none|null|off)$/i.test(value)) return value;
     }
-    async serviceProps(port,signal,found) {
-        return request(port,'/props',null,{signal,timeout:1500,upstreamKey:await this.serviceKey(port,found)});
+    async serviceProps(port,signal,found,entries) {
+        return request(port,'/props',null,{signal,timeout:1500,upstreamKey:await this.serviceKey(port,found,entries)});
     }
     async services(kind,found,entries,signal,singlePort,...skipPorts) {
         const studio=kind==='studio', compatible=kind==='compatible';
-        const configured=entries.filter(e=>compatible ? !e.kind && e.models.length && e.base && !/\/api\/?$/i.test(e.base) :
-            e.kind===kind).map(e=>e.port);
-        const candidates=singlePort ? [singlePort]:portsAPI.candidates(kind,this.env,this.ports,found,configured);
+        const candidates=singlePort ? [singlePort]:portsAPI.candidates(kind,this.env,this.ports,found,
+            portsAPI.configuredPorts(kind,entries,this.apiRoutes));
         // Never rediscover the launcher itself as another model service, even when no model is loaded.
         const ports=candidates.filter(port=>port!==this.local?.port && !skipPorts.includes(port) &&
             !(this.track?.child && port===this.track.port) &&
             !(this.track?.closeLocal && port===this.track.clientPort));
         const fallback=[],native=[],denied=[];
         const groups=await Promise.all(ports.map(async port=>{
-            const upstreamKey=compatible ? await this.serviceKey(port,found):undefined;
+            const upstreamKey=compatible ? await this.serviceKey(port,found,singlePort ? undefined:entries):undefined;
             const listing=await request(port,compatible?'/v1/models':studio?'/api/v1/models':'/api/tags',null,{timeout:1500,signal,upstreamKey}).catch(error=>{
                 if (compatible && [401,403].includes(error.statusCode)) denied.push(port);
                 if (!compatible && [404,405,501].includes(error.statusCode)) fallback.push('compatible:'+port);
-                if (studio && [401,403].includes(error.statusCode)) native.push(port);
+                if (!compatible && [401,403].includes(error.statusCode)) native.push(port);
             });
             if (listing?.error) return [];
             const items=compatible?listing?.data:listing?.models;
@@ -962,8 +870,8 @@ class Backend {
             // Only an explicit port check may try /v1/models in that case.
             if (!compatible && singlePort && listing && !Object.hasOwn(listing,'models')) fallback.push('compatible:'+port);
             if (!Array.isArray(items)) return [];
-            // An empty Studio catalogue is authoritative, including when the port was also added by hand.
-            if (studio) native.push(port);
+            // An empty native catalogue is authoritative, including when the port was also added by hand.
+            if (!compatible) native.push(port);
             const apiEngine=compatible && !this.apiPorts.has(port) ? portsAPI.apiEngine(found,port):undefined;
             if (apiEngine==='mistralrs') return mistralModels(items).map(m=>({...m,servicePort:port,apiEngine}));
             // A manually connected server may omit its owner. Prefer its real ID over advertised aliases.
@@ -986,11 +894,15 @@ class Backend {
             item.maxContext=contextLimit(show.model_info) ?? item.maxContext;
         }
     }
+    mediaDefaults(item) {
+        const settings=images.savedOptions(this.imageSettings.get(item.id),item);
+        return images.video(item) ? settings:settings.size;
+    }
     restoreContext(item) {
         const s=this.s;
         s.imageSettings=null;
         if (images.enabled(item)) {
-            s.imageSettings=images.savedOptions(this.imageSettings.get(item.id));
+            s.imageSettings=images.savedOptions(this.imageSettings.get(item.id),item);
             return;
         }
         const options=s.contextOptions=contextOptions(item?.maxContext);
@@ -1002,7 +914,7 @@ class Backend {
         this.lastName=item?.name;
         if (persist) this.save();
     }
-    apply(item,persist=true,request=false) {
+    apply(item,persist=true,request=false,entries) {
         const s=this.s;
         if (item && s.unifiedAccess && this.lan?.snapshot) this.lan.item=item;
         else if (this.lan && this.lan.item.id!==item?.id) this.closeShare(s.unifiedAccess);
@@ -1029,7 +941,7 @@ class Backend {
         s.actualContext=null;
         s.error='';
         this.restoreContext(item);
-        s.endpoint='http://'+HOST+':'+this.portFor(item,this.clientFor(item));
+        s.endpoint='http://'+HOST+':'+this.portFor(item,this.clientFor(item,entries));
         // A scan can select a fallback for display. Never promote it to an
         // automatic launch target until the user chooses or starts it.
         if (!request && item && (persist || !s.autoConnect)) this.remember(item,persist);
@@ -1055,13 +967,14 @@ class Backend {
         const active=()=>ticket===this.revision;
         this.push({scanning:true,error:''});
         try {
-            let models,notice='',folders=this.s.folders;
+            let models,entries,notice='',folders=this.s.folders;
             let missingStrata=false;
             const installed=apiPort || remove ? {}:await direct.discover(this.home,this.env);
             if (!apiPort && !remove) installed.InferSSD=await infer.discover(this.home,this.env);
             if (!active()) return;
             const disk=(roots,files)=>diskModels(roots,active,this.home,this.env,files,backend=>{
                 if (!backend) missingStrata=true;
+                else if (backend==='ltx-diffusers') notice='视频模型需要 Diffusers 和 PyAV';
                 else notice=backend==='SD.cpp'?'图片模型需要 Python 和 sd-cli':'图片模型需要可用的 Diffusers 环境';
             },installed);
             if (apiPort) {
@@ -1099,32 +1012,26 @@ class Backend {
                 // combine may link an Ollama service to a manifest. Keep live identities untouched.
                 models=combine([...(running ? retained.map(m=>({...m})):retained),...added]);
             } else {
-                const entries=portsAPI.configs(this.home,this.env);
-                const routes=[];
-                const sources=entries.map(entry=>{
-                    const route=portsAPI.originalAPI(this.apiRoutes,entry);
-                    if (!route) return entry;
-                    routes.push(route);
-                    return {...entry,port:route.upstream};
-                });
+                entries=portsAPI.configs(this.home,this.env);
+                const routes=entries.map(entry=>portsAPI.originalAPI(this.apiRoutes,entry)).filter(Boolean);
                 const found=portsAPI.listeners();
-                const cached=[...this.apiPorts].map(port=>'compatible:'+port);
+                const cached=[...this.apiPorts].reverse().map(port=>'compatible:'+port+':pinned');
                 const native=new Set();
                 for (const m of this.s.models) {
                     if ((m.backend===LIVE || m.backend===LM) && portsAPI.valid(m.servicePort))
-                        native.add((m.backend===LIVE?'ollama:':'studio:')+m.servicePort);
+                        native.add((m.backend===LIVE?'ollama:':'studio:')+m.servicePort+':cached');
                 }
+                const tags=found.then(list=>this.services('ollama',[...list,...native],entries));
                 const studio=found.then(list=>this.services('studio',[...list,...native],entries));
                 const [files,ollama,studioModels,apis]=await Promise.all([
                     locations(this.home,this.env,active,undefined,installed).then(({roots,files})=>disk([...this.s.folders,...roots,infer.models(this.home,this.env)],files)),
-                    found.then(list=>this.services('ollama',[...list,...native],entries)),
-                    studio,
-                    Promise.all([found,studio]).then(([list,result])=>active() &&
-                        this.services('compatible',[...cached,...list,...result.fallback],sources,undefined,undefined,...result.native))
+                    tags,studio,
+                    Promise.all([found,tags,studio]).then(([list,ol,lm])=>active() &&
+                        this.services('compatible',[...cached,...list,...lm.fallback,...ol.fallback],entries,undefined,undefined,...ol.native,...lm.native))
                 ]);
                 if (!active()) return;
                 models=combine(files,ollama,studioModels,apis,this.s.models);
-                const aliases=await this.fileAliases(models,apis.models,await found);
+                const aliases=await this.fileAliases(models,apis.models,await found,entries);
                 if (!active()) return;
                 const replacement=aliases.get(this.lastId);
                 if (replacement) {
@@ -1192,10 +1099,10 @@ class Backend {
             this.s.folders=folders;
             this.s.models=models;
             this.s.catalogReady=true;
-            if (this.s.selected?.id!==next?.id || this.s.conversationId!==conversationId(next)) this.apply(next,false);
+            if (this.s.selected?.id!==next?.id || this.s.conversationId!==conversationId(next)) this.apply(next,false,false,entries);
             else if (next) {
                 this.s.selected=next;this.restoreContext(next);
-                this.s.endpoint='http://'+HOST+':'+this.portFor(next,this.clientFor(next));
+                this.s.endpoint='http://'+HOST+':'+this.portFor(next,this.clientFor(next,entries));
             }
             if (notice) this.s.error=notice;
             this.save();
@@ -1205,23 +1112,24 @@ class Backend {
     async launch(track,plan) {
         const {item,signal,exe,ctx}=track;
         if (!this.local && !track.closeLocal) {
-            const pinned=!!this.s.unifiedPort || track.client?.models.length>1;
+            const pinned=!!this.s.unifiedPort || track.client && !portsAPI.dedicated(track.client);
             track.clientPort=await freePort(this.ports.ollama,track.clientPort,pinned);
         }
-        const internal=this.ports.internal || 11525;
-        track.port=await freePort(internal,internal,false,track.clientPort);
+        // The media adapter binds its own port and reports it without a probe/close gap.
+        const image=images.enabled(item),internal=this.ports.internal;
+        track.port=image ? 0:await freePort(internal || 11525,internal || 0,false,track.clientPort);
         signal.throwIfAborted();
         const env={};
         for (const [name,value] of Object.entries(this.env))
             if (!/^(OLLAMA_|LLAMA_ARG_)|_PROXY$/i.test(name)) env[name]=value;
         Object.assign(env,{NO_PROXY:'*',HF_HUB_OFFLINE:'1',LLAMA_ARG_CORS_ORIGINS:'localhost'});
-        const image=images.enabled(item);
         let args;
         if (image) {
             env.GLIMMER_IMAGE_OWNER_PIPE='1';
             env.GLIMMER_IMAGE_KEY=track.upstreamKey=randomBytes(32).toString('hex');
             env.GLIMMER_IMAGE_WORK_ROOT=this.album.workRoot();
-            args=['-I',images.script,'--port',String(track.port),'--model',item.path,'--id',item.name,'--kind',plan.kind];
+            args=['-I',images.script,'--port','0','--exclude-port',String(track.clientPort),
+                '--model',item.path,'--id',item.name,'--kind',plan.kind];
             if (plan.engine) args.push('--engine',plan.engine);
         } else if (profileEngines.has(item.backend) || managed.has(item.backend)) {
             const engine=profileEngines.get(item.backend) || (item.backend==='InferSSD' ? infer:direct);
@@ -1236,28 +1144,28 @@ class Backend {
             args=['--host',HOST,'--port',String(track.port),'--offline','-m',item.path,'--alias',item.name,
                 '-c',String(ctx),'-np','1'];
         }
-        const child=spawn(exe,args,{env,cwd:plan.cwd || path.dirname(exe),windowsHide:true,
-            stdio:image || profileEngines.has(item.backend) ? ['pipe','ignore','ignore']:'ignore',shell:false});
-        child.stdin?.on('error',()=>{}); // An early process exit may close the ownership pipe first.
-        track.child=child;
-        track.closed=new Promise(resolve=>{
-            const ended=(code)=>{
-                resolve();
-                if (this.track===track && track.child===child && !track.unloading && !signal.aborted) {
-                    this.s.error=(code>>>0)===0xc0000135 ?
-                        '缺少运行依赖，请检查 Visual C++ x64 运行库。' : profileEngines.has(item.backend) ?
-                        item.backend+' 启动失败 请检查组件和可用内存' :
-                        '推理引擎已退出，请检查模型格式和可用内存。';
-                    void this.stop(null,true);
-                }
-            };
-            child.once('exit',ended);
-            child.once('error',ended);
+        const child=launchChild(track,exe,args,{env,cwd:plan.cwd || path.dirname(exe),
+            stdio:image ? ['pipe','pipe','ignore']:profileEngines.has(item.backend) ? ['pipe','ignore','ignore']:'ignore'},code=>{
+            if (this.track!==track) return;
+            this.s.error=(code>>>0)===0xc0000135 ?
+                '缺少运行依赖，请检查 Visual C++ x64 运行库。' : profileEngines.has(item.backend) ?
+                item.backend+' 启动失败 请检查组件和可用内存' :
+                '推理引擎已退出，请检查模型格式和可用内存。';
+            void this.stop(null,true);
         });
         this.push({endpoint:'http://'+HOST+':'+track.clientPort});
+        const portDeadline=Date.now()+30000;
         const until=Date.now()+(['InferSSD','mistral.rs'].includes(item.backend)?420000:240000);
         while (Date.now()<until) {
             await delay(image ? 100:300,null,{signal});
+            if (image && !track.port) {
+                const line=child.stdout.read('GLIMMER_PORT=00000\n'.length);
+                if (!line && !child.stdout.destroyed && Date.now()<portDeadline) continue;
+                const port=Number(/^GLIMMER_PORT=(\d{5})\n$/.exec(line?.toString('latin1'))?.[1]);
+                if (!portsAPI.valid(port) || port===track.clientPort) throw new NoticeError('未收到有效的引擎端口');
+                track.port=port;
+                child.stdout.resume();
+            }
             const ok=await request(track.port,[OL,LIVE].includes(item.backend)?'/api/version':'/v1/models',null,
                 {signal,timeout:1600,upstreamKey:track.upstreamKey}).catch(error=>{
                     if ((managed.has(item.backend) || profileEngines.has(item.backend)) && [401,403].includes(error.statusCode))
@@ -1267,7 +1175,7 @@ class Backend {
             if (!ok || child.exitCode!==null || !child.pid) continue;
             if (image) {
                 if (!Array.isArray(ok.data) || !ok.data.some(model=>model?.id===item.name))
-                    throw new NoticeError('图片引擎返回的模型与所选模型不符');
+                    throw new NoticeError('引擎返回的模型与所选模型不符');
             } else if (managed.has(item.backend)) {
                 if (!Array.isArray(ok.data) || !ok.data.length) continue;
                 if (item.backend==='mistral.rs') {
@@ -1303,26 +1211,26 @@ class Backend {
         throw new NoticeError('本机推理引擎启动超时。');
     }
     // Both the catalogue and a subsequent launch must be able to prove the file identity.
-    async fileService(models,signal,found) {
+    async fileService(models,signal,found,entries) {
         if (models.length!==1 || !localChat(models[0]) || models[0].alias_of) return;
         const [meta]=models,port=meta.servicePort;
         if (meta.apiEngine==='mistralrs') {
             if (!localPath(meta.id)) return;
             return {port,instance:meta.id,meta,file:key(path.join(meta.id,'config.json'))};
         }
-        const props=await this.serviceProps(port,signal,found).catch(()=>null);
+        const props=await this.serviceProps(port,signal,found,entries).catch(()=>null);
         if (meta.apiEngine==='basalt-ada' && props?.model_alias && props.model_alias!==meta.id) return;
         const source=props?.model_path ?? meta.id;
         if (!localPath(source)) return;
         return {port,instance:meta.id,meta,file:key(path.normalize(source)),context:props?.default_generation_settings?.n_ctx};
     }
-    async fileAliases(models,listing,found) {
+    async fileAliases(models,listing,found,entries) {
         const disk=models.filter(m=>fileEngines.has(m.backend));
         if (!disk.length) return new Map();
         const byPort=Map.groupBy(listing,m=>m.servicePort);
         const matches=new Map();
         await Promise.all(models.filter(m=>m.apiEngine && disk.some(d=>d.backend===apiLabels.get(m.apiEngine))).map(async m=>{
-            const service=await this.fileService(byPort.get(m.servicePort),undefined,found);
+            const service=await this.fileService(byPort.get(m.servicePort),undefined,found,entries);
             if (!service) return;
             const copies=disk.filter(d=>d.backend===apiLabels.get(m.apiEngine) && key(path.normalize(d.path))===service.file);
             if (copies.length!==1) return;
@@ -1361,9 +1269,11 @@ class Backend {
             const file=item.backend==='Diffusers' ? path.join(item.path,'model_index.json'):item.path;
             const fresh=await images.inspect(file,()=>!signal.aborted);
             signal.throwIfAborted();
-            if (!fresh || fresh.id!==item.id || fresh.size!==item.size || fresh.imageMode!==item.imageMode)
-                throw new NoticeError('图片模型文件已变更 请刷新模型列表');
-            const plan=await images.runtime(this.home,this.env,item.backend,signal);
+            if (!fresh || fresh.id!==item.id || fresh.size!==item.size || fresh.imageMode!==item.imageMode ||
+                (item.videoSizes && JSON.stringify(item.videoSizes)!==JSON.stringify(fresh.videoSizes)))
+                throw new NoticeError(images.video(item)?'视频模型文件已变更 请刷新模型列表':'图片模型文件已变更 请刷新模型列表');
+            const plan=await images.runtime(this.home,this.env,images.runtimeKey(item),signal,fresh);
+            if (!plan && images.video(item)) throw new NoticeError('视频模型需要 Diffusers 和 PyAV');
             if (!plan) throw new NoticeError(item.backend==='Diffusers'?'未找到可用的 Diffusers 环境':'未找到 Python 或 sd-cli');
             return {...plan,fresh};
         }
@@ -1564,7 +1474,7 @@ class Backend {
                 if (images.enabled(item)) item.imageLimit=plan.fresh.imageLimit;
             } else {
                 Object.assign(item,{quant:plan.quant,size:plan.size,maxContext:plan.maxContext});
-                readMetadata(item,{type:'llm',vision_config:plan.vision});
+                readMetadata(item,{type:'llm',capabilities:{vision:plan.vision}});
             }
             this.restoreContext(item);
             track.ctx=this.s.context*1024;
@@ -1699,20 +1609,19 @@ class Backend {
         if (this.openingLocal) return this.openingLocal;
         this.openingLocal=(async()=>{
             const reserved=new Set([upstream,...this.apiPorts,...this.s.models.map(m=>m.servicePort)]);
-            const pinned=!!this.s.unifiedPort || client?.models.length>1 && client.port===preferred;
-            const port=await freePort(this.ports.ollama,preferred,pinned,reserved);
-            if (this.closed) throw new NoticeError('软件正在退出');
-            const local=await openLocal({port,
+            const pinned=!!this.s.unifiedPort || client && !portsAPI.dedicated(client) &&
+                client.port===preferred && preferred!==this.s.selected?.servicePort;
+            const local=await freePort(this.ports.ollama,preferred,pinned,reserved,port=>openLocal({port,oneJobs:this.oneJobs,
                 snapshot:()=>this.routingSnapshot(),
                 activate:(item,signal,generation,one)=>this.activateRequest(item,signal,generation,false,one),
-                imageSize:item=>images.savedOptions(this.imageSettings.get(item.id)).size,
+                imageSize:item=>this.mediaDefaults(item),
                 onUsage:(item,count)=>this.usage.record(item,'chat',count),
                 onActivity:active=>{
                     if (!this.track || this.track.signal.aborted) return;
                     this.track.localActive=active;
                     this.syncDevices(true);
                 }
-            });
+            }));
             if (this.closed) {local();throw new NoticeError('软件正在退出');}
             return this.local=local;
         })();
@@ -1743,6 +1652,14 @@ class Backend {
         return {models:this.s.models,selected:this.s.selected,one:this.s.unifiedAccess,recent:this.recent,
             instance:this.track?.instance,ready:this.s.phase==='ready' && !this.s.sleeping};
     }
+    // A queued One client is not using the engine. Explicit switches and
+    // single-model sharing retain their independent authorization boundaries.
+    switchingBlocked(request) {
+        if (this.s.waking || this.local?.busy()) return true;
+        if (!this.lan?.jobs.size || this.lan===request?.remote) return false;
+        if (request) return !(request.one && this.s.unifiedAccess && this.lan.oneJobs===this.oneJobs);
+        return this.s.unifiedAccess || images.enabled(this.s.selected);
+    }
     async activateRequest(item,signal,generation,remote,one=this.s.unifiedAccess) {
         const busy=()=>{throw new RequestError(409,'模型正在使用 请稍后重试');};
         const available=()=>!this.closed && this.track?.item===item && this.s.phase==='ready' && !this.track.signal.aborted;
@@ -1765,17 +1682,17 @@ class Backend {
             // The LAN queue is serialized. Do not count its own waiting jobs as competing generation.
             request.remote=remote;
             const first=request.join(signal);
-            void request.run(async()=>{
+            const preparing=request.run(async()=>{
                 if (item===this.s.selected && !change)
                     return this.s.phase==='off' ? this.start(null,false,true):this.track.loading;
-                if (!['off','ready'].includes(this.s.phase) || this.s.generating || this.s.waking ||
-                    (this.lan!==remote && this.lan?.jobs.size) || this.local?.busy()) busy();
+                if (!['off','ready'].includes(this.s.phase) || this.s.generating || this.switchingBlocked(request)) busy();
                 if (!available()) return this.select(item.id,request);
                 if (this.s.sleeping) await this.wake(this.track);
                 if (!available() || !request.wanted()) return;
                 if (!this.setMode(one,true)) throw new RequestError(503,saveError);
                 await this.openShare();
             },()=>{if (this.activating===request) this.activating=null;});
+            if (one) this.oneJobs.untilReady(preparing);
             await first;
         }
         signal.throwIfAborted();
@@ -1856,6 +1773,7 @@ class Backend {
         const first=clients.join(signal);
         // Shutdown waits for the engine itself, even if every caller has disconnected.
         track.wake=clients.run(()=>this.resume(track),()=>{track.wakeClients=track.wake=null;});
+        if (track.one) this.oneJobs.untilReady(track.wake);
         this.push({waking:true,error:''});
         return first;
     }
@@ -2024,25 +1942,7 @@ class Backend {
                 }
             }
         }
-        const running=()=>track.child?.pid && track.child.exitCode===null && track.child.signalCode===null;
-        if (running() && track.child.stdin?.writable) {
-            // Let the owner release its inference children and temporary files on EOF.
-            track.child.stdin.end();
-            await waitForExit(track.closed,8000);
-        }
-        // Basalt can delegate inference to Python. End only the tree we started.
-        if (process.platform==='win32' && (images.enabled(track.item) || managed.has(track.item.backend) || profileEngines.has(track.item.backend)) && running()) {
-            const kill=path.join(process.env.SystemRoot || 'C:\\Windows','System32','taskkill.exe');
-            await new Promise(resolve=>execFile(kill,['/PID',String(track.child.pid),'/T','/F'],
-                {windowsHide:true,timeout:4000},()=>resolve()));
-        }
-        if (running()) {
-            track.child.kill();
-            if (!await waitForExit(track.closed,3000)) {
-                track.child.kill('SIGKILL');
-                await track.closed;
-            }
-        }
+        await stopChild(track,images.enabled(track.item) || managed.has(track.item.backend) || profileEngines.has(track.item.backend));
         if (track.sessionDir) await fsp.rm(track.sessionDir,{recursive:true,force:true,maxRetries:3}).catch(()=>{
             this.s.error='未能清理引擎临时配置';
         });
@@ -2067,8 +1967,7 @@ class Backend {
         const prior=this.track,{phase,selected}=this.s;
         if (phase==='ready' || request) {
             const checkRequests=()=>{
-                if (this.s.waking || this.local?.busy() ||
-                    (request || this.s.unifiedAccess || images.enabled(selected)) && this.lan?.jobs.size && this.lan!==request?.remote) {
+                if (this.switchingBlocked(request)) {
                     if (request) throw new RequestError(409,'模型正在使用 请稍后重试');
                     throw new NoticeError('请求处理中 请稍后切换模型');
                 }
@@ -2121,21 +2020,22 @@ class Backend {
         }
         const chat=track.chat=new AbortController();
         const refs=data.images || (data.image ? [data.image]:[]);
-        const route=images.routes[refs.length ? 1:0];
+        const video=images.video(track.item);
+        const route=video ? images.videoRoute:images.routes[refs.length ? 1:0];
         const turns=album.begin(data.prompt,refs);
         this.push({turns:turns.slice(-images.messageLimit),generating:true,error:'',replyId:this.s.replyId+1});
         track.reply=this.gateway(track).upstream(chat.signal).then(async ({port,key})=>{
             const started=performance.now();
-            const raw=await request(port,route,data,{signal:chat.signal,timeout:generationIdleMs,upstreamKey:key});
+            const raw=await request(port,route,data,{signal:chat.signal,timeout:video?videoIdleMs:generationIdleMs,upstreamKey:key});
             chat.signal.throwIfAborted();
-            const {body,counts}=images.result(raw,(performance.now()-started)/1000);
-            this.usage.record(track.item,'chat',counts);
-            try {await album.append(turns,body.data[0].b64_json,chat.signal);}
-            catch {throw new NoticeError('图片保存失败 请检查磁盘空间');}
+            const {body,counts}=images.result(raw,(performance.now()-started)/1000,route);
+            await this.usage.record(track.item,'chat',counts);
+            try {await album.append(turns,body.data[0].b64_json,chat.signal,video);}
+            catch {throw new NoticeError((video?'视频':'图片')+'保存失败 请检查磁盘空间');}
             return true;
         }).catch(error=>{
             if (!chat.signal.aborted) this.s.error=error instanceof NoticeError && !error.statusCode ? error.message:
-                error.statusCode===429?'图片引擎忙 请稍后重试':'未能生成图片 请检查引擎和可用内存';
+                error.statusCode===429?'引擎忙 请稍后重试':'未能生成'+(video?'视频':'图片')+' 请检查引擎和可用内存';
         }).finally(()=>{
             album.pending.clear();
             track.chat=null;
@@ -2202,7 +2102,7 @@ class Backend {
             const counts=usage.result();
             // A reasoning-only response can consume the entire output budget without visible text.
             if (!chat.signal.aborted && (answer.content || (limit && counts?.output>0)))
-                this.usage.record(track.item,'chat',counts);
+                return this.usage.record(track.item,'chat',counts);
         }).catch(e=>{
             if (chat.signal.aborted) return;
             this.s.error=e instanceof SyntaxError || e.code==='ECONNRESET' ? interruptedReply : errorText(e);
@@ -2293,7 +2193,7 @@ class Backend {
                     break;
                 }
                 case 'resetUsage':
-                    try {this.usage.reset();}
+                    try {await this.usage.reset();}
                     catch {return {...this.snapshot(),usageReset:false};}
                     return {...this.snapshot(),usageReset:true};
                 case 'autoCheckUpdates':
@@ -2339,10 +2239,11 @@ class Backend {
                 }
                 case 'imageSettings':
                     if (this.album && arg?.id===this.s.selected.id && ['off','ready'].includes(this.s.phase)) {
-                        const settings=images.options({...this.s.imageSettings,...arg});
+                        const options=images.video(this.s.selected) ? images.videoOptions:images.options;
+                        const settings=options({...this.s.imageSettings,...arg},this.s.selected.videoSizes);
                         const prior=this.imageSettings.get(arg.id);
                         if (!this.savePending && prior && prior.size===settings.size &&
-                            prior.steps===settings.steps && prior.strength===settings.strength) break;
+                            prior.seconds===settings.seconds && prior.steps===settings.steps && prior.strength===settings.strength) break;
                         this.imageSettings.set(arg.id,settings);
                         this.save();
                         this.push({imageSettings:settings});
@@ -2398,7 +2299,7 @@ class Backend {
                         this.albums.clear();
                         this.histories.clear();
                         this.s.turns=[];
-                        this.usage.close();
+                        await this.usage.close();
                     }
                     break;
                 default:throw new NoticeError('未知操作。');

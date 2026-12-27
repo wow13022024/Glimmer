@@ -1,4 +1,11 @@
 {
+  "videoSizes": [
+    "1024x576", "576x1024", "576x576",
+    "768x576", "576x768", "704x448",
+    "768x512", "512x768", "448x704",
+    "640x512", "512x640", "512x320",
+    "768x384", "384x768", "320x512"
+  ],
   "spellings": [
     "Qwen", "DeepSeek", "Llama", "Gemma", "Mistral", "Mixtral", "Phi", "GLM",
     "MiniMax", "Yi", "GPT", "OSS", "QwQ", "Instruct", "Chat", "Coder",
@@ -12,7 +19,7 @@
     "Falcon", "Air", "Lite", "Ultra", "Plus", "Compact", "Balanced", "VLM",
     "LLM", "OCR", "AI", "SFT", "Vision", "Reasoning",
     "PolyStrata", "ProjectMaya", "Basalt", "Ada", "InferSSD", "Maya", "XS", "XL",
-    "FLUX", "SDXL", "SD", "Klein", "Image", "Kontext", "Turbo"
+    "FLUX", "SDXL", "SD", "Klein", "Image", "Kontext", "Turbo", "LTX", "Video"
   ],
   "prefixes": [
     ["^flux[-_ .]?(?=[23](?:[-_: ]|$))", "FLUX."],
@@ -25,8 +32,11 @@
   ],
   "capabilities": [
     ["completion", "文本"], ["text", "文本"], ["image", "视觉"],
-    ["vision", "视觉"], ["tools", "工具"], ["thinking", "思考"],
-    ["reasoning", "思考"], ["audio", "音频"], ["video", "视频"],
+    ["vision", "视觉"], ["tools", "工具"], ["tool_use", "工具"],
+    ["tool_call", "工具"], ["tool_calling", "工具"], ["trained_for_tool_use", "工具"],
+    ["function_call", "工具"], ["function_calling", "工具"], ["functions", "工具"],
+    ["thinking", "思考"], ["reasoning", "思考"], ["reasoning_effort", "思考"],
+    ["audio", "音频"], ["video", "视频"],
     ["insert", "补全"], ["embedding", "嵌入"]
   ],
   "capabilityOrder": [

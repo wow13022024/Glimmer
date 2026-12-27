@@ -140,7 +140,25 @@ import ImageIO
         precondition(ImageRuntime.find("diffusers",env:env,user:root)?.python.path==python.path)
         let webui=root.appendingPathComponent("stable-diffusion-webui")
         try fm.createDirectory(at:webui,withIntermediateDirectories:true)
-        try fm.moveItem(at:venv,to:webui.appendingPathComponent("venv"))
+        try fm.copyItem(at:venv,to:webui.appendingPathComponent("venv"))
+        let fallback=webui.appendingPathComponent("venv/bin/python3")
+        var probed=[String]()
+        let solved=ImageRuntime.find("diffusers",env:env,user:root) { candidate in
+            probed.append(candidate.path)
+            return candidate.path==fallback.path
+        }
+        precondition(solved?.python.path==fallback.path && probed==[python.path,fallback.path])
+        precondition(ImageRuntime.find("diffusers",env:env,user:root,compatible:{_ in false})==nil)
+        // A copied uv script may reference another venv even when there is a Python next to it.
+        try Data().write(to:venv.appendingPathComponent("pyvenv.cfg"))
+        let tools=fallback.deletingLastPathComponent()
+        let wrapper=tools.appendingPathComponent("mflux-generate-qwen-2.1")
+        try Data("#!/bin/sh\n'''exec' \"\(python.path)\" \"$0\" \"$@\"\n' '''\n".utf8).write(to:wrapper)
+        try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+        let copied=ImageRuntime.find("qwen21",env:["UV_TOOL_BIN_DIR":tools.path],user:root)
+        precondition(copied?.command?.path==wrapper.path && copied?.python.path==python.path)
+        try fm.removeItem(at:wrapper)
+        try fm.removeItem(at:venv)
         precondition(ImageRuntime.find("diffusers",env:[:],user:root)?.python.path==webui.appendingPathComponent("venv/bin/python3").path)
         // The original MFLUX catalog had no imagePipeline field.
         let turbo=LocalModel(backend:.image,name:"Qwen-Image-2.1-Turbo-8bit",modelFormat:"MFLUX")
@@ -213,6 +231,20 @@ import ImageIO
             try fm.linkItem(at:file,to:library.appendingPathComponent("web-ui.safetensors"))
             let found=Catalog.files([],environment:m.portEnvironment,userHome:root,useIndex:false)
             precondition(found.contains{$0.name=="web-ui" && $0.isImage})
+            // Hugging Face keeps the filename in the snapshot and links to an extensionless blob.
+            let repo=root.appendingPathComponent("models--org--Example-SD")
+            let blob=repo.appendingPathComponent("blobs/abcdef")
+            let snapshot=repo.appendingPathComponent("snapshots/123/model.safetensors")
+            try fm.createDirectory(at:blob.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try fm.createDirectory(at:snapshot.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try fm.linkItem(at:file,to:blob)
+            try fm.createSymbolicLink(at:snapshot,withDestinationURL:blob)
+            let cached=Catalog.files([repo.path,snapshot.path],defaults:false,environment:m.portEnvironment,userHome:root)
+            precondition(cached.count==1 && cached[0].name=="Example-SD" && cached[0].matchesImageKey("org/examplesd"))
+            let reopened=ImageCatalog.inspect(URL(fileURLWithPath:cached[0].path),env:m.portEnvironment,user:root)
+            precondition(reopened?.0.id==cached[0].id && reopened?.1.kind=="sd")
+            try fm.removeItem(at:blob)
+            precondition(ImageCatalog.inspect(snapshot,env:m.portEnvironment,user:root)==nil)
         }
         let models=Catalog.files([folder.path],defaults:false,environment:m.portEnvironment,userHome:root,useIndex:false)
         guard models.count==1,let model=models.first,model.isImage,model.canSetStrength else{throw Issue("Image discovery failed \(models.map(\.name))")}
@@ -233,6 +265,9 @@ import ImageIO
         func report()->UsageReport {UsageReport(m.usage.rows,period:2,selected:model,models:models)}
         m.start()
         try await wait("start"){m.phase == .ready && m.access != nil}
+        guard let args=m.process?.arguments,let flag=args.firstIndex(of:"--port"),args[flag+1]=="0",
+              let exclude=args.firstIndex(of:"--exclude-port"),args[exclude+1]==String(m.port)
+        else {throw Issue("Image adapter must bind its own private port")}
         m.draft="x x x"
         m.send()
         await m.reply?.value
@@ -458,6 +493,11 @@ import ImageIO
             try fm.moveItem(at:weight,to:first)
             precondition(ImageCatalog.inspect(qwen,env:m.portEnvironment,user:root)==nil)
             try fm.linkItem(at:first,to:last)
+            precondition(ImageCatalog.inspect(qwen,env:m.portEnvironment,user:root)==nil,"重复分卷不能补齐缺失的张量")
+            try fm.removeItem(at:last)
+            let shardHeader=Data(#"{"decoder.bias":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#.utf8)
+            let shardPrefix=withUnsafeBytes(of:UInt64(shardHeader.count).littleEndian){Data($0)}
+            try (shardPrefix+shardHeader+Data([1])).write(to:last)
             precondition(ImageCatalog.inspect(qwen,env:m.portEnvironment,user:root) != nil)
             try fm.removeItem(at:last)
             try fm.moveItem(at:first,to:weight)

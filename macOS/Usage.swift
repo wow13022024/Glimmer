@@ -191,6 +191,8 @@ struct ReplyMeter {
     private var finished=false, failed=false, terminal=false
     private var usage:UsageCount? {finished && !failed ? measured.result ?? UsageCount(calls:1):nil}
     var terminalUsage:UsageCount? {terminal ? usage:nil}
+    private var sawDone=false
+    private(set) var streamEnded=false
 
     mutating func receive(_ data:Data)->Data {
         let limit=streaming ? 262144:4194304
@@ -231,6 +233,7 @@ struct ReplyMeter {
                 if end != nil {
                     if !consumeLine() {output.append(buffer)}
                     buffer.removeAll(keepingCapacity:true)
+                    if streamEnded {break}
                 }
             }
             remaining=remaining[part.endIndex...]
@@ -252,6 +255,10 @@ struct ReplyMeter {
     }
 
     private mutating func consumeLine()->Bool {
+        if sawDone && buffer.last==10 && (buffer.count==1 || (buffer.count==2 && buffer.first==13)) {
+            streamEnded=true
+            return false
+        }
         guard native || buffer.starts(with:"data:".utf8) else{
             guard publicID != nil,buffer.count>2 else{return false}
             let line=String(decoding:buffer,as:UTF8.self).trimmingCharacters(in:.newlines)
@@ -260,7 +267,7 @@ struct ReplyMeter {
         let payload=buffer.dropFirst(native ? 0:5)
         if !native,payload.drop(while:{$0==32 || $0==9}).first==91,
            String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
-            terminal=true;finished=true;return false
+            sawDone=true;terminal=true;finished=true;return false
         }
         guard let obj=(try? JSONSerialization.jsonObject(with:payload)) as? Object else{
             if publicID != nil {failed=true;return true}

@@ -5,6 +5,10 @@ import CryptoKit
 // Only the generation parameters below cross the API boundary. No filename, URL,
 // executable, arbitrary pipeline argument or client header reaches the worker.
 struct ImageOptions:Sendable {
+    static let video="/v1/videos/generations"
+    static let videoSizes=LocalModel.defaultVideoSizes
+    let availableVideoSizes:[String]
+    static func isMedia(_ route:String)->Bool {route==generate || route==edit || route==video}
     static let sizes=["512x512","1024x1024","1536x1536","768x1024","1024x768","1344x768",
                       "768x1344","1024x1536","1536x1024"]
     static let h3Sizes=["1024x1024","1536x1536","2048x2048","768x1024","1536x2048","768x1344",
@@ -16,6 +20,8 @@ struct ImageOptions:Sendable {
         return choices.max{pixels($0)<pixels($1)} ?? choices[0]
     }
     let defaultSize:String
+    let isVideo:Bool
+    let seconds:Int
     let referenceLimit:Int
     let requiresInput:Bool
     let strength:Bool
@@ -29,7 +35,16 @@ struct ImageOptions:Sendable {
         steps=model.defaultImageSteps
         h3=model.isH3Image
         let saved=preferences?.dictionary(forKey:"imageOptions."+model.usageID)
-        defaultSize=Self.preferredSize(saved?["size"] as? String,h3:h3)
+        isVideo=model.isVideo
+        let duration=saved?["seconds"] as? Int ?? 3
+        seconds=(1...5).contains(duration) ? duration:3
+        let size=saved?["size"] as? String
+        let sizes=model.videoSizes ?? Self.videoSizes
+        availableVideoSizes=sizes
+        if isVideo {
+            guard let first=sizes.first else{return nil}
+            defaultSize=size.flatMap{sizes.contains($0) ? $0:nil} ?? (sizes.contains("704x448") ? "704x448":first)
+        }else{defaultSize=Self.preferredSize(size,h3:h3)}
     }
     static let generate="/v1/images/generations",edit="/v1/images/edits"
 
@@ -131,6 +146,10 @@ struct ImageOptions:Sendable {
 
     // Select a compatible worker before validating and decoding the request once.
     func supports(_ body:Object,route:String)->Bool {
+        if isVideo || route==Self.video {
+            return isVideo && route==Self.video && (body["image"]==nil || referenceLimit>0) &&
+                   (body["size"]==nil || availableVideoSizes.contains(body["size"] as? String ?? ""))
+        }
         if route==Self.edit {
             guard referenceLimit>0,((body["images"] as? [Any])?.count ?? 1)<=referenceLimit,
                   strength || body["strength"]==nil else{return false}
@@ -151,21 +170,33 @@ struct ImageOptions:Sendable {
         return try payload(obj,route:route,publicID:publicID,engineID:engineID,local:local)
     }
     func payload(_ obj:Object,route:String,publicID:String,engineID:String,local:Bool=false)throws->Data {
-        let invalid=Issue("请检查图片参数和模型 ID")
-        let editing=route==Self.edit
-        let allowed:Set<String>=["model","prompt","size","steps","strength","image","images","response_format","n"]
-        guard editing ? referenceLimit>0 : !requiresInput,
+        let invalid=Issue(isVideo ? "请检查视频参数和模型 ID":"请检查图片参数和模型 ID")
+        let editing=route==Self.edit || (isVideo && obj["image"] != nil)
+        var allowed:Set<String>=["model","prompt","size","image","response_format","n"]
+        if isVideo {allowed.insert("seconds")}else{allowed.formUnion(["steps","strength","images"])}
+        guard Self.isMedia(route),isVideo == (route==Self.video),
+              editing ? referenceLimit>0 : !requiresInput,
               Set(obj.keys).isSubset(of:allowed),obj["model"] as? String==publicID,
               let prompt=obj["prompt"] as? String,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
               prompt.unicodeScalars.count<=4096,!prompt.contains("\0"),
-              let size=(obj["size"] ?? defaultSize) as? String,Self.validSize(size,h3:h3),
-              let steps=(obj["steps"] ?? self.steps) as? NSNumber,CFGetTypeID(steps) != CFBooleanGetTypeID(),
-              let n=Int(exactly:steps),(1...80).contains(n),!h3 || n==self.steps,
+              let size=(obj["size"] ?? defaultSize) as? String,
               let count=(obj["n"] ?? 1) as? NSNumber,CFGetTypeID(count) != CFBooleanGetTypeID(),count==1,
               (obj["response_format"] ?? "b64_json") as? String=="b64_json",
               editing || (obj["image"]==nil && obj["images"]==nil), (editing && strength) || obj["strength"]==nil
         else{throw invalid}
-        var out:Object=["model":engineID,"prompt":prompt,"size":size,"steps":n,"response_format":"b64_json"]
+        var out:Object=["model":engineID,"prompt":prompt,"size":size]
+        if isVideo {
+            guard availableVideoSizes.contains(size),let duration=(obj["seconds"] ?? seconds) as? NSNumber,
+                  CFGetTypeID(duration) != CFBooleanGetTypeID(),let n=Int(exactly:duration),(1...5).contains(n)
+            else{throw invalid}
+            out["seconds"]=n
+        }else{
+            guard Self.validSize(size,h3:h3),
+                  let steps=(obj["steps"] ?? self.steps) as? NSNumber,CFGetTypeID(steps) != CFBooleanGetTypeID(),
+                  let n=Int(exactly:steps),(1...80).contains(n),!h3 || n==self.steps else{throw invalid}
+            out["steps"]=n
+            out["response_format"]="b64_json"
+        }
         if editing {
             let sources:[String]
             if let image=obj["image"] as? String,obj["images"]==nil {
@@ -202,13 +233,15 @@ struct ImageResult {
     // A noisy 2048² RGB PNG can take just over 12 MiB before base64 encoding.
     static let maxPNG=13*1024*1024
     static let maxResponse=18*1024*1024
+    static let maxVideo=32*1024*1024
+    static let maxVideoResponse=4*((maxVideo+2)/3)+16_384
     let bytes:Data
     let usage:UsageCount
-    init?(_ data:Data,elapsed:TimeInterval) {
-        guard data.count<=Self.maxResponse,let result=(try? JSONSerialization.jsonObject(with:data)) as? Object,
+    init?(_ data:Data,elapsed:TimeInterval,video:Bool=false) {
+        guard data.count<=(video ? Self.maxVideoResponse:Self.maxResponse),let result=(try? JSONSerialization.jsonObject(with:data)) as? Object,
               !ReplyUsage.failed(result),let outputs=result["data"] as? [Object],outputs.count==1,
               let encoded=outputs[0]["b64_json"] as? String,let bytes=Data(base64Encoded:encoded),
-              bytes.starts(with:[137,80,78,71]),ImageStore.validInput(bytes,limit:Self.maxPNG) else{return nil}
+              video ? Self.mp4(bytes) : (bytes.starts(with:[137,80,78,71]) && ImageStore.validInput(bytes,limit:Self.maxPNG)) else{return nil}
         let source=result["usage"] as? Object
         let metric=source?["generation_seconds"] as? NSNumber
         let seconds=metric.flatMap{CFGetTypeID($0)==CFBooleanGetTypeID() ? nil:$0.doubleValue} ?? 0
@@ -227,6 +260,31 @@ struct ImageResult {
         usage=count
         self.bytes=bytes
     }
+    // The worker produces ordinary, bounded MP4 files. Reject truncated boxes
+    // and incomplete encodes before recording usage or committing the turn.
+    static func mp4(_ data:Data)->Bool {
+        guard data.startIndex==0,data.count<=maxVideo,data.count>=24,data[4..<8].elementsEqual("ftyp".utf8) else{return false}
+        var position=0,moov=false,mdat=false
+        while position<data.count {
+            guard data.count-position>=8 else{return false}
+            var length=data[position..<position+4].reduce(0){$0*256+Int($1)}
+            let header=length==1 ? 16:8
+            // AVFoundation may use an extended (64-bit) mdat length even for small files.
+            if header==16 {
+                guard data.count-position>=16,data[position+8..<position+12].allSatisfy({$0==0}) else{return false}
+                length=data[position+12..<position+16].reduce(0){$0*256+Int($1)}
+            }
+            guard length>=header,length<=data.count-position else{return false}
+            let type=data[position+4..<position+8]
+            if position==0 && length<=header {return false}
+            if length>header {
+                if type.elementsEqual("moov".utf8) {moov=true}
+                if type.elementsEqual("mdat".utf8) {mdat=true}
+            }
+            position+=length
+        }
+        return moov && mdat
+    }
 }
 
 // Only the current application session owns these copies. The conversation
@@ -242,10 +300,12 @@ struct ImageStore:Sendable {
               (1...4096).contains(w),(1...4096).contains(h) else{return false}
         return CGImageSourceGetStatus(src) == .statusComplete
     }
+    let video:Bool
     let directory:URL
     let legacyDirectory:URL
     let workRoot:URL
     init(root:URL,session:URL,model:LocalModel) {
+        video=model.isVideo
         let key=SHA256.hash(data:Data(model.id.utf8)).map{String(format:"%02x",$0)}.joined()
         directory=session.appendingPathComponent(key,isDirectory:true)
         legacyDirectory=root.appendingPathComponent(key,isDirectory:true)
@@ -262,24 +322,24 @@ struct ImageStore:Sendable {
             try? fm.removeItem(at:url)
         }
     }
-    private func copy(_ bytes:Data)throws->URL {
+    private func copy(_ bytes:Data,movie:Bool=false)throws->URL {
         try fm.createDirectory(at:directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        let url=directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(bytes.first==255 ? "jpg":"png")
+        let url=directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(movie ? "mp4":bytes.first==255 ? "jpg":"png")
         do {try bytes.write(to:url,options:.atomic)}
         catch {_=rmdir(directory.path);throw error}
         return url
     }
     func result(_ bytes:Data)throws->[String:String] {
-        ["role":"assistant","content":"","image":try copy(bytes).path]
+        ["role":"assistant","content":"","image":try copy(bytes,movie:video).path]
     }
     // Decode and validate large responses off the UI actor. The caller owns
     // the returned file until it is committed to a conversation.
     func saveResponse(_ data:Data) async throws->[String:String] {
         try Task.checkCancellation()
-        guard let result=ImageResult(data,elapsed:0) else{throw Issue("生成失败 请检查模型组件和可用内存")}
+        guard let result=ImageResult(data,elapsed:0,video:video) else{throw Issue("生成失败 请检查模型组件和可用内存")}
         try Task.checkCancellation()
         do {return try self.result(result.bytes)}
-        catch {throw Issue("图片未保存 请检查磁盘空间和权限")}
+        catch {throw Issue(video ? "视频未保存 请检查磁盘空间和权限":"图片未保存 请检查磁盘空间和权限")}
     }
     func references(_ images:[Data])throws->[String:String] {
         var urls=[URL]()

@@ -188,6 +188,44 @@ function openCodeRows({file,model,cancelled,before=Number.MAX_SAFE_INTEGER}) {
 
 if (!isMainThread && workerData?.usageQuery) parentPort.postMessage(openCodeRows(workerData));
 
+function storeID(file) {
+    const info=fs.lstatSync(file,{bigint:true});
+    if (!info.isFile() || info.nlink!==1n) throw Error('Invalid usage database');
+    return info.dev+':'+info.ino;
+}
+
+function saveRows(store,rows) {
+    const statements={};
+    store.exec('BEGIN IMMEDIATE');
+    try {
+        for (const [recovery,...values] of rows) {
+            const table=recovery ? 'daily_recovery':'daily';
+            const stmt=statements[table] ??=store.prepare('INSERT OR REPLACE INTO '+table+
+                '(day,modelID,source,totals) VALUES(?,?,?,?)');
+            stmt.run(...values);
+        }
+        store.exec('COMMIT');
+    } catch (error) {
+        if (store.isTransaction) store.exec('ROLLBACK');
+        throw error;
+    }
+}
+
+// The app holds the single-instance lock. This connection writes only hashed,
+// absolute bucket totals, so a lost acknowledgement can safely be retried.
+if (!isMainThread && workerData?.usageWriter) {
+    const {file,id}=workerData;
+    if (storeID(file)!==id) throw Error('Usage database changed');
+    const {DatabaseSync}=require('node:sqlite');
+    const store=new DatabaseSync(file);
+    store.exec('PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA busy_timeout=250');
+    parentPort.on('message',rows=>{
+        if (!rows) {store.close();parentPort.close();return;}
+        try {saveRows(store,rows);parentPort.postMessage(true);}
+        catch {parentPort.postMessage(false);}
+    });
+}
+
 const validTotals=values=>Number.isFinite(values?.seconds) &&
     (values.images===undefined || (Number.isSafeInteger(values.images) && values.images>=0 && values.images<=values.calls &&
         Number.isFinite(values.imageSeconds) && values.imageSeconds>=0)) && values.seconds>=0 &&
@@ -199,11 +237,12 @@ const validDay=value=>typeof value==='string' && /^\d{4}-\d\d-\d\d$/.test(value)
 const bucket=(day,modelID,source)=>day+':'+modelID+':'+source;
 
 class UsageBook {
-    constructor(dataDir,home,env,notify) {
+    constructor(dataDir,home,env,notify,{background=false}={}) {
         this.file=path.join(dataDir,'usage.sqlite');
         this.legacyFile=path.join(dataDir,'usage.json');
         this.db=env.OPENCODE_DB || path.join(env.XDG_DATA_HOME || path.join(home,'.local/share'),'opencode/opencode.db');
         this.notify=notify;
+        this.background=background;
         this.queries=new Set();
         this.rows=[];
         this.daily=new Map();
@@ -249,8 +288,7 @@ class UsageBook {
         const {DatabaseSync}=require('node:sqlite');
         fs.mkdirSync(path.dirname(this.file),{recursive:true});
         if (!fs.existsSync(this.file)) fs.closeSync(fs.openSync(this.file,'wx',0o600));
-        const info=fs.lstatSync(this.file);
-        if (!info.isFile() || info.nlink!==1) throw Error('Invalid usage database');
+        this.storeID=storeID(this.file);
         const store=new DatabaseSync(this.file);
         try {
             store.exec('PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
@@ -276,16 +314,15 @@ class UsageBook {
                     }
                     rows.push({day,modelID,source,values,estimated:values.estimated,backup});
                 }
-                return store.prepare('INSERT OR REPLACE INTO '+table+'(day,modelID,source,totals) VALUES(?,?,?,?)');
             };
-            const daily=read('daily',false);
+            read('daily',false);
             // Preserve malformed primary records, even when the same model generates more tokens today.
-            const repair=(recovery.size || store.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_recovery'").get())
-                && read('daily_recovery',true);
-            const save=row=>{
+            const repair=recovery.size || store.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_recovery'").get();
+            if (repair) read('daily_recovery',true);
+            const serialize=row=>{
                 const {day,modelID,source}=row,key=bucket(day,modelID,source);
                 if (blocked.has(key)) return;
-                (recovery.has(key) ? repair:daily).run(day,modelID,source,JSON.stringify({...row.values,estimated:row.estimated}));
+                return [recovery.has(key),day,modelID,source,JSON.stringify({...row.values,estimated:row.estimated})];
             };
             // Merge only after both reads succeed, so retrying a locked database cannot double count.
             if (reset) this.includeLegacy=false;
@@ -295,7 +332,7 @@ class UsageBook {
                 else this.accumulate(r.day,r.modelID,r.source,r.values);
             }
             this.store=store;
-            this.save=save;
+            this.serialize=serialize;
             this.clearStore=()=>{
                 store.exec('BEGIN IMMEDIATE');
                 try {
@@ -315,24 +352,93 @@ class UsageBook {
         try {
             if (!this.store) this.openStore();
             // A failed write keeps its bucket dirty. Retrying the same total is idempotent.
-            for (const row of this.pending) {
-                this.save(row);
-                this.pending.delete(row);
-            }
+            if (this.pending.size) saveRows(this.store,[...this.pending].map(this.serialize).filter(Boolean));
+            this.pending.clear();
             this.failed=false;
         } catch {this.failed=true;}
     }
     close() {
+        if (this.resetting) return this.resetting.then(()=>this.close(),()=>this.close());
+        if (this.writing) return this.writing.then(()=>this.close());
+        clearTimeout(this.idleTimer);
+        const writer=this.writer;
+        this.writer=null;
         if (this.pending.size) this.flush();
         if (this.store?.isOpen) this.store.close();
+        if (writer) return new Promise(resolve=>{
+            writer.ref();
+            writer.once('exit',resolve);
+            writer.postMessage(null);
+        });
     }
     record(item,source,count,now=new Date()) {
-        this.pending.add(this.accumulate(dateKey(now),modelKey(item),source,count));
-        this.flush();
+        const day=dateKey(now),id=modelKey(item);
+        const append=()=>{
+            // Restore previous totals before exposing the first in-memory snapshot.
+            if (!this.store && !this.writing && !this.pending.size) this.flush();
+            this.pending.add(this.accumulate(day,id,source,count));
+            this.cache=null;
+            if (!this.background) {this.flush();this.notify('usageChanged');return;}
+            // One in-flight transaction and at most one follow-up, even during a burst.
+            if (!this.queued) {
+                const job=(this.writing ?? Promise.resolve()).then(()=>this.writePending()).finally(()=>{
+                    if (this.writing===job) this.writing=null;
+                });
+                this.writing=this.queued=job;
+            }
+            return this.queued;
+        };
+        return this.resetting ? this.resetting.then(append,append):append();
+    }
+    async writePending() {
+        this.queued=null;
+        const batch=this.pending;
+        this.pending=new Set();
+        try {
+            if (!this.store) this.openStore();
+            clearTimeout(this.idleTimer);
+            if (!this.writer) {
+                const worker=new Worker(__filename,{workerData:{usageWriter:true,file:this.file,id:this.storeID}});
+                worker.on('message',ok=>this.ack?.(ok));
+                const unavailable=()=>{
+                    if (this.writer===worker) {this.writer=null;this.ack?.(false);}
+                };
+                worker.once('error',unavailable);
+                worker.once('exit',unavailable);
+                this.writer=worker;
+            }
+            const ok=await new Promise(resolve=>{
+                this.ack=resolve;
+                this.writer.ref();
+                this.writer.postMessage([...batch].map(this.serialize).filter(Boolean));
+            });
+            if (!ok) throw Error('Usage write failed');
+            this.failed=false;
+        } catch {
+            for (const row of batch) this.pending.add(row);
+            this.failed=true;
+        } finally {
+            this.ack=null;
+            if (this.writer) {
+                this.writer.unref();
+                this.idleTimer=setTimeout(()=>{
+                    this.writer?.postMessage(null);
+                    this.writer=null;
+                },15000).unref();
+            }
+        }
         this.cache=null;
         this.notify('usageChanged');
     }
     reset() {
+        if (this.resetting) return this.resetting;
+        if (!this.writing) return this.resetStore();
+        // Counts arriving after confirmation belong to the next period, even
+        // when a previous transaction is still waiting for the disk.
+        this.resetting=this.writing.then(()=>this.resetStore()).finally(()=>{this.resetting=null;});
+        return this.resetting;
+    }
+    resetStore() {
         // Only discard pending writes and cached reads after the durable reset commits.
         if (!this.store) this.openStore();
         this.clearStore();

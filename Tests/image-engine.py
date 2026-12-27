@@ -2,6 +2,7 @@
 import base64
 from contextlib import nullcontext
 import http.client
+import io
 import importlib.util
 import json
 import os
@@ -26,6 +27,9 @@ MODEL = "Image Test"
 PROMPT = "one red circle"
 REQUEST = {"model": MODEL, "prompt": PROMPT, "size": "512x512", "steps": 4}
 GEN, EDIT = "/v1/images/generations", "/v1/images/edits"
+VIDEO = "/v1/videos/generations"
+CLIP = {"model": MODEL, "prompt": PROMPT, "size": "704x448", "seconds": 3}
+VIDEO_SIZES = json.loads((ROOT/"Resources/ModelRules.json").read_text("utf-8"))["videoSizes"]
 AUTH = {"Authorization": "Bearer local-test", "Content-Type": "application/json"}
 
 
@@ -44,6 +48,157 @@ def b64(data):
 
 
 class Validation(unittest.TestCase):
+    def test_chunked_media_encoding(self):
+        # Cover both padded base64 endings and a final complete triple.
+        for tail in (0, 1, 2):
+            data = b"abc" * 180000 + b"x" * tail
+            usage = {"generation_seconds": 1.5, "estimated": False}
+            handler = engine.Handler.__new__(engine.Handler)
+            headers = {}
+            handler.send_response = lambda code: self.assertEqual(code, 200)
+            handler.send_header = headers.__setitem__
+            handler.end_headers = lambda: None
+            handler.wfile = io.BytesIO()
+            with patch.object(engine.base64, "b64encode", wraps=base64.b64encode) as encode:
+                handler.send_media(data, usage)
+                self.assertGreater(encode.call_count, 1)
+                self.assertLessEqual(max(len(call.args[0]) for call in encode.call_args_list), 256*1024)
+            raw = handler.wfile.getvalue()
+            self.assertEqual(headers["Content-Length"], str(len(raw)))
+            decoded = json.loads(raw)
+            self.assertEqual(decoded["data"], [{"b64_json": b64(data)}])
+            self.assertEqual(decoded["usage"], usage)
+
+    def test_adapter_excludes_pending_public_port(self):
+        server = engine.Server
+        with server(("127.0.0.1", 0), engine.Handler) as first:
+            public = first.server_port
+            def bind(address, handler):
+                # Return the reserved port on the first OS allocation.
+                if factory.call_count == 1:
+                    return first
+                self.assertNotEqual(first.fileno(), -1)
+                return server(address, handler)
+            with patch.object(engine, "Server", side_effect=bind) as factory:
+                with engine.listen(0, public) as worker:
+                    self.assertEqual(first.fileno(), -1)
+                    self.assertNotEqual(worker.server_port, public)
+                    self.assertEqual(worker.socket.getsockname(), ("127.0.0.1", worker.server_port))
+
+    def test_pipeline_probe_checks_exports_without_loading_weights(self):
+        def unused(*args, **kwargs):
+            self.fail("preflight must not load weights")
+
+        pipeline = SimpleNamespace(from_pretrained=unused)
+        edit = SimpleNamespace(from_pipe=unused)
+        packages = SimpleNamespace(LTXPipeline=pipeline, LTXImageToVideoPipeline=edit, FluxPipeline=pipeline)
+        encoder = SimpleNamespace(encode_video=unused)
+        with patch.object(importlib.util, "find_spec", return_value=True), patch.dict(sys.modules, {
+                "diffusers": packages, "diffusers.utils": encoder, "av": SimpleNamespace(),
+                "PIL": SimpleNamespace(Image=object()), "safetensors": SimpleNamespace(torch=object())}):
+            engine.probe_pipeline("LTXPipeline")
+            with self.assertRaises(AttributeError):
+                engine.probe_pipeline("LTX2Pipeline")
+            packages.LTX2Pipeline = pipeline
+            packages.LTX2ImageToVideoPipeline = edit
+            engine.probe_pipeline("LTX2Pipeline")
+            encoder.encode_video = lambda frames, fps, output_path: None
+            with self.assertRaises(TypeError):
+                engine.probe_pipeline("LTX2Pipeline")
+            engine.probe_pipeline("LTXPipeline")
+            with self.assertRaises(AttributeError):
+                engine.probe_pipeline("FluxPipeline")
+            packages.FluxImg2ImgPipeline = edit
+            engine.probe_pipeline("FluxPipeline")
+            encoder.encode_video = None
+            with self.assertRaises(ValueError):
+                engine.probe_pipeline("LTXPipeline")
+            with self.assertRaises(ValueError):
+                engine.probe_pipeline("__class__")
+
+    def test_extended_mp4(self):
+        prefix = struct.pack(">I4s4s", 12, b"ftyp", b"mp42") + struct.pack(">I4s4s", 12, b"moov", b"data")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"out.mp4"
+            for size in (0, 16, 19, 20, 21, 2**32+20):
+                data = prefix + struct.pack(">I4sQ4s", 1, b"mdat", size, b"data")
+                path.write_bytes(data)
+                if size == 20:
+                    self.assertEqual(engine.video_bytes(path), data)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        engine.video_bytes(path)
+
+    def test_video_dimensions(self):
+        for kind in ("ltx-mlx", *engine.LTX):
+            for size in [*VIDEO_SIZES, "256x256", "832x448"]:
+                req, _ = engine.parameters(json.dumps(dict(CLIP, size=size)), MODEL, False, kind)
+                self.assertEqual((req["width"], req["height"]), tuple(map(int, size.split("x"))))
+            for size in ("192x256", "512x192", "1088x256", "256x1088", "1024x640", "1023x512",
+                         "512x511", "0512x512", "512x0512", "512:512"):
+                with self.subTest(kind=kind, size=size), self.assertRaises(ValueError):
+                    engine.parameters(json.dumps(dict(CLIP, size=size)), MODEL, False, kind)
+        for size in ("800x448", "448x800"):
+            raw = json.dumps(dict(CLIP, size=size))
+            for name in engine.LTX:
+                engine.parameters(raw, MODEL, False, name)
+            with self.assertRaises(ValueError):
+                engine.parameters(raw, MODEL, False, "ltx-mlx")
+
+    def test_video_index(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(importlib.util, "find_spec", return_value=True):
+            root = Path(folder).resolve()
+            args = SimpleNamespace(kind="ltx-diffusers", engine=None, model=root, id=MODEL, port=1)
+            (root/"scheduler").mkdir()
+            (root/"scheduler/scheduler_config.json").touch()
+            (root/"tokenizer").mkdir()
+            for part in ("transformer", "vae", "text_encoder"):
+                (root/part).mkdir()
+                (root/part/"config.json").touch()
+                (root/part/"model.safetensors").write_bytes(b"mock-checkpoint")
+            index = dict(_class_name="LTXPipeline", transformer=["diffusers", "LTXVideoTransformer3DModel"],
+                         supported_resolutions=["1024x576"], supported_sizes=[[1024, 576]],
+                         supported_aspect_ratios=["16:9", "9:16"])
+            path = root/"model_index.json"
+            path.write_text(json.dumps(index))
+            self.assertEqual(engine.check_model(args), "LTXPipeline")
+            for invalid in ({"transformer":["custom", "Untrusted"]}, {"extra":["transformers", "Missing"]}):
+                path.write_text(json.dumps(dict(index, **invalid)))
+                with self.assertRaises(ValueError):
+                    engine.check_model(args)
+
+    def test_video_diffusers(self):
+        calls, saves, loads = [], [], []
+        def pipe(**kw):
+            calls.append(kw)
+            sample = SimpleNamespace(float=lambda: SimpleNamespace(cpu=lambda: "audio"))
+            return SimpleNamespace(frames=[["RGB"]], audio=[sample])
+        pipe.to = lambda device: None
+        pipe.vocoder = SimpleNamespace(config=SimpleNamespace(output_sampling_rate=48000))
+        base = SimpleNamespace(from_pretrained=lambda *a, **kw: loads.append(kw) or pipe)
+        image = SimpleNamespace(from_pipe=lambda obj: obj)
+        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False), float32="float",
+                                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+        image_io = SimpleNamespace(open=lambda *a, **kw: nullcontext(SimpleNamespace(convert=lambda mode: mode)))
+        modules = {"torch": torch, "PIL": SimpleNamespace(Image=image_io),
+                   "diffusers": SimpleNamespace(LTXPipeline=base, LTX2Pipeline=base,
+                                                LTXImageToVideoPipeline=image, LTX2ImageToVideoPipeline=image),
+                   "diffusers.utils": SimpleNamespace(encode_video=lambda frames, **kw: saves.append(kw))}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, modules):
+            for name in engine.LTX:
+                (Path(folder)/"model_index.json").write_text(json.dumps({"_class_name": name}))
+                generate = engine.load_diffusion(Path(folder), video=True)
+                self.assertTrue(loads[-1]["local_files_only"] and loads[-1]["use_safetensors"])
+                self.assertFalse(loads[-1]["trust_remote_code"])
+                req, _ = engine.parameters(json.dumps(CLIP), MODEL, False, name)
+                for count in (0, 1, 0):
+                    generate(dict(req, references=count))
+                    self.assertEqual(calls[-1]["num_frames"], 73)
+                    self.assertEqual(calls[-1].get("image"), "RGB" if count else None)
+                    self.assertEqual(saves[-1]["output_path"], "out.mp4")
+                    self.assertEqual(saves[-1]["fps"], 24)
+                    self.assertEqual(saves[-1].get("audio_sample_rate"), 48000 if name == "LTX2Pipeline" else None)
+
     def test_token_usage(self):
         for reported, expected in [
             ({"total_tokens": 73, "prompt_tokens": True}, {"total_tokens": 73}),
@@ -192,6 +347,161 @@ class Validation(unittest.TestCase):
         args.kind = engine.H3
         self.assertIn("stream", engine.command(args, req, [], 20 * engine.GIB))
         self.assertNotIn("stream", engine.command(args, req, [], 40 * engine.GIB))
+        args.kind = "ltx-mlx"
+        args.dit_bytes = 20 * engine.GIB
+        args.video_path = "/usr/bin:/bin"
+        req["frames"] = 25
+        for output, supported in [(b"  --low-ram   stream weights", True), (b"--low-ram-preview", False)]:
+            with patch.object(subprocess, "check_output", return_value=output) as probe:
+                self.assertNotIn("--low-ram", engine.command(args, req, [], 40 * engine.GIB))
+                probe.assert_not_called()
+                for _ in range(2):
+                    self.assertEqual("--low-ram" in engine.command(args, req, [], 22 * engine.GIB), supported)
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args.args[0][1:], ["generate","--help"])
+                del args.ltx_streaming
+        with patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired("help", 5)):
+            self.assertNotIn("--low-ram", engine.command(args, req, [], 12 * engine.GIB))
+
+    def test_staged_mlx_apis(self):
+        calls = []
+        def result(prompt, *, models, references, width, height, seed):
+            calls.append((prompt, models, references, width, height, seed))
+            return SimpleNamespace(image=SimpleNamespace(save=lambda path, format: calls.append((path, format))))
+        class Distilled:
+            def __init__(self, model_dir, low_memory):
+                calls.append((model_dir, low_memory))
+            def generate_and_save(self, prompt, output_path, width, height, num_frames, frame_rate, seed, image):
+                calls.append((prompt, output_path, width, height, num_frames, frame_rate, image))
+        modules = {"h3_image_mlx": SimpleNamespace(generate_result=result),
+                   "ltx_pipelines_mlx.distilled": SimpleNamespace(DistilledPipeline=Distilled)}
+        with patch.dict(sys.modules, modules):
+            image = engine.load_staged_mlx(ROOT, engine.H3)
+            video = engine.load_staged_mlx(ROOT, "ltx-mlx")
+            self.assertEqual(calls.pop(), (str(ROOT), False))
+            req = dict(prompt="<Picture 2> blue", width=704, height=448, references=2, frames=73)
+            self.assertEqual(image(req), {"estimated":False})
+            self.assertEqual(calls[0][:-1], ("<Picture 1> <Picture 2> blue", ROOT, ["source.png", "source-2.png"], 704, 448))
+            self.assertTrue(0 <= calls[0][-1] < 2**32)
+            self.assertEqual(calls[1], ("out.png", "PNG"))
+            for count in [1, 0]:
+                video(dict(req, references=count))
+                self.assertEqual(calls.pop(), (req["prompt"], "out.mp4", 704, 448, 73, 24, "source.png" if count else None))
+            self.assertEqual(len(calls), 2)
+            modules["ltx_pipelines_mlx.distilled"].DistilledPipeline = object
+            with self.assertRaises(TypeError):
+                engine.load_staged_mlx(ROOT, "ltx-mlx")
+
+    @unittest.skipUnless(os.name == "posix", "MLX engine groups require POSIX")
+    def test_mlx_reuse_and_release(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            script = root/"worker.py"
+            script.write_text(f"""
+import os, sys, subprocess, time
+from pathlib import Path
+sys.path.insert(0, {str(ROOT/"Resources")!r})
+import ImageEngine as engine
+def load(model, kind):
+    if kind == engine.H3:
+        assert "H3_EMBED_CACHE" not in os.environ and os.environ["H3_GPU_BUDGET_MB"] == "24576"
+    else:
+        assert os.environ["PATH"] == str(model)
+    def generate(req):
+        assert os.getcwd() == os.environ["TMPDIR"]
+        if req["prompt"] == "cancel":
+            child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(15)"])
+            Path("pid").write_text(str(child.pid))
+            child.wait()
+        return dict(pid=os.getpid())
+    return generate
+engine.load_staged_mlx=load
+engine.worker(Path(sys.argv[2]), sys.argv[3])
+""", encoding="utf-8")
+            for kind in engine.STAGED_MLX:
+                with (engine.Server(("127.0.0.1", 0), engine.Handler) as server,
+                      patch.object(engine, "__file__", str(script)),
+                      patch.dict(os.environ, H3_EMBED_CACHE="untrusted")):
+                    server.args = SimpleNamespace(kind=kind, engine=Path(sys.executable).parent/"cli",
+                        model=root, weight_bytes=48*engine.GIB, video_path=str(root))
+                    server.stopping = threading.Event()
+                    self.assertFalse(server.prepare(16*engine.GIB))
+                    self.assertIsNone(server.worker)
+                    if kind == "ltx-mlx":
+                        self.assertFalse(server.prepare(64*engine.GIB, preload=True))
+                        self.assertIsNone(server.worker)
+                        self.assertFalse(server.prepare(12*engine.GIB))
+                        self.assertIsNone(server.worker)
+                        self.assertTrue(server.prepare(64*engine.GIB))
+                    else:
+                        self.assertTrue(server.prepare(64*engine.GIB, preload=True))
+                    first = server.worker
+                    sock, client = socket.socketpair()
+                    with sock, client:
+                        for n in range(2):
+                            work = root/f"{kind}-{n}"
+                            work.mkdir()
+                            if n:
+                                self.assertTrue(server.prepare((12 if kind == "ltx-mlx" else 32)*engine.GIB))
+                            server.run_worker(work, {"prompt":"ok"}, 0, sock, time.monotonic())
+                            self.assertEqual(json.loads((work/"counts.json").read_text())["pid"], first.pid)
+                        self.assertFalse(server.prepare(2*engine.GIB))
+                        self.assertIsNotNone(first.poll())
+                        self.assertIsNone(server.worker)
+                        server.prepare(64*engine.GIB)
+                        work = root/kind
+                        work.mkdir()
+                        def cancel():
+                            for _ in range(200):
+                                if (work/"pid").exists():
+                                    break
+                                time.sleep(0.01)
+                            client.close()
+                        thread = threading.Thread(target=cancel)
+                        thread.start()
+                        with self.assertRaises(ConnectionAbortedError):
+                            server.run_worker(work, {"prompt":"cancel"}, 0, sock, time.monotonic())
+                        thread.join()
+                        self.assertIsNone(server.worker)
+                        pid = int((work/"pid").read_text())
+                        for _ in range(100):
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.02)
+                        else:
+                            self.fail("MLX subprocess remained after cancellation")
+
+    @unittest.skipUnless(os.name == "posix" and (sys.platform == "darwin" or hasattr(os, "waitid")),
+                         "Waiting without reaping requires waitid")
+    def test_crashed_group_leader(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            code = """import subprocess, sys
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+Path("child").write_text(str(child.pid))
+raise SystemExit(4)
+"""
+            with subprocess.Popen([sys.executable, "-I", "-B", "-c", code],
+                                  cwd=root, start_new_session=True) as leader:
+                for _ in range(100):
+                    if engine.poll_job(leader, True) is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(leader.returncode, 4)
+                with patch.object(os, "killpg") as kill:
+                    engine.terminate_job(leader, True)
+                    kill.assert_not_called()
+            pid = int((root/"child").read_text())
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.02)
+            self.fail("Child left running after its group leader exited")
 
     def test_incompatible_preload(self):
         with tempfile.TemporaryDirectory() as folder, engine.Server(("127.0.0.1", 0), engine.Handler) as server:
@@ -204,6 +514,16 @@ class Validation(unittest.TestCase):
             self.assertTrue(server.cli_only)
             self.assertIsNone(server.worker)
 
+    def test_driver_unavailable_falls_back_before_inference(self):
+        with engine.Server(("127.0.0.1", 0), engine.Handler) as server:
+            server.args = SimpleNamespace(kind=engine.H3, engine=Path(sys.executable).parent/"cli", model=ROOT)
+            with patch.object(subprocess, "Popen", side_effect=OSError) as spawn:
+                self.assertFalse(server.prepare(40*engine.GIB, preload=True))
+                self.assertTrue(server.cli_only)
+                self.assertIsNone(server.worker)
+                self.assertFalse(server.prepare(40*engine.GIB))
+                spawn.assert_called_once()
+
     def test_resident_worker(self):
         # Use real pipes and cancellation with a tiny substitute for the GPU library.
         with tempfile.TemporaryDirectory() as folder, engine.Server(("127.0.0.1", 0), engine.Handler) as server:
@@ -214,7 +534,8 @@ import sys, os, time
 from pathlib import Path
 sys.path.insert(0, {str(ROOT/"Resources")!r})
 import ImageEngine as engine
-def load(model):
+def load(model, video=False):
+    assert video == (sys.argv[3] == "ltx-diffusers")
     n = 0
     def generate(req):
         nonlocal n
@@ -254,6 +575,13 @@ engine.worker(Path(sys.argv[2]), sys.argv[3])
                     server.service_actions()
                 self.assertIsNotNone(first.poll())
                 self.assertIsNone(server.worker)
+                # Failed staging must not strand a worker launched under memory pressure.
+                self.assertFalse(server.prepare(2*engine.GIB))
+                transient = server.worker
+                with self.assertRaises(OSError):
+                    server.run_worker(root/"missing", {}, 0, sock, time.monotonic())
+                self.assertIsNone(server.worker)
+                self.assertIsNotNone(transient.poll())
                 server.prepare(32*engine.GIB)
                 with self.assertRaises(RuntimeError):
                     job("fail", 0, 4)
@@ -292,8 +620,18 @@ class Adapter(unittest.TestCase):
             self.proc.terminate()
             self.proc.wait(timeout=3)
 
-    def start(self, kind, managed=True):
-        if kind == "sd":
+    def start(self, kind, managed=True, owner_pipe=False):
+        if kind == "ltx-mlx":
+            exe = self.root/"ltx-2-mlx"
+            (self.root/"ffmpeg").symlink_to("/usr/bin/true")
+            model = self.root/"local model"
+            model.mkdir()
+            for name in ("split_model", "embedded_config", "text_encoder_config", "tokenizer"):
+                (model/(name+".json")).write_text("{}")
+            for name in ("transformer-distilled", "text_encoder", "connector", "vae_decoder_conv",
+                         "vae_encoder_conv", "audio_vae", "vocoder", "spatial_upscaler_x2_v1_0"):
+                (model/(name+".safetensors")).write_bytes(b"mock-checkpoint")
+        elif kind == "sd":
             exe = self.root/"sd-cli"
             model = self.root/"complete SD.safetensors"
             model.write_bytes(b"mock-checkpoint")
@@ -325,15 +663,26 @@ assert Path.cwd().name.startswith(f"glimmer-image-{os.getppid()}-")
 Path("prompt-cache.tmp").write_text(str(sys.argv))
 args=sys.argv
 (base/"args.json").write_text(json.dumps(args))
+if Path(args[0]).name == "ltx-2-mlx":
+    assert "--distilled" in args and "--frame-rate" in args and args[args.index("-o")+1] == "out.mp4"
+    assert Path(shutil.which("ffmpeg")).parent == base
+    if "--image" in args:
+        assert Path("source.png").read_bytes()==(base/"fixture.png").read_bytes()
+    if "--prompt=wait" not in args:
+        boxes = (b"ftyp", b"moov") if "--prompt=truncated" in args else (b"ftyp", b"moov", b"mdat")
+        Path("out.mp4").write_bytes(b"".join((12).to_bytes(4,"big")+box+b"data" for box in boxes))
+        sys.exit(0)
 if "generate" in args:
     assert Path(os.environ["TMPDIR"]).resolve() == Path.cwd()
-    assert "H3_TEXT" not in os.environ
+    assert "H3_TEXT" not in os.environ or Path(args[0]).name == "ltx-2-mlx"
     if "--prompt=wait" in args:
         child = subprocess.Popen(["/bin/sleep", "40"])
-        (base/"running").write_text(str(child.pid))
+        (base/"running.tmp").write_text(str(child.pid))
+        (base/"running.tmp").replace(base/"running")
         child.wait()
 if "wait" in args:
-    (base/"running").write_text(str(os.getpid()))
+    (base/"running.tmp").write_text(str(os.getpid()))
+    (base/"running.tmp").replace(base/"running")
     time.sleep(40)
 if "fail" in args: sys.exit(1)
 if "-i" in args or "--image-paths" in args or "--reference" in args:
@@ -352,9 +701,11 @@ shutil.copy(base/"fixture.png","out.png")
             env["GLIMMER_IMAGE_WORK_ROOT"] = str(self.sessions)
         else:
             env.pop("GLIMMER_IMAGE_WORK_ROOT", None)
+        if owner_pipe:
+            env["GLIMMER_IMAGE_OWNER_PIPE"] = "1"
         self.proc = subprocess.Popen([sys.executable, "-I", "-B", str(ROOT/"Resources/ImageEngine.py"),
             "--model", str(model), "--engine", str(exe), "--kind", kind, "--id", MODEL, "--port", str(self.port)],
-            env=env)
+            env=env, stdin=subprocess.PIPE if owner_pipe else None)
         for _ in range(80):
             try:
                 code, body = self.call("/v1/models")
@@ -374,8 +725,21 @@ shutil.copy(base/"fixture.png","out.png")
         finally:
             conn.close()
 
+    def test_owner_exit_with_partial_upload(self):
+        self.start("sd", owner_pipe=True)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2) as client:
+            client.sendall((f"POST {GEN} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                            "Authorization: Bearer local-test\r\nContent-Type: application/json\r\n"
+                            "Content-Length: 4096\r\n\r\n{").encode())
+            time.sleep(0.1)
+            self.assertEqual(self.call(GEN, REQUEST)[0], 429)
+            self.proc.stdin.close()
+            self.assertEqual(self.proc.wait(timeout=2), 0)
+        self.assertFalse(self.log.exists())
+
     def test_sd(self):
         self.start("sd")
+        self.assertEqual(self.call(VIDEO, CLIP)[0], 404)
         self.assertFalse(self.sessions.exists())
         self.assertEqual(self.call("/v1/models", headers={})[0], 401)
         self.assertEqual(self.call("/v1/models", headers=dict(AUTH, Origin="null"))[0], 403)
@@ -474,10 +838,41 @@ shutil.copy(base/"fixture.png","out.png")
     def test_cancel(self):
         self.cancel("sd", REQUEST)
 
+    def test_video(self):
+        self.start("ltx-mlx")
+        self.assertEqual(self.call(VIDEO, CLIP, headers={})[0], 401)
+        self.assertEqual(self.call(GEN, REQUEST)[0], 404)
+        for bad in ({"seconds":True}, {"seconds":6}, {"seconds":0}, {"size":"1024x1024"},
+                    {"images":[]}, {"image":"file:///tmp/test"}, {"steps":3}, {"output":"/tmp/out"}):
+            self.assertEqual(self.call(VIDEO, dict(CLIP, **bad))[0], 400)
+        self.assertFalse(self.log.exists())
+        for i, size in enumerate(VIDEO_SIZES):
+            seconds = i % 5 + 1
+            req = dict(CLIP, prompt="--model=evil", seconds=seconds, size=size)
+            if seconds > 3:
+                req["image"] = b64(fixture())
+            status, data = self.call(VIDEO, req)
+            self.assertEqual(status, 200)
+            self.assertEqual(base64.b64decode(data["data"][0]["b64_json"])[4:8], b"ftyp")
+            self.assertGreater(data["usage"]["generation_seconds"], 0)
+            argv = json.loads(self.log.read_text())
+            self.assertIn("--prompt=--model=evil", argv)
+            self.assertEqual([argv[argv.index(flag)+1] for flag in ("-W", "-H")], size.split("x"))
+            self.assertEqual(argv[argv.index("-f")+1], str(24*seconds+1))
+            self.assertEqual("--image" in argv, "image" in req)
+            self.assertEqual(list(self.sessions.iterdir()), [])
+        self.assertEqual(self.call(VIDEO, dict(CLIP, prompt="truncated"))[0], 502)
+        (self.root/"local model"/"extension.py").touch()
+        self.assertEqual(self.call(VIDEO, CLIP)[0], 400)
+        self.assertEqual(list(self.sessions.iterdir()), [])
+
+    def test_video_cancel_encoder(self):
+        self.cancel("ltx-mlx", CLIP, VIDEO)
+
     def test_h3_cancel_stages(self):
         self.cancel("h3-image", dict(REQUEST, steps=6))
 
-    def cancel(self, kind, request):
+    def cancel(self, kind, request, route=GEN):
         self.start(kind)
         other = self.sessions/"glimmer-image-123-other"
         other.mkdir(parents=True)
@@ -485,14 +880,14 @@ shutil.copy(base/"fixture.png","out.png")
             self.marker.unlink(missing_ok=True)
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
             self.addCleanup(conn.close)
-            conn.request("POST", GEN, json.dumps(dict(request,prompt="wait")), AUTH)
+            conn.request("POST", route, json.dumps(dict(request,prompt="wait")), AUTH)
             for _ in range(100):
                 if self.marker.exists():
                     break
                 time.sleep(0.02)
             pid = int(self.marker.read_text())
             self.assertEqual(len(list(self.sessions.glob(f"glimmer-image-{self.proc.pid}-*/prompt-cache.tmp"))), 1)
-            self.assertEqual(self.call(GEN, REQUEST)[0], 429)
+            self.assertEqual(self.call(route, request)[0], 429)
             if closing:
                 self.stop()
             conn.close()

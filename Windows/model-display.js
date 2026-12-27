@@ -81,6 +81,6 @@ function createModelDisplay(rules) {
     if (!q) return entries.slice();
     return entries.filter(row=>(key && row.keys.some(name=>name.includes(key))) || row.text.includes(q));
   }
-  return {update,search,displayTitle,featureLabels};
+  return {update,search,displayTitle,featureLabels,videoSizes:rules.videoSizes};
 }
 if (typeof module!=='undefined') module.exports={createModelDisplay,imageSizeChoices};

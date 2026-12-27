@@ -14,9 +14,14 @@ const {tensorHeader,json,local,store}=require('./engines.cjs');
 
 const backends=['Diffusers','SD.cpp'];
 const enabled=item=>backends.includes(item?.backend);
+const video=item=>item?.backend==='Diffusers' && item.imageMode==='video';
+const runtimeKey=item=>video(item) ? 'ltx-diffusers':item.backend;
 const script=fs.existsSync(path.join(__dirname,'ImageEngine.py')) ? path.join(__dirname,'ImageEngine.py'):
     path.resolve(__dirname,'../Resources/ImageEngine.py');
-const routes=['/v1/images/generations','/v1/images/edits'];
+const videoRoute='/v1/videos/generations';
+const routes=['/v1/images/generations','/v1/images/edits',videoRoute];
+const videoMax=32*1024**2;
+const responseLimit=route=>route===videoRoute ? 4*Math.ceil(videoMax/3)+65536:maxBody;
 const maxBody=16*1024**2,maxEditBody=86*1024**2; // 64 MiB of embedded images plus base64 and JSON.
 const messageLimit=100;
 const multiImage=new Set(['QwenImageEditPlusPipeline','QwenImage21Pipeline','Flux2KleinPipeline']);
@@ -34,8 +39,9 @@ function aliasTarget(models,id) {
         const names=[m.name,displayTitle(m)];
         const file=path.win32.basename(m.path || '');
         if (m.backend==='SD.cpp' && file.toLowerCase()===m.name.toLowerCase()+'.safetensors') names.push(file);
-        if (m.backend==='Diffusers') {
-            const repo=m.path?.replaceAll('\\','/').match(/(?:^|\/)models--([\w.-]+?)--([^/]+)\/snapshots\/[^/]+\/?$/);
+        if (m.backend==='Diffusers' || (m.backend==='SD.cpp' && file.toLowerCase()==='model.safetensors')) {
+            const dir=m.backend==='Diffusers' ? m.path:path.win32.dirname(m.path);
+            const repo=dir?.replaceAll('\\','/').match(/(?:^|\/)models--([\w.-]+?)--([^/]+)\/snapshots\/[^/]+\/?$/);
             if (repo && repo[2]===m.name) names.push(repo[1]+'/'+m.name);
         }
         if (!names.some(name=>imageKey(name)===key)) continue;
@@ -48,11 +54,52 @@ const modes={
     StableDiffusionPipeline:'strength',StableDiffusionXLPipeline:'strength',StableDiffusion3Pipeline:'strength',
     FluxPipeline:'strength',QwenImagePipeline:'strength',ZImagePipeline:'strength',
     QwenImageEditPipeline:'edit',QwenImageEditPlusPipeline:'edit',FluxKontextPipeline:'edit',
-    QwenImage21Pipeline:'both',Flux2KleinPipeline:'both'
+    QwenImage21Pipeline:'both',Flux2KleinPipeline:'both',
+    LTXPipeline:'video',LTX2Pipeline:'video'
 };
-const candidate=file=>/^model_index\.json$/i.test(file) ||
+const candidate=file=>/^(?:model_index\.json|model\.safetensors)$/i.test(file) ||
     (/\.safetensors$/i.test(file) && !/^(?:model|diffusion_pytorch_model)(?:\.\w+)?(?:-\d+-of-\d+)?\.safetensors$/i.test(file));
 const exists=async file=>(await fsp.stat(file).catch(()=>null))?.isFile();
+
+const videoLists=['supported_resolutions','supported_sizes','supported_aspect_ratios'];
+// LTX and LTX2 check a 32-pixel grid even when the VAE uses a different scale.
+function videoSizes(index,transformer,vae) {
+    const configs=[index,index.video_config,transformer,vae].filter(Boolean);
+    const limit=(key,max)=>Math.min(max,...configs.map(c=>c[key]).filter(n=>Number.isInteger(n) && n>0));
+    const width=limit('max_width',1024),height=limit('max_height',1024),pixels=limit('max_pixels',1024*576);
+    const scales=vae.spatio_temporal_scaling;
+    const compression=vae.spatial_compression_ratio ?? (Array.isArray(scales) && Number.isInteger(vae.patch_size)
+        ? vae.patch_size*2**scales.filter(v=>v===true).length:32);
+    const patch=Number.isInteger(transformer.patch_size) ? transformer.patch_size:1;
+    const stride=compression*patch;
+    if (!Number.isInteger(stride) || stride<1 || stride>1024) return [];
+    const valid=(w,h)=>w>=256 && h>=256 && w<=width && h<=height && w*h<=pixels &&
+        !(w%32 || h%32 || w%stride || h%stride);
+    function pairs(items) {
+        return items.slice(0,128).map(value=>{
+            if (typeof value==='string' && value.length<=24) return value.split(/[xX×:]/).map(Number);
+            return Array.isArray(value)?value:[value?.width,value?.height];
+        }).filter(pair=>pair.length===2 && pair.every(n=>Number.isInteger(n) && n>0 && n<=1024));
+    }
+    function list(...keys) {
+        for (const config of configs) for (const key of keys) {
+            const items=config[key];
+            if (Array.isArray(items) && items.length) return pairs(items);
+        }
+    }
+    const sizes=list('supported_resolutions','supported_sizes'),ratios=list('supported_aspect_ratios');
+    const presets=pairs(rules.videoSizes);
+    const choices=(sizes ?? presets).filter(([w,h])=>valid(w,h) &&
+        (!ratios || ratios.some(([a,b])=>w*b===h*a)));
+    if (!sizes) for (const [a,b] of ratios ?? presets) {
+        if (choices.some(([w,h])=>w*b===h*a)) continue;
+        for (let w=width-width%32;w>=256;w-=32) {
+            const h=w*b/a;
+            if (Number.isInteger(h) && valid(w,h)) {choices.push([w,h]);break;}
+        }
+    }
+    return [...new Set(choices.map(pair=>pair.join('x')))];
+}
 
 // Only complete checkpoints, never an isolated UNet, LoRA, tokenizer or LLM tensor file.
 async function inspect(file,active=()=>true) {
@@ -60,15 +107,25 @@ async function inspect(file,active=()=>true) {
         let size=0,name,mode,item;
         if (path.basename(file).toLowerCase()==='model_index.json') {
             const index=await json(file),dir=path.dirname(file);
-            if (!Object.hasOwn(modes,index?._class_name) || !await exists(path.join(dir,'scheduler/scheduler_config.json'))) return;
+            if (typeof index?._class_name!=='string' || !Object.hasOwn(modes,index._class_name) ||
+                !await exists(path.join(dir,'scheduler/scheduler_config.json'))) return;
             mode=modes[index._class_name];
             const parts=new Set(['unet' in index?'unet':'transformer','vae','text_encoder']);
+            if (mode==='video') {
+                if (parts.has('unet')) return;
+                if (index._class_name==='LTX2Pipeline')
+                    for (const part of ['connectors','audio_vae','vocoder']) parts.add(part);
+                for (const part of [...parts,'tokenizer','scheduler'])
+                    if (!Array.isArray(index[part]) || !index[part][1]) return;
+            }
             for (const [part,spec] of Object.entries(index)) {
                 if (!/^\w+$/.test(part)) return;
+                if (mode==='video' && videoLists.includes(part)) continue;
                 if (!Array.isArray(spec) || (spec.length===2 && spec.every(v=>v===null))) continue;
                 if (spec.length!==2 || typeof spec[1]!=='string') return;
                 if (!['diffusers','transformers','stable_diffusion'].includes(spec[0]) ||
                     !/^[A-Za-z_]\w*$/.test(spec[1]) || !(await fsp.stat(path.join(dir,part))).isDirectory()) return;
+                if (mode==='video' && ['duration_head','prompt_enhancer'].includes(part)) parts.add(part);
                 if (/^tokenizer(?:_[23])?$/.test(part) && !(await fsp.readdir(path.join(dir,part))).some(n=>
                     ['tokenizer.json','vocab.json','spiece.model','tokenizer.model'].includes(n))) return;
                 if (/^(text_encoder_[23]|image_encoder|safety_checker)$/.test(part)) parts.add(part);
@@ -80,15 +137,16 @@ async function inspect(file,active=()=>true) {
                 const weights=files.filter(n=>n.endsWith('.safetensors'));
                 if (!weights.length || weights.length>512 || !files.includes('config.json') || files.some(n=>n.endsWith('.py'))) return;
                 // The index may finish downloading after the first numbered shard.
-                const groups=new Map(),indexed=new Map();
+                const groups=new Map(),indexed=new Map(),shardKeys=new Map();
                 for (const n of weights) {
                     const match=n.match(/^(.*)-(\d{5})-of-(\d{5})\.safetensors$/);
                     if (!match) continue;
                     const [,prefix,part,total]=match;
-                    const group=groups.get(prefix) ?? {total,count:0};
+                    const group=groups.get(prefix) ?? {total,count:0,keys:new Set()};
                     if (group.total!==total || Number(part)<1 || part>total) return;
                     group.count++;
                     groups.set(prefix,group);
+                    shardKeys.set(n,group.keys);
                 }
                 for (const {total,count} of groups.values()) if (Number(total)!==count) return;
                 for (const n of files.filter(n=>n.endsWith('.safetensors.index.json'))) {
@@ -106,11 +164,14 @@ async function inspect(file,active=()=>true) {
                     if (!active()) return;
                     const shard=await tensorHeader(path.join(folder,n),budget);
                     if (!shard) return;
-                    const expected=indexed.get(n);
-                    if (expected) {
-                        for (const key of shard.names) expected.delete(key);
-                        if (expected.size) return;
+                    // Distinct volume names can point to the same cached shard.
+                    const expected=indexed.get(n),seen=shardKeys.get(n);
+                    if (expected || seen) for (const key of shard.names) {
+                        if (seen?.has(key)) return;
+                        seen?.add(key);
+                        expected?.delete(key);
                     }
+                    if (expected?.size) return;
                     budget-=shard.header;
                     size+=shard.size;
                 }
@@ -118,6 +179,12 @@ async function inspect(file,active=()=>true) {
             name=path.basename(path.dirname(dir))==='snapshots' ?
                 path.basename(path.dirname(path.dirname(dir))).split('--').pop():path.basename(dir);
             item=entry(backends[0],name,dir,size);
+            item.imagePipeline=index._class_name;
+            if (mode==='video') {
+                item.videoSizes=videoSizes(index,await json(path.join(dir,'transformer/config.json')),
+                    await json(path.join(dir,'vae/config.json')));
+                if (!item.videoSizes.length) return;
+            }
             item.imageLimit=multiImage.has(index._class_name) ? multiLimit:1;
         } else if (/\.safetensors$/i.test(file)) {
             const tensors=await tensorHeader(file);
@@ -127,25 +194,48 @@ async function inspect(file,active=()=>true) {
             size=tensors.size;
             mode='strength';
             name=path.parse(file).name;
+            const snapshots=path.dirname(path.dirname(file));
+            if (name.toLowerCase()==='model' && path.basename(snapshots)==='snapshots')
+                name=path.basename(path.dirname(snapshots)).split('--').pop();
             item=entry(backends[1],name,file,size);
             item.imageLimit=1;
         }
         if (!mode || !cleanName(name) || name.startsWith('-') || name.length>200) return;
         item.imageMode=mode;
         item.format='SAFETENSORS';
-        item.capabilities=mode==='edit'?['图像编辑']:mode==='strength'?['文生图','图生图','图像编辑']:['文生图','图像编辑'];
+        item.capabilities=mode==='video'?['文生视频','图生视频']:
+            mode==='edit'?['图像编辑']:mode==='strength'?['文生图','图生图','图像编辑']:['文生图','图像编辑'];
         return readMetadata(item);
     } catch {return undefined;}
 }
 
 // Never look for executables in a model directory. Only use configured runtimes and known installs.
-async function runtime(home,env,backend,signal) {
+async function runtime(home,env,backend,signal,{path:folder,imagePipeline:pipeline,scan}={}) {
+    const checkpoint=folder && await fsp.realpath(folder).catch(()=>null);
+    if (folder && !checkpoint) return;
+    let excluded=false;
+    const inside=file=>{
+        if (!checkpoint || !file.toLowerCase().startsWith(checkpoint.toLowerCase()+path.sep)) return false;
+        excluded=true;
+        return true;
+    };
     async function executable(file) {
-        if (!local(file) || store.test(file) || !await exists(file)) return false;
+        if (!local(file) || store.test(file) || inside(file) || !await exists(file)) return false;
         const real=await fsp.realpath(file).catch(()=>null);
-        return local(real) && !store.test(real);
+        return local(real) && !store.test(real) && !inside(real);
     }
-    const sd=backend===backends[1];
+    // A rejected interpreter inside one model must not hide other models or leak into them.
+    if (!pipeline && scan?.has(backend)) {
+        const cached=scan.get(backend);
+        if (!cached || await executable(cached.exe) && (!cached.engine || await executable(cached.engine))) return cached;
+    }
+    const result=await findRuntime(home,env,backend,signal,pipeline,executable);
+    if (scan && !pipeline && !excluded) scan.set(backend,result);
+    return result;
+}
+
+async function findRuntime(home,env,backend,signal,pipeline,executable) {
+    const sd=backend===backends[1],ltx=backend==='ltx-diffusers';
     const appData=env.LOCALAPPDATA || path.join(home,'AppData/Local');
     const search=(env.PATH || env.Path || '').split(path.delimiter).map(p=>p.trim().replace(/^"|"$/g,'')).filter(localPath)
         .filter(p=>!/[\\/]WindowsApps[\\/]?$/i.test(p));
@@ -157,32 +247,49 @@ async function runtime(home,env,backend,signal) {
         }
         if (!engine) return;
     }
-    const python=[env.GLIMMER_IMAGE_PYTHON];
+    const python=ltx ? [env.GLIMMER_VIDEO_PYTHON,env.GLIMMER_IMAGE_PYTHON]:[env.GLIMMER_IMAGE_PYTHON];
     const add=dir=>{if (localPath(dir)) python.push(path.join(dir,'Scripts/python.exe'));};
     add(env.VIRTUAL_ENV);
     add(env.UV_PROJECT_ENVIRONMENT);
     if (localPath(env.CONDA_PREFIX)) python.push(path.join(env.CONDA_PREFIX,'python.exe'));
     for (const p of search) python.push(path.join(p,'python.exe'));
-    for (const p of [path.join(appData,'Programs/Python'),path.join(home,'.venvs'),
-        env.UV_TOOL_DIR || path.join(env.APPDATA || path.join(home,'AppData/Roaming'),'uv/tools')]) {
-        if (!localPath(p)) continue;
-        for (const name of (await fsp.readdir(p).catch(()=>[])).reverse().slice(0,32)) {
-            if (/^Python3\d+$/i.test(name)) python.push(path.join(p,name,'python.exe'));
-            else if (/diffusers|image|stable.?diffusion|glimmer|comfy/i.test(name)) add(path.join(p,name));
+    const conda=new Set([path.join(home,'.conda/envs'),path.join(home,'miniconda3/envs'),path.join(home,'miniforge3/envs'),
+        path.join(home,'anaconda3/envs'),...(env.CONDA_ENVS_PATH || '').split(path.delimiter)]);
+    const programs=path.join(appData,'Programs/Python');
+    const pipx=local(env.PIPX_HOME) ? env.PIPX_HOME:path.join(home,'.local/pipx');
+    for (const p of new Set([programs,path.join(home,'.venvs'),path.join(home,'.virtualenvs'),env.WORKON_HOME,
+        env.UV_TOOL_DIR || path.join(env.APPDATA || path.join(home,'AppData/Roaming'),'uv/tools'),path.join(pipx,'venvs'),...conda])) {
+        if (!local(p) || p===path.parse(p).root || store.test(p)) continue;
+        const matching=name=>p===programs ? /^Python3\d+$/i.test(name):
+            /diffusers|image|stable.?diffusion|glimmer|comfy/i.test(name) || ltx && /video|ltx/i.test(name);
+        for (const name of (await fsp.readdir(p).catch(()=>[])).filter(matching).reverse().slice(0,32)) {
+            if (p===programs || conda.has(p)) python.push(path.join(p,name,'python.exe'));
+            else add(path.join(p,name));
         }
     }
     add(path.join(home,'ComfyUI/.venv'));
     add(path.join(home,'Documents/ComfyUI/.venv'));
     add(path.join(home,'stable-diffusion-webui/venv'));
     python.push(path.join(home,'ComfyUI_windows_portable/python_embeded/python.exe'));
+    const modules=['torch','diffusers','transformers','PIL','safetensors'];
+    if (ltx) modules.push('av');
     const probe='import sys,importlib.util;sys.exit(0 if sys.version_info>=(3,9)'+(sd ? '':
-        ' and all(importlib.util.find_spec(m) for m in ("torch","diffusers","transformers","PIL","safetensors"))')+' else 1)';
+        ' and all(importlib.util.find_spec(m) for m in '+JSON.stringify(modules)+')')+' else 1)';
+    // Discovery does a cheap package lookup once per backend. Only a specific launch
+    // resolves the real pipeline classes, before taking the current model offline.
+    if (pipeline && (!Object.hasOwn(modes,pipeline) || (modes[pipeline]==='video')!==ltx)) return;
+    const args=pipeline ? ['-I','-B',script,'--probe',pipeline]:['-I','-B','-c',probe];
+    const deadline=Date.now()+30000;
     for (const exe of new Set(python.filter(localPath))) {
         signal?.throwIfAborted();
-        if (/^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(path.basename(exe)) && await executable(exe) &&
-            await new Promise(resolve=>execFile(exe,['-I','-c',probe],
-            {env,signal,windowsHide:true,timeout:2500},err=>resolve(!err))))
-            return {exe,engine,kind:sd?'sd':'diffusers'};
+        if (!/^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(path.basename(exe)) || !await executable(exe)) continue;
+        const timeout=Math.min(pipeline?20000:2500,deadline-Date.now());
+        if (timeout<=0) return;
+        const ok=await new Promise(resolve=>execFile(exe,args,
+            {env,signal,cwd:path.dirname(script),windowsHide:true,timeout},
+            (err,out)=>resolve(!err && (!pipeline || out.trimEnd().endsWith('GLIMMER_PIPELINE_OK')))));
+        signal?.throwIfAborted();
+        if (ok) return {exe,engine,kind:ltx ? backend:sd?'sd':'diffusers'};
     }
 }
 
@@ -190,10 +297,21 @@ const defaultSize=imageSizeChoices.reduce((best,size)=>{
     const [w,h]=size.split('x').map(Number),[x,y]=best.split('x').map(Number);
     return w*h>x*y || w*h===x*y && w===h ? size:best;
 });
-function savedOptions(settings) {
+function savedOptions(settings,item) {
+    if (video(item)) {
+        const sizes=item.videoSizes ?? rules.videoSizes;
+        const size=sizes.includes(settings?.size) ? settings.size:undefined;
+        const seconds=settings?.seconds;
+        return videoOptions({size,seconds:Number.isInteger(seconds) && seconds>=1 && seconds<=5 ? seconds:3},sizes);
+    }
     const size=imageSizeChoices.includes(settings?.size) ? settings.size:defaultSize;
     try {return options({size,steps:settings?.steps,strength:settings?.strength});}
     catch {return options({size});}
+}
+function videoOptions({size,seconds=3}={},sizes=rules.videoSizes) {
+    if (size===undefined) size=sizes.includes('704x448')?'704x448':sizes[0];
+    if (!sizes.includes(size) || !Number.isInteger(seconds) || seconds<1 || seconds>5) throw Error();
+    return {size,seconds};
 }
 function options({size=defaultSize,steps=8,strength=0.7}={}) {
     if (typeof size!=='string' || !/^\d{3,4}x\d{3,4}$/.test(size) ||
@@ -229,14 +347,23 @@ function asImage(value,output=false) {
     if (isPNG && ![16,20].every(offset=>bytes.readUInt32BE(offset)>0 && bytes.readUInt32BE(offset)<=4096)) throw Error();
     return raw;
 }
-function payload(data,id,route,mode,fallbackSize) {
+function payload(data,id,route,mode,fallbackSize,sizes) {
     const edit=route===routes[1];
+    if ((mode==='video')!==(route===videoRoute)) throw Error();
+    const fields=mode==='video' ? ['prompt','model','size','image','seconds','n','response_format']:
+        ['prompt','model','size','image','steps','n','response_format','strength'];
     if (!routes.includes(route) || (!edit && mode==='edit') || !data || data.model!==id ||
         (data.strength!==undefined && (!edit || mode!=='strength')) ||
-        Object.keys(data).some(key=>!['prompt','model','size','image','steps','n','response_format','strength'].includes(key)) ||
+        Object.keys(data).some(key=>!fields.includes(key)) ||
         typeof data.prompt!=='string' || data.prompt.length>8192 || !data.prompt.trim() || data.prompt.includes('\0') || [...data.prompt].length>4096 ||
         (data.response_format!==undefined && data.response_format!=='b64_json') ||
-        (data.n!==undefined && data.n!==1) || Object.hasOwn(data,'image')!==edit) throw Error();
+        (data.n!==undefined && data.n!==1)) throw Error();
+    if (mode==='video') {
+        const result={model:id,prompt:data.prompt.trim(),...videoOptions({...fallbackSize,...data},sizes)};
+        if (Object.hasOwn(data,'image')) result.image=asImage(data.image);
+        return result;
+    }
+    if (Object.hasOwn(data,'image')!==edit) throw Error();
     const result={model:id,prompt:data.prompt.trim(),response_format:'b64_json',...options({size:fallbackSize,...data})};
     if (edit) result.image=asImage(data.image);
     return result;
@@ -280,6 +407,7 @@ async function editForm(bytes,contentType) {
 }
 // Multiple inline references are local-only. The LAN listener keeps its single-image contract.
 function chatPayload(item,settings,input) {
+    if (video(item)) return payload({model:item.name,...settings,...input},item.name,videoRoute,item.imageMode,undefined,item.videoSizes);
     const editing=input.image || input.images!==undefined;
     const defaults={...settings};
     if (!editing || item.imageMode!=='strength') delete defaults.strength;
@@ -287,7 +415,7 @@ function chatPayload(item,settings,input) {
 }
 function localPayload(input,id,route,item,fallbackSize) {
     const {images,...data}=input;
-    if (images===undefined) return payload(data,id,route,item.imageMode,fallbackSize);
+    if (images===undefined) return payload(data,id,route,item.imageMode,fallbackSize,item.videoSizes);
     if (!Array.isArray(images) || images.length<2 || images.length>multiLimit || images.length>item.imageLimit ||
         !Number.isInteger(item.imageLimit) ||
         item.backend!=='Diffusers' || Object.hasOwn(data,'image') || route!==routes[1]) throw Error();
@@ -302,8 +430,40 @@ function localPayload(input,id,route,item,fallbackSize) {
     delete edit.image;
     return {...edit,images:refs};
 }
-function result(raw,elapsed) {
-    const b64_json=asImage(raw?.data?.[0]?.b64_json,true);
+function isMP4(bytes) {
+    if (bytes.length>videoMax || bytes.toString('latin1',4,8)!=='ftyp') return false;
+    let movie=false,media=false;
+    for (let i=0;i<bytes.length;) {
+        if (i+8>bytes.length) return false;
+        let length=bytes.readUInt32BE(i),header=8;
+        if (length===1) {
+            if (i+16>bytes.length || bytes.readUInt32BE(i+8)!==0) return false;
+            length=bytes.readUInt32BE(i+12);
+            header=16;
+        }
+        if (length<header || i+length>bytes.length || i===0 && length===header) return false;
+        const type=bytes.toString('latin1',i+4,i+8);
+        if (type==='moov' && length>header) movie=true;
+        if (type==='mdat' && length>header) media=true;
+        i+=length;
+    }
+    return movie && media;
+}
+function asVideo(raw) {
+    if (typeof raw!=='string' || raw.length%4 || raw.length>4*Math.ceil(videoMax/3)) throw Error();
+    const bytes=Buffer.from(raw,'base64');
+    if (!isMP4(bytes) || raw.length!==4*Math.ceil(bytes.length/3)) throw Error();
+    // Buffer.from accepts invalid padding and skipped characters. Verify exact
+    // triples in bounded chunks instead of allocating a second full video string.
+    const block=3*16384;
+    for (let i=0;i<bytes.length;i+=block) {
+        if (!raw.startsWith(bytes.toString('base64',i,i+block),i/3*4)) throw Error();
+    }
+    return raw;
+}
+function result(raw,elapsed,route) {
+    const data=raw?.data?.[0]?.b64_json;
+    const b64_json=route===videoRoute ? asVideo(data):asImage(data,true);
     const counts=responseCounts(raw) || {calls:1,reported:0,input:0,cache:0,output:0,seconds:0,timedTokens:0};
     const duration=raw.usage?.generation_seconds;
     const timed=Number.isFinite(duration) && duration>0 && duration<86400;
@@ -397,14 +557,15 @@ class History {
         if (this.pending.has(id)) return Buffer.from(this.pending.get(id),'base64');
         if (!this.items.some(t=>t.imageID===id || t.imageIDs?.includes(id)) || !privateDirectory(this.dir)) throw Error();
         const file=this.file(id),stat=await fsp.lstat(file);
-        if (!stat.isFile() || stat.size>10*1024**2) throw Error();
+        const clip=this.items.some(t=>t.imageID===id && t.video);
+        if (!stat.isFile() || stat.size>(clip ? videoMax:10*1024**2)) throw Error();
         const bytes=await fsp.readFile(file);
-        if (!bytes.subarray(0,8).equals(png) && !(bytes[0]===255 && bytes[1]===216)) throw Error();
+        if (clip ? !isMP4(bytes):!bytes.subarray(0,8).equals(png) && !(bytes[0]===255 && bytes[1]===216)) throw Error();
         return bytes;
     }
-    async append(turns,base64,signal) {
+    async append(turns,base64,signal,clip=false) {
         const imageID=randomUUID();
-        const items=turns.concat({role:'assistant',content:'',imageID});
+        const items=turns.concat({role:'assistant',content:'',imageID,...(clip && {video:true})});
         const written=[];
         let created=false;
         try {
@@ -444,4 +605,5 @@ class History {
         this.dispose();
     }
 }
-module.exports={asImage,script,backends,enabled,candidate,inspect,runtime,routes,aliasTarget,editForm,maxBody,maxEditBody,payload,localPayload,chatPayload,result,options,savedOptions,History,messageLimit};
+module.exports={asImage,script,backends,enabled,candidate,inspect,runtime,runtimeKey,routes,videoRoute,video,videoOptions,responseLimit,
+    aliasTarget,editForm,maxBody,maxEditBody,payload,localPayload,chatPayload,result,options,savedOptions,History,messageLimit};

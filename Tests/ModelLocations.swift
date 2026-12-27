@@ -186,6 +186,9 @@ func checkModelLocations() throws {
     try write(user.appendingPathComponent("custom/other file.gguf"))
     let configured=Catalog.files([],environment:["LLAMA_ARG_MODEL":"  \"~/custom/other file.gguf\"  "],userHome:user,useIndex:false)
     precondition(configured.filter{$0.name=="other file"}.count==1)
+    try write(user.appendingPathComponent("custom/caches/hub/org/relocated.gguf"))
+    let customCache=Catalog.files([],environment:["HF_HOME":"${HOME}/custom/caches"],userHome:user,useIndex:false)
+    precondition(customCache.contains{$0.name=="relocated"})
     print("Custom LM Studio, Ollama, llama.cpp, HF snapshot, home discovery, aliases, exclusions and refresh OK")
 }
 try checkModelLocations()

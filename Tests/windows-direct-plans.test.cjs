@@ -284,6 +284,8 @@ test('mistral.rs 核对架构、模板、视觉处理器、原始浮点权重和
     write(dir+'preprocessor_config.json','{"image_processor_type":"PixtralImageProcessor"}');
     assert.deepEqual((await read()).capabilities,['文本','视觉']);
     assert.equal((await read()).maxContext,131072);
+    config({...vision,language_model_only:true});
+    assert.deepEqual((await read()).capabilities,['文本']);
     config({...vision,text_config:{quantization_config:{bits:4}}});
     assert(!await read());
     config({...vision,vision_config:[]});

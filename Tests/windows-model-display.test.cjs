@@ -51,3 +51,16 @@ test('按引擎名搜索，同名服务不会改变本机地址和调用 ID',()=
         assert.equal(matches[0].model.apiEngine,undefined);
     }
 });
+
+test('双端共用能力声明与 One 选模用例，显式限制优先，组合输入保留视觉和工具',()=>{
+    const {models:fixtures,requests}=require('./model-capabilities.json');
+    const {localTarget,alias}=require('../Windows/model-routing.cjs');
+    const models=fixtures.map(([name,info,expected])=>{
+        const model=readMetadata(entry('Ollama 服务',name),info);
+        assert.deepEqual(model.capabilities,expected,name);
+        return model;
+    });
+    const state={models,selected:models[0],ready:true,one:true,recent:[]};
+    for (const [route,body,expected] of requests)
+        assert.equal(localTarget(state,route,{model:alias,...body})?.name,expected,JSON.stringify(body));
+});

@@ -59,7 +59,7 @@ function preload(rules){
         case 'thumbnail':
           if (window.delayThumbnail===arg) return new Promise(resolve=>window.finishThumbnail=resolve);
           return window.png;
-        case 'readImage':return window.png;
+        case 'readImage':return arg==='movie' ? window.mp4:window.png;
         case 'saveImage':return true;
         case 'launchAtLogin':
         case 'idleEnabled':
@@ -84,6 +84,7 @@ function preload(rules){
           state.oneShareURL=state.oneSharing ? 'http://192.168.111.233:11439/v1':'';
           break;
         case 'resetUsage':
+          if (window.holdReset) return new Promise(resolve=>window.releaseReset=resolve);
           if (window.cancelReset) return;
           return {...snapshot(),usageReset:!window.resetError};
         case 'resetOneShareKey':
@@ -149,6 +150,7 @@ function preload(rules){
       if(action==='about' && window.delayAbout)await new Promise(resolve=>window.finishAbout=resolve);
       if(action==='about')return {version:window.previewVersion,project:'https://github.com/wow13022024/Glimmer',feedback:'mooebing@gmail.com'};
       if(action==='openFeedback')return window.delayMail ? new Promise(resolve=>window.finishMail=resolve):!window.mailUnavailable;
+      if (action==='cancelUsageReset') window.releaseReset?.();
       if (action==='checkUpdates') window.notify('update',{phase:'checking'});
       if (action==='dismissUpdate') window.notify('update',{phase:'idle'});
       if (action==='installUpdate') window.notify('update',{phase:'downloading',progress:0});
@@ -288,7 +290,17 @@ async function checkUpdates(page,view){
   }));
   const reset=page.getByRole('button',{name:'重置统计数据',exact:true});
   assert.equal(await reset.locator('#resetUsageHint').textContent(),'清除所有模型的用量记录');
-  await page.evaluate(()=>window.cancelReset=true);
+  await page.evaluate(()=>window.holdReset=true);
+  await reset.click();
+  assert(await reset.isDisabled());
+  await rows.evaluate(el=>el.scrollTop-=15);
+  await page.waitForFunction(()=>!document.getElementById('resetUsage').disabled);
+  assert(await page.isVisible('#settingsPanel') && await page.isHidden('#notice'));
+  await rows.evaluate(el=>el.scrollTop=el.scrollHeight);
+  await reset.click();
+  await page.keyboard.press('Escape');
+  assert(await page.isVisible('#settingsPanel') && await reset.isEnabled());
+  await page.evaluate(()=>{window.holdReset=false;window.cancelReset=true;});
   await reset.click();
   assert(await page.isHidden('#notice'));
   await page.evaluate(()=>{window.cancelReset=false;window.resetError=true;});
@@ -297,7 +309,7 @@ async function checkUpdates(page,view){
   await page.evaluate(()=>window.resetError=false);
   await reset.getByText('重置',{exact:true}).click();
   assert.equal(await page.textContent('#notice'),'统计数据已重置');
-  assert.equal(await page.evaluate(()=>window.calls.filter(([op])=>op==='resetUsage').length),3);
+  assert.equal(await page.evaluate(()=>window.calls.filter(([op])=>op==='resetUsage').length),5);
   await page.click('#notice');
   await page.click('#updateTitle');
   assert.equal(await auto.getAttribute('aria-checked'),'false');
@@ -1606,6 +1618,26 @@ async function checkImageBubbles(chat,picture,png) {
   await chat.setInputFiles('#imageFile',file);
   await chat.waitForSelector('#sourceImage:not([hidden])');
   const src=await chat.getAttribute('#sourceImage','src');
+  const other={...picture,id:'other-video',imageMode:'video'};
+  await set({selected:other});
+  await chat.setInputFiles('#imageFile',file);
+  await chat.waitForSelector('#sourceImage:not([hidden])');
+  await chat.hover('#attach');
+  await chat.mouse.down();
+  await set({selected:picture});
+  await chat.mouse.up();
+  assert(await chat.isVisible('#sourceImage'),'按下参考图后切换模型不应移除另一会话的图片');
+  assert.equal(await chat.getAttribute('#message','placeholder'),'输入修改要求');
+  await chat.focus('#attach');
+  await chat.keyboard.down('Space');
+  await set({selected:other});
+  await chat.keyboard.up('Space');
+  assert(await chat.isVisible('#sourceImage'),'按住空格时切换模型也应保留参考图');
+  assert.equal(await chat.getAttribute('#message','placeholder'),'输入画面变化要求');
+  await chat.click('#attach');
+  await set({selected:{...other,imageMode:'edit'}});
+  assert.equal(await chat.getAttribute('#message','placeholder'),'请先添加参考图');
+  await set({selected:picture});
   await chat.setInputFiles('#imageFile',[file,file]);
   assert.equal(await chat.textContent('#notice'),'当前模型仅支持一张参考图');
   assert.equal(await chat.getAttribute('#sourceImage','src'),src);
@@ -2541,13 +2573,17 @@ async function run(){
     await checkFolderIcon('#add','添加目录','folder-plus');
     await checkFolderIcon('#manage','管理目录','folder-cog');
     assert.equal(await page.getAttribute('#info','title'),'AMD Ryzen Threadripper PRO 9995WX · 128 GB');
-    assert(await page.locator('#infoText').evaluate(el=>el.scrollWidth>el.clientWidth));
+    const processor=page.locator('#infoText');
+    const shortCPU=await processor.textContent();
+    assert.match(shortCPU,/^AMD[^…]*…[^…]*9995WX$/);
+    assert(await processor.evaluate(el=>el.scrollWidth<=el.clientWidth && getComputedStyle(el).fontSize==='11px'));
     assert(await page.locator('#infoMemory').evaluate(el=>el.scrollWidth===el.clientWidth && el.clientWidth>0));
     assert.deepEqual(await page.locator('#footer').boundingBox(),footer);
     await view('picker-running');
     const dismissBox=await page.locator('#dismiss').boundingBox();
     await page.click('#manage');
     assert(await page.isDisabled('.folder button') && await page.isVisible('#infoMemory'));
+    assert.equal(await processor.textContent(),'AMD Ryzen Threadripper PRO 9995WX');
     assert.equal(await page.getAttribute('.folder','title'),'C:\\Models');
     assert(await page.isHidden('#manage') && await page.isVisible('#add'));
     await checkFolderIcon('#folderBack','返回列表','arrow-left');
@@ -2557,9 +2593,14 @@ async function run(){
     await view('picker-folders');
     await page.keyboard.press('Enter');
     assert(await page.isHidden('#folderBack') && await page.isVisible('#manage'));
+    assert.equal(await processor.textContent(),shortCPU);
     assert.equal(await page.evaluate(()=>document.activeElement.id),'manage');
     await checkFolderIcon('#manage','管理目录','folder-cog');
+    await page.evaluate(()=>window.setState({hardware:'LongProcessorModelWithoutAnyDelimiters1234567890'}));
+    assert.match(await processor.textContent(),/^Long[^…]*…[^…]*7890$/);
+    assert.equal(await page.textContent('#infoMemory'),' · 128 GB');
     await page.evaluate(()=>window.setState({phase:'off',hardware:'AMD Ryzen 7 9700X',memoryGB:32,folders:[]}));
+    assert.equal(await page.textContent('#info'),'AMD Ryzen 7 9700X · 32 GB');
     await page.fill('#search','Distill-Mixed');
     await checkShort('.entry .title',full,'14px');
     assert.equal(await page.getAttribute('.entry','title'),null);
@@ -3114,6 +3155,7 @@ async function run(){
     },{selected:picture,png:'data:image/png;base64,'+png.toString('base64')});
     await chat.waitForFunction(()=>document.querySelector('.imageResult img')?.naturalWidth>0);
     assert(await chat.isDisabled('#message'));
+    assert.equal(await chat.getAttribute('#message','placeholder'),'模型就绪后可输入');
     await chat.click('.imageResult');
     assert(await chat.isVisible('#previewImage') && await chat.isDisabled('#editImage'));
     await chat.click('#saveImage');
@@ -3151,9 +3193,58 @@ async function run(){
     await chat.click('#clear');
     assert(await chat.isDisabled('#clear'));
     await checkImageBubbles(chat,picture,png);
+    const clip={...picture,id:'video',name:'LTX-2.5',imageMode:'video',imageLimit:1};
+    await chat.evaluate(async selected=>{
+      // Generate a tiny silent local clip so playback tests never need network access or model weights.
+      const canvas=document.createElement('canvas');
+      canvas.width=64;
+      canvas.height=32;
+      const ctx=canvas.getContext('2d');
+      const stream=canvas.captureStream(24);
+      const recorder=new MediaRecorder(stream,{mimeType:'video/mp4;codecs="avc1.42E01E"'});
+      const data=new Promise(resolve=>recorder.ondataavailable=e=>resolve(e.data));
+      recorder.start();
+      for (let i=0;i<5;i++) {
+        ctx.fillStyle=i%2?'#111':'#222';
+        ctx.fillRect(0,0,64,32);
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      recorder.stop();
+      stream.getTracks().forEach(track=>track.stop());
+      window.mp4='data:video/mp4;base64,'+new Uint8Array(await (await data).arrayBuffer()).toBase64();
+      window.setState({selected,phase:'ready',generating:false,turns:[{role:'assistant',content:'',imageID:'movie',video:true}]});
+    },clip);
+    assert.equal(await chat.getAttribute('#message','placeholder'),'输入视频描述');
+    await chat.fill('#message','');
+    await chat.click('#send');
+    assert.equal(await chat.textContent('#notice'),'请输入视频描述');
+    await chat.click('#notice');
+    await chat.click('.videoResult');
+    await chat.waitForFunction(()=>document.querySelector('#previewVideo').videoWidth===64);
+    assert(await chat.isHidden('#editImage') && await chat.isHidden('#previewImage'));
+    assert.equal(await chat.textContent('#saveImage'),'保存视频');
+    const pausedWhenHidden=await chat.locator('#previewVideo').evaluate(async video=>{
+      video.loop=true;
+      await video.play();
+      Object.defineProperty(document,'hidden',{value:true,configurable:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+      return video.paused;
+    });
+    assert(pausedWhenHidden,'窗口隐藏时应暂停播放，恢复时不自动播放');
+    await chat.click('#saveImage');
+    assert.equal(await chat.evaluate(()=>window.calls.findLast(([op])=>op==='saveImage')[1]),'movie');
+    await chat.click('#closeImage');
+    assert.equal(await chat.getAttribute('#previewVideo','src'),null);
     await chat.close();
     const previous=await page.evaluate(async()=>window.glimmer.invoke('state'));
+    await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:4},phase:'ready'}),clip);
+    await page.hover('#contextControl');
+    await page.mouse.down();
     await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'1024x1024',steps:8,strength:0.7},phase:'ready'}),picture);
+    await page.mouse.up();
+    assert(await page.isHidden('#contextPicker'),'按下尺寸按钮后切换模型，松开不应打开新模型的设置');
     assert.equal(await page.textContent('#contextText'),'1024 × 1024');
     await page.click('#contextControl');
     assert.equal(await page.textContent('#contextTitle'),'上下文');
@@ -3213,12 +3304,81 @@ async function run(){
       assert(await imageGrid.evaluate(el=>el.scrollTop>0 && document.activeElement===el.lastChild));
       await page.keyboard.press('Escape');
     }
-    await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'512x512',steps:80,strength:0.1}}),picture);
+    const videoOptions=async videoSizes=>{
+      await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:3}}),{...clip,videoSizes});
+      await page.click('#contextControl');
+      assert.equal(await imageGrid.locator('button').count(),videoSizes.length);
+      assert.equal(await imageGrid.evaluate(el=>el.clientHeight),210);
+      assert.equal((await imageGrid.locator('button').first().boundingBox()).height,64);
+      assert(await imageGrid.evaluate(el=>el.firstChild.getBoundingClientRect().top===el.getBoundingClientRect().top));
+    };
+    await videoOptions(['512x320','704x448','768x512']);
+    assert.deepEqual(await optionHeights(),[44]);
+    assert(await imageGrid.evaluate(el=>el.scrollHeight===el.clientHeight));
+    const durationSlider=await page.locator('#videoSeconds').boundingBox();
+    assert.equal(await imageGrid.locator('button[aria-pressed="true"] span').textContent(),'11:7');
+    assert.equal(await page.textContent('#videoSeconds + output'),'3 秒');
+    await page.locator('#videoSeconds').press('End');
+    await page.click('#imageSizes button:last-child');
+    assert.deepEqual(await page.evaluate(()=>window.calls.findLast(([op])=>op==='imageSettings')[1]),
+      {id:clip.id,size:'768x512',seconds:5});
+    await view('video-options-short');
+    await page.keyboard.press('Escape');
+    await videoOptions(['1024x576','576x1024','576x576','704x448','448x704','768x512',
+      '512x768','768x576','576x768','640x512','512x640','512x320']);
+    assert.deepEqual(await imageGrid.locator('button:nth-child(-n+3) span').allTextContents(),['16:9','9:16','1:1']);
+    assert(await imageGrid.getByRole('button',{name:'16 比 9，1024 × 576'}).isVisible());
+    assert(await imageGrid.evaluate(el=>el.scrollHeight>el.clientHeight &&
+      el.children[8].getBoundingClientRect().bottom===el.getBoundingClientRect().bottom &&
+      Array.from(el.children).every(button=>{
+        const [w,h]=button.querySelector('span').textContent.split(':').map(Number);
+        const rect=button.querySelector('i').getBoundingClientRect();
+        return Math.abs(rect.width/rect.height-w/h)<.01;
+      })));
+    assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
+    await view('video-options');
+    await checkGridFade(imageGrid,3);
+    await checkFreeScroll(page,imageGrid);
+    await page.click('#imageSizes button:last-child');
+    assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
+    await page.keyboard.press('Escape');
+    await page.click('#contextControl');
+    assert(await imageGrid.evaluate(el=>el.scrollTop>0 && document.activeElement===el.lastChild &&
+      el.lastChild.getAttribute('aria-pressed')==='true' &&
+      el.lastChild.getBoundingClientRect().bottom===el.getBoundingClientRect().bottom));
+    assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
+    await view('video-options-scrolled');
+    // Rescanning can narrow a model's available sizes while the picker is open.
+    await page.evaluate(selected=>window.setState({selected}),{...clip,videoSizes:['512x320']});
+    assert.equal(await imageGrid.locator('button').count(),1);
+    assert(await imageGrid.evaluate(el=>el.scrollTop===0 && el.firstChild===document.activeElement));
+    assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
+    await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:3}}),clip);
+    assert.equal(await imageGrid.locator('button').count(),modelRules.videoSizes.length);
+    assert.equal(await imageGrid.locator('button[aria-pressed="true"] span').textContent(),'11:7');
+    await view('video-options-default');
+    // A replacement checkpoint can have the same catalog ID but different controls.
+    await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'512x512',steps:20,strength:0.5}}),
+      {...clip,imageMode:'strength'});
+    assert(await page.isHidden('#videoSeconds') && await page.isVisible('#imageStrength'));
+    assert.equal(await page.inputValue('#imageSteps'),'20');
+    assert.equal(await imageGrid.locator('[aria-pressed="true"]').textContent(),'512 × 512');
+    await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:4}}),clip);
+    assert(await page.isVisible('#videoSeconds') && await page.isHidden('#imageSteps'));
+    assert.equal(await page.inputValue('#videoSeconds'),'4');
+    await page.keyboard.press('Escape');
     const usageImages=patch=>page.evaluate(patch=>{
       const total={calls:3,images:3,imageSeconds:15,reported:0,input:0,cache:0,output:0,...patch};
       window.totals={periods:[0,1,2].map(()=>({total,local:total}))};
       window.notify('usagePanel');
     },patch);
+    await usageImages({});
+    await page.waitForFunction(()=>document.querySelector('#tokenUnit').textContent==='Video' && document.querySelector('#tokenSum').textContent==='3');
+    assert.equal(await page.textContent('#usageSpeed+span'),'Video / s');
+    assert.deepEqual(await page.locator('#usageRows .usageRow span:last-child').allTextContents(),['3 部','0 部','3 部']);
+    await view('video-usage');
+    await page.keyboard.press('Escape');
+    await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'512x512',steps:80,strength:0.1}}),picture);
     await usageImages({});
     await page.waitForFunction(()=>document.querySelector('#tokenUnit').textContent==='Picture');
     assert.equal(await page.textContent('#tokenSum'),'3');

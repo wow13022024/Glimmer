@@ -62,7 +62,7 @@ class Backend(BaseHTTPRequestHandler):
             if data.get('stream_options',{}).get('include_usage') is not True:
                 self.server.failures.append('missing usage request')
             self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Type', 'application/json' if prompt=='strata' else 'text/event-stream')
             if expected:
                 self.send_header('X-Backend-Auth', expected)
             self.end_headers()
@@ -104,7 +104,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / 'lan-test'
         subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/Strata.swift', ROOT / 'macOS/InferSSD.swift',
-                        ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift', ROOT / 'macOS/ImageModels.swift', ROOT / 'macOS/Images.swift',
+                        ROOT / 'macOS/ModelRouting.swift', ROOT / 'macOS/EngineScheduler.swift', ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift', ROOT / 'macOS/ImageModels.swift', ROOT / 'macOS/Images.swift',
                         ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:
             server.gate = threading.Event()

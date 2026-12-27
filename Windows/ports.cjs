@@ -141,7 +141,13 @@ async function listeners(root=process.platform==='win32' && process.env.SystemRo
             if (value) found.add(value);
         }
     }
-    return [...found];
+    // Wildcard and loopback listeners can share a port. Do not guess which engine owns it.
+    const unique=new Map();
+    for (const row of found) {
+        const port=row.split(':')[1];
+        unique.set(port,unique.has(port) ? null:row);
+    }
+    return [...unique.values()].filter(Boolean);
 }
 // Only handles issued by this process can request a stop. Neither the command
 // line nor an executable path leaves PowerShell, and no PID comes from the UI.
@@ -215,41 +221,56 @@ async function releaseControl(handle) {
     return !!stopped;
 }
 function apiEngine(found,port) {
-    const engines=found.filter(row=>row.startsWith('compatible:'+port+':')).map(row=>row.split(':')[2]);
+    const engines=found.filter(row=>row.startsWith('compatible:'+port+':') && !row.endsWith(':pinned')).map(row=>row.split(':')[2]);
     return engines.length===1 && listener(engines[0],port)?.startsWith('compatible:') ? engines[0]:undefined;
 }
 function candidates(kind,env,defaults,found,configured,limit=12) {
-    if (kind==='compatible') {
-        const explicit=(env.GLIMMER_API_PORTS || '').split(',').map(Number);
-        const ports=found.filter(s=>s.startsWith('compatible:')).map(s=>Number(s.split(':')[1]));
-        return [...new Set([...explicit,...ports,...configured].filter(valid))].slice(0,limit);
+    const compatible=kind==='compatible';
+    const explicit=compatible ? (env.GLIMMER_API_PORTS || '').split(',').map(Number):
+        kind==='ollama' ? [localPort(env.OLLAMA_HOST)]:
+        [localPort(env.LM_STUDIO_HOST || env.LMSTUDIO_HOST) || Number(env.LM_STUDIO_PORT || env.LMSTUDIO_PORT)];
+    const live=[],fallback=[];
+    for (const row of found) {
+        const [backend,port,source]=row.split(':');
+        if (backend!==kind || !valid(+port)) continue;
+        if (source==='pinned') explicit.push(+port);
+        else if (compatible ? engines.has(source):!source) live.push(+port);
+        else fallback.push(+port);
     }
-    const hint=kind==='ollama' ? localPort(env.OLLAMA_HOST) :
-        localPort(env.LM_STUDIO_HOST || env.LMSTUDIO_HOST) || Number(env.LM_STUDIO_PORT || env.LMSTUDIO_PORT);
-    const ports=found.filter(s=>s.startsWith(kind+':')).map(s=>Number(s.split(':')[1]));
-    return [...new Set([hint,...configured,defaults[kind],...ports].filter(valid))].slice(0,12);
+    const hints=compatible ? configured:[...configured,defaults[kind]];
+    const selected=[...new Set([...explicit,...hints,...live,...fallback].filter(valid))].slice(0,limit);
+    // Keep one observed listener visible without displacing a manually added API.
+    if (selected.length===limit && limit>0 && live.length && !selected.every(p=>explicit.includes(p)) &&
+        !live.some(p=>selected.includes(p))) selected[limit-1]=live[0];
+    return selected;
 }
 function parse(text) {
     // Keep strings intact, including URLs and comment delimiters inside them.
     const without=text.replace(/^\uFEFF/,'').replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n\r]*|\/\*[\s\S]*?\*\//g,s=>s.startsWith('"')?s:' ');
     return JSON.parse(without.replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g,s=>s===','?'':s));
 }
+function compatible(entry) {
+    return !entry.kind && !!entry.base && !/\/api\/?$/i.test(entry.base);
+}
+function configuredPorts(kind,entries,routes) {
+    if (kind!=='compatible') return entries.filter(e=>e.kind===kind).map(e=>e.port);
+    return entries.filter(e=>compatible(e) && e.models.length).map(e=>originalAPI(routes,e)?.upstream ?? e.port);
+}
 // Only an exact loopback endpoint may supply a literal client key. Never expand references.
-function localAPIKey(home,env,port,routes=[],engine) {
-    const endpoints=configs(home,env).filter(e=>{
-        if (e.kind || !e.base || /\/api\/?$/i.test(e.base)) return false;
+// This private field belongs to the read snapshot, never the model or a saved route.
+const clientKey=Symbol('local API credential');
+function localAPIKey(entries,port,routes=[],engine) {
+    const endpoints=entries.filter(e=>{
+        if (!compatible(e)) return false;
         const route=originalAPI(routes,e);
         return route ? route.upstream===port && route.engine===engine:e.port===port;
     });
-    if (endpoints.length!==1) return;
-    const {text,group,key,section}=endpoints[0];
-    const value=parse(text)[group][key][section].apiKey;
-    if (typeof value==='string' && !/[{}$]/.test(value)) return value;
+    if (endpoints.length===1) return endpoints[0][clientKey];
 }
 function configs(home,env) {
     const dir=env.OPENCODE_CONFIG_DIR || path.join(env.XDG_CONFIG_HOME || path.join(home,'.config'),'opencode');
     const paths=env.OPENCODE_CONFIG ? [env.OPENCODE_CONFIG] : ['opencode.json','opencode.jsonc'].map(n=>path.join(dir,n));
-    const result=[];
+    const result=[],definitions=new Map();
     for (const file of paths) {
         if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file)) continue;
         try {
@@ -259,57 +280,83 @@ function configs(home,env) {
             const root=parse(text);
             for (const group of ['providers','provider']) {
                 for (const [key,p] of Object.entries(root[group] || {})) {
+                    // Count remote and partial overrides before considering local URLs.
+                    definitions.set(key,(definitions.get(key) || 0)+1);
                     if (!p || typeof p!=='object' || (p.settings && p.options)) continue;
                     const section=p.settings?'settings':p.options?'options':group==='providers'?'settings':'options';
-                    const base=p[section]?.baseURL;
                     const kind=key==='ollama'?'ollama':key==='lmstudio'?'studio':null;
-                    const match=typeof base==='string' && base.match(/^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})(?:\/(?:v1|api))?\/?$/i);
-                    const port=match ? +match[2] : base===undefined && group==='providers' && kind ? (kind==='studio'?1234:11434):0;
-                    if (!valid(port) || (p[section]!==undefined && (!p[section] || typeof p[section]!=='object' || Array.isArray(p[section])))) continue;
-                    // Chat and image entries can share one upstream model ID.
-                    const models=[...new Set(Object.entries(p.models || {}).map(([id,v])=>v?.modelID || v?.id || id))];
-                    result.push({file,text,group,key,section,port,kind,models,base});
+                    if (p[section]!==undefined && (!p[section] || typeof p[section]!=='object' || Array.isArray(p[section]))) continue;
+                    const specs=Object.entries(p.models || {}),inherited=new Set();
+                    let overrides=false;
+                    function add(options,models,modelKey) {
+                        const base=options?.baseURL;
+                        const match=typeof base==='string' && base.match(/^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})(?:\/(?:v1|api))?\/?$/i);
+                        const port=match ? +match[2] : base===undefined && group==='providers' && kind ? (kind==='studio'?1234:11434):0;
+                        const shared=overrides && specs.length>1;
+                        if (!valid(port)) return;
+                        const entry={file,text,group,key,section,port,kind,models,base,modelKey,shared};
+                        const value=options?.apiKey;
+                        if (compatible(entry) && typeof value==='string' && !/[{}$]/.test(value))
+                            Object.defineProperty(entry,clientKey,{value});
+                        result.push(entry);
+                    }
+                    for (const [id,value] of specs) {
+                        const name=value?.modelID || value?.id || id;
+                        // A model-level URL takes precedence even when the override is remote.
+                        if (value?.[section]?.baseURL!==undefined) {
+                            overrides=true;
+                            add(value[section],[name],id);
+                        } else inherited.add(name);
+                    }
+                    if (inherited.size || !overrides) add(p[section],[...inherited]);
                 }
             }
         } catch {} // Unreadable or unsupported settings never block local inference.
     }
-    return result;
+    return result.filter(entry=>definitions.get(entry.key)===1);
 }
 function binding(entries,item,catalog=[]) {
     if (!item || item.scoped) return;
-    const matches=(e,m)=>e.models.includes(m.name) &&
-        (!e.kind || (e.kind==='studio' ? m.backend==='LM Studio':m.backend.startsWith('Ollama')));
-    const options=entries.filter(e=>matches(e,item));
+    const ollama=item.backend.startsWith('Ollama'),ids=[item.name];
+    if (ollama) ids.push(item.name.endsWith(':latest') ? item.name.slice(0,-7):item.name+':latest');
+    const options=entries.filter(e=>e.models.some(id=>ids.includes(id)) &&
+        (!e.kind || (e.kind==='studio' ? item.backend==='LM Studio':ollama)));
     if (options.length!==1) return;
     const [entry]=options;
-    if (!catalog.some(m=>m.id!==item.id && m.name===item.name && matches(entry,m))) return entry;
+    if (!catalog.some(m=>m.id!==item.id && ids.includes(m.name))) return entry;
 }
 // Remember only the upstream behind a successfully rewritten, single-model provider.
 // A new provider, a different model or a user-edited port invalidates the association.
 function providerID(entry) {
-    return JSON.stringify([entry.file,entry.group,entry.key,entry.section]);
+    return JSON.stringify([entry.file,entry.group,entry.key,entry.section,entry.modelKey].filter(v=>v!==undefined));
+}
+function dedicated(entry) {
+    return !entry.shared && entry.models.length===1;
 }
 function originalAPI(routes,entry) {
-    if (entry.kind || entry.models.length!==1 || !entry.base || /\/api\/?$/i.test(entry.base)) return;
+    if (!dedicated(entry) || !compatible(entry)) return;
     return routes.find(r=>r.provider===providerID(entry) && r.name===entry.models[0] && r.proxy===entry.port);
 }
 // Splice only the address. Reparse and verify the whole document before an atomic swap.
 function sync(entry,port) {
     if (!entry || entry.port===port) return true;
-    if (!valid(port) || entry.models.length!==1) return false;
-    const {file,text,group,key,section,base}=entry;
+    if (!valid(port) || !dedicated(entry)) return false;
+    const {file,text,group,key,section,base,modelKey}=entry;
     const tmp=file+'.glimmer-'+process.pid+'.tmp';
     let created=false;
     try {
-        const expected=parse(text), p=expected[group][key];
+        const expected=parse(text), provider=expected[group][key];
+        const p=modelKey===undefined ? provider:provider.models[modelKey];
         const next=base ? base.replace(/:\d+(?=\/|$)/,':'+port) : 'http://127.0.0.1:'+port+'/v1';
         const container=p[section] || p;
-        const anchor=base ? /"baseURL"\s*:\s*"[^"]*"/g : new RegExp(RegExp.escape(JSON.stringify(p[section]?section:key))+'\\s*:\\s*\\{','g');
+        const anchor=base ? /"baseURL"\s*:\s*"([^"]*)"/g : new RegExp(RegExp.escape(JSON.stringify(p[section]?section:key))+'\\s*:\\s*\\{','g');
         const pair='"baseURL": '+JSON.stringify(next);
         const addition=(p[section]?pair:'"'+section+'": {'+pair+'}')+(Object.keys(container).length?', ':'');
         (p[section]??={}).baseURL=next;
         for (const m of text.matchAll(anchor)) {
-            const replace=base?m[0].replace(/:\d+(?=\/|")/,':'+port):m[0]+addition;
+            // Avoid reparsing the whole document for every unrelated provider.
+            if (base && m[1].replaceAll('\\/','/')!==base) continue;
+            const replace=base?m[0].replace(/:\d+/,':'+port):m[0]+addition;
             const output=text.slice(0,m.index)+replace+text.slice(m.index+m[0].length);
             if (!isDeepStrictEqual(parse(output),expected)) continue;
             if (!fs.lstatSync(file).isFile() || fs.readFileSync(file,'utf8')!==text) return false;
@@ -322,5 +369,5 @@ function sync(entry,port) {
     } catch {} finally {if (created) try {fs.unlinkSync(tmp);} catch {}}
     return false;
 }
-module.exports={valid,localPort,configs,localAPIKey,binding,sync,providerID,originalAPI,listeners,apiEngine,candidates,
+module.exports={valid,localPort,configs,configuredPorts,localAPIKey,binding,sync,dedicated,providerID,originalAPI,listeners,apiEngine,candidates,
     acquireControl,verifyControl,releaseControl};

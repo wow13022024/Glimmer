@@ -88,7 +88,7 @@ struct ModelBrowser:View {
                     .accessibilityLabel("管理目录").help("管理目录")
             }
             HStack(spacing:0) {
-                spacedText(Self.processor).truncationMode(.middle)
+                ModelName(Self.processor)
                 spacedText(Self.memory).fixedSize()
             }
             .centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary)

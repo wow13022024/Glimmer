@@ -1,4 +1,4 @@
-"""Private, loopback-only adapter for local engines producing one image per request."""
+"""Private, loopback-only adapter for local image and video generation."""
 import argparse
 import base64
 import hmac
@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -41,10 +43,14 @@ IMG2IMG = {
 }
 EDIT_ONLY = {"QwenImageEditPipeline", "QwenImageEditPlusPipeline", "FluxKontextPipeline"}
 PIPELINES = set(IMG2IMG) | EDIT_ONLY | {"QwenImage21Pipeline", "Flux2KleinPipeline"}
+LTX = {"LTXPipeline": "LTXImageToVideoPipeline", "LTX2Pipeline": "LTX2ImageToVideoPipeline"}
+VIDEO_KINDS = ("ltx-mlx", "ltx-diffusers")
+MAX_VIDEO = 32 * 1024**2
 MAX_BODY = 16 * 1024**2
 MAX_SOURCE_BYTES = 64 * 1024**2
 MAX_EDIT_BODY = 86 * 1024**2  # Base64 of 64 MiB, plus JSON framing.
 H3 = "h3-image"
+STAGED_MLX = (H3, "ltx-mlx")
 GIB = 1024**3
 RESERVE = 10 * GIB  # Workspace, decoder, cache and OS headroom beyond checkpoint size.
 H3_RESERVE = 28 * GIB  # 24 GiB stage budget plus system headroom.
@@ -63,17 +69,66 @@ OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE
 
 def require(ok):
     if not ok:
-        raise ValueError("Invalid image request or local model")
+        raise ValueError("Invalid request or local model")
+
+
+def probe_pipeline(name):
+    # Called only before switching or launching. Never import modules from a checkpoint.
+    require(sys.version_info >= (3, 9) and (name in PIPELINES or name in LTX))
+    modules = ("diffusers", "torch", "transformers", "PIL", "safetensors")
+    require(all(importlib.util.find_spec(lib) for lib in modules))
+    if name in LTX:
+        import av  # Verify native PyAV bindings can load, not just package metadata.
+        from diffusers.utils import encode_video
+        require(callable(encode_video))
+        audio = dict(audio=None, audio_sample_rate=24000) if name == "LTX2Pipeline" else {}
+        inspect.signature(encode_video).bind([], fps=24, output_path="out.mp4", **audio)
+    import diffusers
+    from PIL import Image
+    from safetensors import torch as safe_torch
+
+    # Diffusers lazily resolves these classes. An older install can have all
+    # packages present while lacking the selected pipeline or its edit path.
+    require(callable(getattr(diffusers, name).from_pretrained))
+    edit = LTX.get(name) or IMG2IMG.get(name)
+    if edit:
+        require(callable(getattr(diffusers, edit).from_pipe))
+
+
+def check_ltx_mlx(folder, exe):
+    # Gemma 4 is bundled with the 2.5 pack. Older 2.3 packs need a separate download.
+    require(os.name == "posix" and exe.name == "ltx-2-mlx" and folder.is_dir())
+    for name in ("split_model", "embedded_config", "text_encoder_config"):
+        path = folder/(name + ".json")
+        require(path.stat().st_size <= 1024**2 and isinstance(json.loads(path.read_text("utf-8")), dict))
+    require((folder/"tokenizer.json").stat().st_size > 0)
+    sizes = {}
+    for name in ("text_encoder", "connector", "transformer-distilled", "vae_encoder_conv",
+                 "vae_decoder_conv", "audio_vae", "vocoder", "spatial_upscaler_x2_v1_0"):
+        path = folder/(name + ".safetensors")
+        info = path.stat()
+        require(stat.S_ISREG(info.st_mode) and info.st_size > 8)
+        sizes[name] = info.st_size
+    # Finder launches with a minimal PATH. Never search relative to a checkpoint or job.
+    bins = [str(exe.parent), *os.get_exec_path(), "/opt/homebrew/bin", "/usr/local/bin"]
+    search = os.pathsep.join(p for p in bins if Path(p).is_absolute())
+    ffmpeg = shutil.which("ffmpeg", path=search)
+    require(ffmpeg and not Path(ffmpeg).resolve().is_relative_to(folder.resolve()))
+    return search, sum(sizes.values()), sizes["transformer-distilled"]
 
 
 def check_model(args):
     folder, exe = args.model, args.engine
     require(not str(folder).startswith(("//", "\\\\")))
-    require(folder.is_absolute() and folder.exists() and args.id.strip() and 0 < args.port < 65536)
+    require(folder.is_absolute() and folder.exists() and args.id.strip() and 0 <= args.port < 65536)
     if exe:
         require(not str(exe).startswith(("//", "\\\\")))
         require(exe.is_absolute() and exe.is_file() and os.access(exe, os.X_OK))
         require(not exe.resolve().is_relative_to(folder.resolve()))
+        if args.kind == "ltx-mlx":
+            require(not any(folder.glob("*.py")) and not any(folder.glob("*/*.py")))
+            args.video_path, args.weight_bytes, args.dit_bytes = check_ltx_mlx(folder, exe)
+            return args.kind
         if args.kind == "sd":
             require(exe.name.lower() in ("sd-cli", "sd-cli.exe") and folder.is_file()
                     and folder.suffix.lower() == ".safetensors" and folder.stat().st_size > 8)
@@ -88,18 +143,26 @@ def check_model(args):
             require(exe.name == "mflux-generate-" + suffix and (folder/tokenizer/"tokenizer.json").is_file())
             components = ("transformer", "vae", "text_encoder")
     else:
-        require(args.kind == "diffusers" and all(importlib.util.find_spec(lib) for lib in
+        video = args.kind == "ltx-diffusers"
+        require((args.kind == "diffusers" or video) and all(importlib.util.find_spec(lib) for lib in
                 ("diffusers", "torch", "PIL", "transformers", "safetensors")))
         index = json.loads((folder/"model_index.json").read_text("utf-8"))
-        require(isinstance(index, dict) and index.get("_class_name") in PIPELINES)
+        require(isinstance(index, dict) and index.get("_class_name") in (LTX if video else PIPELINES))
         require((folder/"scheduler"/"scheduler_config.json").is_file())
         for key, spec in index.items():
             require(re.fullmatch(r"\w+", key))
+            if video and key in ("supported_resolutions", "supported_sizes", "supported_aspect_ratios"):
+                continue  # Capability lists, not [library, class] component declarations.
             if isinstance(spec, list) and spec != [None, None]:
                 require(len(spec) == 2 and spec[0] in ("diffusers", "transformers", "stable_diffusion")
                         and isinstance(spec[1], str) and re.fullmatch(r"[A-Za-z_]\w*", spec[1]))
                 require((folder/key).is_dir())
         components = ["unet" if "unet" in index else "transformer", "vae", "text_encoder"]
+        if video:
+            require(importlib.util.find_spec("av") and (folder/"tokenizer").is_dir() and "unet" not in index)
+            if index["_class_name"] == "LTX2Pipeline":
+                components.extend(["audio_vae", "connectors", "vocoder"])
+            components.extend(k for k in ("duration_head", "prompt_enhancer") if index.get(k) and index[k][0])
         components.extend(k for k in ("text_encoder_2", "text_encoder_3", "image_encoder", "safety_checker")
                           if index.get(k) and index[k][0])
     # Never load repository-supplied Python custom components or pickle-only models.
@@ -137,14 +200,15 @@ def image_size(data):
 def public_png(data):
     # Strip prompts, file paths and EXIF embedded in command-line renderer output.
     require(data.startswith(PNG))
+    view = memoryview(data)
     output, at, pixels = bytearray(PNG), 8, False
     while at + 12 <= len(data):
         length, kind = struct.unpack_from(">I4s", data, at)
         end = at + 12 + length
         require((kind == b"IHDR") == (at == 8))
-        require(end <= len(data) and zlib.crc32(data[at+4:end-4]) == struct.unpack_from(">I", data, end-4)[0])
+        require(end <= len(data) and zlib.crc32(view[at+4:end-4]) == struct.unpack_from(">I", data, end-4)[0])
         if kind in (b"IHDR", b"IDAT", b"IEND", b"PLTE", b"tRNS", b"sRGB", b"gAMA"):
-            output.extend(data[at:end])
+            output.extend(view[at:end])
         if kind == b"IDAT":
             pixels = True
         if kind == b"IEND" and pixels and length == 0:
@@ -159,33 +223,48 @@ def max_side(kind):
 
 def parameters(raw, model, edit, kind=None):
     data = json.loads(raw)
-    require(isinstance(data, dict) and set(data) <= {
-        "model", "prompt", "image", "images", "size", "n", "steps", "strength", "response_format"})
+    del raw
+    video = kind == "ltx-mlx" or kind in LTX
+    fields = {"model", "prompt", "image", "size", "n", "response_format"}
+    fields.update({"seconds"} if video else {"images", "steps", "strength"})
+    require(isinstance(data, dict) and set(data) <= fields)
     require(data.get("model") == model and data.get("response_format", "b64_json") == "b64_json")
     require(type(data.get("n", 1)) is int and data.get("n", 1) == 1)
-    prompt, size = data.get("prompt"), data.get("size", "1024x1024")
+    prompt, size = data.get("prompt"), data.get("size", "704x448" if video else "1024x1024")
     require(isinstance(prompt, str) and prompt.strip() and len(prompt) <= 4096 and "\0" not in prompt)
     prompt.encode("utf-8")
     require(isinstance(size, str) and re.fullmatch(r"[0-9]{3,4}x[0-9]{3,4}", size))
     w, h = map(int, size.split("x"))
-    require(all(512 <= n <= max_side(kind) and not n % 64 for n in (w, h)))
-    steps, strength = data.get("steps", 6 if kind == H3 else 8), data.get("strength", 0.7)
-    require(type(steps) is int and 1 <= steps <= 80)
-    require(type(strength) in (int, float) and 0.1 <= strength <= 1)
-    # This checkpoint supplies its own six-step schedule. The CLI's --steps is Qwen-only.
-    if kind == H3:
-        require(steps == 6 and "strength" not in data)
-    require(len({"image", "images"}.intersection(data)) == int(edit))
+    req = dict(prompt=prompt.strip(), width=w, height=h)
+    if video:
+        # Distilled MLX runs the first stage at half resolution on a 32-pixel grid.
+        stride = 64 if kind == "ltx-mlx" else 32
+        require(size == f"{w}x{h}" and w*h <= 1024*576)
+        require(all(256 <= n <= 1024 and not n % stride for n in (w, h)))
+        seconds = data.get("seconds", 3)
+        require(type(seconds) is int and 1 <= seconds <= 5)
+        req["frames"] = 24 * seconds + 1  # LTX requires 8k + 1 frames.
+    else:
+        require(all(512 <= n <= max_side(kind) and not n % 64 for n in (w, h)))
+        steps, strength = data.get("steps", 6 if kind == H3 else 8), data.get("strength", 0.7)
+        require(type(steps) is int and 1 <= steps <= 80)
+        require(type(strength) in (int, float) and 0.1 <= strength <= 1)
+        # This checkpoint supplies its own six-step schedule. The CLI's --steps is Qwen-only.
+        if kind == H3:
+            require(steps == 6 and "strength" not in data)
+        req.update(steps=steps, strength=strength)
+        require(len({"image", "images"}.intersection(data)) == int(edit))
     if "images" in data:
         encoded = data["images"]
         require(isinstance(encoded, list) and 2 <= len(encoded) <= MULTI_LIMITS.get(kind, 1))
     else:
-        encoded = [data["image"]] if edit else []
+        encoded = [data["image"]] if "image" in data else []
     sources = []
     total = 0
-    for item in encoded:
+    for index, item in enumerate(encoded):
         require(isinstance(item, str) and len(item) <= 4 * ((10 * 1024**2 + 2) // 3))
         image = base64.b64decode(item, validate=True)
+        encoded[index] = None  # Release each base64 string as the decoded sources accumulate.
         total += len(image)
         require(len(image) <= 10 * 1024**2 and total <= MAX_SOURCE_BYTES)
         size = image_size(image)
@@ -193,7 +272,7 @@ def parameters(raw, model, edit, kind=None):
         if kind == H3:
             require(max(size) * 1024**2 <= min(size) * 12_845_056)
         sources.append(public_png(image) if image.startswith(PNG) else image)
-    return dict(prompt=prompt.strip(), width=w, height=h, steps=steps, strength=strength), sources
+    return req, sources
 
 
 def source_name(index):
@@ -228,16 +307,16 @@ def token_usage(reported, count, visual, estimated=False):
     return dict(usage, estimated=estimated)
 
 
-def load_diffusion(model):
+def load_diffusion(model, video=False):
     import diffusers
     import torch
 
     config = json.loads((model/"model_index.json").read_text("utf-8"))
     name = config["_class_name"]
-    require(name in PIPELINES)
+    require(name in (LTX if video else PIPELINES))
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     dtype = torch.float32 if device == "cpu" else torch.float16
-    if device != "cpu" and name.startswith(("Qwen", "Flux", "ZImage")):
+    if device != "cpu" and (video or name.startswith(("Qwen", "Flux", "ZImage"))):
         if device == "mps" or torch.cuda.is_bf16_supported():
             dtype = torch.bfloat16
     # SD3 checkpoints saved without the optional T5 encoder require explicit nulls.
@@ -246,24 +325,53 @@ def load_diffusion(model):
         optional.update(text_encoder_3=None, tokenizer_3=None)
     base = getattr(diffusers, name).from_pretrained(
         str(model), local_files_only=True, trust_remote_code=False, use_safetensors=True, torch_dtype=dtype, **optional)
-    base.to(device)
+    offload = video and device == "cuda" and importlib.util.find_spec("accelerate") is not None
+    if not offload:
+        base.to(device)
     edit = None
+    active = None
 
     def generate(req):
-        nonlocal edit
+        nonlocal edit, active
         count = req["references"]
         require(type(count) is int and 0 <= count <= MULTI_LIMITS.get(name, 1))
         require(count or name not in EDIT_ONLY)
-        if count and name in IMG2IMG:
+        if count and (video or name in IMG2IMG):
             if edit is None:
-                edit = getattr(diffusers, IMG2IMG[name]).from_pipe(base, **optional)
-                edit.to(device)
+                edit = getattr(diffusers, LTX[name] if video else IMG2IMG[name]).from_pipe(base, **optional)
+                if not offload:
+                    edit.to(device)
             pipeline = edit
         else:
             pipeline = base
+        if video:
+            if offload and active is not pipeline:
+                if active is not None:
+                    active.remove_all_hooks()
+                pipeline.enable_model_cpu_offload()
+                active = pipeline
+            return ltx_video(pipeline, req, name)
         return diffusion(pipeline, req, name, config, model)
 
     return generate
+
+
+def ltx_video(pipeline, req, name):
+    from diffusers.utils import encode_video
+    from PIL import Image
+
+    args = dict(prompt=req["prompt"], width=req["width"], height=req["height"],
+                num_frames=req["frames"], frame_rate=24, output_type="pil")
+    if req["references"]:
+        with Image.open(source_name(0), formats=["PNG", "JPEG"]) as src:
+            args["image"] = src.convert("RGB")
+    result = pipeline(**args)
+    audio = {}
+    if name == "LTX2Pipeline":
+        audio = dict(audio=result.audio[0].float().cpu(),
+                     audio_sample_rate=pipeline.vocoder.config.output_sampling_rate)
+    encode_video(result.frames[0], fps=24, output_path="out.mp4", **audio)
+    return dict(estimated=False)
 
 
 def diffusion(pipeline, req, name, config, model):
@@ -438,6 +546,39 @@ def load_qwen(model, kind):
     return generate
 
 
+def h3_prompt(prompt, count):
+    labels = [f"<Picture {i+1}>" for i in range(count)]
+    return " ".join([label for label in labels if label not in prompt] + [prompt])
+
+
+def load_staged_mlx(model, kind):
+    if kind == H3:
+        # H3 owns its isolated GPU stages. Reuse the Python driver, never prompt embeddings.
+        from h3_image_mlx import generate_result
+        inspect.signature(generate_result).bind("", models=model, width=512, height=512, seed=0, references=[])
+
+        def image(req):
+            refs = [source_name(i) for i in range(req["references"])]
+            result = generate_result(h3_prompt(req["prompt"], len(refs)), models=model, references=refs,
+                                     width=req["width"], height=req["height"], seed=secrets.randbits(32))
+            result.image.save("out.png", format="PNG")
+            return token_usage(getattr(result, "usage", None), None, 0)
+        return image
+
+    from ltx_pipelines_mlx.distilled import DistilledPipeline
+    pipeline = DistilledPipeline(model_dir=str(model), low_memory=False)
+    inspect.signature(pipeline.generate_and_save).bind(prompt="", output_path="out.mp4", width=704, height=448,
+                                                       num_frames=25, frame_rate=24, seed=0, image=None)
+
+    def video(req):
+        # The single-image API is the CLI's frame-zero anchor with strength 1.
+        pipeline.generate_and_save(prompt=req["prompt"], output_path="out.mp4", width=req["width"],
+                                   height=req["height"], num_frames=req["frames"], frame_rate=24,
+                                   seed=secrets.randbits(31), image=source_name(0) if req["references"] else None)
+        return {}
+    return video
+
+
 def worker(model, kind):
     # The pipe is private to this supervisor. EOF also releases GPU memory on a launcher crash.
     import queue
@@ -449,16 +590,18 @@ def worker(model, kind):
                 for line in pipe:
                     jobs.put(line)
         finally:
+            if kind in STAGED_MLX and os.getpgrp() == os.getpid():
+                os.killpg(os.getpid(), signal.SIGKILL)  # Include H3 stages and FFmpeg on supervisor loss.
             os._exit(0)
 
     threading.Thread(target=receive, daemon=True).start()
-    if kind == "diffusers":
-        generate = load_diffusion(model)
+    if kind in ("diffusers", "ltx-diffusers"):
+        generate = load_diffusion(model, video=kind == "ltx-diffusers")
     else:
         try:
-            generate = load_qwen(model, kind)
+            generate = load_staged_mlx(model, kind) if kind in STAGED_MLX else load_qwen(model, kind)
         except Exception:
-            # A text-only checkpoint or older MFLUX may support only the original CLI.
+            # An older installation may support only the CLI. No request has run yet.
             sys.exit(78)
     home = Path.cwd()
     while True:
@@ -473,11 +616,33 @@ def worker(model, kind):
         (work/"counts.tmp").replace(work/"counts.json")
 
 
+def ltx_streaming_supported(args):
+    # Probe only on the first memory-constrained CLI request. Older or custom
+    # launchers may have a different option set. Never retry an actual generation.
+    if not hasattr(args, "ltx_streaming"):
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                help_text = subprocess.check_output([str(args.engine), "generate", "--help"], cwd=work,
+                    env=engine_environment(args, None), timeout=5, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            args.ltx_streaming = b"--low-ram" in help_text.split()
+        except (OSError, subprocess.SubprocessError):
+            args.ltx_streaming = False
+    return args.ltx_streaming
+
+
 def command(args, req, paths, available=None):
+    if args.kind == "ltx-mlx":
+        flags = [str(args.engine), "generate", "--model", str(args.model), "--prompt=" + req["prompt"],
+                 "--distilled", "-W", str(req["width"]), "-H", str(req["height"]),
+                 "-f", str(req["frames"]), "--frame-rate", "24", "-o", "out.mp4"]
+        if paths:
+            flags += ["--image", paths[0], "0", "1.0"]
+        if available is not None and available < args.dit_bytes + RESERVE and ltx_streaming_supported(args):
+            flags.append("--low-ram")
+        return flags
     flags = ["--steps", str(req["steps"])]
     if args.kind == H3:
-        labels = [f"<Picture {i+1}>" for i in range(len(paths))]
-        prompt = " ".join([label for label in labels if label not in req["prompt"]] + [req["prompt"]])
+        prompt = h3_prompt(req["prompt"], len(paths))
         references = [arg for path in paths for arg in ("--reference", path)]
         mode = ["--dit-mode", "stream"] if available is not None and available < H3_RESERVE else []
         return [str(args.engine), "generate", "--models", str(args.model), "--prompt=" + prompt,
@@ -557,8 +722,45 @@ def available_memory():
     return None
 
 
+def kill_job_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def poll_job(process, group):
+    if group and process.returncode is None:
+        # A failed CLI may leave H3 stages or FFmpeg running. Keep the child
+        # waitable until the group is stopped, so its PID cannot be recycled.
+        try:
+            flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+            if hasattr(os, "waitid"):
+                info = os.waitid(os.P_PID, process.pid, flags)
+                exited = info is not None and info.si_pid == process.pid
+            elif sys.platform == "darwin":
+                # Apple's Python exposes the flags but not waitid(). The
+                # zeroed siginfo_t stays empty when WNOHANG reports no event.
+                import ctypes
+                info = (ctypes.c_uint64 * 32)()
+                if ctypes.CDLL(None).waitid(os.P_PID, process.pid, ctypes.byref(info), flags):
+                    return process.poll()
+                exited = any(info)
+            else:
+                return process.poll()
+        except (OSError, AttributeError):
+            return process.poll()
+        if not exited:
+            return None
+        try:
+            kill_job_group(process)
+        except PermissionError:
+            pass  # Darwin can return EPERM when only the exited leader remains.
+    return process.poll()
+
+
 def wait_for_job(server, process, connection, start, done=None):
-    while process.poll() is None:
+    while poll_job(process, server.args.kind in STAGED_MLX) is None:
         if done is not None and done.exists():
             return
         if time.monotonic() - start > 1800:
@@ -570,31 +772,63 @@ def wait_for_job(server, process, connection, start, done=None):
         raise RuntimeError("Image engine failed")
 
 
-def run_cli(server, req, paths, work, connection, start, available):
-    args = server.args
-    cmd = command(args, req, paths, available)
-    h3 = args.kind == H3
-    env = dict(os.environ, TMPDIR=str(work), TEMP=str(work), TMP=str(work))
-    if h3:
+def engine_environment(args, available):
+    env = os.environ.copy()
+    if args.kind == "ltx-mlx":
+        env.update(PATH=args.video_path, PYTHONSAFEPATH="1")
+    if args.kind == H3:
         env = {k: v for k, v in env.items() if not k.startswith("H3_")}
         env.update(PYTHONSAFEPATH="1", H3_PREFETCH="1", H3_ASYNC="1")
         if available is not None and available >= H3_RESERVE:
             env["H3_GPU_BUDGET_MB"] = "24576"
-    with subprocess.Popen(cmd, cwd=work, env=env, start_new_session=h3,
+    return env
+
+
+def terminate_job(process, group):
+    if poll_job(process, group) is None:
+        if group:
+            kill_job_group(process)
+        else:
+            process.kill()
+
+
+def run_cli(server, req, paths, work, connection, start, available):
+    args = server.args
+    cmd = command(args, req, paths, available)
+    group = args.kind in STAGED_MLX
+    env = engine_environment(args, available)
+    env.update(TMPDIR=str(work), TEMP=str(work), TMP=str(work))
+    with subprocess.Popen(cmd, cwd=work, env=env, start_new_session=group,
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as process:
         try:
             wait_for_job(server, process, connection, start)
         finally:
-            if process.poll() is None:
-                if h3:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    process.kill()
+            terminate_job(process, group)
     return env
+
+
+def video_bytes(path):
+    # Reject truncated or failed encoder output before publishing it or recording usage.
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > MAX_VIDEO:
+        raise RuntimeError("No video")
+    data = path.read_bytes()
+    boxes = set()
+    offset = 0
+    while offset + 8 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        header = 8
+        if size == 1 and offset + 16 <= len(data):  # e.g. AVFoundation's extended mdat
+            size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header = 16
+        if size < header or offset + size > len(data):
+            raise RuntimeError("Invalid video")
+        if size > header:
+            boxes.add(kind)
+        offset += size
+    if offset != len(data) or data[4:8] != b"ftyp" or not {b"ftyp", b"moov", b"mdat"} <= boxes:
+        raise RuntimeError("Incomplete video")
+    return data
 
 
 def render(server, req, sources, connection):
@@ -612,10 +846,11 @@ def render(server, req, sources, connection):
     with tempfile.TemporaryDirectory(prefix=f"glimmer-image-{os.getpid()}-", dir=root) as folder:
         work = Path(folder)
         paths = []
-        for index, source in enumerate(sources):
+        for index in range(len(sources)):
             name = source_name(index)
-            (work/name).write_bytes(source)
+            (work/name).write_bytes(sources[index])
             paths.append(name)
+        sources.clear()  # Do not hold up to 64 MiB of references during inference.
         start = time.monotonic()
         available = available_memory() if args.kind != "sd" else None
         if available is not None and args.kind in ("qwen21", "qwen21-turbo"):
@@ -628,6 +863,9 @@ def render(server, req, sources, connection):
         elif not keep:
             server.release()
         elapsed = time.monotonic() - start
+        if args.kind in VIDEO_KINDS:
+            output = video_bytes(work/"out.mp4")
+            return output, {"generation_seconds": round(elapsed, 4), "estimated": False}
         png = work/"out.png"
         if not png.is_file() or png.is_symlink() or png.stat().st_size > MAX_BODY:
             raise RuntimeError("No image")
@@ -645,8 +883,7 @@ def render(server, req, sources, connection):
             count = mflux_count(args, req["prompt"], work, env)
             usage = token_usage(None, count, (width // 16) * (height // 16), estimated=True)
         usage["generation_seconds"] = round(elapsed, 4)
-        return {"created": int(time.time()), "data": [{"b64_json": base64.b64encode(output).decode()}],
-                "usage": usage}
+        return output, usage
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -655,14 +892,30 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_json(self, code, body):
-        data = json.dumps(body, separators=(",", ":")).encode()
+    def json_headers(self, code, length):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+
+    def send_json(self, code, body):
+        data = json.dumps(body, separators=(",", ":")).encode()
+        self.json_headers(code, len(data))
         self.wfile.write(data)
+
+    def send_media(self, output, usage):
+        # Encode complete base64 triples directly to the socket, avoiding full-size
+        # copies of the encoded string, JSON document and UTF-8 response.
+        head = b'{"created":%d,"data":[{"b64_json":"' % int(time.time())
+        tail = b'"}],"usage":' + json.dumps(usage, separators=(",", ":")).encode() + b'}'
+        self.json_headers(200, len(head) + 4 * ((len(output) + 2) // 3) + len(tail))
+        self.wfile.write(head)
+        view = memoryview(output)
+        block = 3 * 65536
+        for start in range(0, len(view), block):
+            self.wfile.write(base64.b64encode(view[start:start+block]))
+        self.wfile.write(tail)
 
     def error(self, code, message):
         self.send_json(code, {"error": {"message": message}})
@@ -685,13 +938,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(404, "Unknown endpoint")
         self.send_json(200, {"object": "list", "data": [{"id": self.server.args.id, "object": "model"}]})
 
+    def read_body(self, length):
+        data = self.rfile.read(length)
+        if self.server.stopping.is_set() or len(data) != length:
+            raise ConnectionAbortedError()
+        return data
+
     def do_POST(self):
         if not self.authorized():
             return
-        if self.path not in ("/v1/images/generations", "/v1/images/edits"):
+        video = self.server.args.kind in VIDEO_KINDS
+        routes = ("/v1/videos/generations",) if video else ("/v1/images/generations", "/v1/images/edits")
+        if self.path not in routes:
             return self.error(404, "Unknown endpoint")
         if not self.server.busy.acquire(False):
-            return self.error(429, "Image engine is busy")
+            return self.error(429, "Video engine is busy" if video else "Image engine is busy")
         try:
             require(self.headers.get_content_type() == "application/json" and "Transfer-Encoding" not in self.headers)
             require(len(self.headers.get_all("Content-Length", [])) == 1)
@@ -699,19 +960,19 @@ class Handler(BaseHTTPRequestHandler):
             edit = self.path.endswith("edits")
             limit = MAX_EDIT_BODY if edit and self.server.pipeline in MULTI_LIMITS else MAX_BODY
             if not 0 < length <= limit:
-                return self.error(413, "Image request too large")
+                return self.error(413, "Video request too large" if video else "Image request too large")
             args = self.server.args
-            req, sources = parameters(self.rfile.read(length), args.id, edit, self.server.pipeline)
-            response = render(self.server, req, sources, self.connection)
+            req, sources = parameters(self.read_body(length), args.id, edit, self.server.pipeline)
+            output, usage = render(self.server, req, sources, self.connection)
         except (ValueError, RecursionError, TypeError, OverflowError):
-            return self.error(400, "Invalid image request")
+            return self.error(400, "Invalid video request" if video else "Invalid image request")
         except ConnectionError:
             return
         except (OSError, RuntimeError, subprocess.SubprocessError):
-            return self.error(502, "Local image engine failed")
+            return self.error(502, "Local video engine failed" if video else "Local image engine failed")
         finally:
             self.server.busy.release()
-        self.send_json(200, response)
+        self.send_media(output, usage)
 
 
 class Server(ThreadingHTTPServer):
@@ -721,11 +982,15 @@ class Server(ThreadingHTTPServer):
     cli_only = False
     pressure_check = 0
 
+    def __init__(self, *args, **kwargs):
+        self.connections = set()
+        self.connections_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
     def release(self):
         process, self.worker = self.worker, None
         if process is not None:
-            if process.poll() is None:
-                process.kill()
+            terminate_job(process, self.args.kind in STAGED_MLX)
             process.wait()
             if process.returncode == 78 and self.args.engine:
                 self.cli_only = True
@@ -736,35 +1001,52 @@ class Server(ThreadingHTTPServer):
 
     def prepare(self, available, preload=False):
         args = self.args
-        if self.cli_only or args.kind not in ("diffusers", "qwen21", "qwen21-turbo"):
+        if self.cli_only or args.kind not in ("diffusers", "ltx-diffusers", "qwen21", "qwen21-turbo", *STAGED_MLX):
             return
+        # DistilledPipeline loads its weights only at generate_and_save(), so a
+        # pre-created driver cannot use the smaller repeat-job memory budget.
+        if preload and args.kind == "ltx-mlx":
+            return False
+        # H3's isolated stages need the full budget anew on each request.
+        if args.kind == H3 and (available is None or available < H3_RESERVE):
+            self.release()
+            return False
         if self.worker is not None:
-            status = self.worker.poll()
+            status = poll_job(self.worker, args.kind in STAGED_MLX)
             if status is None and (available is None or available >= 8 * GIB):
                 return True
             self.release()
             if self.cli_only:
                 return
-        keep = available is not None and available >= args.weight_bytes + RESERVE
+        budget = H3_RESERVE if args.kind == H3 else args.weight_bytes + RESERVE
+        keep = available is not None and available >= budget
         if not keep and (preload or args.engine):
             return False
         if args.engine:
             # Only invoke the launcher's trusted Python in the engine's own environment.
-            if (args.engine.resolve().parent != Path(sys.executable).parent or
-                    not all((args.model/name/"config.json").is_file() for name in ("text_encoder", "transformer", "vae"))):
+            if (args.engine.resolve().parent != Path(sys.executable).parent.resolve() or
+                    (args.kind in MFLUX and not all((args.model/name/"config.json").is_file()
+                                                   for name in ("text_encoder", "transformer", "vae")))):
                 self.cli_only = True
                 return
-        self.worker = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
-            "--worker", str(args.model), args.kind], stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.worker = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                "--worker", str(args.model), args.kind], stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=engine_environment(args, available),
+                start_new_session=args.kind in STAGED_MLX)
+        except OSError:
+            if not args.engine:
+                raise
+            self.cli_only = True  # No inference was attempted. The CLI remains available.
+            return False
         return keep
 
     def run_worker(self, work, req, count, connection, start):
         process = self.worker
         if process is None:
             return False
-        (work/"request.json").write_text(json.dumps(dict(req, references=count)), encoding="utf-8")
         try:
+            (work/"request.json").write_text(json.dumps(dict(req, references=count)), encoding="utf-8")
             try:
                 process.stdin.write(json.dumps(str(work)).encode() + b"\n")
                 process.stdin.flush()
@@ -778,9 +1060,30 @@ class Server(ThreadingHTTPServer):
             raise
         return True
 
+    def get_request(self):
+        client, address = super().get_request()
+        with self.connections_lock:
+            self.connections.add(client)
+        return client, address
+
+    def shutdown_request(self, client):
+        with self.connections_lock:
+            self.connections.discard(client)
+        super().shutdown_request(client)
+
     def server_close(self):
-        super().server_close()
-        self.release()
+        # Unblock partial uploads and slow readers before joining request threads.
+        # Otherwise the launcher can hit its kill timeout before GPU cleanup.
+        with self.connections_lock:
+            for client in self.connections:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # Peer already disconnected.
+        try:
+            super().server_close()
+        finally:
+            self.release()
 
     def watch_owner(self):
         # On Windows the recorded parent PID survives the launcher's exit.
@@ -797,15 +1100,23 @@ class Server(ThreadingHTTPServer):
         if self.stopping.is_set() or os.getppid() != self.owner:
             raise KeyboardInterrupt()
         process = self.worker
-        if process and time.monotonic() >= self.pressure_check and not self.busy.locked():
-            self.pressure_check = time.monotonic() + 5
-            low = memory_pressure() or (os.name == "nt" and (available_memory() or 0) < 2 * GIB)
-            if (low or process.poll() is not None) and self.busy.acquire(False):
-                try:
-                    if process is self.worker:
-                        self.release()
-                finally:
-                    self.busy.release()
+        if process and time.monotonic() >= self.pressure_check and self.busy.acquire(False):
+            try:
+                self.pressure_check = time.monotonic() + 5
+                low = memory_pressure() or (os.name == "nt" and (available_memory() or 0) < 2 * GIB)
+                if process is self.worker and (low or poll_job(process, self.args.kind in STAGED_MLX) is not None):
+                    self.release()
+            finally:
+                self.busy.release()
+
+
+def listen(port, exclude_port):
+    server = Server(("127.0.0.1", port), Handler)
+    if port or server.server_port != exclude_port:
+        return server
+    # The public relay may still be starting. Hold its port until we have another.
+    with server:
+        return Server(("127.0.0.1", 0), Handler)
 
 
 def main():
@@ -814,13 +1125,14 @@ def main():
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--id", required=True)
     parser.add_argument("--port", required=True, type=int)
-    parser.add_argument("--kind", required=True, choices=[*MFLUX, "diffusers", "sd", H3])
+    parser.add_argument("--exclude-port", type=int)
+    parser.add_argument("--kind", required=True, choices=[*MFLUX, "diffusers", "sd", H3, *VIDEO_KINDS])
     args = parser.parse_args()
     try:
         pipeline = check_model(args)
     except (ValueError, KeyError, TypeError, OSError, RecursionError, IndexError):
-        parser.error("请检查图像引擎环境和本地模型文件")
-    with Server(("127.0.0.1", args.port), Handler) as server:
+        parser.error("请检查视频引擎环境和本地模型文件" if args.kind in VIDEO_KINDS else "请检查图像引擎环境和本地模型文件")
+    with listen(args.port, args.exclude_port) as server:
         server.args = args
         server.pipeline = pipeline
         server.key = os.environ.pop("GLIMMER_IMAGE_KEY", "")
@@ -832,8 +1144,12 @@ def main():
         if os.environ.pop("GLIMMER_IMAGE_OWNER_PIPE", None) == "1":
             threading.Thread(target=server.watch_owner, daemon=True).start()
         signal.signal(signal.SIGTERM, lambda *_: server.stopping.set())
+        if not args.port:
+            # Report the bound socket over the private pipe before the first authenticated probe.
+            sys.stdout.buffer.write(b"GLIMMER_PORT=%05d\n" % server.server_port)
+            sys.stdout.flush()
         try:
-            if args.kind in ("diffusers", "qwen21", "qwen21-turbo"):
+            if args.kind in ("diffusers", "qwen21", "qwen21-turbo", H3):
                 server.prepare(available_memory(), preload=True)
             server.serve_forever(poll_interval=0.15)
         except KeyboardInterrupt:
@@ -844,7 +1160,10 @@ if __name__ == "__main__":
     os.environ.update(OFFLINE)
     os.environ.pop("PYTHONPATH", None)
     os.environ.pop("PYTHONHOME", None)
-    if len(sys.argv) == 4 and sys.argv[1] == "--worker":
+    if len(sys.argv) == 3 and sys.argv[1] == "--probe":
+        probe_pipeline(sys.argv[2])
+        print("GLIMMER_PIPELINE_OK")
+    elif len(sys.argv) == 4 and sys.argv[1] == "--worker":
         worker(Path(sys.argv[2]), sys.argv[3])
     else:
         main()

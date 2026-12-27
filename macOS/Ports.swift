@@ -13,6 +13,10 @@ struct OpenCodeRoute:Codable {
 struct OpenCodeEndpoint {
     let file:URL, text:String, group:String, key:String, section:String
     let port:Int, backend:Backend?, models:[String], base:String?
+    let modelKey:String?, shared:Bool
+    fileprivate let compatible:Bool
+    private let literalKey:String?
+    var dedicated:Bool {!shared && models.count==1}
     static func valid(_ port:Int)->Bool {(1024...65535).contains(port)}
     static func localPort(_ address:String?) -> Int? {
         guard let address,let url=URLComponents(string:address.contains("://") ? address:"http://"+address),
@@ -29,58 +33,76 @@ struct OpenCodeEndpoint {
         let config=env["XDG_CONFIG_HOME"] ?? home.appendingPathComponent(".config").path
         let dir=env["OPENCODE_CONFIG_DIR"] ?? config+"/opencode"
         let paths=env["OPENCODE_CONFIG"].map{[$0]} ?? [dir+"/opencode.json",dir+"/opencode.jsonc"]
-        var entries=[Self]()
+        var entries=[Self](),definitions=[String:Int]()
         for path in paths where path.hasPrefix("/") {
             let file=URL(fileURLWithPath:path)
             guard let info=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
                   info.isRegularFile==true,info.isSymbolicLink != true,(info.fileSize ?? Int.max)<=2*1024*1024,
                   let text=try? String(contentsOf:file,encoding:.utf8),let root=parse(text) else{continue}
             for group in ["providers","provider"] {
-                for (key,p) in root[group] as? [String:Object] ?? [:] {
+                for (key,value) in root[group] as? Object ?? [:] {
+                    // Count remote and partial overrides before considering local URLs.
+                    definitions[key,default:0]+=1
+                    guard let p=value as? Object else{continue}
                     if p["settings"] != nil && p["options"] != nil {continue}
                     let section=p["settings"] != nil ? "settings":p["options"] != nil ? "options":group=="providers" ? "settings":"options"
                     if p[section] != nil && !(p[section] is Object) {continue}
-                    let settings=p[section] as? Object
-                    let base=settings?["baseURL"] as? String
                     let kind:Backend?=key=="ollama" ? .external:key=="lmstudio" ? .studio:nil
-                    let port:Int
-                    if let base,base.lowercased().hasPrefix("http://"),let value=localPort(base),
-                       URLComponents(string:base)?.host != "0.0.0.0" {port=value}
-                    else if settings?["baseURL"]==nil,group=="providers",let kind {port=kind == .studio ? 1234:11434}
-                    else {continue}
-                    let models=(p["models"] as? Object ?? [:]).map{ id,value in
-                        let m=value as? Object
-                        return m?["modelID"] as? String ?? m?["id"] as? String ?? id
+                    let specs=p["models"] as? Object ?? [:]
+                    var inherited=Set<String>(),overrides=false
+                    func add(_ settings:Object?,_ ids:[String],modelKey:String?=nil) {
+                        let base=settings?["baseURL"] as? String
+                        let port:Int
+                        if let base,base.lowercased().hasPrefix("http://"),let value=localPort(base),
+                           URLComponents(string:base)?.host != "0.0.0.0" {port=value}
+                        else if settings?["baseURL"]==nil,group=="providers",let kind {port=kind == .studio ? 1234:11434}
+                        else {return}
+                        let split=specs.count>1 && overrides
+                        let compatible=kind==nil && base != nil && !["/api","/api/"].contains(URLComponents(string:base ?? "")?.path)
+                        entries.append(Self(file:file,text:text,group:group,key:key,section:section,port:port,backend:kind,
+                                            models:ids,base:base,modelKey:modelKey,shared:split,
+                                            compatible:compatible,literalKey:compatible ? settings?["apiKey"] as? String:nil))
                     }
-                    // OpenCode can register chat and image entries for one upstream model.
-                    entries.append(Self(file:file,text:text,group:group,key:key,section:section,port:port,backend:kind,models:Array(Set(models)),base:base))
+                    for (id,value) in specs {
+                        let m=value as? Object
+                        let name=m?["modelID"] as? String ?? m?["id"] as? String ?? id
+                        // An explicit model URL shadows the provider even if it is remote.
+                        if let options=m?[section] as? Object,options["baseURL"] != nil {
+                            overrides=true
+                            add(options,[name],modelKey:id)
+                        }else{inherited.insert(name)}
+                    }
+                    if !inherited.isEmpty || !overrides {add(p[section] as? Object,Array(inherited))}
                 }
             }
         }
-        return entries
+        return entries.filter{definitions[$0.key]==1}
     }
     static func localAPIKey(_ entries:[Self],port:Int,routes:[OpenCodeRoute],engine:APIEngine)->String? {
         let matches=entries.filter{entry in
-            guard entry.backend==nil,entry.base != nil,
-                  !["/api","/api/"].contains(URLComponents(string:entry.base ?? "")?.path) else{return false}
+            guard entry.compatible else{return false}
             if let route=entry.originalAPI(routes) {return route.upstream==port && route.engine==engine}
             return entry.port==port
         }
-        guard matches.count==1,let endpoint=matches.first,
-              let group=parse(endpoint.text)?[endpoint.group] as? Object,let provider=group[endpoint.key] as? Object,
-              let settings=provider[endpoint.section] as? Object,let value=settings["apiKey"] as? String,
+        guard matches.count==1,let value=matches.first?.literalKey,
               !value.contains(where:{"{}$".contains($0)}) else{return nil}
         return value
     }
-    static func match(_ entries:[Self],_ model:LocalModel)->Self? {
+    static func match(_ entries:[Self],_ model:LocalModel,catalog:[LocalModel]=[])->Self? {
+        guard model.separateService != true else{return nil}
         let kind:Backend=model.backend == .ollama ? .external:model.backend
-        let found=entries.filter{($0.backend==nil || $0.backend==kind) && $0.models.contains(model.name)}
-        return found.count==1 ? found[0]:nil
+        let ids=kind == .external ? [model.name,model.name.hasSuffix(":latest") ? String(model.name.dropLast(7)):model.name+":latest"]:[model.name]
+        let found=entries.filter{($0.backend==nil || $0.backend==kind) && $0.models.contains(where:ids.contains)}
+        guard found.count==1,!catalog.contains(where:{$0.id != model.id && ids.contains($0.name)}) else{return nil}
+        return found[0]
     }
-    var providerID:String {[file.path,group,key,section].joined(separator:"\0")}
+    private func container(_ provider:Object)->Object? {
+        guard let modelKey else{return provider}
+        return (provider["models"] as? Object)?[modelKey] as? Object
+    }
+    var providerID:String {[file.path,group,key,section,modelKey].compactMap{$0}.joined(separator:"\0")}
     func originalAPI(_ routes:[OpenCodeRoute])->OpenCodeRoute? {
-        guard backend==nil,models.count==1,let base,let path=URLComponents(string:base)?.path,
-              !["/api","/api/"].contains(path) else{return nil}
+        guard compatible,dedicated else{return nil}
         return routes.first{$0.provider==providerID && $0.name==models[0] && $0.proxy==port &&
             Self.valid($0.upstream) && $0.upstream != port}
     }
@@ -88,24 +110,34 @@ struct OpenCodeEndpoint {
     // Splice the one field and compare the entire parsed result before atomic replacement.
     func sync(to target:Int)->Bool {
         if port==target {return true}
-        guard models.count==1,Self.valid(target),var root=Self.parse(text),
-              var providers=root[group] as? Object,var provider=providers[key] as? Object else{return false}
-        var settings=provider[section] as? Object ?? [:]
-        let hasSection=provider[section] != nil
-        let next=base?.replacingOccurrences(of:":\(port)",with:":\(target)") ?? "http://127.0.0.1:\(target)/v1"
+        guard dedicated,Self.valid(target),var root=Self.parse(text),
+              var providers=root[group] as? Object,var provider=providers[key] as? Object,
+              var scope=container(provider) else{return false}
+        var settings=scope[section] as? Object ?? [:]
+        let hasSection=scope[section] != nil
+        let next=base?.replacingOccurrences(of:#":\d+"#,with:":\(target)",options:.regularExpression) ?? "http://127.0.0.1:\(target)/v1"
         let anchor=NSRegularExpression.escapedPattern(for:hasSection ? section:key)
-        let pattern=base != nil ? #""baseURL"\s*:\s*"[^"]*""# : "\""+anchor+#""\s*:\s*\{"#
+        let pattern=base != nil ? #""baseURL"\s*:\s*"([^"]*)""# : "\""+anchor+#""\s*:\s*\{"#
         guard let re=try? NSRegularExpression(pattern:pattern) else{return false}
         let pair="\"baseURL\": \"\(next)\""
         let addition=(hasSection ? pair:"\"\(section)\": {"+pair+"}")+((hasSection ? settings:provider).isEmpty ? "":", ")
         settings["baseURL"]=next
-        provider[section]=settings
+        scope[section]=settings
+        if let modelKey,var specs=provider["models"] as? Object {
+            specs[modelKey]=scope
+            provider["models"]=specs
+        }else{provider=scope}
         providers[key]=provider
         root[group]=providers
         for match in re.matches(in:text,range:NSRange(text.startIndex...,in:text)) {
             guard let range=Range(match.range,in:text) else{continue}
             let original=String(text[range])
-            let replacement=base != nil ? original.replacingOccurrences(of:":\(port)",with:":\(target)"):original+addition
+            if let base {
+                // Only reparse candidate URLs, preserving JSON slash escapes in the original.
+                guard let value=Range(match.range(at:1),in:text),
+                      text[value].replacingOccurrences(of:#"\/"#,with:"/")==base else{continue}
+            }
+            let replacement=base != nil ? original.replacingOccurrences(of:#":\d+"#,with:":\(target)",options:.regularExpression):original+addition
             let result=text.replacingCharacters(in:range,with:replacement)
             guard result != text,let parsed=Self.parse(result),(parsed as NSDictionary).isEqual(to:root) else{continue}
             do {
@@ -120,6 +152,32 @@ struct OpenCodeEndpoint {
 }
 
 struct LocalPorts {
+    // Scope upstream credentials to the engine that actually owns the loopback listener.
+    static func serviceKey(_ port:Int,engines:[Int:APIEngine],entries:[OpenCodeEndpoint]?,home:URL,
+                           env:[String:String],routes:[OpenCodeRoute])->String? {
+        guard let engine=engines[port] else{return nil}
+        let variable:String
+        switch engine {
+        case .polyStrata:variable="STRATA_API_KEY"
+        case .projectMaya:variable="MAYA_API_KEY"
+        case .inferSSD:variable="LLAMA_API_KEY"
+        case .basaltAda:variable="BASALT_ADA_API_KEY"
+        default:return nil
+        }
+        let unique = !engines.contains{$0.key != port && $0.value==engine}
+        var raw=unique ? env[variable]?.components(separatedBy:",").first:nil
+        if raw?.isEmpty != false,engine == .polyStrata || engine == .projectMaya {
+            raw=StrataProfile.configuredKey(engine == .polyStrata ? .polyStrata:.projectMaya,port:port,environment:env,userHome:home)
+        }
+        if raw?.isEmpty != false {
+            raw=OpenCodeEndpoint.localAPIKey(entries ?? OpenCodeEndpoint.read(home:home,env:env),port:port,routes:routes,engine:engine)
+        }
+        guard let value=raw?.trimmingCharacters(in:.whitespacesAndNewlines),
+              (1...4096).contains(value.utf8.count),value.utf8.allSatisfy({(33...126).contains($0)}),
+              !["none","null","off"].contains(value.lowercased()) else{return nil}
+        return value
+    }
+
     var byKind=[Backend:[Int]]()
     var engines=[Int:APIEngine]()
     private var owners=[Int:Set<pid_t>]()
@@ -352,6 +410,7 @@ struct LocalPorts {
     }
     static func parseListeners(_ text:String,python:(Int32)->APIEngine? = {_ in nil})->LocalPorts {
         var result=LocalPorts(),pid:Int32?,owner:Int32?,command="",engine:APIEngine?
+        var conflicts=Set<Int>(),seen=[Int:Backend]()
         for line in text.split(separator:"\n") {
             if line.first=="p" {pid=Int32(line.dropFirst());owner=pid;command="";engine=nil}
             if line.first=="c" {command=String(line.dropFirst());engine=native[command]}
@@ -369,29 +428,46 @@ struct LocalPorts {
                     pid=nil
                 }
                 guard let engine else{continue}
+                if let prior=result.engines[port],prior != engine {conflicts.insert(port)}
                 result.engines[port]=engine
                 backend = .compatible
             }
+            // Wildcard and loopback listeners may belong to different engines.
+            if let previous=seen.updateValue(backend,forKey:port) {
+                if previous != backend {conflicts.insert(port)}
+                continue
+            }
             result.byKind[backend,default:[]].append(port)
+        }
+        if !conflicts.isEmpty {
+            for port in conflicts {result.engines[port]=nil}
+            result.byKind=result.byKind.mapValues{$0.filter{!conflicts.contains($0)}}
         }
         return result
     }
     static func candidates(_ kind:Backend,env:[String:String],entries:[OpenCodeEndpoint],found:[Backend:[Int]],cached:[Int]=[],routes:[OpenCodeRoute]=[])->[Int] {
         var seen=Set<Int>()
-        func candidates(_ hints:[Int])->[Int] {
-            let ports=hints+cached+(found[kind] ?? [])
-            return Array(ports.filter{OpenCodeEndpoint.valid($0) && seen.insert($0).inserted}.prefix(12))
+        func candidates(_ hints:[Int],explicit:[Int]=[])->[Int] {
+            let live=found[kind] ?? []
+            let ports=explicit+hints+live
+            var selected=Array(ports.filter{OpenCodeEndpoint.valid($0) && seen.insert($0).inserted}.prefix(12))
+            // Keep one observed listener visible even if every cached port is stale.
+            if selected.count==12,!selected.allSatisfy(explicit.contains),
+               !live.contains(where:selected.contains),let first=live.first(where:OpenCodeEndpoint.valid) {
+                selected[11]=first
+            }
+            return selected
         }
         if kind == .compatible {
             let configured=(env["GLIMMER_API_PORTS"] ?? "").split(separator:",").compactMap{Int($0.trimmingCharacters(in:.whitespaces))}
-            return candidates(configured+entries.filter{
-                $0.backend==nil && !$0.models.isEmpty && !["/api","/api/"].contains(URLComponents(string:$0.base ?? "")?.path)
-            }.map{$0.originalAPI(routes)?.upstream ?? $0.port})
+            return candidates(entries.filter{
+                $0.compatible && !$0.models.isEmpty
+            }.map{$0.originalAPI(routes)?.upstream ?? $0.port},explicit:configured+cached)
         }
         let studio=kind == .studio
         let address=studio ? env["LM_STUDIO_HOST"] ?? env["LMSTUDIO_HOST"]:env["OLLAMA_HOST"]
         let hint=OpenCodeEndpoint.localPort(address) ?? (studio ? Int(env["LM_STUDIO_PORT"] ?? env["LMSTUDIO_PORT"] ?? ""):nil)
         let configured=entries.filter{$0.backend==kind}.map(\.port)
-        return candidates([hint].compactMap{$0}+configured+[studio ? 1234:11434])
+        return candidates(configured+[studio ? 1234:11434]+cached,explicit:[hint].compactMap{$0})
     }
 }

@@ -59,21 +59,25 @@ function strataRoot(home,env) {
 }
 async function locations(home,env,active,search=indexed,engines={}) {
     if (!active()) return {roots:[],files:[]};
+    const folders={APPDATA:path.join(home,'AppData','Roaming'),LOCALAPPDATA:path.join(home,'AppData','Local'),
+        PUBLIC:env.PUBLIC,SYSTEMDRIVE:env.SYSTEMDRIVE};
     function configured(value) {
         if (typeof value!=='string') return;
         const file=value.trim().replace(/^"(.*)"$/,'$1')
             .replace(/^(?:~|%USERPROFILE%)(?=[\\/]|$)/i,()=>home)
-            .replace(/^%(LOCALAPPDATA|APPDATA|PUBLIC|SYSTEMDRIVE)%(?=[\\/]|$)/i,(token,key)=>env[key.toUpperCase()] || token);
+            .replace(/^%(LOCALAPPDATA|APPDATA|PUBLIC|SYSTEMDRIVE)%(?=[\\/]|$)/i,(token,key)=>folders[key.toUpperCase()] || token);
         if (localPath(file)) return path.normalize(file);
     }
+    const roaming=folders.APPDATA=configured(env.APPDATA) || folders.APPDATA;
+    const appData=folders.LOCALAPPDATA=configured(env.LOCALAPPDATA) || folders.LOCALAPPDATA;
     const library=p=>localPath(p) && p!==path.parse(p).root && !cloud.test(p) && path.relative(home,p)!=='';
     const files=new Set();
     function candidate(file) {
         if (!localPath(file) || cloud.test(file)) return;
         const name=path.basename(file);
-        if (/^model_index\.json$/i.test(name) || (/\.safetensors$/i.test(name) && !/^model\.safetensors$/i.test(name)) ||
-            /\.(?:gguf|basalt|seppia)$/i.test(name) || /^openvino_model\.xml$/i.test(name)) files.add(file);
-        else if (/^model\.safetensors(?:\.index\.json)?$/i.test(name)) files.add(path.join(path.dirname(file),'config.json'));
+        if (/^model_index\.json$/i.test(name) || /\.(?:safetensors|gguf|basalt|seppia)$/i.test(name) ||
+            /^openvino_model\.xml$/i.test(name)) files.add(file);
+        if (/^model\.safetensors(?:\.index\.json)?$/i.test(name)) files.add(path.join(path.dirname(file),'config.json'));
     }
     // Installed engines can register individual weights outside their libraries. Read only model paths.
     async function settings(file) {
@@ -105,9 +109,8 @@ async function locations(home,env,active,search=indexed,engines={}) {
     if (hf) roots.push(path.join(hf,'hub'));
     if (cache) for (const library of ['huggingface/hub','llama.cpp','modelscope/hub'])
         roots.push(path.join(cache,library));
-    const roaming=configured(env.APPDATA) || path.join(home,'AppData','Roaming');
-    roots.push(path.join(roaming,'LM Studio/models'),path.join(roaming,'Jan/data/models'),path.join(roaming,'Jan/data/llamacpp/models'));
-    if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA,'llama.cpp'),path.join(env.LOCALAPPDATA,'nomic.ai/GPT4All'));
+    roots.push(path.join(home,'.jan/models'),path.join(roaming,'LM Studio/models'),path.join(roaming,'Jan/data/models'),path.join(roaming,'Jan/data/llamacpp/models'));
+    roots.push(path.join(appData,'llama.cpp'),path.join(appData,'nomic.ai/GPT4All'));
     for (const engine of [engines.Basalt,engines['Basalt-Ada'],engines.Seppia,engines.OpenVINO,engines['mistral.rs']])
         if (library(engine?.cwd)) roots.push(path.join(engine.cwd,'models'));
     for (const basalt of [engines.Basalt?.cwd,engines['Basalt-Ada']?.cwd].filter(library)) {
@@ -158,7 +161,7 @@ async function locations(home,env,active,search=indexed,engines={}) {
     if (!active()) return {roots:[],files:[]};
     const probe=[[home,0]];
     const results=search(env.SystemRoot || env.windir);
-    const ollama=env.LOCALAPPDATA && path.join(env.LOCALAPPDATA,'Ollama');
+    const ollama=path.join(appData,'Ollama');
     if (localPath(ollama)) {
         try {
             const file=path.join(ollama,'db.sqlite');
@@ -173,7 +176,7 @@ async function locations(home,env,active,search=indexed,engines={}) {
         } catch {} // Older versions use config.json instead.
     }
     for (const folder of [path.join(home,'.lmstudio'),path.join(home,'.cache/lm-studio'),
-        env.APPDATA && path.join(env.APPDATA,'LM Studio'),ollama]) {
+        path.join(roaming,'LM Studio'),ollama]) {
         if (!localPath(folder)) continue;
         const prefs=await json(path.join(folder,folder===ollama?'config.json':'settings.json'));
         roots.push(configured(folder===ollama ? prefs?.settings?.Models : prefs?.downloadsFolder));
@@ -187,8 +190,12 @@ async function locations(home,env,active,search=indexed,engines={}) {
     // Without Windows Search, inspect only the top of each drive and common user folders.
     for (const dir of ['Desktop','Downloads','Documents']) probe.push([path.join(home,dir),1]);
     let budget=16000;
+    const opened=new Set();
     for (const [dir,depth] of probe) {
         if (!active() || budget<=0) break;
+        const identity=process.platform==='win32' ? dir.toLowerCase():dir;
+        if (opened.has(identity)) continue;
+        opened.add(identity);
         try {
             for await (const child of await fs.opendir(dir)) {
                 if (!active() || --budget<=0) break;

@@ -159,10 +159,16 @@ struct UsagePanel:View {
         }
     }
 
+    private var mediaUnit:String {selected?.isVideo==true ? "Video":"Picture"}
+    private var mediaSuffix:String {selected?.isVideo==true ? " 部":" 张"}
+    private func countsMedia(_ count:UsageCount)->Bool {
+        count.pictureOnly || (selected?.isVideo==true && count.reported==0)
+    }
+
     private func summary(_ c:UsageCount,estimated:Bool)->some View {
-        let pictures=c.pictureOnly
+        let pictures=countsMedia(c)
         let rate=pictures ? c.pictureSpeed:c.speed
-        let unit=pictures ? "Picture":rawTokens(c,c.total) ? "Token":UsageCount.scale(c.total).unit+" Token"
+        let unit=pictures ? mediaUnit:rawTokens(c,c.total) ? "Token":UsageCount.scale(c.total).unit+" Token"
         let speed=rate.map { value in
             if pictures,value>0,value<1e10 {
                 return String(format:"%.*f",Int(min(6,max(2,1-floor(log10(value))))),value)
@@ -189,10 +195,10 @@ struct UsagePanel:View {
                         }else{
                             Capsule().frame(width:13,height:1.25)
                         }
-                        spacedText(pictures ? "Picture / s":"Token / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
+                        spacedText((pictures ? mediaUnit:"Token")+" / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
                     }
                     .accessibilityElement(children:.ignore).accessibilityLabel("平均生成速度")
-                    .accessibilityValue(speed.map{(estimated ? "约每秒 ":"每秒 ")+$0+(pictures ? " 张":" Token")} ?? "暂无数据")
+                    .accessibilityValue(speed.map{(estimated ? "约每秒 ":"每秒 ")+$0+(pictures ? mediaSuffix:" Token")} ?? "暂无数据")
                 }
                 Spacer(minLength:8)
                 ring(c,counts:counts)
@@ -262,18 +268,19 @@ struct UsagePanel:View {
     }
 
     private func details(_ report:UsageReport)->some View {
-        VStack(alignment:.leading,spacing:0){
+        let pictures=countsMedia(report.total)
+        return VStack(alignment:.leading,spacing:0){
             row("调用明细")
             ScrollView {
                 VStack(spacing:0){
-                    if !report.total.pictureOnly && report.total.reported<report.total.calls {
+                    if !pictures && report.total.reported<report.total.calls {
                         notice("有 "+amount(report.total.calls-report.total.reported)+" 次调用未返回 Token 数")
                     }
-                    row("本机",report.local,icon:"monitor",pictures:report.total.pictureOnly)
-                    row("网络",report.lan,icon:"globe",pictures:report.total.pictureOnly)
+                    row("本机",report.local,icon:"monitor",pictures:pictures)
+                    row("网络",report.lan,icon:"globe",pictures:pictures)
                     Divider().padding(.vertical,5)
                     if let selected {
-                        row(selected.title,report.total,icon:"box",modelName:selected.name,pictures:report.total.pictureOnly)
+                        row(selected.title,report.total,icon:"box",modelName:selected.name,pictures:pictures)
                     }else{
                         Text("未选择模型").foregroundStyle(.secondary).frame(height:28)
                     }
@@ -302,7 +309,7 @@ struct UsagePanel:View {
             }.frame(width:82,alignment:.trailing)
             Group {
                 if let c {
-                    if pictures || c.pictureOnly {Text(c.pictureCount+" 张").tracking(dataTracking)}
+                    if pictures || c.pictureOnly {Text(c.pictureCount+mediaSuffix).tracking(dataTracking)}
                     else {tokens(c,c.total)}
                 }else{Text("用量")}
             }.frame(width:104,alignment:.trailing)

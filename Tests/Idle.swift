@@ -327,6 +327,13 @@ import Foundation
         let blocker=LANServer()
         try blocker.startLocal(port:port,backendPort:port==11525 ? 11526:11525,name:"fixture",model:"fixture",ollama:false){_ in}
         defer {blocker.stop()}
+        // A model can finish loading after another process takes its probed port.
+        let listener=LANServer()
+        let bound=try freePort(port,excluding:11525) { candidate in
+            try listener.startLocal(port:candidate,backendPort:11525,name:"test",model:"test",ollama:false){_ in}
+        }
+        precondition(bound != port && bound != 11525)
+        listener.stop()
         model.start()
         try await wait("fixed port conflict"){model.phase == .off}
         precondition(model.error.contains(String(port)) && model.unifiedPort==port && model.process==nil)

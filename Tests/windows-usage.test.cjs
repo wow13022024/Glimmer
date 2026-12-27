@@ -10,13 +10,13 @@ const {UsageBook,responseCounts,ReplyUsage}=require('../Windows/usage.cjs');
 function profile(t) {
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-counters-'));
     const books=[];
-    const open=()=>{
-        const book=new UsageBook(dir,dir,{},()=>{});
+    const open=options=>{
+        const book=new UsageBook(dir,dir,{},()=>{},options);
         books.push(book);
         return book;
     };
-    t.after(()=>{
-        for (const book of books) book.close();
+    t.after(async()=>{
+        for (const book of books) await book.close();
         fs.rmSync(dir,{recursive:true,force:true});
     });
     return {dir,open};
@@ -204,6 +204,73 @@ test('本机用量被锁时保留不同来源的待保存计数，下次写入�
     b.close();
     const {total,local,lan}=open().snapshot(item,true,null).periods[2];
     assert.deepEqual([total.calls,local.calls,lan.calls],[5,3,2]);
+});
+
+test('后台合并并发写入，锁等待期间事件循环可运行，退出保留各模型和来源',async t=>{
+    const {open}=profile(t),book=open({background:true}),item={id:'a'},other={id:'b'};
+    const values=responseCounts({usage:{prompt_tokens:2,completion_tokens:8}});
+    await book.record(item,'chat',values);
+    const locker=new DatabaseSync(book.file),worker=book.writer;
+    try {
+        locker.exec('BEGIN IMMEDIATE');
+        const first=book.record(item,'chat',values);
+        await new Promise(resolve=>setImmediate(resolve));
+        const queued=Array.from({length:256},(_,i)=>book.record(i%2 ? other:item,'lan',values));
+        assert.equal(new Set(queued).size,1);
+        assert.notEqual(queued[0],first);
+        assert.equal(book.snapshot(item).periods[2].total.calls,130);
+        item.id='changed-after-recording';
+        const result=await Promise.race([first.then(()=>'write'),new Promise(r=>setTimeout(()=>r('timer'),30))]);
+        assert.equal(result,'timer');
+        locker.exec('ROLLBACK');
+        await first;
+        assert(!book.failed);
+        assert.equal(book.writer,worker);
+        await book.close();
+    } finally {locker.close();}
+    const saved=open(),a=saved.snapshot({id:'a'}).periods[2],b=saved.snapshot(other).periods[2];
+    assert.deepEqual([a.local.calls,a.lan.calls,b.local.calls,b.lan.calls],[2,128,0,128]);
+    assert.deepEqual([a.total.output,b.total.output],[1040,1024]);
+});
+
+test('后台写入失败保留待写入总数，确认重置与后续请求按顺序执行',async t=>{
+    const {open}=profile(t),book=open({background:true}),item={id:'a'};
+    await book.record(item,'chat',null);
+    const db=new DatabaseSync(book.file);
+    try {
+        db.exec("CREATE TRIGGER fail_write BEFORE INSERT ON daily BEGIN SELECT RAISE(ABORT,'busy'); END");
+        await book.record(item,'chat',null);
+        assert(book.snapshot(item).failed);
+        db.exec('DROP TRIGGER fail_write');
+        await book.record(item,'lan',null);
+        assert(!book.snapshot(item).failed);
+        const stored=()=>db.prepare('SELECT json_extract(totals,\'$.calls\') n FROM daily ORDER BY source').all().map(r=>r.n);
+        assert.deepEqual(stored(),[2,1]);
+        db.exec("CREATE TRIGGER fail_reset BEFORE INSERT ON usage_flags BEGIN SELECT RAISE(ABORT,'busy'); END");
+        const before=book.record(item,'chat',null),reset=book.reset(),after=book.record(item,'lan',null);
+        await assert.rejects(reset);
+        await Promise.all([before,after]);
+        assert.deepEqual(stored(),[3,2]);
+        db.exec('DROP TRIGGER fail_reset');
+        const old=book.record(item,'chat',null),clear=book.reset(),newer=book.record(item,'lan',null);
+        await Promise.all([old,clear,newer,book.close()]);
+        const totals=open().snapshot(item).periods[2];
+        assert.deepEqual([totals.local.calls,totals.lan.calls],[0,1]);
+    } finally {db.close();}
+});
+
+test('后台写入线程中断时保留未确认总数，后续重试不重复记账',async t=>{
+    const {open}=profile(t),book=open({background:true}),item={id:'a'};
+    await book.record(item,'chat',null);
+    const failed=book.record(item,'lan',null);
+    await book.writer.terminate();
+    await failed;
+    assert(book.snapshot(item).failed);
+    await book.record(item,'chat',null);
+    assert(!book.snapshot(item).failed);
+    await book.close();
+    const totals=open().snapshot(item).periods[2];
+    assert.deepEqual([totals.local.calls,totals.lan.calls],[2,1]);
 });
 
 test('旧记录损坏时保留原文件并单独保存新用量，不覆盖损坏的增量库',t=>{

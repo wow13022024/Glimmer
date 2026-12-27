@@ -5,6 +5,19 @@ func checkMLXCatalog() throws {
         let title=model.displayTitle(row[1] as! [String])
         precondition(title==row[2] as! String,"\(model.name) → \(title)")
     }
+    precondition(Catalog.features(["capabilities":["text","tool_use","tool_calling","function_calling"]])==["文本","工具"])
+    precondition(Catalog.features(["capabilities":["tools":false,"tool_calling":true],
+        "chat_template":"tools and tool_calls","supported_parameters":["tools"]])==["文本"])
+    let api:[Object]=[
+        ["id":"tools","capabilities":["input":["text","image"],"output":["text","video"]],"supported_parameters":["tools"]],
+        ["id":"vision","modalities":["input":["text","image"],"output":["text"]]],
+        ["id":"text","modalities":["text","image"],"input_modalities":["text"]],
+        ["id":"film","task":"text-to-video"],["id":"video-worker","capabilities":["video_generation"]],
+        ["id":"paint","capabilities":["input":["text"],"output":["image"]]],
+        ["id":"movie","modalities":["input":["text"],"output":["video"]]]]
+    let endpoints=Catalog.serviceModels(.compatible,["models":api.map{$0.merging(["servicePort":14211]){a,_ in a}}])
+    precondition(endpoints.map(\.name)==["tools","vision","text"])
+    precondition(endpoints.map(\.capabilities)==[["文本","视觉","工具"],["文本","视觉"],["文本"]])
     let quantized=LocalModel(backend:.mlx,name:"qwen4-35b-a3b-mlx-4bit",notes:["4bit"])
     let service=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4")
     precondition(quantized.title=="Qwen4 35B-A3B" && quantized.title==service.title)
@@ -49,8 +62,19 @@ func checkMLXCatalog() throws {
         try data.write(to:folder.appendingPathComponent(file))
         return Int64(data.count)
     }
-    try put("config.json",#"{"model_type":"llama","max_position_embeddings":8192}"#)
     try put("tokenizer.json")
+    try weights("model.safetensors",["a"],dtype:"F16",bytes:2)
+    try put("tokenizer_config.json",#"{"chat_template":"{{ messages }}"}"#)
+    try put("preprocessor_config.json",#"{"image_processor_type":"PixtralImageProcessor"}"#)
+    for disabled in [false,true] {
+        try put("config.json",#"{"model_type":"mistral3","architectures":["Mistral3ForConditionalGeneration"],"text_config":{},"vision_config":{},"language_model_only":\#(disabled)}"#)
+        let found=Catalog.inspectedSnapshot(folder,mistral:root.appendingPathComponent("mistralrs"))
+        let expected=disabled ? ["文本"]:["文本","视觉"]
+        precondition(found?.mlx.capabilities==expected && found?.mistral?.capabilities==expected)
+    }
+    try fm.removeItem(at:folder.appendingPathComponent("tokenizer_config.json"))
+    try fm.removeItem(at:folder.appendingPathComponent("preprocessor_config.json"))
+    try put("config.json",#"{"model_type":"llama","max_position_embeddings":8192}"#)
     let firstSize=try weights("model.safetensors",["a"])
     let models=Catalog.files([folder.path],defaults:false)
     precondition(models.count==1 && models[0].backend == .mlx && models[0].maxContext==8192)
@@ -107,6 +131,23 @@ func checkMLXCatalog() throws {
     precondition(auto(["VIRTUAL_ENV":venv.path])==local.path)
     precondition(auto(["UV_PROJECT_ENVIRONMENT":venv.path])==local.path)
     precondition(auto(["UV_TOOL_BIN_DIR":local.deletingLastPathComponent().path])==local.path)
+    precondition(auto(["PIPX_BIN_DIR":local.deletingLastPathComponent().path])==local.path)
+    let duplicateBins=MLXRuntime.serverBins(["PATH":"/usr/local/bin:/usr/local/bin","UV_TOOL_DIR":tools.path],root)
+    precondition(Set(duplicateBins.map(\.path)).count==duplicateBins.count)
+    let extra=try entry(root.appendingPathComponent("custom conda/envs/visual"))
+    let envs=extra.deletingLastPathComponent().deletingLastPathComponent()
+    let customModel="custom_conda"
+    try Data("fixture".utf8).write(to:envs.appendingPathComponent("lib/python3.12/site-packages/mlx_lm/models/"+customModel+".py"))
+    let conda=MLXRuntime.engines(for:[customModel],environment:["CONDA_ENVS_PATH":envs.deletingLastPathComponent().path],userHome:root)
+    precondition(conda[customModel]?.path==extra.path)
+    let cli=root.appendingPathComponent("sd-cli")
+    let imageEnv=["GLIMMER_SD_CLI":cli.path,"GLIMMER_IMAGE_PYTHON":local.path]
+    let pass=ImageRuntime.Scan()
+    let existing=ImageRuntime.find("sd",env:imageEnv,user:root,scan:pass)?.command
+    try Data("#!/bin/sh\nexit 1".utf8).write(to:cli)
+    try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:cli.path)
+    precondition(ImageRuntime.find("sd",env:imageEnv,user:root,scan:pass)?.command==existing)
+    precondition(ImageRuntime.find("sd",env:imageEnv,user:root,scan:ImageRuntime.Scan())?.command?.path==cli.path)
     precondition(auto(["UV_PROJECT_ENVIRONMENT":".venv"])==tool.path)
     let custom=root.appendingPathComponent("custom/uv/tools")
     let other=try entry(custom.appendingPathComponent("mlx-lm"))

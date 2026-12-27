@@ -38,6 +38,27 @@ function checkpoint(file,parts=['model.diffusion_model','first_stage_model','con
     fs.truncateSync(file,raw.length+8+100000000);
 }
 
+test('视频分块校验覆盖块边界与不同填充长度，拒绝非规范 Base64',()=>{
+    const result=b64_json=>images.result({data:[{b64_json}]},1,images.videoRoute).body.data[0].b64_json;
+    for (const tail of [0,1,2]) {
+        const clip=Buffer.alloc(3*65536+tail);
+        for (const [type,at,size] of [['ftyp',0,16],['moov',16,16],['mdat',32,clip.length-32]]) {
+            clip.writeUInt32BE(size,at);
+            clip.write(type,at+4);
+        }
+        const raw=clip.toString('base64');
+        assert.equal(result(raw),raw);
+        assert.throws(()=>result(raw+'===='));
+        const bad=raw.slice(0,65536)+'    '+raw.slice(65536);
+        assert.throws(()=>result(bad));
+        if (tail) {
+            const padded=raw.replace(/A(=+)$/,'B$1');
+            assert.deepEqual(Buffer.from(padded,'base64'),clip);
+            assert.throws(()=>result(padded));
+        }
+    }
+});
+
 test('图片引擎仅接受完整权重，模型标题保留 Image 和 FLUX.2',async t=>{
     const home=folder(t),model=path.join(home,'models--org--Qwen-Image-2.1-Turbo/snapshots/1234');
     fs.mkdirSync(path.join(model,'scheduler'),{recursive:true});
@@ -84,6 +105,11 @@ test('图片引擎仅接受完整权重，模型标题保留 Image 和 FLUX.2',a
     const last=path.join(model,'vae/model-00002-of-00002.safetensors');
     fs.renameSync(path.join(model,'vae/mock.safetensors'),first);
     assert.equal(await images.inspect(index),undefined,'无索引的残缺分卷');
+    fs.linkSync(first,last);
+    assert.equal(await images.inspect(index),undefined,'同一卷链接两次不能补齐缺少的张量');
+    fs.unlinkSync(last);
+    checkpoint(last,['denoiser','decoder']);
+    assert.equal(await images.inspect(index),undefined,'不同分卷不能重复声明同一个张量');
     checkpoint(last,['decoder']);
     assert.ok(await images.inspect(index));
     const map=path.join(model,'vae/weights.safetensors.index.json');
@@ -114,6 +140,35 @@ test('图片引擎支持 uv 项目和 Conda 环境，不尝试模型目录中的
         fs.copyFileSync(exe,forbidden);
         assert.equal(await images.runtime(home,{[key]:path.join(home,'models',path.relative(home,dir))},'Diffusers'),undefined);
     }
+});
+test('Hugging Face 单文件图片快照按仓库识别，保留可重新打开的路径并排除组件',
+    {skip:process.platform==='win32'?'该隔离脚本使用 Unix 解释器入口':false},async t=>{
+    const home=folder(t),dir=path.join(home,'Models'),cli=path.join(home,'sd-cli'),python=path.join(home,'python');
+    const repo=path.join(dir,'models--org--Example-SD'),blob=path.join(repo,'blobs/abcdef');
+    const file=path.join(repo,'snapshots/123/model.safetensors');
+    fs.mkdirSync(path.dirname(blob),{recursive:true});
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    checkpoint(blob);
+    fs.symlinkSync(blob,file);
+    for (const part of ['text_encoder','vae','some-llm']) {
+        const sibling=path.join(dir,part);
+        fs.mkdirSync(sibling);
+        fs.linkSync(blob,path.join(sibling,'model.safetensors'));
+        if (part==='some-llm') fs.writeFileSync(path.join(sibling,'config.json'),'{}');
+    }
+    for (const exe of [cli,python]) fs.writeFileSync(exe,'#!/bin/sh\nexit 0\n',{mode:0o700});
+    const opts={home,dataDir:path.join(home,'data'),env:{GLIMMER_IMAGE_PYTHON:python,GLIMMER_SD_CLI:cli}};
+    const b=new Backend(opts);
+    t.after(()=>b.invoke('quit'));
+    await b.invoke('addFolder',dir);
+    assert.deepEqual(b.s.models.map(m=>m.name),['Example-SD']);
+    const model=b.s.models[0];
+    assert.equal(model.path,file);
+    assert.equal(images.aliasTarget([model],'org/Example-SD'),model);
+    const plan=await b.resolveEngine(model,new AbortController().signal);
+    assert.equal(plan.fresh.id,model.id);
+    fs.unlinkSync(blob);
+    await assert.rejects(b.resolveEngine(model,new AbortController().signal));
 });
 test('图片接口禁止加载路径、图片网址、未知参数和越界值',()=>{
     const raw={model:'m',prompt:'你好'},input={...raw,image:'data:image/png;base64,'+png};
@@ -764,7 +819,20 @@ test('真实 Python 适配器 + 模拟 sd-cli 接通对话、休眠唤醒、本�
     assert.equal(next.s.selected.id,image.id);
     const ref=editForm(alias,'image[]');
     ref.set('image_model',other.name);
-    assert.equal((await fetch(remote+edit,{method:'POST',headers,body:ref})).status,200);
+    // Occupy any port the launcher probed and released just before it spawns Python.
+    let probes=0;
+    const rival=require('node:net').createServer(socket=>{probes++;socket.destroy();});
+    t.after(()=>rival.close());
+    const workRoot=images.History.prototype.workRoot;
+    t.mock.method(images.History.prototype,'workRoot',function(){
+        rival.listen(next.track.port,'127.0.0.1');
+        return workRoot.call(this);
+    },{times:1});
+    const editedResponse=await fetch(remote+edit,{method:'POST',headers,body:ref});
+    assert.equal(editedResponse.status,200,'One image switch returned '+editedResponse.status+' '+next.s.error);
+    assert.equal(probes,0,'private probes cannot go to another listener');
+    assert.notEqual(next.track.port,rival.address().port);
+    assert.notEqual(next.track.port,next.track.clientPort);
     assert.equal(next.s.selected.id,other.id);
     assert.equal((await remoteChat()).status,200);
     assert.equal(next.s.selected.id,text.id);

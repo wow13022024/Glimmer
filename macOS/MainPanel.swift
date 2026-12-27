@@ -1,6 +1,7 @@
 import SwiftUI
 
 let accent = Color(red:1,green:0.73,blue:0.35)
+let destructiveTint = Color(red:1,green:135.0/255,blue:120.0/255)
 
 extension Model {
     var idleStatus:String? {
@@ -57,7 +58,7 @@ struct Panel:View {
         let switching=m.pending != nil || (m.displayPhase != .off && (m.phase == .starting || m.phase == .loading))
         switch switching ? .loading:m.displayPhase {
         case .ready, .stopping:
-            return m.borrowed ? nil : Color(red:1,green:135.0/255,blue:120.0/255)
+            return m.borrowed ? nil : destructiveTint
         case .starting, .loading: return Color(red:1,green:165.0/255,blue:97.0/255)
         case .off: return accent
         }
@@ -266,7 +267,8 @@ struct Panel:View {
                                 .contentShape(Rectangle())
                         }.buttonStyle(QuietButton(dimWhenDisabled:false))
                             .disabled(!m.selectable)
-                            .accessibilityLabel(m.selected?.isH3Image==true ? "选择尺寸":"选择尺寸和步数").accessibilityValue(m.imageSize)
+                            .accessibilityLabel(m.selected?.isVideo==true ? "选择尺寸和时长":m.selected?.isH3Image==true ? "选择尺寸":"选择尺寸和步数")
+                            .accessibilityValue(m.selected?.isVideo==true ? "\(m.imageSize) \(m.videoSeconds) 秒":m.imageSize)
                     } else if m.actualContext == nil && (m.selected?.backend == .mlx || m.selected?.backend == .basalt || m.selected?.backend == .compatible || m.controlledService != nil) {
                         Group {
                             if let max=m.selected?.maxContext {contextValue(Double(max)/1024,prefix:"引擎管理 · 最高 ")}
@@ -280,7 +282,7 @@ struct Panel:View {
                     } else {
                         ContextButton(value:m.selected == nil ? nil:m.context){m.choosingContext=true}.disabled(m.phase != .off || !m.selectable || m.selected == nil)
                     }
-                }.font(.contextText).frame(height:26)
+                }.font(.contextText).frame(height:26).id(m.selected?.id)
                 HStack {
                     Label("本地服务",systemImage:"network").foregroundStyle(.secondary)
                     Spacer()
@@ -367,6 +369,7 @@ struct ChatPanel:View {
     @State private var writing=false
     @State private var followingReply=true
     @State private var confirmingClear:LocalModel?
+    @State private var playingVideo:URL?
     private var canWrite:Bool {m.chat && m.phase == .ready && confirmingClear==nil}
     private var creating:Bool {m.selected?.isImage==true}
     private var attachments:Bool {m.selected?.canEditImage==true}
@@ -378,7 +381,10 @@ struct ChatPanel:View {
 
     private func submit(){
         guard canWrite,!m.generating else{return}
-        if creating,m.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {m.showNotice("请输入图片描述");return}
+        if creating,m.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            m.showNotice(m.selected?.isVideo==true ? "请输入视频描述":"请输入图片描述")
+            return
+        }
         m.send()
         writing=true
     }
@@ -386,6 +392,7 @@ struct ChatPanel:View {
     private var prompt:String {
         guard canWrite else{return "模型就绪后可输入"}
         if !creating {return "输入消息"}
+        if m.selected?.isVideo==true {return m.imageInputs.isEmpty ? "输入视频描述":"输入画面变化要求"}
         if !m.imageInputs.isEmpty {return "输入修改要求"}
         return m.selected?.requiresImage==true ? "请先添加参考图":"输入图片描述"
     }
@@ -406,8 +413,8 @@ struct ChatPanel:View {
                     // A window-modal dialog dims the transparent gap between both panels.
                     .popover(item:$confirmingClear,arrowEdge:.bottom) {model in
                         VStack(spacing:10) {
-                            Text("清空此模型的对话和图片？").font(.glimmer(14,600))
-                            if fm.fileExists(atPath:m.imageStore(model).legacyDirectory.path) {
+                            Text(model.isVideo ? "清空此模型的对话和视频？":"清空此模型的对话和图片？").font(.glimmer(14,600))
+                            if !model.isVideo,fm.fileExists(atPath:m.imageStore(model).legacyDirectory.path) {
                                 Text("同时删除此模型的旧版图片记录")
                             }
                             Text("导入的原图和另存副本会保留").foregroundStyle(.secondary)
@@ -438,7 +445,7 @@ struct ChatPanel:View {
                             } else if creating,let path=turn["image"] {
                                 HStack(alignment:.top,spacing:8) {
                                     ChatAvatar(mine:false)
-                                    ChatImageResult(m:m,url:URL(fileURLWithPath:path),writing:$writing)
+                                    ChatImageResult(m:m,url:URL(fileURLWithPath:path),writing:$writing,playing:$playingVideo)
                                         .id(path)
                                 }.frame(maxWidth:.infinity,alignment:.leading).scrollEntry(start:nil)
                             } else {
@@ -461,17 +468,23 @@ struct ChatPanel:View {
                 .onAppear{reader.scrollTo("end",anchor:.bottom)}
                 .onChange(of:m.selected?.conversationID){_,_ in
                     confirmingClear=nil
+                    playingVideo=nil
                     followingReply=true
                     reader.scrollTo("end",anchor:.bottom)
                 }
                 .onChange(of:m.turns){old,new in
+                    if let url=playingVideo,!new.contains(where:{$0["image"]==url.path}) {playingVideo=nil}
                     if followingReply || new.count>old.count || new.last?["content"]=="" || (creating && new.last?["image"] != old.last?["image"]) {
                         reader.scrollTo("end",anchor:.bottom)
                     }
                 }
             }
             HStack(spacing:0){
-                if attachments {ImageAttachmentButton(m:m,writing:$writing)}
+                if attachments {
+                    // A press on the old attachment must not remove the next model's draft image.
+                    ImageAttachmentButton(m:m,writing:$writing)
+                        .id(m.selected?.conversationID).id(m.generating)
+                }
                 SpacedField(query:$m.draft,prompt:prompt,focus:$writing,pasteImage:attachments ? {ChatAttachment.paste($0,to:m)}:nil) {submit()}
                     .id(attachments).frame(height:19) // Keep the editor at its typing height even with a placeholder.
                     .offset(y:-0.5)
@@ -502,6 +515,11 @@ struct ChatPanel:View {
         .ignoresSafeArea()
         .scrollIndicators(.never)
         .font(.glimmer(13)).tracking(dataTracking)
+        .onReceive(NotificationCenter.default.publisher(for:NSWindow.didChangeOcclusionStateNotification)) { event in
+            if playingVideo != nil,let window=event.object as? LauncherWindow,!window.occlusionState.contains(.visible) {
+                playingVideo=nil
+            }
+        }
         .dropDestination(for:URL.self){urls,_ in
             guard canWrite,attachments,!m.generating,!urls.isEmpty else{return false}
             ChatAttachment.attach(urls,to:m)

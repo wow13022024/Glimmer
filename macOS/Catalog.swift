@@ -55,6 +55,7 @@ private struct ModelRules:Decodable {
     let contextFields:[String]
     let inferSSDArchitectures:[String]?
     let mistralrsArchitectures:[String]?
+    let videoSizes:[String]?
     static let shared:ModelRules={
         let file:URL
         if Bundle.main.bundleURL.pathExtension=="app" {
@@ -65,7 +66,7 @@ private struct ModelRules:Decodable {
         guard let data=try? Data(contentsOf:file),let rules=try? JSONDecoder().decode(Self.self,from:data),
               rules.prefixes.allSatisfy({$0.count==2}),rules.capabilities.allSatisfy({$0.count==2}) else{
             // A damaged resource must not prevent startup or recognition by the original model ID.
-            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],quantization:"(?!)",ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil)
+            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],quantization:"(?!)",ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
         }
         return rules
     }()
@@ -106,6 +107,8 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var serviceContext:Int?
     var modelFormat:String?
     var imagePipeline:String?
+    var videoSizes:[String]?
+    static let defaultVideoSizes=ModelRules.shared.videoSizes ?? ["512x320","704x448","768x512"]
     // Keep the original disk identity when discovery replaces a model with its live service.
     var usageID:String {diskUsageID ?? legacyAPIUsageID ?? Data(SHA256.hash(data:Data(id.utf8))).base64EncodedString()}
     // Only a manifest match can transfer context and chat between disk and a live service.
@@ -250,7 +253,7 @@ struct LocalModel:Identifiable,Equatable,Codable {
         return labels
     }
     mutating func readMetadata(_ info:Object) {
-        if let values=Catalog.features(info) {capabilities=values}
+        if let values=Catalog.features(info,chatService:backend == .compatible || backend == .external || backend == .studio) {capabilities=values}
         let details=info["details"] as? Object
         let quant=info["quantization"] as? Object
         if backend == .ollama || backend == .external {
@@ -362,29 +365,53 @@ enum Catalog {
         var check=LocalModel(backend:.ollama,name:"")
         return manifestSize(manifest,root:root,model:&check) != nil
     }
-    static func features(_ info:Object)->[String]? {
-        var flags=Set<String>()
-        if let list=info["capabilities"] as? [String], !list.isEmpty {
-            flags=Set(list.map{$0.lowercased()})
-        } else {
-            let caps=info["capabilities"] as? Object ?? [:]
+    static func features(_ info:Object,chatService:Bool=false)->[String]? {
+        func strings(_ value:Any?)->[String] {
+            (value as? [Any] ?? []).compactMap{($0 as? String)?.lowercased()}
+        }
+        // JSON numbers 0/1 also bridge to Bool in Foundation. Only trust real booleans.
+        func boolean(_ value:Any?)->Bool? {
+            guard let n=value as? NSNumber,CFGetTypeID(n)==CFBooleanGetTypeID() else{return nil}
+            return n.boolValue
+        }
+        let caps=info["capabilities"] as? Object ?? [:]
+        var flags=Set(strings(info["capabilities"])),disabled=Set<String>()
+        if flags.isEmpty {
             if info["type"] as? String=="llm" || (info["model_type"] as? String)?.isEmpty==false {flags.insert("completion")}
-            if caps["vision"] as? Bool == true || (info["vision_config"] is Object && info["language_model_only"] as? Bool != true) {flags.insert("vision")}
-            if caps["trained_for_tool_use"] as? Bool == true {flags.insert("tools")}
-            if caps["reasoning"] is Object {flags.insert("thinking")}
+            if info["vision_config"] is Object {flags.insert("vision")}
             if info["audio_config"] is Object {flags.insert("audio")}
-            for (name,value) in caps where value as? Bool == true && name != "trained_for_tool_use" {flags.insert(name)}
             if let template=info["chat_template"] as? String,!template.isEmpty {
                 flags.insert("completion")
                 if template.contains("tools") && template.contains("tool_calls") {flags.insert("tools")}
                 if template.contains("enable_thinking") {flags.insert("thinking")}
             }
+            for (key,value) in caps {
+                let name=key.lowercased()
+                if boolean(value)==true || (name=="reasoning" && value is Object) {flags.insert(name)}
+            }
         }
-        if let modalities=(info["modalities"] ?? info["input_modalities"] ?? (info["architecture"] as? Object)?["input_modalities"]) as? [String] {
-            flags.formUnion(modalities.map{$0.lowercased()})
+        // Only capability-bearing parameters imply support. Never display arbitrary API options.
+        let params=strings(info["supported_parameters"])
+        for pair in ModelRules.shared.capabilities where pair[1]=="工具" || pair[1]=="思考" {
+            if params.contains(pair[0]) {flags.insert(pair[0])}
+            let value=caps[pair[0]]
+            if boolean(value)==false || boolean((value as? Object)?["enabled"])==false {disabled.insert(pair[1])}
+        }
+        // A direct provider declaration takes precedence over a legacy alias.
+        if boolean(caps["tools"])==true {disabled.remove("工具")}
+        if boolean(caps["reasoning"])==true {disabled.remove("思考")}
+        let input=[info["input_modalities"],(info["architecture"] as? Object)?["input_modalities"],
+                   (info["modalities"] as? Object)?["input"],caps["input"]]
+        let declared=input.compactMap{$0 as? [Any]}.first{!$0.isEmpty}
+        let inputs=strings(declared ?? info["modalities"])
+        flags.formUnion(inputs)
+        if boolean(info["language_model_only"])==true || boolean(caps["vision"])==false ||
+            (declared != nil && inputs.contains("text") && !inputs.contains("image") && !inputs.contains("vision")) {
+            disabled.insert("视觉")
+            if chatService {flags.insert("text")}
         }
         var labels=[String]()
-        for pair in ModelRules.shared.capabilities where flags.remove(pair[0]) != nil && !labels.contains(pair[1]) {
+        for pair in ModelRules.shared.capabilities where flags.remove(pair[0]) != nil && !disabled.contains(pair[1]) && !labels.contains(pair[1]) {
             labels.append(pair[1])
         }
         for flag in flags.sorted() where flag.range(of:#"^[a-z][a-z0-9_-]{0,31}$"#,options:.regularExpression) != nil {
@@ -624,7 +651,9 @@ enum Catalog {
         func configured(_ raw:String?)->String? {
             guard var value=raw?.trimmingCharacters(in:.whitespacesAndNewlines),!value.contains("\0") else{return nil}
             if value.count>1,value.first=="\"",value.last=="\"" {value=String(value.dropFirst().dropLast())}
-            if value.hasPrefix("~/") {return relative(String(value.dropFirst(2)))}
+            for prefix in ["~/","$HOME/","${HOME}/"] where value.hasPrefix(prefix) {
+                return relative(String(value.dropFirst(prefix.count)))
+            }
             return value.hasPrefix("/") && !value.hasPrefix("//") ? value:nil
         }
         func add(_ value:String?,_ suffix:String="") {
@@ -684,7 +713,7 @@ enum Catalog {
 
     // Spotlight can locate individual model files and relocated Ollama repositories.
     private static func indexedFiles(_ inspect:(URL)->Void) {
-        let filter = #"(kMDItemFSName == "*.gguf"cd || kMDItemFSName == "model_index.json"cd || kMDItemFSName == "*.safetensors"cd || kMDItemFSName == "manifests" || kMDItemFSName == "manifests-v2")"#
+        let filter = #"(kMDItemFSName == "*.gguf"cd || kMDItemFSName == "model_index.json"cd || kMDItemFSName == "split_model.json"cd || kMDItemFSName == "*.safetensors"cd || kMDItemFSName == "manifests" || kMDItemFSName == "manifests-v2")"#
         guard let query=MDQueryCreate(nil,filter as CFString,nil,nil) else{return}
         MDQuerySetSearchScope(query,[kMDQueryScopeComputerIndexed!] as CFArray,0)
         guard MDQueryExecute(query,CFOptionFlags(kMDQuerySynchronous.rawValue)) else{return}
@@ -877,14 +906,17 @@ enum Catalog {
             }
         }
         var visited=Set<String>()
+        let media=ImageRuntime.Scan()
         func image(_ url:URL) {
             let root=url.resolvingSymlinksInPath()
             guard visited.insert("image:"+root.path).inserted else{return}
-            if let (model,_)=ImageCatalog.inspect(root,env:environment,user:userHome) {add(model)}
+            // Use the blob for deduplication, but keep the .safetensors snapshot link for SD.cpp.
+            let source=url.pathExtension.lowercased()=="safetensors" ? url:root
+            if let (model,_)=ImageCatalog.inspect(source,env:environment,user:userHome,scan:media) {add(model)}
         }
         func inspect(_ u:URL){
             let dir=u.deletingLastPathComponent()
-            if u.lastPathComponent=="model_index.json" {image(dir);return}
+            if ["model_index.json","split_model.json","transformer-distilled.safetensors"].contains(u.lastPathComponent) {image(dir);return}
             if u.lastPathComponent=="transformer" {image(dir);return}
             if u.pathExtension.lowercased()=="safetensors" {
                 if dir.lastPathComponent=="diffusion_models",u.lastPathComponent==ImageCatalog.h3Denoiser {
@@ -940,7 +972,7 @@ enum Catalog {
             let source=URL(fileURLWithPath:s,isDirectory:false)
             let root=source.resolvingSymlinksInPath()
             guard roots.insert(root.path).inserted,localItem(root) else{continue}
-            if ["gguf","safetensors"].contains(source.pathExtension.lowercased()) || ["config.json","model_index.json","manifests","manifests-v2"].contains(source.lastPathComponent) {
+            if ["gguf","safetensors"].contains(source.pathExtension.lowercased()) || ["config.json","model_index.json","split_model.json","manifests","manifests-v2"].contains(source.lastPathComponent) {
                 inspect(source)
                 continue
             }
@@ -951,7 +983,7 @@ enum Catalog {
                 if ["manifests","manifests-v2"].contains(u.lastPathComponent) {
                     inspect(u)
                     e.skipDescendants()
-                }else if ["gguf","safetensors"].contains(u.pathExtension.lowercased()) || ["config.json","model_index.json","transformer"].contains(u.lastPathComponent) {inspect(u)}
+                }else if ["gguf","safetensors"].contains(u.pathExtension.lowercased()) || ["config.json","model_index.json","split_model.json","transformer"].contains(u.lastPathComponent) {inspect(u)}
                 else if u.pathExtension.lowercased()=="strata",!reserved.contains(u.resolvingSymlinksInPath().path) {missingStrata=true}
             }
         }
@@ -989,15 +1021,18 @@ enum Catalog {
             switch value.lowercased().replacingOccurrences(of:"_",with:"-") {
             case "embedding","embeddings","text-embedding","text-embeddings","feature-extraction","decision",
                  "rerank","reranker","reranking","tts","asr","speech-to-text","automatic-speech-recognition",
-                 "text-to-speech","text-to-image","image-generation","transcription":return true
+                 "text-to-speech","text-to-image","image-generation","transcription",
+                 "text-to-video","image-to-video","video-generation","image-to-image":return true
             default:return false
             }
         }
         if let state=status(item),["failed","error"].contains(state) {return false}
         if ["type","task"].contains(where:{(item[$0] as? String).map(excluded)==true}) {return false}
-        if let caps=item["capabilities"] as? [String],!caps.isEmpty,caps.allSatisfy(excluded) {return false}
-        let output=(item["architecture"] as? Object)?["output_modalities"] ?? item["output_modalities"]
-        if let types=output as? [String],!types.isEmpty,!types.contains(where:{$0.lowercased()=="text"}) {return false}
+        let declared=(item["architecture"] as? Object)?["output_modalities"] ?? item["output_modalities"]
+        let output=declared ?? (item["modalities"] as? Object)?["output"] ?? (item["capabilities"] as? Object)?["output"]
+        if let types=output as? [String],!types.isEmpty {
+            if !types.contains(where:{$0.lowercased()=="text"}) {return false}
+        }else if let caps=item["capabilities"] as? [String],!caps.isEmpty,caps.allSatisfy(excluded) {return false}
         if let id=item["id"] as? String,nonChatName(id) {
             let hints=[item["type"],item["task"]].compactMap{$0 as? String}+(item["capabilities"] as? [String] ?? [])
             return hints.contains{["llm","chat","completion","chat-completion","text-generation"].contains($0.lowercased().replacingOccurrences(of:"_",with:"-"))}
@@ -1290,7 +1325,7 @@ enum AppleCLI {
         if classes[0]=="Mistral3ForConditionalGeneration" {
             guard info["text_config"] is Object,info["vision_config"] is Object,
                   let path=local("preprocessor_config.json"),let processor=dict(path),!processor.isEmpty,processor["auto_map"]==nil else{return nil}
-            if item.capabilities?.contains("视觉") != true {item.capabilities=(item.capabilities ?? ["文本"])+["视觉"]}
+            // The processor validates the architecture. Runtime input restrictions still apply.
         }else if info["vision_config"] is Object {return nil}
         return item
     }
@@ -1532,7 +1567,8 @@ enum MLXRuntime {
         let bin=directory("UV_TOOL_BIN_DIR") ?? directory("XDG_BIN_HOME") ?? data.deletingLastPathComponent().appendingPathComponent("bin")
         let active=["VIRTUAL_ENV","UV_PROJECT_ENVIRONMENT","CONDA_PREFIX"].compactMap(directory).map{$0.appendingPathComponent("bin")}
         let path=(env["PATH"] ?? "").split(separator:":").filter{$0.hasPrefix("/")}.map{URL(fileURLWithPath:String($0))}
-        var bins=active + [bin,tools.appendingPathComponent("mlx-lm/bin"),tools.appendingPathComponent("mlx_lm/bin"),
+        let shortcuts=[directory("PIPX_BIN_DIR")].compactMap{$0}
+        var bins=active + shortcuts + [bin,tools.appendingPathComponent("mlx-lm/bin"),tools.appendingPathComponent("mlx_lm/bin"),
             data.appendingPathComponent("pipx/venvs/mlx-lm/bin"),userHome.appendingPathComponent(".local/bin"),userHome.appendingPathComponent(".lmstudio/bin"),
             URL(fileURLWithPath:"/opt/homebrew/bin"),URL(fileURLWithPath:"/usr/local/bin")] + path
         // Finder does not inherit an activated shell. Limit discovery to managed install roots,
@@ -1543,13 +1579,19 @@ enum MLXRuntime {
         if let pipx=directory("PIPX_HOME") {roots.append(pipx.appendingPathComponent("venvs"))}
         if let root=directory("PYENV_ROOT") {roots.append(root.appendingPathComponent("versions"))}
         if let root=directory("WORKON_HOME") {roots.append(root)}
-        for root in roots {
+        for path in (env["CONDA_ENVS_PATH"] ?? "").split(separator:":") where path.hasPrefix("/") && !path.contains("\0") {
+            roots.append(URL(fileURLWithPath:String(path),isDirectory:true))
+        }
+        var seen=Set<String>()
+        for root in roots where root.path != "/" && seen.insert(root.path).inserted {
+            if Task.isCancelled {return []}
             let names=(try? fm.contentsOfDirectory(atPath:root.path)) ?? []
             for name in names.filter({!$0.hasPrefix(".")}).sorted().prefix(128) {
                 bins.append(root.appendingPathComponent(name+"/bin"))
             }
         }
-        return bins
+        seen.removeAll(keepingCapacity:true)
+        return bins.filter{seen.insert($0.path).inserted}
     }
 
     // Inspect installed Python packages as data. Do not execute an interpreter during discovery.

@@ -14,7 +14,7 @@ class Echo(BaseHTTPRequestHandler):
  def do_GET(self):
   if (signals/'folder-only').exists():(signals/'reprobed').touch()
   mode=self.server.studio_mode
-  if mode and self.path=='/api/v1/models':
+  if mode and self.path in ('/api/v1/models','/api/tags'):
    if mode=='empty':return self.answer('{"models":[]}')
    if mode=='malformed':return self.answer('{"wrong":[]}')
    return self.answer('{"error":"not available"}',mode)

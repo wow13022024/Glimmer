@@ -1458,6 +1458,29 @@ test('不同模型格式保留原始标识，技术标签按独立字段识别',
     assert.deepEqual(models.find(m=>m.name===keys[2]).badges,['LM Studio']);
 });
 
+test('本地入口绑定被抢占时重新选端口，独立覆盖与多模型混用的地址不能顺延',async t=>{
+    const {b,opts}=await fixture(t);
+    const listen=http.Server.prototype.listen,attempts=[];
+    t.mock.method(http.Server.prototype,'listen',function(options,...args){
+        if (options?.host==='127.0.0.1') {
+            attempts.push(options.port);
+            if (attempts.length<3) {
+                queueMicrotask(()=>this.emit('error',Object.assign(new Error('busy'),{code:'EADDRINUSE'})));
+                return this;
+            }
+        }
+        return listen.call(this,options,...args);
+    });
+    const port=opts.ports.ollama+1;
+    const mixed={port,models:['name'],shared:true};
+    await assert.rejects(b.ensureLocal(port,mixed),/占用/);
+    assert.deepEqual(attempts,[port]);
+    const relay=await b.ensureLocal(port,{...mixed,shared:false});
+    assert.equal(attempts[1],port);
+    assert.notEqual(relay.port,port);
+    assert.equal((await fetch('http://127.0.0.1:'+relay.port+'/health')).status,200);
+});
+
 test('非默认服务端口贯穿发现、启动、缓存和服务改址，更新独用的 OpenCode 地址',async t=>{
     const {b,home,opts}=await fixture(t,(_,__,json)=>json({models:[]}),(_,__,json)=>json({models:[]}));
     const respond=(url,data,json)=>{
@@ -1532,6 +1555,129 @@ test('OpenCode 仅修改独用的本机地址，保留注释、远程配置和�
     for (const address of ['http://example.org:15000/v1','http://localhost:15000/v1/chat','http://user@localhost:15000/api']) {
         assert.equal(ports.localPort(address),undefined);
     }
+});
+
+test('OpenCode 仅替换目标端口，保留转义和同端口的其他配置',async t=>{
+    const {home}=await fixture(t);
+    const ports=require('../Windows/ports.cjs');
+    const original=String.raw`{"providers":{"a":{"settings":{"baseURL":"http:\/\/localhost:08123\/v1"},"models":{"a":{}}},"b":{"settings":{"baseURL":"http:\/\/localhost:08123\/v1"},"models":{"b":{}}}}}`;
+    const fileName=file(home,'.config/opencode/opencode.jsonc',original);
+    const entry=ports.binding(ports.configs(home,{}),{backend:'GGUF',name:'b'});
+    assert.equal(entry.port,8123);
+    assert(ports.sync(entry,12009));
+    assert.equal(fs.readFileSync(fileName,'utf8'),original.replace(/:08123(?!.*:08123)/,':12009'));
+});
+
+test('端口冲突时不推断引擎身份，旧地址过多也能发现正在监听的 API',async()=>{
+    const ports=require('../Windows/ports.cjs');
+    const found=await ports.listeners('C:\\Windows',async()=> 'ollama 12001\ninferssd 12001\nvllm 12002\nsglang 12002\nvllm 12003');
+    assert.equal(ports.apiEngine(found,12001),undefined);
+    assert.equal(ports.apiEngine(found,12002),undefined);
+    assert.equal(ports.apiEngine(found,12003),'vllm');
+    const many=Array.from({length:12},(_,i)=>'compatible:'+(12020+i)+':vllm');
+    const pick=ports.candidates('compatible',{}, {},many,[12110]);
+    assert(pick.includes(12110) && pick.length===12);
+    const live=ports.candidates('compatible',{}, {},['compatible:12111:vllm'],many.map(s=>+s.split(':')[1]));
+    assert(live.includes(12111) && live.length===12);
+    for (const kind of ['ollama','studio']) {
+        const prior=many.map(s=>+s.split(':')[1]);
+        const native=ports.candidates(kind,{}, {[kind]:12345},[kind+':12111',kind+':12112:cached'],prior);
+        assert(native.includes(12111) && !native.includes(12112) && native.length===12);
+    }
+    const pinned=many.map(s=>s.replace(':vllm',':pinned'));
+    assert.equal(ports.apiEngine(pinned,12020),undefined);
+    assert.equal(ports.apiEngine([...pinned,...many],12020),'vllm');
+    assert.deepEqual(ports.candidates('compatible',{}, {},[...pinned,'compatible:12111:vllm'],[12110]),pinned.map(s=>+s.split(':')[1]));
+});
+
+test('同轮服务发现只读取并解析一次客户端配置，下一轮和启动重新核验密钥',async t=>{
+    const {b,home}=await fixture(t);
+    const ports=require('../Windows/ports.cjs'),seen=new Map();
+    const listener=name=>service(t,(url,_body,json,res)=>{
+        seen.set(name,res.req.headers.authorization);
+        json({data:[{id:name}]});
+    });
+    const left=await listener('left'),right=await listener('right');
+    const found=[left,right].map(p=>'compatible:'+p+':inferssd');
+    t.mock.method(ports,'listeners',async()=>found);
+    const provider=(port,id,apiKey)=>({options:{baseURL:'http://localhost:'+port+'/v1',apiKey},models:{[id]:{}}});
+    const config=secret=>JSON.stringify({provider:{a:provider(left,'left',secret),b:provider(right,'right','demo-right')}});
+    const filename=file(home,'.config/opencode/opencode.json',config('demo-left'));
+    const parse=JSON.parse,read=fs.readFileSync;
+    let reads=0,parses=0;
+    t.mock.method(fs,'readFileSync',function(path,...args){
+        if (path===filename) reads++;
+        return read(path,...args);
+    });
+    t.mock.method(JSON,'parse',function(text,...args){
+        if (typeof text==='string' && text.includes('demo-right')) parses++;
+        return parse(text,...args);
+    });
+    for (const secret of ['demo-left','new-left']) {
+        fs.writeFileSync(filename,config(secret));
+        reads=parses=0;
+        seen.clear();
+        await b.scanCatalog();
+        assert.deepEqual(seen,new Map([['left','Bearer '+secret],['right','Bearer demo-right']]));
+        assert.deepEqual([reads,parses],[1,1]);
+        assert(!JSON.stringify(b.snapshot()).includes(secret));
+    }
+    fs.writeFileSync(filename,config('launch-left'));
+    assert.equal(await b.serviceKey(left,found),'launch-left');
+    assert.equal(await b.serviceKey(left,[]),undefined);
+});
+
+test('OpenCode 跨文件或两种结构重复定义时不选用旧地址和密钥，保留独立提供商',async t=>{
+    const {home}=await fixture(t);
+    const ports=require('../Windows/ports.cjs');
+    const local=port=>({settings:{baseURL:'http://localhost:'+port+'/v1',apiKey:'local'},models:{['qwen-'+port]:{}}});
+    const source={providers:{shared:local(12001),independent:local(12002)}};
+    const other={provider:{shared:{options:{baseURL:'https://remote.invalid/v1'}}}};
+    const config=file(home,'.config/opencode/opencode.json',JSON.stringify(source));
+    const override=file(home,'.config/opencode/opencode.jsonc',JSON.stringify(other));
+    function verify() {
+        assert.deepEqual(ports.configs(home,{}).map(e=>e.key),['independent']);
+        assert.equal(ports.localAPIKey(ports.configs(home,{}),12001),undefined);
+        assert.equal(ports.localAPIKey(ports.configs(home,{}),12002),'local');
+    }
+    verify();
+    fs.unlinkSync(override);
+    fs.writeFileSync(config,JSON.stringify({...source,...other}));
+    verify();
+});
+
+test('OpenCode 按模型级地址接入，只让 Ollama 匹配唯一的 latest 别名',async t=>{
+    const {home}=await fixture(t);
+    const ports=require('../Windows/ports.cjs');
+    const provider={settings:{baseURL:'http://localhost:11434/v1',apiKey:'provider'},
+        models:{short:{modelID:'qwen',settings:{baseURL:'http://127.0.0.1:12002/v1',apiKey:'local'}}}};
+    const save=()=>file(home,'.config/opencode/opencode.json',JSON.stringify({providers:{local:provider}}));
+    const config=save(),read=()=>ports.configs(home,{});
+    const item={id:'one',backend:'Ollama',name:'qwen:latest'};
+    assert.deepEqual(read().map(e=>e.port),[12002]);
+    assert.equal(ports.localAPIKey(read(),12002),'local');
+    assert.equal(ports.localAPIKey(read(),11434),undefined);
+    assert.equal(ports.binding(read(),item,[item,{id:'other',name:'qwen',backend:'GGUF'}]),undefined);
+    assert.equal(ports.binding(read(),{...item,backend:'GGUF'}),undefined);
+    assert.equal(ports.binding(read(),{...item,name:'qwen:4b'}),undefined);
+    const endpoint=ports.binding(read(),item);
+    assert.equal(endpoint.port,12002);
+    assert.equal(ports.sync(endpoint,12003),true);
+    provider.models.short.settings.baseURL='http://127.0.0.1:12003/v1';
+    assert.deepEqual(JSON.parse(fs.readFileSync(config)),{providers:{local:provider}});
+    delete provider.models.short.settings.apiKey;
+    provider.models.chat={modelID:'different'};
+    save();
+    assert.equal(ports.localAPIKey(read(),12003),undefined);
+    assert.equal(ports.sync(ports.binding(read(),item),12004),false);
+    provider.models.short.settings.baseURL='https://remote.invalid/v1';
+    save();
+    assert.equal(ports.binding(read(),item),undefined);
+    const legacy={models:{short:{id:'qwen:latest',options:{baseURL:'http://localhost:12005/v1'}}}};
+    fs.writeFileSync(config,JSON.stringify({provider:{local:legacy}}));
+    assert.equal(ports.binding(read(),{...item,name:'qwen'}).port,12005);
+    assert.equal(ports.sync(read()[0],12006),true);
+    assert.equal(read()[0].port,12006);
 });
 
 test('本地服务按模型统计不同客户端，流式和普通响应均只计一次',async t=>{
@@ -2035,6 +2181,32 @@ test('自动发现的 API 要求引擎和原始 ID 一致，跨端口保留身�
     assert.equal(calls,1);
 });
 
+test('Ollama 端口换用兼容引擎时可接入，原生空目录和鉴权失败不被绕过',async t=>{
+    let native=405,reads=0;
+    const {b,opts}=await fixture(t,(route,body,json,res)=>{
+        if (route==='/api/tags') return typeof native==='number'?res.writeHead(native).end():json(native);
+        if (route==='/v1/models') {reads++;return json({data:[{id:'local-chat'},{id:'hidden',type:'embedding'}]});}
+        assert.equal(route,'/v1/chat/completions');
+        assert.equal(body.model,'local-chat');
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    const found=await b.invoke('initialize');
+    assert.deepEqual(found.models.map(m=>[m.backend,m.name,m.servicePort]),[['本机 API','local-chat',opts.ports.ollama]]);
+    assert.equal(reads,1);
+    const ready=await b.invoke('start');
+    assert.equal(ready.phase,'ready',ready.error);
+    assert.equal(ready.borrowed,true);
+    await b.invoke('stop');
+    opts.env.GLIMMER_API_PORTS=String(opts.ports.ollama);
+    reads=0;
+    for (native of [401,403,{models:[]},{models:[{name:'embed',size:8,capabilities:['embedding']}]}])
+        assert.deepEqual((await b.invoke('scan')).models,[]);
+    assert.equal(reads,0);
+    native=404;
+    assert.equal((await b.invoke('scan')).models[0].name,'local-chat');
+    assert.equal(reads,1);
+});
+
 test('仅提供兼容接口的 Studio 端口可自动发现、刷新和启动，重复候选只查询一次',async t=>{
     const requests=[];
     const {b,opts}=await fixture(t,null,(route,body,json,res)=>{
@@ -2085,6 +2257,58 @@ test('取消扫描后 Studio 迟到的不支持响应不再触发兼容请求',a
     res.writeHead(405).end();
     await scan;
     assert.equal(calls,1);
+});
+
+test('明确禁用的能力优先于模板、通用模态和架构提示',()=>{
+    const {features}=require('../Windows/model-metadata.cjs');
+    assert.deepEqual(features({vision_config:{},input_modalities:['text','image'],supported_parameters:['tools'],
+        capabilities:{vision:false,trained_for_tool_use:false,reasoning:false},
+        chat_template:'tools tool_calls enable_thinking'}),['文本']);
+    assert.deepEqual(features({language_model_only:true,capabilities:['text','vision']}),['文本']);
+    assert.deepEqual(features({vision_config:{},input_modalities:['text']}),['文本']);
+});
+
+test('统一接入兼容多轮函数调用和推理请求，视觉与工具能力优先，指定模型不被改写',()=>{
+    const {localTarget,alias}=require('../Windows/model-routing.cjs');
+    const models=[['vision','视觉'],['tool','工具'],['reasoner','思考'],['agent','视觉','工具']]
+        .map(([id,...capabilities])=>({name:id,id,backend:'Ollama',capabilities:['文本',...capabilities]}));
+    const state={selected:models[0],models,recent:[],one:true,ready:true};
+    const pick=(fields,route='/v1/chat/completions')=>localTarget(state,route,{model:alias,...fields})?.name;
+    assert.equal(pick({functions:[{name:'read'}]}),'tool');
+    assert.equal(pick({functions:[{name:'read'}],function_call:'none'}),'vision');
+    assert.equal(pick({messages:[{role:'function',name:'read',content:'ok'}]}),'tool');
+    assert.equal(pick({input:[{type:'function_call',name:'read'}]},'/v1/responses'),'tool');
+    for (const body of [{reasoning_effort:'high'},{reasoning:{effort:'low'}},{think:true},{chat_template_kwargs:{enable_thinking:true}}])
+        assert.equal(pick(body),'reasoner');
+    assert.equal(pick({think:false}),'vision');
+    assert.equal(pick({reasoning_effort:'none'}),'vision');
+    assert.equal(pick({think:true,model:'tool'}),'tool');
+    assert.equal(pick({tools:[{}],think:true}),'tool');
+    const messages=[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AA=='}}]}];
+    assert.equal(pick({messages,think:true}),'vision');
+    assert.equal(pick({messages,tools:[{}],think:true}),'agent');
+    // A matching active model must not require another catalog traversal.
+    state.models=new Proxy(models,{get(){throw Error('unexpected full scan');}});
+    assert.equal(pick({messages}),'vision');
+});
+
+test('本机 API 识别嵌套模态和工具声明，过滤纯视频与纯图片，保留能同时输出文本的服务',async t=>{
+    const {b,opts}=await fixture(t);
+    const p=await service(t,(url,_,json)=>json(url==='/v1/models' ? {data:[
+        {id:'tools',capabilities:{input:['text','image'],output:['text','video']},supported_parameters:['tools']},
+        {id:'vision',modalities:{input:['text','image'],output:['text']}},
+        {id:'text',modalities:['text','image'],input_modalities:['text']},
+        {id:'disabled',capabilities:{vision:false}},
+        {id:'language',language_model_only:true,capabilities:{tools:true}},
+        {id:'film',task:'text-to-video'}, {id:'video-worker',capabilities:['video_generation']},
+        {id:'paint',capabilities:{input:['text'],output:['image']}},
+        {id:'movie',modalities:{input:['text'],output:['video']}}
+    ]}:{choices:[{}]}));
+    opts.env.GLIMMER_API_PORTS=String(p);
+    const {models}=await b.invoke('initialize');
+    assert.deepEqual(Object.fromEntries(models.map(m=>[m.name,m.capabilities])),{
+        tools:['文本','视觉','工具'],vision:['文本','视觉'],text:['文本'],disabled:['文本'],language:['文本','工具']
+    });
 });
 
 test('识别 LM Studio 的实际格式和变体，过滤非对话模型，区分服务上下文和训练上限',async t=>{
