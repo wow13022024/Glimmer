@@ -70,7 +70,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ### 选择模型与上下文
 
-按名称、引擎、量化规格或用途查找模型。打开「上下文」可查看所选模型支持的档位，Glimmer 会记住每个模型的选择。
+选择模型后，可按任务调整上下文长度，例如用 64 K 处理长文档。
 
 <p align="center">
   <img src="docs/screenshots/picker.png" width="45%" alt="选择模型，查看 Qwen4、Qwen-Image 和 LTX-2.5 的技术标签、支持的任务与电脑配置">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="对话模型的上下文选项，当前选中 64 K">
@@ -108,7 +108,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 3. 将复制的地址填入客户端的 Base URL，模型 ID 填 `Glimmer One`。地址已包含 `/v1`。
 
 <p align="center">
-  <img src="docs/screenshots/unified.png" width="45%" alt="Glimmer One 模式，共用统一模型 ID">&emsp;<img src="docs/screenshots/share.png" width="45%" alt="单模型共享，使用当前模型的原始 ID">
+  <img src="docs/screenshots/mac-settings.png" width="45%" alt="在设置中开启 Glimmer One">&emsp;<img src="docs/screenshots/unified.png" width="45%" alt="从网络共享复制本机或网络 API 地址和 Glimmer One 模型 ID">
 </p>
 
 **本机接入**　只要 Glimmer 在后台运行，客户端就能通过请求启动或唤醒模型。生成图片和视频需要客户端支持相应的接口。[配置 OpenCode 等客户端](使用说明.md#agent-连接检查)
@@ -127,7 +127,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 </details>
 
-**局域网共享**　打开「启用共享」后，其他设备可通过「网络 API」和访问密钥连接。只想共享一个模型时，关闭 Glimmer One，改用该模型的原始 ID。两种模式的网络地址和密钥相互独立。
+**局域网共享**　打开「启用共享」后，其他设备可通过「网络 API」和访问密钥连接。如需[只共享一个模型](docs/screenshots/share.png)，请关闭 Glimmer One，改用该模型的原始 ID。两种模式的网络地址和密钥相互独立。
 
 > [!IMPORTANT]
 > 共享默认关闭，使用明文 HTTP，请只在可信局域网内开启。持有 One 密钥的设备可以请求主机加载未单独共享的模型。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
@@ -149,7 +149,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 Glimmer 支持开机自启、自动加载上次选择的模型和自动检查更新。开启「智能休眠」后，Glimmer 会在空闲时释放模型占用的内存，收到请求后再唤醒模型。
 
 <p align="center">
-  <img src="docs/screenshots/mac-settings.png" width="30%" alt="开机自启、自动连接、Glimmer One 和隐藏菜单栏图标">&ensp;<img src="docs/screenshots/mac-settings-more.png" width="30%" alt="隐藏程序坞图标、智能休眠、重置统计数据和自动检查更新">&ensp;<img src="docs/screenshots/idle.png" width="30%" alt="智能休眠的四个时长选项">
+  <img src="docs/screenshots/mac-settings-more.png" width="45%" alt="设置中的智能休眠和自动检查更新">&emsp;<img src="docs/screenshots/idle.png" width="45%" alt="选择模型的空闲时长，图中设为 15 分钟">
 </p>
 
 [启动和图标设置](使用说明.md#启动和图标设置) · [智能休眠](使用说明.md#智能休眠) · [更新 Glimmer](使用说明.md#更新-glimmer) · [停止、断开与退出](使用说明.md#停止断开与退出)
