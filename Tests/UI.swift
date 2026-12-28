@@ -1,22 +1,41 @@
 import AppKit
 import SwiftUI
 
-func checkScrollOpacity() {
+func checkScrollEntry() {
     for height:CGFloat in [24,36,56,62,64,72,82,112,114,800] {
-        let distance=min(32,height/2)
-        func at(_ visible:CGFloat,fromTop:Bool)->Double {
-            let y=fromTop ? height-visible:visible-202
-            return ScrollEntry.opacity(height:height,viewport:CGRect(x:0,y:y,width:344,height:202))
-        }
-        for part:CGFloat in [0,0.1,0.5,1,0.8,0.35,0.1,0] {
+        for clip:CGFloat in [50,202] {
+            let distance=min(72,height,clip)
+            func at(_ visible:CGFloat,fromTop:Bool,initial:CGFloat=0)->ScrollEntry {
+                let y=fromTop ? height-visible:visible-clip
+                let viewport=CGRect(x:0,y:y,width:344,height:clip)
+                return ScrollEntry.motion(height:height,viewport:viewport,initialTop:fromTop ? height-initial:initial-clip)
+            }
             for top in [true,false] {
-                let actual=at(distance*part,fromTop:top)
-                let expected=0.45+0.55*part*part*(3-2*part)
-                precondition(abs(actual-expected)<0.0001,"上下边缘与往返滚动应使用相同的渐显进度")
+                let peak=min(10,distance*0.15)
+                var last:CGFloat=0
+                for pixel in 1...Int(distance) {
+                    let part=CGFloat(pixel)/distance
+                    let result=at(CGFloat(pixel),fromTop:top)
+                    let shift=abs(result.offset)
+                    let displayed=CGFloat(pixel)-shift
+                    precondition(displayed>last && displayed<=CGFloat(pixel),"刚露出就应贴着边缘且位移不能反向")
+                    precondition(shift<=peak && (top ? result.offset<=0:result.offset>=0))
+                    precondition(abs(result.opacity-(0.06+0.94*part*part*(3-2*part)))<0.0001)
+                    last=displayed
+                }
+                let midpoint=at(distance*0.4,fromTop:top)
+                precondition(abs(abs(midpoint.offset)-peak)<0.0001)
+                for part:CGFloat in [0,1,0.4,0.7,0.1,1,0.4] {
+                    let result=at(distance*part,fromTop:top)
+                    if part==1 {precondition(result == .still)}
+                    if part==0.4 {precondition(result==midpoint)}
+                }
+                let partial=distance*0.4
+                precondition(at(partial,fromTop:top,initial:partial) == .still,"初始已可见的部分不应突然跳动")
+                precondition(at(min(height,clip),fromTop:top) == .still)
             }
         }
-        precondition(at(min(height,202),fromTop:false)==1)
-        precondition(ScrollEntry.opacity(height:height,viewport:nil)==1)
+        precondition(ScrollEntry.motion(height:height,viewport:nil,initialTop:0) == .still)
     }
 }
 
@@ -130,7 +149,7 @@ extension Delegate {
             checkPanelRecovery()
             checkPeriodTracking()
             checkPanelEdges()
-            checkScrollOpacity()
+            checkScrollEntry()
             checkPickerRefresh()
             let w=window!
             precondition(w.mainPanel.layer?.cornerCurve == .continuous && w.mainPanel.layer?.masksToBounds==true)
@@ -272,6 +291,7 @@ extension Delegate {
                     m.models.append(LocalModel(backend:.gguf,name:"test-4"))
                     await pause()
                     precondition((list.documentView?.frame.height ?? 0)>202,"第四个模型应可滚动查看")
+                    await verifyPartialScroll(list)
                     m.phase = .ready
                     m.folders=["/Models"]
                     await pause()
@@ -1010,6 +1030,7 @@ extension Delegate {
             await pause();snapshot("GlimmerSettings")
             precondition(m.page == .settings && w.frame==initialWindow)
             guard let settings=scrollView(in:w.contentView!,height:254) else{fatalError("Missing settings list")}
+            await verifyPartialScroll(settings)
             let settingsTop=w.frame.height-settings.convert(settings.bounds,to:nil).maxY
             @MainActor func rowY(_ index:Int)->CGFloat {
                 settingsTop+28+CGFloat(index)*66-settings.contentView.bounds.minY
@@ -1220,12 +1241,16 @@ extension Delegate {
                 precondition(movement*CGFloat(delta)>0 && m.choosingContext && m.context==1024)
             }
             // Reverse direction and click the newly visible edge before a timed animation could settle.
-            for offset:CGFloat in [0,24,120,96] {
+            for offset:CGFloat in [0,24,120,80] {
                 grid.contentView.scroll(to:NSPoint(x:0,y:offset))
                 grid.reflectScrolledClipView(grid.contentView)
                 try? await Task.sleep(for:.milliseconds(40))
                 precondition(grid.contentView.bounds.minY==offset)
             }
+            // 32 pt of the row intersects the viewport, but its lower edge is shifted up by about 10 pt.
+            click(195,top+27)
+            try? await Task.sleep(for:.milliseconds(30))
+            precondition(m.choosingContext && m.context==1024,"滑入时点击卡片外的留白不应选中")
             click(195,top+12);await pause()
             precondition(!m.choosingContext && m.context==16 && w.isMovableByWindowBackground)
             m.context=1024

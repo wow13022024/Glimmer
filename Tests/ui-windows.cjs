@@ -172,38 +172,53 @@ function preload(rules){
     }
   };
 }
-// Measure what is actually painted, including a reversal while only a sliver is visible.
+// Recover the original layout rectangle independently of the animated translation.
 async function entries(top,area) {
   return area.evaluate(async(el,top)=>{
     if (top!==null) el.scrollTop=top;
     await new Promise(requestAnimationFrame);
     await new Promise(requestAnimationFrame);
-    const list=el.querySelector(':scope > :is(#items,#contextGrid,#messages)') || el;
+    const list=el.querySelector(':scope > :is(#items,#contextGrid,#messages,.scrollContent)') || el;
     const viewport=el.getBoundingClientRect();
-    const faded=[];
+    const animated=[];
     for (const [index,row] of Array.from(list.children).entries()) {
+      if (row.classList.contains('line')) continue;
       const rect=row.getBoundingClientRect(), style=getComputedStyle(row);
-      const start=Math.max(rect.top,viewport.top),end=Math.min(rect.bottom,viewport.bottom);
-      if (end<=start || row.classList.contains('line')) continue;
-      const t=top===null ? 1 : Math.min(1,(end-start)/Math.min(32,rect.height/2));
+      const dy=style.transform==='none' ? 0:new DOMMatrix(style.transform).m42;
+      const start=Math.max(rect.top-dy,viewport.top),end=Math.min(rect.bottom-dy,viewport.bottom);
+      if (end<=start+.001) continue;
+      const distance=Math.min(72,rect.height,viewport.height);
+      const direction=rect.top-dy<viewport.top ? -1:1;
+      const initial=Number.parseFloat(style.getPropertyValue(direction<0 ? '--entryTop':'--entryBottom'));
+      const travel=Math.min(distance,initial || 72);
+      const t=top===null ? 1 : Math.min(1,(end-start)/travel);
+      const progress=t*t*(3-2*t);
       const opacity=Number(style.opacity);
-      if (Math.abs(opacity-(.45+.55*t*t*(3-2*t)))>.003 || style.transform!=='none')
-        throw Error(el.id+' row '+index+' at '+el.scrollTop+', visible '+(end-start)+', opacity '+opacity+', '+style.transform);
-      if (opacity<1) {
-        if (row.matches('button') && !row.contains(document.elementFromPoint(rect.x+rect.width/2,(start+end)/2)))
+      const slide=t<.4 ? t/.4:(1-t)/.6;
+      const expectedY=direction*Math.min(10,travel*.15)*slide*slide*(3-2*slide);
+      if (Math.abs(opacity-(.06+.94*progress))>.004 || Math.abs(dy-expectedY)>.06)
+        throw Error(el.id+' row '+index+' at '+el.scrollTop+', visible '+(end-start)+', opacity '+opacity+', dy '+dy+' expected '+expectedY);
+      if (opacity<.9999) {
+        const lo=Math.max(rect.top,viewport.top),hi=Math.min(rect.bottom,viewport.bottom);
+        if (hi-lo<=0 || (lo>viewport.top+.01 && hi<viewport.bottom-.01))
+          throw Error(el.id+' 入场效果应限于上下边缘，不能整行消失或滞留在中间');
+        if (row.matches('button') && hi-lo>2 && !row.contains(document.elementFromPoint(rect.x+rect.width/2,(lo+hi)/2)))
           throw Error(el.id+' 滚动入场时点击位置偏移');
-        faded.push([index,opacity]);
+        animated.push([index,opacity,dy]);
       }
     }
-    return faded;
+    return animated;
   },top);
 }
-async function checkGridFade(grid,columns) {
+async function checkGridMotion(grid,columns) {
   assert.deepEqual(await entries(null,grid),[]);
   const bottom=await grid.evaluate(el=>el.scrollHeight-el.clientHeight);
-  assert.equal((await entries(20,grid)).length,columns);
+  const forward=await entries(20,grid);
+  assert.equal(forward.filter(([,opacity,dy])=>dy>0).length,columns);
+  assert.equal(await grid.evaluate(el=>el.scrollHeight-el.clientHeight),bottom,'动画不应增加可滚动范围');
   assert.deepEqual(await entries(bottom,grid),[]);
-  assert.equal((await entries(bottom-20,grid)).length,3);
+  const reverse=await entries(bottom-20,grid);
+  assert.equal(reverse.filter(([,opacity,dy])=>dy<0).length,3);
   assert.deepEqual(await entries(0,grid),[]);
 }
 // Exercise real wheel release, reversal and a pause longer than the previous timed entrance.
@@ -211,18 +226,27 @@ async function checkFreeScroll(page,grid) {
   const id=await grid.getAttribute('id');
   await grid.hover();
   assert.equal(await grid.evaluate(el=>el.scrollTop),0);
+  const height=await grid.evaluate(el=>el.scrollHeight);
   let first;
   for (const [delta,expected] of [[31,31],[-17,14],[17,31]]) {
     await page.mouse.wheel(0,delta);
     await page.waitForFunction(({id,expected})=>document.getElementById(id).scrollTop===expected,{id,expected});
     const current=await entries(expected,grid);
-    assert(current.length,id+' 应按可见距离渐显');
+    assert.equal(await grid.evaluate(el=>el.scrollHeight),height,id+' 滚动范围应不受位移影响');
+    assert(current.some(([,alpha,y])=>alpha<.99 && Math.abs(y)>.005),id+' 应按可见距离滑入并渐显');
     if (delta===31) first=current;
-    else if (delta>0) assert.deepEqual(current,first,id+' 反向回到相同位置时透明度一致');
+    else if (delta>0) assert.deepEqual(current,first,id+' 反向回到相同位置时透明度与位移一致');
   }
   await page.waitForTimeout(340);
   assert.equal(await grid.evaluate(el=>el.scrollTop),31,id+' 松开滚轮后应停在原处');
   assert.deepEqual(await entries(31,grid),first,id+' 停下后没有二次显现');
+  // Cover large jumps, reversals across multiple rows and a return to the same partial row.
+  const bottom=height-await grid.evaluate(el=>el.clientHeight);
+  for (const top of [bottom-1,1,bottom-19,31]) {
+    const state=await entries(top,grid);
+    assert.equal(await grid.evaluate(el=>el.scrollHeight),height,id+' 快速滚动不能延长列表');
+    if (top===31) assert.deepEqual(state,first,id+' 快速反向后不能残留偏移或透明度');
+  }
   await entries(0,grid);
 }
 async function checkPageEntries(page,selector,count) {
@@ -230,16 +254,18 @@ async function checkPageEntries(page,selector,count) {
   assert.deepEqual(await entries(null,grid),[]);
   await grid.evaluate((el,count)=>{
     // The feature panel currently fits both actions. Simulate adding a third.
-    if (el.children.length===count) {
-      const row=el.firstElementChild.cloneNode(true);
+    const list=el.querySelector('.scrollContent') || el;
+    if (list.children.length===count) {
+      const row=list.firstElementChild.cloneNode(true);
       for (const node of [row,...row.querySelectorAll('[id]')]) node.removeAttribute('id');
       row.dataset.extra='true';
-      el.append(row);
+      list.append(row);
     }
   },count);
   assert(await grid.evaluate((el,count)=>{
     const bottom=el.getBoundingClientRect().bottom;
-    return el.children[count-1].getBoundingClientRect().bottom<=bottom && el.children[count].getBoundingClientRect().top>=bottom;
+    const list=el.querySelector('.scrollContent') || el;
+    return list.children[count-1].getBoundingClientRect().bottom<=bottom && list.children[count].getBoundingClientRect().top>=bottom;
   },count),selector+' 应完整容纳 '+count+' 项');
   await checkFreeScroll(page,grid);
   await grid.evaluate(el=>el.querySelector('[data-extra]')?.remove());
@@ -259,7 +285,7 @@ async function checkUpdates(page,view){
   assert.equal(icon.x+icon.width+12,track.x);
   assert(await check.evaluate(el=>getComputedStyle(el).color===getComputedStyle(document.querySelector('#resetUsage svg')).color));
   assert(await rows.evaluate(el=>{
-    const {top,bottom}=el.getBoundingClientRect(),last=[...el.children].slice(-4);
+    const {top,bottom}=el.getBoundingClientRect(),last=[...el.firstElementChild.children].slice(-4);
     return last[0].getBoundingClientRect().top===top && last.at(-1).getBoundingClientRect().bottom===bottom;
   }));
   const reset=page.getByRole('button',{name:'重置统计数据',exact:true});
@@ -453,6 +479,14 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert(icon.x+icon.width<close.x && icon.y===close.y);
   assert.equal(await gear.locator('img').getAttribute('src'),'Lucide/settings.svg');
   assert(await gear.locator('img').evaluate(img=>img.naturalWidth>0));
+  await gear.click();
+  // Open with the bottom card only partly visible, then scroll by a single pixel.
+  const prefs=panel.locator('#settingRows');
+  await prefs.evaluate(el=>el.style.maxHeight='218px');
+  assert.deepEqual(await entries(null,prefs),[]);
+  assert((await entries(1,prefs)).every(([index])=>index===0),'小视口初始半行不能在首个滚动像素突然跳位');
+  await page.keyboard.press('Escape');
+  await prefs.evaluate(el=>el.style.removeProperty('max-height'));
   await gear.click();
   await checkPageEntries(page,'#settingRows',4);
   assert(await page.getByRole('dialog',{name:'设置',exact:true}).isVisible());
@@ -1911,12 +1945,14 @@ async function checkLargeCatalog(page){
       ]);
   }),[['batch499','501',true],['batch500','502',true],['batch501','503',true]]);
   assert(await rows.count()<=16);
-  assert.equal((await entries(69*500+17,list)).length,1);
+  await entries(0,list);
+  await checkFreeScroll(page,list);
+  assert.equal((await entries(69*500+17,list)).length,2);
   await entries(69*500,list);
   await page.locator('#items [aria-posinset="502"]').focus();
   assert.equal(await focused(),'batch500');
   const partial=await entries(69*900+18,list);
-  assert.equal(partial.length,1);
+  assert.equal(partial.length,2);
   await page.evaluate(async()=>{
     const {models}=await window.glimmer.invoke('state');
     window.setState({models:models.slice(1)});
@@ -2571,20 +2607,22 @@ async function run(){
         const y=viewport.top+card.offsetTop-el.scrollTop;
         if(y>=viewport.bottom || y+card.offsetHeight<=viewport.top)return [];
         const rect=card.getBoundingClientRect();
-        if(Math.abs(rect.top-y)>.01)throw Error('上下文卡片应与滚动位置同步');
-        const edge=y<viewport.top ? rect.bottom-4 : y+4;
-        if(document.elementFromPoint(rect.x+rect.width/2,edge)?.closest('button')!==card)
+        const style=getComputedStyle(card);
+        const dy=style.transform==='none' ? 0:new DOMMatrix(style.transform).m42;
+        if(Math.abs(rect.top-dy-y)>.01)throw Error('上下文卡片应与滚动位置同步');
+        const edge=dy<0 ? rect.bottom-4 : rect.top+4;
+        if(edge>viewport.top && edge<viewport.bottom && document.elementFromPoint(rect.x+rect.width/2,edge)?.closest('button')!==card)
           throw Error('滚动时上下文卡片的点击位置偏移');
         return [Math.round(100*Number(getComputedStyle(card).opacity))];
       });
     },top);
     const fullyShown=n=>Array(n).fill(100);
     assert.deepEqual(await contextRows(null),fullyShown(6));
-    await checkGridFade(grid,2);
-    assert.deepEqual(await contextRows(20),[...fullyShown(6),62,62]);
-    assert.deepEqual(await contextRows(40),fullyShown(8));
+    await checkGridMotion(grid,2);
+    assert.deepEqual(await contextRows(20),[...fullyShown(6),13,13]);
+    assert.deepEqual(await contextRows(40),[...fullyShown(6),45,45]);
     assert.deepEqual(await contextRows(120),fullyShown(5));
-    assert.deepEqual(await contextRows(100),[62,62,62,...fullyShown(5)]);
+    assert.deepEqual(await contextRows(100),[13,13,13,...fullyShown(5)]);
     assert.deepEqual(await contextRows(0),fullyShown(6));
     await checkFreeScroll(page,grid);
     const middle=await sizes.nth(1).boundingBox(), below=await sizes.nth(3).boundingBox();
@@ -3083,7 +3121,7 @@ async function run(){
     } finally {await ime.detach();}
     await page.fill('#search','');
     const enter=await list.evaluate(el=>[...el.firstElementChild.children].find(c=>c.offsetTop>=el.clientHeight).offsetTop-el.clientHeight+12);
-    assert.equal((await entries(enter,list)).length,1);
+    assert.equal((await entries(enter,list)).length,2);
     await page.evaluate(models=>window.setState({models}),models);
     assert.deepEqual(await entries(null,list),[]);
     await stablePress('.entry.current');
@@ -3489,12 +3527,23 @@ async function run(){
     const turns=chat.locator('#turns');
     const end=await turns.evaluate(el=>el.scrollTop);
     assert.deepEqual(await entries(null,turns),[],'自动定位不播放滚动动画');
+    const initialTop=await turns.evaluate(el=>el.scrollTop);
+    await entries(initialTop-1,turns);
+    await entries(initialTop,turns);
     const enterHistory=await turns.evaluate(el=>{
       const row=[...el.firstElementChild.children].findLast(c=>c.offsetTop+c.offsetHeight<=el.scrollTop);
       return row.offsetTop+row.offsetHeight-8;
     });
     assert((await entries(enterHistory,turns)).length>0,'滚动历史消息时播放入场动画');
     assert.equal(await turns.evaluate(el=>el.scrollHeight-el.clientHeight),end);
+    await entries(end,turns);
+    await chat.evaluate(async()=>{
+      const {turns}=await window.glimmer.invoke('state');
+      window.setState({turns:[...turns,{role:'assistant',content:'恢复自动跟随'}]});
+    });
+    assert.deepEqual(await entries(null,turns),[],'用户滚回底部后再次自动跟随不能触发入场动画');
+    assert(await turns.evaluate(el=>el.scrollTop===el.scrollHeight-el.clientHeight && el.getAnimations({subtree:true}).length===0));
+    await entries(enterHistory,turns);
     assert(await turns.evaluate(el=>{
       window.notify('chat',false);
       window.notify('chat',true);
@@ -3771,11 +3820,11 @@ async function run(){
     assert.equal(await page.textContent('#imageStrength + output'),'70%');
     assert(await imageGrid.locator('[aria-pressed="true"] .check').isVisible());
     const sliders=await page.locator('#imageSteps').boundingBox();
-    await checkGridFade(imageGrid,3);
+    await checkGridMotion(imageGrid,3);
     await checkFreeScroll(page,imageGrid);
     assert.deepEqual(await page.locator('#imageSteps').boundingBox(),sliders);
     await page.keyboard.press('ArrowUp');
-    assert(await imageGrid.evaluate(el=>el.scrollTop>0 && el.lastChild.getBoundingClientRect().bottom<=el.getBoundingClientRect().bottom));
+    assert(await imageGrid.evaluate(el=>el.scrollTop>0 && el.querySelector('button:last-child').getBoundingClientRect().bottom<=el.getBoundingClientRect().bottom));
     assert.deepEqual(await page.locator('#imageSteps').boundingBox(),sliders);
     await page.keyboard.press('Enter');
     await page.keyboard.press('Escape');
@@ -3807,13 +3856,13 @@ async function run(){
       assert.equal(await imageGrid.evaluate(el=>el.clientHeight),hasSlider ? 210:266);
       assert.equal((await imageGrid.locator('button').first().boundingBox()).height,hasSlider ? 64:82);
       assert(await imageGrid.evaluate(el=>el.clientHeight===el.scrollHeight &&
-        el.lastChild.getBoundingClientRect().bottom===el.getBoundingClientRect().bottom));
+        el.querySelector('button:last-child').getBoundingClientRect().bottom===el.getBoundingClientRect().bottom));
       await view('image-options-'+name);
-      await imageGrid.evaluate(el=>el.append(el.firstChild.cloneNode(true)));
-      await checkGridFade(imageGrid,1);
+      await imageGrid.evaluate(el=>el.firstChild.append(el.querySelector('button').cloneNode(true)));
+      await checkGridMotion(imageGrid,1);
       await checkFreeScroll(page,imageGrid);
       await page.keyboard.press('ArrowUp');
-      assert(await imageGrid.evaluate(el=>el.scrollTop>0 && document.activeElement===el.lastChild));
+      assert(await imageGrid.evaluate(el=>el.scrollTop>0 && document.activeElement===el.querySelector('button:last-child')));
       await page.keyboard.press('Escape');
     }
     const videoOptions=async videoSizes=>{
@@ -3822,7 +3871,7 @@ async function run(){
       assert.equal(await imageGrid.locator('button').count(),videoSizes.length);
       assert.equal(await imageGrid.evaluate(el=>el.clientHeight),210);
       assert.equal((await imageGrid.locator('button').first().boundingBox()).height,64);
-      assert(await imageGrid.evaluate(el=>el.firstChild.getBoundingClientRect().top===el.getBoundingClientRect().top));
+      assert(await imageGrid.evaluate(el=>el.querySelector('button').getBoundingClientRect().top===el.getBoundingClientRect().top));
     };
     await videoOptions(['512x320','704x448','768x512']);
     assert.deepEqual(await optionHeights(),[44]);
@@ -3841,29 +3890,29 @@ async function run(){
     assert.deepEqual(await imageGrid.locator('button:nth-child(-n+3) span').allTextContents(),['16:9','9:16','1:1']);
     assert(await imageGrid.getByRole('button',{name:'16 比 9，1024 × 576'}).isVisible());
     assert(await imageGrid.evaluate(el=>el.scrollHeight>el.clientHeight &&
-      el.children[8].getBoundingClientRect().bottom===el.getBoundingClientRect().bottom &&
-      Array.from(el.children).every(button=>{
+      el.querySelector('button:nth-child(9)').getBoundingClientRect().bottom===el.getBoundingClientRect().bottom &&
+      Array.from(el.querySelectorAll('button')).every(button=>{
         const [w,h]=button.querySelector('span').textContent.split(':').map(Number);
         const rect=button.querySelector('i').getBoundingClientRect();
         return Math.abs(rect.width/rect.height-w/h)<.01;
       })));
     assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
     await view('video-options');
-    await checkGridFade(imageGrid,3);
+    await checkGridMotion(imageGrid,3);
     await checkFreeScroll(page,imageGrid);
     await page.click('#imageSizes button:last-child');
     assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
     await page.keyboard.press('Escape');
     await page.click('#contextControl');
-    assert(await imageGrid.evaluate(el=>el.scrollTop>0 && document.activeElement===el.lastChild &&
-      el.lastChild.getAttribute('aria-pressed')==='true' &&
-      el.lastChild.getBoundingClientRect().bottom===el.getBoundingClientRect().bottom));
+    assert(await imageGrid.evaluate(el=>el.scrollTop>0 && document.activeElement===el.querySelector('button:last-child') &&
+      el.querySelector('button:last-child').getAttribute('aria-pressed')==='true' &&
+      el.querySelector('button:last-child').getBoundingClientRect().bottom===el.getBoundingClientRect().bottom));
     assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
     await view('video-options-scrolled');
     // Rescanning can narrow a model's available sizes while the picker is open.
     await page.evaluate(selected=>window.setState({selected}),{...clip,videoSizes:['512x320']});
     assert.equal(await imageGrid.locator('button').count(),1);
-    assert(await imageGrid.evaluate(el=>el.scrollTop===0 && el.firstChild===document.activeElement));
+    assert(await imageGrid.evaluate(el=>el.scrollTop===0 && el.querySelector('button')===document.activeElement));
     assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
     await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:3}}),clip);
     assert.equal(await imageGrid.locator('button').count(),modelRules.videoSizes.length);

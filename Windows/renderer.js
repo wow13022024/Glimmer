@@ -1040,6 +1040,7 @@ function setShortcuts(open) {
   $('appIcon').setAttribute('aria-label',open ? '返回主界面':'选择界面');
   $('appIcon').title=open ? '返回主界面':'功能';
   if (open) showPageEntries($('shortcuts'));
+  trackScrollEntries($('homeViewport'));
 }
 function toggleShortcuts() {
   setShortcuts($('shortcuts').hidden);
@@ -1060,6 +1061,7 @@ $('showAbout').onclick=async()=>{
   setShortcuts(false);
   $('main').inert=true;
   $('aboutPanel').hidden=false;
+  showPageEntries($('aboutPanel'),$('aboutContent'));
   $('dismissAbout').focus({preventScroll:true});
 };
 function showTea(open) {
@@ -1067,7 +1069,7 @@ function showTea(open) {
   $('teaContent').hidden=!open;
   setText($('aboutTitle'),open ? '请我喝茶':'关于软件');
   setAttr($('dismissAbout'),'aria-label',open ? '返回关于软件':'返回功能');
-  $('aboutPanel').scrollTop=0;
+  showPageEntries($('aboutPanel'),open ? $('teaContent'):$('aboutContent'));
 }
 function closeAbout(back=true) {
   if (!$('teaContent').hidden) {
@@ -1159,6 +1161,7 @@ $('showIdle').onclick=()=>{
   const target=idleOptions.querySelector('[aria-pressed="true"]') || $('dismissSettings');
   target.focus({preventScroll:true});
   target.scrollIntoView({block:'nearest'});
+  trackScrollEntries($('settingsPanel'),idleOptions);
 };
 $('showSettings').onclick = () => {
   setShortcuts(false);
@@ -1178,7 +1181,7 @@ function closeSettings(back=true) {
     setText($('settingsTitle'),'设置');
     setAttr($('dismissSettings'),'aria-label','返回功能');
     if (back) {
-      showPageEntries($('settingRows'),$('settingRows'),settingsTop);
+      showPageEntries($('settingRows'),undefined,settingsTop);
       $('showIdle').focus({preventScroll:true});
       return;
     }
@@ -1463,7 +1466,7 @@ function renderUsage() {
     entry.firstChild.setAttribute('aria-description',state.selected.modelName || state.selected.name);
   }
   else list.append(node('div','usageEmpty','未选择模型'));
-  $('usageRows').replaceChildren(list);
+  $('usageRows').firstElementChild.replaceChildren(list);
   fitPanelNames();
 }
 function invalidateUsage() {
@@ -1611,6 +1614,7 @@ function openShare() {
   if (!$('picker').hidden) closePicker();
   $('main').inert = true;
   $('sharePanel').hidden = false;
+  showPageEntries($('sharePanel'),$('sharePanel').lastElementChild);
   renderShare();
   refreshShareInfo();
   $('dismissShare').focus({preventScroll:true});
@@ -1825,8 +1829,7 @@ document.addEventListener('keydown',e => {
         next=Math.min(3*line+i%3,rows.length-1);
       }
       const target=rows[next] || rows[0];
-      target.focus({preventScroll:true});
-      target.scrollIntoView({block:'nearest'});
+      focusSize(target);
       return;
     }
     const next = i < 0 ? (down ? 0 : rows.length-1) : (i + (down ? 1 : -1) + rows.length) % rows.length;
@@ -1858,7 +1861,8 @@ function openImageOptions() {
   $('imageOptions').classList.toggle('video',video);
   setAttr($('imageSizes'),'aria-label',video?'视频尺寸':'图片尺寸');
   const sizes=video ? state.selected.videoSizes ?? modelDisplay.videoSizes:imageSizeChoices;
-  $('imageSizes').replaceChildren(...sizes.map(size=>{
+  const list=$('imageSizes').firstElementChild;
+  list.replaceChildren(...sizes.map(size=>{
     const button=node('button','glass',size.replace('x',' × '));
     const [width,height]=size.split('x').map(Number);
     const scale=video ? Math.min(28/width,24/height):30/Math.max(width,height);
@@ -1876,7 +1880,7 @@ function openImageOptions() {
     button.onclick=()=>{
       settings.size=size;
       button.append(check);
-      for (const option of $('imageSizes').children) option.setAttribute('aria-pressed',String(option===button));
+      for (const option of list.children) option.setAttribute('aria-pressed',String(option===button));
       invoke('imageSettings',settings);
     };
     return button;
@@ -1937,16 +1941,22 @@ function openContext() {
   }));
   $('main').inert = true;
   $('contextPicker').hidden = false;
-  positionContextGrid($('sizes'),$('contextGrid'));
+  positionContextGrid($('sizes'));
 }
-function positionContextGrid(grid,list=grid) {
+function focusSize(target) {
+  // Scroll to the actual grid cell even when the button is halfway through its entrance.
+  const grid=target.offsetParent;
+  target.focus({preventScroll:true});
+  const top=target.offsetTop;
+  grid.scrollTop=Math.min(top,Math.max(grid.scrollTop,top+target.offsetHeight-grid.clientHeight));
+}
+function positionContextGrid(grid) {
   grid.scrollTop=0;
   const current=grid.querySelector('[aria-pressed="true"]');
-  current?.focus({preventScroll:true});
-  current?.scrollIntoView({block:'nearest'});
-  trackScrollEntries(grid,list);
+  if (current) focusSize(current);
+  trackScrollEntries(grid);
 }
-function showPageEntries(grid,list=grid,top=0) {
+function showPageEntries(grid,list=grid.firstElementChild,top=0) {
   grid.scrollTop=top;
   trackScrollEntries(grid,list);
 }
@@ -1954,6 +1964,10 @@ function trackScrollEntries(grid,list=grid.firstElementChild,prepare) {
   // Chromium can retain finished view timelines across a hidden panel.
   if (list.classList.contains('scrollEntries')) {
     list.classList.remove('scrollEntries');
+    for (const row of list.children) {
+      row.style.removeProperty('--entryTop');
+      row.style.removeProperty('--entryBottom');
+    }
     for (const animation of list.getAnimations({subtree:true}))
       if (animation.timeline instanceof ViewTimeline) animation.cancel();
   }
@@ -1961,6 +1975,15 @@ function trackScrollEntries(grid,list=grid.firstElementChild,prepare) {
   const initial=grid.scrollTop;
   grid.onscroll=()=>{
     if (!grid.clientHeight || grid.scrollTop===initial) return;
+    // Partially visible rows start at full opacity. Limit only that edge's travel
+    // so the first pixel of motion and the return to the original position are continuous.
+    const viewport=grid.getBoundingClientRect(), delta=grid.scrollTop-initial;
+    for (const row of list.children) {
+      const rect=row.getBoundingClientRect(), top=rect.top+delta, bottom=rect.bottom+delta;
+      const visible=Math.min(bottom,viewport.bottom)-Math.max(top,viewport.top);
+      if (visible>0 && visible<Math.min(72,rect.height,viewport.height)-.01)
+        row.style.setProperty(top<viewport.top ? '--entryTop':'--entryBottom',visible+'px');
+    }
     prepare?.();
     list.classList.add('scrollEntries');
     grid.onscroll=prepare ?? null;
@@ -2104,6 +2127,7 @@ if (chatWindow) {
   api.on(receive);
   invoke('state');
 } else {
+  trackScrollEntries($('homeViewport'));
   // Covered panels stay mounted. Resume from the original start, not the previous tick.
   const homeObserver=new MutationObserver(syncHomeActivity);
   homeObserver.observe($('main'),{attributeFilter:['inert']});

@@ -457,22 +457,93 @@ private struct ContextLayers: View {
     }
 }
 
-// Derive the fade from the clipped row itself. No timer, offset or retained scroll state.
-enum ScrollEntry {
-    static func opacity(height:CGFloat,viewport:CGRect?)->Double {
-        guard height>0,let viewport,viewport.height>0 else{return 1}
+// Measure the row before transforming it. Reversing a scroll retraces the same
+// path and stopping never schedules more movement or changes the scroll range.
+struct ScrollEntry:Equatable {
+    let offset:CGFloat
+    let opacity:Double
+    static let still=Self(offset:0,opacity:1)
+
+    static func motion(height:CGFloat,viewport:CGRect?,initialTop:CGFloat)->Self {
+        guard height>0,let viewport,viewport.height>0 else{return .still}
+        let top=viewport.minY>0
         let visible=min(height,viewport.maxY)-max(0,viewport.minY)
-        let t=min(1,max(0,visible/min(32,height*0.5)))
-        return 0.45+0.55*t*t*(3-2*t)
+        var distance=min(72,height,viewport.height)
+        // A row already cut by this edge on opening must not jump on the first wheel tick.
+        let initial=top ? height-initialTop : initialTop+viewport.height
+        if initial>0 {distance=min(distance,initial)}
+        guard visible<distance else{return .still}
+        let t=max(0,visible/distance)
+        // Start flush with the clip edge. Even a sliver stays visible, and
+        // both the offset and its slope reach zero before the row moves inside.
+        func ease(_ x:CGFloat)->CGFloat {x*x*(3-2*x)}
+        let slide=ease(t<0.4 ? t/0.4 : (1-t)/0.6)
+        return Self(offset:(top ? -1:1)*min(10,distance*0.15)*slide,
+                    opacity:0.06+0.94*ease(t))
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var scrollEntryOrigin:CGFloat?=nil
+}
+
+// Observe only this list and only until its first user scroll. Restoring a
+// selection or following a reply does not generate a live-scroll notification.
+private struct ScrollStart:NSViewRepresentable {
+    @Binding var origin:CGFloat?
+    final class Listener:NSView {
+        var start:CGFloat?
+        var begin:((CGFloat)->Void)?
+        override func hitTest(_ point:NSPoint)->NSView? {nil}
+        override func viewDidMoveToWindow(){
+            super.viewDidMoveToWindow()
+            let center=NotificationCenter.default
+            center.removeObserver(self,name:NSScrollView.willStartLiveScrollNotification,object:nil)
+            center.removeObserver(self,name:NSScrollView.didLiveScrollNotification,object:nil)
+            start=nil
+            guard window != nil,let list=enclosingScrollView else{return}
+            center.addObserver(self,selector:#selector(willScroll),name:NSScrollView.willStartLiveScrollNotification,object:list)
+            center.addObserver(self,selector:#selector(didScroll),name:NSScrollView.didLiveScrollNotification,object:list)
+        }
+        @objc private func willScroll(){start=enclosingScrollView?.contentView.bounds.minY}
+        @objc private func didScroll(){
+            guard let list=enclosingScrollView,let height=list.documentView?.frame.height,
+                  height>list.contentSize.height else{return}
+            // A legacy mouse may skip willStartLiveScroll.
+            begin?(start ?? 0)
+            begin=nil
+        }
+    }
+    func makeNSView(context:Context)->Listener {Listener()}
+    func updateNSView(_ view:Listener,context:Context){view.begin={origin=$0}}
+}
+
+private struct ScrollEntries:ViewModifier {
+    @State private var origin:CGFloat?
+    func body(content:Content)->some View {content.scrollEntries(origin:$origin)}
+}
+
+private struct ScrollRow:ViewModifier {
+    @Environment(\.scrollEntryOrigin) private var origin
+    func body(content:Content)->some View {
+        content.visualEffect { [origin] effect,proxy in
+            let motion=origin.map { start in
+                ScrollEntry.motion(height:proxy.size.height,viewport:proxy.bounds(of:.scrollView),
+                                   initialTop:start+(proxy.bounds(of:.named("entryList"))?.minY ?? 0))
+            } ?? .still
+            return effect.offset(y:motion.offset).opacity(motion.opacity)
+        }
     }
 }
 
 extension View {
-    func scrollEntry()->some View {
-        visualEffect { effect,proxy in
-            effect.opacity(ScrollEntry.opacity(height:proxy.size.height,viewport:proxy.bounds(of:.scrollView)))
-        }
+    func scrollEntries()->some View {modifier(ScrollEntries())}
+    func scrollEntries(origin:Binding<CGFloat?>)->some View {
+        environment(\.scrollEntryOrigin,origin.wrappedValue)
+            .coordinateSpace(name:"entryList")
+            .background {if origin.wrappedValue==nil {ScrollStart(origin:origin).allowsHitTesting(false)}}
     }
+    func scrollEntry()->some View {modifier(ScrollRow())}
 }
 
 struct ContextBrowser:View {
@@ -551,7 +622,7 @@ struct ContextBrowser:View {
                 let selected=options.firstIndex(of:value) ?? 0
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
-                        grid(options)
+                        grid(options).scrollEntries()
                     }
                     .onAppear {
                         if selected>=columns*2 {proxy.scrollTo(selected,anchor:.bottom)}

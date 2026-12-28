@@ -204,7 +204,7 @@ struct ModelBrowser:View {
                                     .disabled(m.phase != .off || m.scanning).help("从列表移除")
                             }.padding(12).haloSurface(HaloShape.row).scrollEntry()
                         }
-                    }
+                    }.scrollEntries()
                 }
             }else{
                 let results=pastedPort==nil ? m.modelList(search):[]
@@ -238,7 +238,7 @@ struct ModelBrowser:View {
                             ForEach(results){item in
                                 ModelRow(item:item,current:m.selected?.id==item.id){choose(item.model)}.scrollEntry()
                             }
-                        }.padding(1)
+                        }.padding(1).scrollEntries()
                     }
                     // Three full rows, two gaps and one point at either edge.
                     .frame(height:3*62 + 2*7 + 2)

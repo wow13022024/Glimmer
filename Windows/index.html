@@ -42,14 +42,16 @@
       <button id="dismissShortcuts" class="glass" aria-label="返回主界面" hidden><svg><use href="#i-close"/></svg></button>
     </header>
     <nav id="shortcuts" aria-label="选择界面" hidden>
-      <button id="showShare" class="glass" aria-haspopup="dialog" aria-controls="sharePanel">
-        <span><strong>网络共享<svg aria-hidden="true"><use href="#i-next"/></svg></strong>API 地址与访问密钥</span>
-        <img src="Share.svg" alt="" width="134" height="110" draggable="false">
-      </button>
-      <button id="showUsage" class="glass" aria-haspopup="dialog" aria-controls="usagePanel">
-        <span><strong>用量统计<svg aria-hidden="true"><use href="#i-next"/></svg></strong>调用次数与 Token 用量</span>
-        <img src="Usage.svg" alt="" width="134" height="110" draggable="false">
-      </button>
+      <div class="scrollContent">
+        <button id="showShare" class="glass" aria-haspopup="dialog" aria-controls="sharePanel">
+          <span><strong>网络共享<svg aria-hidden="true"><use href="#i-next"/></svg></strong>API 地址与访问密钥</span>
+          <img src="Share.svg" alt="" width="134" height="110" draggable="false">
+        </button>
+        <button id="showUsage" class="glass" aria-haspopup="dialog" aria-controls="usagePanel">
+          <span><strong>用量统计<svg aria-hidden="true"><use href="#i-next"/></svg></strong>调用次数与 Token 用量</span>
+          <img src="Usage.svg" alt="" width="134" height="110" draggable="false">
+        </button>
+      </div>
     </nav>
     <section class="card glass">
       <div class="row">
@@ -160,7 +162,7 @@
     </div>
     <div id="usageDetails">
       <div class="usageRow usageHeader"><span>调用明细</span><span>次数</span><span>用量</span></div>
-      <div id="usageRows" aria-live="polite" tabindex="0"></div>
+      <div id="usageRows" aria-live="polite" tabindex="0"><div class="scrollContent"></div></div>
     </div>
   </section>
   <section id="settingsPanel" role="dialog" aria-labelledby="settingsTitle" hidden>
@@ -169,55 +171,57 @@
       <button id="dismissSettings" class="glass" aria-label="返回功能"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="settingRows">
-      <button id="launchAtLogin" class="glass preference" role="switch" aria-checked="false" aria-labelledby="loginTitle" aria-describedby="loginHint">
-        <span class="preferenceIcon"><img src="Lucide/power.svg" alt="" draggable="false"></span>
-        <span class="preferenceText"><strong id="loginTitle">开机自启</strong><span id="loginHint">登录系统后打开 Glimmer</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
-      </button>
-      <button id="autoConnect" class="glass preference" role="switch" aria-checked="false" aria-labelledby="connectTitle" aria-describedby="connectHint">
-        <span class="preferenceIcon"><img src="Lucide/plug-zap.svg" alt="" draggable="false"></span>
-        <span class="preferenceText"><strong id="connectTitle">自动连接</strong><span id="connectHint">打开软件时启动上次选择的模型</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
-      </button>
-      <button id="unifiedAccess" class="glass preference" role="switch" aria-checked="false" aria-labelledby="unifiedTitle" aria-describedby="unifiedHint">
-        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-link"/></svg></span>
-        <span class="preferenceText"><strong id="unifiedTitle">Glimmer One</strong><span id="unifiedHint">切换模型时保持统一的模型 ID</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
-      </button>
-      <button id="hideTrayIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="trayTitle" aria-describedby="trayHint">
-        <span class="preferenceIcon"><img src="Lucide/eye-off.svg" alt="" draggable="false"></span>
-        <span class="preferenceText"><strong id="trayTitle">隐藏托盘图标</strong><span id="trayHint">关闭窗口时最小化到任务栏</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
-      </button>
-      <button id="hideTaskbarIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="taskbarTitle" aria-describedby="taskbarHint">
-        <span class="preferenceIcon"><img src="Lucide/dock.svg" alt="" draggable="false"></span>
-        <span class="preferenceText"><strong id="taskbarTitle">隐藏任务栏图标</strong><span id="taskbarHint">关闭窗口后可从托盘重新打开</span></span>
-        <span class="switchTrack" aria-hidden="true"><span></span></span>
-      </button>
-      <div class="glass preference withDetail">
-        <button id="showIdle" aria-controls="idleOptions" aria-label="选择智能休眠时长" aria-describedby="idleHint">
-          <span class="preferenceIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14.2A9 9 0 0 1 9.8 3.2a9 9 0 1 0 11 11Z"/></svg></span>
-          <span class="preferenceText"><strong id="idleTitle">智能休眠</strong><span id="idleHint"></span></span>
-          <svg aria-hidden="true"><use href="#i-next"/></svg>
-        </button>
-        <button id="idleEnabled" role="switch" aria-checked="false" aria-labelledby="idleTitle" aria-describedby="idleHint">
+      <div class="scrollContent">
+        <button id="launchAtLogin" class="glass preference" role="switch" aria-checked="false" aria-labelledby="loginTitle" aria-describedby="loginHint">
+          <span class="preferenceIcon"><img src="Lucide/power.svg" alt="" draggable="false"></span>
+          <span class="preferenceText"><strong id="loginTitle">开机自启</strong><span id="loginHint">登录系统后打开 Glimmer</span></span>
           <span class="switchTrack" aria-hidden="true"><span></span></span>
         </button>
-      </div>
-      <button id="resetUsage" class="glass preference" aria-labelledby="resetUsageTitle" aria-describedby="resetUsageHint" aria-haspopup="dialog" aria-controls="resetDialog">
-        <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
-        <span class="preferenceText"><strong id="resetUsageTitle">重置统计数据</strong><span id="resetUsageHint">清除所有模型的用量记录</span></span>
-        <span aria-hidden="true">重置</span>
-      </button>
-      <div class="glass preference withDetail">
-        <label for="autoCheckUpdates">
-          <span class="preferenceIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg></span>
-          <span class="preferenceText"><strong id="updateTitle">自动检查更新</strong><span id="updateHint">发现新版本时提醒我</span></span>
-        </label>
-        <button id="checkUpdates" title="立即检查更新" aria-label="立即检查更新"><svg><use href="#i-refresh"/></svg></button>
-        <button id="autoCheckUpdates" role="switch" aria-checked="true" aria-labelledby="updateTitle" aria-describedby="updateHint">
+        <button id="autoConnect" class="glass preference" role="switch" aria-checked="false" aria-labelledby="connectTitle" aria-describedby="connectHint">
+          <span class="preferenceIcon"><img src="Lucide/plug-zap.svg" alt="" draggable="false"></span>
+          <span class="preferenceText"><strong id="connectTitle">自动连接</strong><span id="connectHint">打开软件时启动上次选择的模型</span></span>
           <span class="switchTrack" aria-hidden="true"><span></span></span>
         </button>
+        <button id="unifiedAccess" class="glass preference" role="switch" aria-checked="false" aria-labelledby="unifiedTitle" aria-describedby="unifiedHint">
+          <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-link"/></svg></span>
+          <span class="preferenceText"><strong id="unifiedTitle">Glimmer One</strong><span id="unifiedHint">切换模型时保持统一的模型 ID</span></span>
+          <span class="switchTrack" aria-hidden="true"><span></span></span>
+        </button>
+        <button id="hideTrayIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="trayTitle" aria-describedby="trayHint">
+          <span class="preferenceIcon"><img src="Lucide/eye-off.svg" alt="" draggable="false"></span>
+          <span class="preferenceText"><strong id="trayTitle">隐藏托盘图标</strong><span id="trayHint">关闭窗口时最小化到任务栏</span></span>
+          <span class="switchTrack" aria-hidden="true"><span></span></span>
+        </button>
+        <button id="hideTaskbarIcon" class="glass preference" role="switch" aria-checked="false" aria-labelledby="taskbarTitle" aria-describedby="taskbarHint">
+          <span class="preferenceIcon"><img src="Lucide/dock.svg" alt="" draggable="false"></span>
+          <span class="preferenceText"><strong id="taskbarTitle">隐藏任务栏图标</strong><span id="taskbarHint">关闭窗口后可从托盘重新打开</span></span>
+          <span class="switchTrack" aria-hidden="true"><span></span></span>
+        </button>
+        <div class="glass preference withDetail">
+          <button id="showIdle" aria-controls="idleOptions" aria-label="选择智能休眠时长" aria-describedby="idleHint">
+            <span class="preferenceIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14.2A9 9 0 0 1 9.8 3.2a9 9 0 1 0 11 11Z"/></svg></span>
+            <span class="preferenceText"><strong id="idleTitle">智能休眠</strong><span id="idleHint"></span></span>
+            <svg aria-hidden="true"><use href="#i-next"/></svg>
+          </button>
+          <button id="idleEnabled" role="switch" aria-checked="false" aria-labelledby="idleTitle" aria-describedby="idleHint">
+            <span class="switchTrack" aria-hidden="true"><span></span></span>
+          </button>
+        </div>
+        <button id="resetUsage" class="glass preference" aria-labelledby="resetUsageTitle" aria-describedby="resetUsageHint" aria-haspopup="dialog" aria-controls="resetDialog">
+          <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
+          <span class="preferenceText"><strong id="resetUsageTitle">重置统计数据</strong><span id="resetUsageHint">清除所有模型的用量记录</span></span>
+          <span aria-hidden="true">重置</span>
+        </button>
+        <div class="glass preference withDetail">
+          <label for="autoCheckUpdates">
+            <span class="preferenceIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg></span>
+            <span class="preferenceText"><strong id="updateTitle">自动检查更新</strong><span id="updateHint">发现新版本时提醒我</span></span>
+          </label>
+          <button id="checkUpdates" title="立即检查更新" aria-label="立即检查更新"><svg><use href="#i-refresh"/></svg></button>
+          <button id="autoCheckUpdates" role="switch" aria-checked="true" aria-labelledby="updateTitle" aria-describedby="updateHint">
+            <span class="switchTrack" aria-hidden="true"><span></span></span>
+          </button>
+        </div>
       </div>
     </div>
     <div id="idleOptions" class="glass" role="group" aria-label="空闲时长" hidden></div>
@@ -246,21 +250,23 @@
       <h2 id="shareTitle">网络共享</h2>
       <button id="dismissShare" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
     </div>
-    <div id="shareControls" class="glass row">
-      <button id="shareToggle" class="shareToggle" role="switch" aria-checked="false" aria-description="仅共享选中的模型" disabled>
-        <svg><use href="#i-network"/></svg>
-        <span class="title">启用共享</span>
-        <span id="shareTrack" class="switchTrack" aria-hidden="true"><span id="shareThumb"></span></span>
-      </button>
-      <button id="shareReset" class="shareReset">重置密钥</button>
+    <div class="scrollContent">
+      <div id="shareControls" class="glass row">
+        <button id="shareToggle" class="shareToggle" role="switch" aria-checked="false" aria-description="仅共享选中的模型" disabled>
+          <svg><use href="#i-network"/></svg>
+          <span class="title">启用共享</span>
+          <span id="shareTrack" class="switchTrack" aria-hidden="true"><span id="shareThumb"></span></span>
+        </button>
+        <button id="shareReset" class="shareReset">重置密钥</button>
+      </div>
+      <div id="shareFields" class="glass">
+        <div class="row">本机 API<button id="shareLocalURL" data-copy="localURL" aria-label="复制本机 API 地址" disabled></button></div>
+        <div class="row">网络 API<button id="shareURL" data-copy="url" aria-label="复制网络 API 地址" disabled></button></div>
+        <div class="row">模型 ID<button id="shareModel" data-copy="model" aria-label="复制模型 ID" disabled></button></div>
+        <div class="row">访问密钥<button id="shareKeyMask" data-copy="key" aria-label="复制访问密钥"></button></div>
+      </div>
+      <div id="shareStatus" role="status"></div>
     </div>
-    <div id="shareFields" class="glass">
-      <div class="row">本机 API<button id="shareLocalURL" data-copy="localURL" aria-label="复制本机 API 地址" disabled></button></div>
-      <div class="row">网络 API<button id="shareURL" data-copy="url" aria-label="复制网络 API 地址" disabled></button></div>
-      <div class="row">模型 ID<button id="shareModel" data-copy="model" aria-label="复制模型 ID" disabled></button></div>
-      <div class="row">访问密钥<button id="shareKeyMask" data-copy="key" aria-label="复制访问密钥"></button></div>
-    </div>
-    <div id="shareStatus" role="status"></div>
   </section>
   <section id="contextPicker" role="dialog" aria-labelledby="contextTitle" hidden>
     <div class="row">
@@ -269,7 +275,7 @@
       <button id="dismissContext" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="imageOptions" hidden>
-      <div id="imageSizes" role="group" aria-label="图片尺寸"></div>
+      <div id="imageSizes" role="group" aria-label="图片尺寸"><div class="scrollContent"></div></div>
       <label class="glass">步数<input type="range" min="1" max="80" id="imageSteps"><output for="imageSteps"></output></label>
       <label class="glass">强度<input type="range" min="10" max="100" id="imageStrength"><output for="imageStrength"></output></label>
       <label class="glass" hidden>时长<input type="range" min="1" max="5" id="videoSeconds"><output for="videoSeconds"></output></label>

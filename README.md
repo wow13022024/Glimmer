@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.4/Glimmer-v1.1.4-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.4/Glimmer-v1.1.4-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.4">v1.1.4 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.5/Glimmer-v1.1.5-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.5/Glimmer-v1.1.5-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.5">v1.1.5 发布说明</a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   <a href="#快速上手">快速上手</a>&emsp;·&emsp;<a href="#功能截图">功能截图</a>&emsp;·&emsp;<a href="#glimmer-one">Glimmer One</a>&emsp;·&emsp;<a href="使用说明.md">使用说明</a>&emsp;·&emsp;<a href="版本更新.md">更新记录</a>
 </p>
 
-**v1.1.4 改进了模型识别、自动切换和用量统计。** 升级后，Glimmer 会校正旧列表中的名称和量化标签，过滤误列为模型的引擎。模型启动期间收到的请求会等待服务就绪，客户端断开后会取消尚未执行的切换。[本次更新](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.4)
+**v1.1.5 让列表滚动更跟手。** 浏览模型、调整上下文或翻看对话时，内容随滚动从边缘滑入。打开页面时直接显示当前内容。[查看本次更新](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.5)
 
 ## 快速上手
 
@@ -50,7 +50,7 @@ Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio�
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.4)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.4/SHA256SUMS.txt)。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.5)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.5/SHA256SUMS.txt)。
 
 1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
@@ -58,11 +58,11 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ## 功能截图
 
-以下为 macOS 版截图，使用演示数据。
+以下截图来自 Glimmer 1.1.5 的 macOS 界面，使用演示数据。
 
 ### 选择模型与上下文
 
-模型名称下方列出引擎、量化规格和支持的任务。混合精度模型可以按任一种已识别的精度查找。处理长文档时，可在模型支持的范围内调大上下文。
+按名称、引擎、量化规格或用途查找模型。打开「上下文」可查看所选模型支持的档位，Glimmer 会记住每个模型的选择。
 
 <p align="center">
   <img src="docs/screenshots/picker.png" width="45%" alt="选择模型，查看 Qwen4、Qwen-Image 和 LTX-2.5 的技术标签、支持的任务与电脑配置">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="对话模型的上下文选项，当前选中 64 K">
@@ -86,7 +86,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 在「本地对话」中提问、用文字生成图片，或上传参考图进行编辑。生成短视频时可以只写描述，也可以添加一张图片作为首帧。
 
 <p align="center">
-  <img src="docs/screenshots/chat.png" width="40%" alt="本地对话中的文字提问和回答">&emsp;<img src="docs/screenshots/video-chat.png" width="40%" alt="使用 LTX-2.5，把光环图片作为首帧并描述运动方式">
+  <img src="docs/screenshots/chat.png" width="40%" alt="使用 Qwen4 在本地对话中修改短片的开场白">&emsp;<img src="docs/screenshots/video-chat.png" width="40%" alt="使用 LTX-2.5，把光环图片作为首帧并描述运动方式">
 </p>
 
 生成回复时，向上滚动即可停下来阅读历史消息，回到底部后继续跟随新内容。每个模型在本次运行中保留最近 100 条消息。**清空对话或退出软件前，请另存需要的图片和视频。** 导入的原图和另存的副本会保留。[对话与文件保留规则](使用说明.md#对话和草稿会保留多久)
@@ -146,7 +146,7 @@ Glimmer 支持开机自启、自动加载上次选择的模型和自动检查更
 在「功能」中管理网络共享和查看用量。「关于软件」提供版本信息、项目地址、意见反馈和「请我喝茶」入口。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.4，包含项目地址、意见反馈和请我喝茶">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.5，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发

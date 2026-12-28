@@ -124,7 +124,7 @@ struct Panel:View {
                     .frame(height:114).scrollEntry()
                 PageCard(title:"用量统计",subtitle:"调用次数与 Token 用量",artwork:"Usage"){m.page = .usage}
                     .frame(height:114).scrollEntry()
-            }
+            }.scrollEntries()
         }.scrollBounceBehavior(.basedOnSize)
         .onExitCommand {m.page=nil}
     }
@@ -380,6 +380,7 @@ struct ChatPanel:View {
     @ObservedObject var m:Model
     @State private var writing=false
     @State private var followingReply=true
+    @State private var scrollOrigin:CGFloat?
     @State private var confirmingClear:LocalModel?
     @State private var playingVideo:URL?
     private var canWrite:Bool {m.chat && m.phase == .ready && confirmingClear==nil}
@@ -470,7 +471,7 @@ struct ChatPanel:View {
                                 guard let viewport=proxy.bounds(of:.scrollView) else{return true}
                                 return viewport.maxY >= proxy.size.height-1
                             } action:{followingReply=$0}
-                    }
+                    }.scrollEntries(origin:$scrollOrigin)
                 }.overlay {
                     if m.turns.isEmpty {
                         Text("本次会话保留最近 \(Model.chatLimit) 条消息")
@@ -482,6 +483,7 @@ struct ChatPanel:View {
                     confirmingClear=nil
                     playingVideo=nil
                     followingReply=true
+                    scrollOrigin=nil
                     reader.scrollTo("end",anchor:.bottom)
                 }
                 .onChange(of:m.turns){old,new in
@@ -490,6 +492,7 @@ struct ChatPanel:View {
                     // A completed image also has empty text, but should not pull a reader back down.
                     let sent=new.last?["content"]=="" && new.last?["image"]==nil
                     if followingReply || new.count>old.count || sent {
+                        if scrollOrigin != nil {scrollOrigin=nil}
                         reader.scrollTo("end",anchor:.bottom)
                     }
                 }

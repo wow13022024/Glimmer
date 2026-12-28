@@ -124,7 +124,7 @@ struct SettingsPanel: View {
                     row("arrow.down.circle","自动检查更新","发现新版本时提醒我",
                         Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates),checkNow:{m.checkUpdates?()})
                         .scrollEntry()
-                }.disabled(confirmingReset)
+                }.scrollEntries().disabled(confirmingReset)
                 .onGeometryChange(for:CGFloat?.self) { $0.bounds(of:.scrollView)?.minY } action:{ _ in
                     if confirmingReset {confirmingReset=false}
                 }

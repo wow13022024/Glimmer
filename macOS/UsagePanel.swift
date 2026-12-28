@@ -287,7 +287,7 @@ struct UsagePanel:View {
                     }else{
                         Text("未选择模型").foregroundStyle(.secondary).frame(height:28).scrollEntry()
                     }
-                }
+                }.scrollEntries()
             }.scrollBounceBehavior(.basedOnSize).id(period)
         }.padding(.horizontal,4)
     }

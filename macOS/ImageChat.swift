@@ -80,7 +80,7 @@ struct ImageContextBrowser:View {
                             }
                         }.scrollEntry()
                     }
-                }
+                }.scrollEntries()
             }
             .scrollBounceBehavior(.basedOnSize)
             .onAppear {
