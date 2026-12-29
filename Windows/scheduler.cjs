@@ -70,6 +70,22 @@ class OneQueue {
     acceptsChat(item,one) {
         return [...this.running,...this.waiting].every(job=>sameTarget(job,item,one));
     }
+    // A later switch drops the engine's measured capacity. Only requests already
+    // waiting for that model should carry the measurement into the next admission.
+    rememberContext(item,limit) {
+        for (const job of this.waiting) if (sameTarget(job,item,true)) job.context=limit;
+    }
+    queuedContext(signal) {
+        for (const job of this.running) if (job.signal===signal) return job.context;
+    }
+    // Change an admitted target in place only while this request owns the engine alone.
+    retarget(signal,item) {
+        const job=this.running.values().next().value;
+        if (this.running.size!==1 || job.signal!==signal) return false;
+        job.item=item;
+        job.context=undefined;
+        return true;
+    }
     async enter(item,signal,remote,one=true,mayWake=true) {
         signal.throwIfAborted();
         const active=this.running.values().next().value;
@@ -88,7 +104,7 @@ class OneQueue {
         const occupied=peer && remote ? activeLAN(this.running):this.running.size;
         if (!(peer && !remote) && !firstSwitch && this.waiting.length && occupied+this.waiting.length>=maxJobs)
             throw new RequestError(429,'等待请求过多 请稍后重试');
-        const job={item,remote,one,mayWake,...Promise.withResolvers()};
+        const job={item,remote,one,mayWake,signal,...Promise.withResolvers()};
         const leave=()=>{
             signal.removeEventListener('abort',leave);
             if (!this.running.delete(job)) {

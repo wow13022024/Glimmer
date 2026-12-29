@@ -75,13 +75,86 @@ private struct GlimmerSwitch: View {
     }
 }
 
+// Keep the dimming layer inside the owning panel, including when chat is expanded.
+struct PanelConfirmation:View {
+    let title:String
+    var warning:String?=nil
+    let detail:String
+    let action:String
+    let identifier:String
+    let panel:(LauncherWindow)->NSView?
+    let cancel:()->Void
+    let confirm:()->Void
+    @State private var monitor:Any?
+
+    var body:some View {
+        ZStack {
+            Button(action:cancel) {Color.black.opacity(0.28)}
+                .buttonStyle(QuietButton()).accessibilityHidden(true)
+            card
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            guard monitor==nil else{return}
+            monitor=NSEvent.addLocalMonitorForEvents(matching:[.scrollWheel,.keyDown]) { event in
+                guard let window=(event.window ?? NSApp.keyWindow ?? NSApp.windows.first(where:{$0 is LauncherWindow && $0.isVisible})) as? LauncherWindow,
+                      let view=panel(window) else{return event}
+                if event.type == .keyDown {
+                    guard event.keyCode==53 else{return event}
+                    if !event.isARepeat {cancel()}
+                    return nil
+                }
+                let point=event.window == nil ? window.convertPoint(fromScreen:event.locationInWindow) : event.locationInWindow
+                guard event.scrollingDeltaY != 0,view.bounds.contains(view.convert(point,from:nil)) else{return event}
+                cancel()
+                return nil
+            }
+        }
+        .onDisappear {
+            if let monitor {NSEvent.removeMonitor(monitor)}
+            monitor=nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)) { note in
+            if note.object is LauncherWindow {cancel()}
+        }
+    }
+
+    private var card:some View {
+        VStack(spacing:6) {
+            Text(title).centeredText(.glimmer(14,600))
+            if let warning {Text(warning).centeredBody()}
+            Text(detail).centeredBody().foregroundStyle(.secondary)
+            HStack(spacing:10) {
+                Button(action:cancel) {
+                    Text("取消").centeredBody(600).frame(maxWidth:.infinity,minHeight:34)
+                        .haloSurface(HaloShape.control)
+                }.keyboardShortcut(.cancelAction)
+                Button(role:.destructive,action:confirm) {
+                    Text(action).centeredBody(600).foregroundStyle(.black)
+                        .frame(maxWidth:.infinity,minHeight:34)
+                        .background(destructiveTint.opacity(0.88),in:HaloShape.control)
+                        .haloSurface(HaloShape.control,tint:destructiveTint)
+                }
+            }.buttonStyle(QuietButton()).padding(.top,10)
+        }.frame(width:224).padding(18)
+        .background {
+            HaloShape.panel.fill(Color(white:0.18).opacity(0.94))
+                .haloSurface(HaloShape.panel)
+                .shadow(color:.black.opacity(0.24),radius:16,y:6)
+        }
+        .contentShape(HaloShape.panel)
+        .accessibilityElement(children:.contain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(.isModal)
+    }
+}
+
 struct SettingsPanel: View {
     @ObservedObject var m:Model
     private let rowHeight:CGFloat = 56
     private let rowGap:CGFloat = 10
     @State private var choosingIdle=false
     @State private var confirmingReset=false
-    @State private var wheelMonitor:Any?
 
     private func back() {
         if confirmingReset {confirmingReset=false}
@@ -142,29 +215,13 @@ struct SettingsPanel: View {
         .accessibilityHidden(confirmingReset)
         .overlay {
             if confirmingReset {
-                ZStack {
-                    Button {confirmingReset=false} label:{Color.black.opacity(0.28)}
-                        .buttonStyle(QuietButton()).accessibilityHidden(true)
-                    resetConfirmation
-                }
-                .ignoresSafeArea()
-                .onAppear {
-                    // The shield covers the scroll view, including when the pointer is over the card.
-                    guard let window=NSApp.windows.first(where:{$0 is LauncherWindow && $0.isVisible}) as? LauncherWindow else{return}
-                    wheelMonitor=NSEvent.addLocalMonitorForEvents(matching:.scrollWheel) { [weak window] event in
-                        guard let window,event.scrollingDeltaY != 0,event.window == nil || event.window === window else{return event}
-                        let point=event.window == nil ? window.convertPoint(fromScreen:event.locationInWindow) : event.locationInWindow
-                        guard window.mainPanel.bounds.contains(window.mainPanel.convert(point,from:nil)) else{return event}
-                        confirmingReset=false
-                        return nil
-                    }
-                }
-                .onDisappear {
-                    if let wheelMonitor {NSEvent.removeMonitor(wheelMonitor)}
-                    wheelMonitor=nil
-                }
-                .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)) { note in
-                    if note.object is LauncherWindow {confirmingReset=false}
+                PanelConfirmation(title:"重置所有模型的用量统计？",detail:"此操作无法撤销",
+                                  action:"重置",identifier:"usageResetConfirmation",
+                                  panel:{$0.mainPanel},cancel:{confirmingReset=false}) {
+                    guard confirmingReset,m.page == .settings else{return}
+                    confirmingReset=false
+                    m.usage.reset()
+                    m.showNotice("统计数据已重置")
                 }
             }
         }
@@ -238,39 +295,6 @@ struct SettingsPanel: View {
                 .haloSurface(HaloShape.row)
         }.buttonStyle(QuietButton(dimWhenDisabled:false))
         .accessibilityLabel("重置统计数据").accessibilityHint("清除所有模型的用量记录")
-    }
-
-    private var resetConfirmation:some View {
-        VStack(spacing:6) {
-            Text("重置所有模型的用量统计？").centeredText(.glimmer(14,600))
-            Text("此操作无法撤销").centeredBody().foregroundStyle(.secondary)
-            HStack(spacing:10) {
-                Button {confirmingReset=false} label:{
-                    Text("取消").centeredBody(600).frame(maxWidth:.infinity,minHeight:34)
-                        .haloSurface(HaloShape.control)
-                }.keyboardShortcut(.cancelAction)
-                Button(role:.destructive) {
-                    guard confirmingReset,m.page == .settings else{return}
-                    confirmingReset=false
-                    m.usage.reset()
-                    m.showNotice("统计数据已重置")
-                } label:{
-                    Text("重置").centeredBody(600).foregroundStyle(.black)
-                        .frame(maxWidth:.infinity,minHeight:34)
-                        .background(destructiveTint.opacity(0.88),in:HaloShape.control)
-                        .haloSurface(HaloShape.control,tint:destructiveTint)
-                }
-            }.buttonStyle(QuietButton()).padding(.top,10)
-        }.frame(width:224).padding(18)
-        .background {
-            HaloShape.panel.fill(Color(white:0.18).opacity(0.94))
-                .haloSurface(HaloShape.panel)
-                .shadow(color:.black.opacity(0.24),radius:16,y:6)
-        }
-        .contentShape(HaloShape.panel)
-        .accessibilityElement(children:.contain)
-        .accessibilityIdentifier("usageResetConfirmation")
-        .accessibilityAddTraits(.isModal)
     }
 
     private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>,

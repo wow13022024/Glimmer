@@ -1,8 +1,53 @@
 import Foundation
 
+// A catalog may reveal a model's size or digest over several scans. Track the
+// corresponding private draft in memory, without weakening engine revalidation.
+final class ServiceChats {
+    private struct Source:Hashable {
+        let backend:Backend
+        let port:Int?
+        let engine:APIEngine?
+        let owner:String?
+        let name:String
+    }
+    private final class Versions {
+        var size:Int64=0
+        var digest:String?
+        var keys=[String:String]()
+        var revision:String {digest ?? "bytes:\(size)"}
+        func observe(_ model:LocalModel)->String {
+            let prior=revision
+            let replaced=model.replacesWeights(digest:digest,bytes:size)
+            if replaced || model.manifestDigest != nil {digest=model.manifestDigest}
+            if replaced || model.size>0 {size=model.size}
+            let current=revision
+            // A provisional key can only be claimed by its first verified version.
+            let previous = !replaced && prior != current ? keys.removeValue(forKey:prior):nil
+            if let saved=keys[current] {return saved}
+            let key=previous ?? UUID().uuidString
+            keys[current]=key
+            return key
+        }
+    }
+    private var sources=[Source:Versions]()
+    @discardableResult func observe(_ model:LocalModel,create:Bool=true)->String? {
+        guard model.usesServiceChats else{return nil}
+        let source=Source(backend:model.backend,port:model.servicePort,engine:model.apiEngine,owner:model.apiOwner,name:model.name)
+        if let versions=sources[source] {return versions.observe(model)}
+        guard create else{return nil}
+        let versions=Versions()
+        sources[source]=versions
+        return versions.observe(model)
+    }
+    func refresh(_ models:[LocalModel]) {
+        guard !sources.isEmpty else{return}
+        for model in models {observe(model,create:false)}
+    }
+}
+
 // Keep the persisted catalog independent of per-model preferences and UI state.
 final class ModelLibrary {
-    static let version=11
+    static let version=12
     private let defaults:UserDefaults
     private(set) var hasCatalog=false
     private var upgrading=false
@@ -34,6 +79,7 @@ final class ModelLibrary {
 
     private static func restoredModel(_ cached:LocalModel)->LocalModel? {
         var model=cached
+        if model.backend == .gguf,let title=model.modelName,Catalog.nonChatName(title) {return nil}
         if let title=model.modelName,ModelRules.isEngineName(title) {model.modelName=nil}
         if model.backend == .compatible,ModelRules.isEngineName(model.name),Catalog.modelLabel(model.modelName)==nil {return nil}
         if model.backend == .studio || model.backend == .external,model.size<=0,ModelRules.isEngineName(model.name) {return nil}

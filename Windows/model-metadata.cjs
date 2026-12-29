@@ -21,10 +21,12 @@ const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['v
 const cleanName = name => typeof name === 'string' && !!name.trim() &&
     !/([:-]cloud|:cloud-.+)$/i.test(name) && !/[\p{Cc}\p{Bidi_Control}]/u.test(name);
 const engineIDs=new Set(rules.engineIdentifiers);
+const engineBuildSuffix=new RegExp(rules.engineBuildSuffix);
 function isEngineName(value) {
     if (typeof value!=='string') return false;
-    const leaf=path.win32.basename(value.trim()).trim().toLowerCase();
-    return engineIDs.has(leaf.replace(/:latest$/,'').replace(/\.(exe|app|py)$/,'').replace(/[ ._-]/g,''));
+    const leaf=path.win32.basename(value.trim()).trim().toLowerCase().replace(/:latest$/,'').replace(/\.(exe|app|py)$/,'');
+    const known=name=>engineIDs.has(name.replace(/[ ._-]/g,''));
+    return known(leaf) || (leaf.length<=256 && known(leaf.replace(engineBuildSuffix,'')));
 }
 const validModelTitle=value=>cleanName(value) && value.length<=256 && value.trim().toLowerCase()!=='default' && !isEngineName(value);
 const key = value => process.platform === 'win32' ? value.toLowerCase() : value;
@@ -174,7 +176,7 @@ const nonChatTasks=new Set(rules.nonChatTasks),chatHints=new Set(rules.chatHints
 const taskKey=value=>typeof value==='string' ? value.trim().toLowerCase().replaceAll('_','-'):'';
 const engineRole=value=>engineTasks.has(taskKey(value));
 const excluded=value=>nonChatTasks.has(taskKey(value));
-function supportsChat(item,name=item?.id) {
+function supportsChat(item,name=item?.id,requireChatHint=false) {
     if (excluded(item?.type) || excluded(item?.task)) return false;
     const output=[item?.architecture?.output_modalities,item?.output_modalities,item?.modalities?.output,item?.capabilities?.output]
         .find(v=>Array.isArray(v) && v.length);
@@ -190,14 +192,16 @@ function supportsChat(item,name=item?.id) {
         }
     }
     if (blocked) return active.some(v=>chatHints.has(taskKey(v)));
-    // A runtime alias or generic "llm" type can mask a dedicated embedding or media model.
-    if ((!output && active.some(excluded)) || isNonChatName(name) || isNonChatName(item?.display_name)) {
-        return [item?.type,item?.task,...active].some(v=>chatHints.has(taskKey(v)));
+    // A repository's pipeline tag or name can describe only one capability of a hybrid model.
+    if (requireChatHint || excluded(item?.pipeline_tag) || (!output && active.some(excluded)) || isNonChatName(name) ||
+        isNonChatName(item?.display_name) || isNonChatName(item?.alias_of) || isNonChatName(item?.root)) {
+        return [item?.type,item?.task,item?.pipeline_tag,...active].some(v=>chatHints.has(taskKey(v)));
     }
     return true;
 }
 
 // The language layers can differ from vision, draft weights and KV cache precision.
+const languageLayer=new RegExp(rules.languageLayerPattern);
 function layerPrecisions(info) {
     // A default MLX mode may coexist with a complete per-layer quantization_config.
     for (const q of [info.quantization,info.quantization_config,info.text_config?.quantization,info.text_config?.quantization_config]) {
@@ -215,7 +219,7 @@ function mixedLayers(settings,allowInline=false) {
     let count=0;
     for (const key in layers) {
         if (++count>65536) return;
-        if (key.length>256 || !/^(?:(?:model\.)?(?:language_model\.)?layers|transformer\.(?:h|blocks))\.[0-9]+\./.test(key)) continue;
+        if (key.length>256 || !languageLayer.test(key)) continue;
         const raw=inline ? layers[key]?.mode:layers[key]?.quant_algo;
         if (typeof raw!=='string' || raw.length>32) continue;
         const format=raw.toUpperCase();

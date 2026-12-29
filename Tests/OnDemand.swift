@@ -29,7 +29,43 @@ import Foundation
         print("Image titles, file names, repository IDs, overlapping text IDs and ambiguous quantizations OK")
     }
 
+    static func adaptiveRouting(_ prefs:UserDefaults)throws {
+        let data=try Data(contentsOf:URL(fileURLWithPath:"Tests/one-routing.json"))
+        for row in try JSONSerialization.jsonObject(with:data) as! [Object] {
+            let base=LocalModel(backend:.ollama,name:"base",size:100,maxContext:row["baseLimit"] as? Int ?? 8192,
+                capabilities:row["tools"] as? Bool==true ? ["文本","工具","思考"]:["文本"])
+            let light=LocalModel(backend:.ollama,name:"light",size:row["lightSize"] as? Int64 ?? 50,maxContext:4096)
+            let fast=LocalModel(backend:.ollama,name:"fast",size:120,maxContext:32768,
+                                capabilities:row["fastTools"] as? Bool==true ? ["文本","工具"]:["文本"])
+            let models=[base,light,fast]
+            prefs.set(row["saved"],forKey:base.contextKey)
+            defer {prefs.removeObject(forKey:base.contextKey)}
+            let rates=row["speeds"] as? [Double]
+            let photo=LocalModel(backend:.image,name:"photo",capabilities:["文生图"])
+            let media=row["afterMedia"] as? Bool==true
+            let recent=prefs.stringArray(forKey:"recentEngines")
+            if media {prefs.set([photo.id,base.id],forKey:"recentEngines")}
+            defer {if media {prefs.set(recent,forKey:"recentEngines")}}
+            let routing=LocalRouting(current:media ? photo:base,models:media ? [light,fast,base,photo]:models,preferences:prefs,
+                isReady:row["ready"] as? Bool==true,actualContext:row["actual"] as? Int,
+                lowMemory:{row["low"] as? Bool==true},speed:{rates?[models.firstIndex(of:$0)!]},
+                prepare:{_,_,_ in nil},record:{_,_ in})
+            let id=row["model"] as? String ?? LANAccess.alias
+            let content=String(repeating:"字",count:row["chars"] as? Int ?? 1)
+            var body:Object=["model":id,"messages":[["role":"user","content":content]]]
+            body.merge(row["body"] as? Object ?? [:]){_,new in new}
+            if let count=row["toolChars"] as? Int {
+                body["input"]=[["type":"custom_tool_call","name":"read","call_id":"a","input":String(repeating:"字",count:count)],
+                               ["type":"custom_tool_call_output","call_id":"a","output":"ok"],["role":"user","content":"next"]]
+            }
+            let excluded=models.first{$0.name==row["exclude"] as? String}?.id
+            let target=try? routing.target(id,route:row["route"] as? String ?? "/v1/chat/completions",body:body,excluding:excluded)
+            precondition(target?.name==row["pick"] as? String,"\(row["case"]!): \(target?.name ?? "-")")
+        }
+    }
+
     static func modalities(_ prefs:UserDefaults)throws {
+        try adaptiveRouting(prefs)
         let one=LANAccess.alias,chat="/v1/chat/completions"
         let text=LocalModel(backend:.ollama,name:"text",capabilities:["text","tools"])
         let vision=LocalModel(backend:.ollama,name:"vision",capabilities:["vision"])
@@ -415,6 +451,58 @@ import Foundation
         return model
     }
 
+    @MainActor static func refreshedQueue(_ preferences:UserDefaults) async throws {
+        let image="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let host=LANHost(ip:"127.0.0.1",mask:"255.0.0.0",interface:"lo0"),key=String(repeating:"a",count:64)
+        let one=LANAccess.alias,atlas=LocalModel(backend:.compatible,name:"Atlas",capabilities:["文本","视觉"])
+        let vega=LocalModel(backend:.compatible,name:"Vega",capabilities:["文本","视觉"])
+        var text=atlas
+        text.capabilities=["文本"]
+        for remote in [false,true] {
+            for scenario in ["named","automatic","fallback"] {
+                let server=LANServer(),scheduler=EngineScheduler(),blocker=UUID()
+                defer {server.stop()}
+                scheduler.enter(blocker,textModel:nil,on:.main){}
+                var attempts=[String]()
+                func catalog(_ models:[LocalModel])->LocalRouting {
+                    LocalRouting(current:models[0],models:models,preferences:preferences,prepare:{item,_,_ in
+                        attempts.append(item.name)
+                        if scenario=="fallback" && item.id==atlas.id {throw EngineStartFailure()}
+                        return nil // Observe the selected target without starting a model.
+                    },record:{_,_ in preconditionFailure("Rejected request was counted")})
+                }
+                let initial=catalog([atlas]),base:String
+                if remote {
+                    base=try server.start(host:host,backendPort:1,model:one,verifier:LANVerifier(key),
+                        one:true,scheduler:scheduler,routing:initial,onUsage:{_ in},onLoss:{}).url
+                }else{
+                    let port=try freePort(0)
+                    try server.startLocal(port:port,backendPort:1,name:atlas.name,model:atlas.name,ollama:false,
+                                          unified:true,scheduler:scheduler,routing:initial,onUsage:{_ in})
+                    base="http://127.0.0.1:\(port)/v1"
+                }
+                var request=URLRequest(url:URL(string:base+"/chat/completions")!)
+                request.httpMethod="POST"
+                request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+                if remote {request.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")}
+                let part:Object=["type":"image_url","image_url":["url":"data:image/png;base64,"+image]]
+                var body:Object=["model":one,"messages":[["role":"user","content":[part]]]]
+                if scenario=="named" {body["text_model"]=atlas.name}
+                request.httpBody=try JSONSerialization.data(withJSONObject:body)
+                let task=Task {try await URLSession.shared.data(for:request)}
+                for _ in 0..<200 where !server.activity.local {try await Task.sleep(for:.milliseconds(5))}
+                guard server.activity.local,attempts.isEmpty else{throw Issue("Missing queued request \(remote) \(scenario)")}
+                server.updateRouting(catalog([scenario=="fallback" ? atlas:text,vega]),unified:true)
+                scheduler.leave(blocker)
+                let (_,response)=try await task.value
+                let expected=scenario=="named" ? []:scenario=="automatic" ? [vega.name]:[atlas.name,vega.name]
+                guard attempts==expected,(response as? HTTPURLResponse)?.statusCode==(scenario=="named" ? 404:503)
+                else{throw Issue("Wrong refreshed target \(remote) \(scenario) \(attempts)")}
+            }
+        }
+        print("Local and LAN revalidation of queued, pinned and fallback requests OK")
+    }
+
     @MainActor static func main() async throws {
         let root=URL(fileURLWithPath:CommandLine.arguments[1])
         let domain="local.mooebing.glimmer.routing."+UUID().uuidString
@@ -422,6 +510,7 @@ import Foundation
         try imageNames(defaults)
         try modalities(defaults)
         try videoSelection(defaults)
+        try await refreshedQueue(defaults)
         let config=root.appendingPathComponent(UUID().uuidString+".json")
         let client=#"{"providers":{"glimmer":{"settings":{"baseURL":"http://127.0.0.1:11744/v1"},"models":{"chat":{"modelID":"Glimmer One"},"image":{"modelID":"Glimmer One","type":"image"}}}}}"#
         try Data(client.utf8).write(to:config)
@@ -797,7 +886,7 @@ import Foundation
         try await wait("One LAN statistics"){calls(image,"lan")==1 && calls(secondImage,"lan")==1 && calls(textModel,"lan")==previousLAN[textModel.id,default:0]+2}
         try check(m.unifiedAccess && m.oneSharing.id==listener && m.oneSharing.access?.url==remote,"One LAN listener changed")
         try check(await ids(remote,token)==[one],"One LAN leaked catalog")
-        for localFirst in [true,false] {
+        for (localFirst,replaced) in [(true,true),(true,false),(false,false)] {
             let marker=temp.appendingPathComponent("finish")
             try fm.removeItem(at:marker)
             let active=Task {try await picture(body,base:localFirst ? local:remote,key:localFirst ? nil:token)}
@@ -817,9 +906,19 @@ import Foundation
             try check(!m.generating && m.draft=="keep this draft","Conversation displaced the queued model change")
             m.draft=""
             try check(await ids(remote,token)==[one],"Queued switch blocked discovery")
+            // Publish the same catalog change as a completed refresh while the text request waits.
+            guard let index=m.models.firstIndex(where:{$0.id==textModel.id}) else{throw Issue("Missing queued text model")}
+            let original=m.models[index]
+            if replaced {m.models[index].size+=1}
+            else {m.models[index].modelName="Updated display title"}
             try Data().write(to:marker)
             try check(await active.value==200,"Cross-listener image response")
             let code=try await queued.value
+            m.models[index]=original
+            if replaced {
+                try check(code==503 && m.selected?.isImage==true,"Queued request switched to replacement weights")
+                continue
+            }
             try check(code==200 && m.selected?.id==textModel.id,"Queued One text returned \(code)")
         }
         try await wait("Cancelled request excluded from usage"){calls(textModel,"lan")==previousLAN[textModel.id,default:0]+3}
@@ -956,6 +1055,60 @@ import Foundation
         }
         m.stop()
         try await wait("Final cleanup"){m.phase == .off}
+        // The first choice disappeared after discovery. Named requests must still fail.
+        m.models=[a,b,image,secondImage]
+        m.apply(a)
+        let localA=calls(a),localB=calls(b)
+        try Data("invalid".utf8).write(to:second,options:.atomic)
+        try check(await chat(one,local)==503 && m.selected?.id==a.id,"Corrupt weights silently switched")
+        try await wait("Corrupt GGUF released"){m.phase == .off}
+        try fm.removeItem(at:second)
+        try check(await chat(one,local,hint:a.name)==503 && m.selected?.id==a.id,"Named text silently switched")
+        try await wait("Pinned failure released"){m.phase == .off}
+        try check(await chat(one,local)==200 && m.selected?.id==b.id,"Automatic cold start did not use the spare")
+        try await wait("Fallback local usage"){calls(a)==localA && calls(b)==localB+1}
+        try fm.copyItem(at:first,to:second)
+        m.setSharing(true,one:true)
+        try await wait("Fallback share"){m.oneSharing.access != nil}
+        guard let url=m.oneSharing.access?.url,let auth=await m.shareKeyForCopy(one:true) else{throw Issue("No fallback listener")}
+        let remoteA=calls(a,"lan"),remoteB=calls(b,"lan")
+        m.testIdleDelay = .milliseconds(150)
+        m.setIdleEnabled(false)
+        m.setIdleEnabled(true)
+        try await wait("Idle before fallback"){m.sleeping && m.process==nil}
+        m.testIdleDelay = .seconds(30)
+        try fm.removeItem(at:first)
+        try check(await chat(one,url,"invalid")==401 && m.sleeping,"Invalid key triggered fallback")
+        try check(await chat(one,url,auth)==200 && m.selected?.id==a.id,"LAN did not recover from failed wake")
+        try await wait("Fallback network usage"){calls(a,"lan")==remoteA+1 && calls(b,"lan")==remoteB}
+        defaults.set([image.id],forKey:"recentEngines")
+        defaults.set(["size":"512x512"],forKey:"imageOptions."+image.usageID)
+        m.models=[a,b,image,secondImage]
+        try fm.removeItem(at:URL(fileURLWithPath:image.path))
+        let originalLAN=calls(image,"lan"),backupLAN=calls(secondImage,"lan")
+        try check(await picture(["model":one,"image_model":image.name,"prompt":"x"],base:url,key:auth)==503 &&
+                  m.selected?.id==a.id,"Explicit image switched after preflight failure")
+        try check(await picture(body,base:url,key:auth)==200 && m.selected?.id==secondImage.id,"Image fallback or spare defaults")
+        try await wait("Fallback image usage"){calls(image,"lan")==originalLAN && calls(secondImage,"lan")==backupLAN+1}
+        try check(m.localAPIURL==local && m.oneSharing.access?.url==url,"Fallback moved a listener")
+        m.setSharing(false,one:true)
+        m.stop()
+        try await wait("Stop spare"){m.phase == .off}
+        print("One startup fallback, idle recovery, pinned IDs, authorization, media defaults and metering OK")
+        try fm.copyItem(at:second,to:first)
+        m.readMemory={.normal}
+        m.models=[a,b]
+        m.apply(a)
+        for _ in 0..<3 {
+            m.usage.record(UsageCount(calls:1,reported:1,output:12,timedTokens:12,seconds:1),model:a)
+            m.usage.record(UsageCount(calls:1,reported:1,output:40,timedTokens:40,seconds:1),model:b,lan:true)
+        }
+        try check(await chat(one,local)==200 && m.selected?.id==b.id,"Cold routing ignored faster model")
+        try check(await chat(one,local,hint:a.name)==200 && m.selected?.id==a.id,"Faster model overrode named ID")
+        try check(await chat(one,local)==200 && m.selected?.id==a.id,"Performance displaced a ready model")
+        m.stop()
+        try await wait("Stop adaptive choice"){m.phase == .off}
+        print("Cold history selection, pinned and warm model continuity OK")
         m.disableRouting()
         do {
             _=try await ids(local)

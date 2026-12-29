@@ -11,27 +11,32 @@ const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
 const {Activation,launchChild,stopChild,memoryPressure,waitForRelease,cancelIdle,resetIdle}=require('./lifecycle.cjs');
 const {OneQueue}=require('./scheduler.cjs');
+const {matchesSource}=require('./model-routing.cjs');
 const {ViewState}=require('./view-state.cjs');
 const strata=require('./strata.cjs');
-const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,detectTags,exactQuant,entry,entryID,cleanName,isEngineName,validModelTitle,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
-const {ggufHeader,inspectOllamaWeight,inspectGGUF,auxiliary}=require('./gguf.cjs');
+const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,detectTags,exactQuant,entry,entryID,cleanName,isEngineName,isNonChatName,validModelTitle,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
+const {ggufHeader,inspectOllamaWeight,inspectGGUF,auxiliary,pairVision}=require('./gguf.cjs');
 const images=require('./images.cjs');
 const direct=require('./engines.cjs');
 const {locations,localPath}=require('./discovery.cjs');
-const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,network,sharePort,outputLimitMessage}=require('./lan.cjs');
-const {UsageBook,ReplyUsage}=require('./usage.cjs');
+const {LANShare,openLocal,RequestError,NoticeError,EngineUnavailable,StartupError,generationIdleMs,videoIdleMs,alias,network,sharePort,outputLimitMessage}=require('./lan.cjs');
+const {UsageBook,ReplyUsage,routingKey}=require('./usage.cjs');
 const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
-const catalogVersion=9;
+const catalogVersion=10;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
-const {selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
+const {ServiceChats,replacedWeights,selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,apiWeightSize,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
 const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
 const fileEngines=new Set(['InferSSD','Basalt-Ada','mistral.rs']);
 const saveError = '未能保存模型偏好，请检查应用数据目录权限。';
 const authVariables=new Map([['polystrata','STRATA_API_KEY'],['projectmaya','MAYA_API_KEY'],
     ['basalt-ada','BASALT_ADA_API_KEY'],['inferssd','LLAMA_API_KEY']]);
+// Only classify failures during engine preparation. Catalog, authorization,
+// cancellation, port and busy errors must never trigger another model.
+const failedEngine=e=>e instanceof EngineUnavailable || e?.statusCode===500 || e?.statusCode===507 ||
+    e?.constructor===Error && !e.statusCode && (!e.code || ['ENOENT','ENOMEM'].includes(e.code));
 const validServiceKey=value=>typeof value==='string' && /^[!-~]{1,4096}$/.test(value);
 const {serviceStatus,serviceActivity,loadedService,acquireService,unloadControlled}=require('./service-control.cjs');
 // Only display our own short messages, never file paths or raw service errors.
@@ -108,6 +113,7 @@ function folderCovers(folder,file) {
 }
 
 async function diskModels(roots, active, home, env, indexed, incomplete, installed) {
+    const projectorFolders=new Map();
     const entries = new Map(), visited = new Set(), seenFiles = new Set();
     // A manual addition should not validate weights in every other Strata library.
     const folder=!indexed && await fsp.realpath(roots[0]).catch(()=>null);
@@ -182,6 +188,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
                 entries.set(variant.id,variant);
             }
         }
+        if (m?.backend===GG) await pairVision(m,active,projectorFolders);
         if (m) {seenFiles.add(identity);entries.set(m.id,m);}
     }
     async function walk(dir, depth, manifests) {
@@ -274,12 +281,29 @@ function replaceTechnical(target,source) {
     }
 }
 
+async function launchGGUF(item,signal) {
+    const message='找不到完整的 GGUF 文件，请刷新模型列表。';
+    const fresh=await inspectGGUF(item.path,()=>!signal.aborted).catch(error=>{
+        signal.throwIfAborted();
+        // Only a missing local file or shard is eligible for One's startup retry.
+        if (error.code==='ENOENT' && localPath(item.path)) throw new EngineUnavailable(message);
+    });
+    signal.throwIfAborted();
+    if (!fresh) throw new NoticeError(message);
+    if (item.backend===GG) await pairVision(fresh,()=>!signal.aborted);
+    signal.throwIfAborted();
+    return fresh;
+}
+
 function conversationId(item) {
-    const digest=item?.manifest?.digest;
+    const digest=item?.digest || item?.manifest?.digest;
     // Usage may also be linked by size. Sharing a private conversation requires the exact manifest.
-    const disk=item?.backend===OL ? item.id:item?.backend===LIVE && item.digest===digest && item.usageID;
-    if (!disk || !/^[0-9a-f]{64}$/.test(digest)) return item?.id;
-    return createHash('sha256').update(disk+'\0'+digest).digest('hex');
+    const linked=item?.backend===LIVE && item.digest===item.manifest?.digest && item.usageID;
+    const service=item?.backend===LIVE;
+    if (!service && item?.backend!==OL) return item?.id;
+    const revision=/^[0-9a-f]{64}$/.test(digest) ? digest:service && item.size && 'bytes:'+item.size;
+    if (!revision) return item.id;
+    return createHash('sha256').update((linked && revision===digest ? linked:item.id)+'\0'+revision).digest('hex');
 }
 
 // Only the exact manifest can authorize reusing another process or falling back to disk.
@@ -345,6 +369,7 @@ class Backend {
         this.recent=Array.isArray(saved?.recentModels) ? saved.recentModels.filter(id=>typeof id==='string').slice(0,12):[];
         this.connectOnInit=saved?.autoConnect===true && this.lastId;
         this.histories=new Map();
+        this.serviceChats=new ServiceChats();
         this.albums=new Map();
         try {images.History.cleanSessions(dataDir);} catch {} // Retry inaccessible remnants on next launch.
         this.revision=0;
@@ -363,10 +388,11 @@ class Backend {
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
             Array.isArray(m.badges) && Array.isArray(m.capabilities))
             ? saved.catalog:null;
-        const engineOnly=m=>m.backend===API ? isEngineName(m.name) && !validModelTitle(m.modelName) :
+        const excluded=m=>m.backend===GG ? isNonChatName(m.modelName) :
+            m.backend===API ? isEngineName(m.name) && !validModelTitle(m.modelName) :
             (m.backend===LM || m.backend===LIVE) && !(Number.isSafeInteger(m.size) && m.size>0) && isEngineName(m.name);
         // Unchanged arrays stay linked to the preferences cache, avoiding a full rewrite on every launch.
-        const catalog=cached?.some(engineOnly) ? cached.filter(m=>!engineOnly(m)):cached;
+        const catalog=cached?.some(excluded) ? cached.filter(m=>!excluded(m)):cached;
         if (catalog && saved.catalogVersion!==catalogVersion) this.upgradeFrom=saved.catalogVersion ?? 0;
         if (catalog) for (const item of catalog) {
             // Older scanners could persist only the first part of a hyphenated label.
@@ -751,9 +777,35 @@ class Backend {
             item.maxContext=contextLimit(show.model_info) ?? item.maxContext;
         }
     }
+    async confirmedServiceRevision(current,fresh,studioRows) {
+        // /api/tags can change while the old weights are still resident. Check only
+        // the connected server, never a private worker or another same-name service.
+        const track=this.track;
+        if (track?.item!==current || track.child || this.s.sleeping || track.port!==fresh.servicePort) return;
+        if (current.backend===LM) {
+            // Studio may list another installed variant while our instance is still running.
+            if (!track.instance || !replacedWeights(current,fresh)) return;
+            const rows=studioRows.filter(m=>m?.servicePort===track.port && m.key===current.name);
+            if (rows.length!==1 || !Array.isArray(rows[0].loaded_instances)) return;
+            const matches=rows[0].loaded_instances.filter(m=>m?.id===track.instance);
+            if (matches.length===1) return matches[0].config || {};
+            return;
+        }
+        if (current.backend!==LIVE || current.digest===fresh.digest || !/^[a-f0-9]{64}$/.test(fresh.digest)) return;
+        const ps=await request(track.port,'/api/ps',null,{timeout:1500,signal:track.signal}).catch(()=>null);
+        if (!Array.isArray(ps?.models) || ReplyUsage.hasError(ps)) return;
+        const rows=ps.models.filter(m=>m?.name===fresh.name || m?.model===fresh.name);
+        if (rows.length!==1 || rows[0].remote_host || rows[0].remote_model || digestOf(rows[0])!==fresh.digest) return;
+        await this.serviceDetails(fresh);
+        return rows[0];
+    }
     mediaDefaults(item) {
         const settings=images.savedOptions(this.imageSettings.get(item.id),item);
         return images.video(item) ? settings:settings.size;
+    }
+    preferredContext(item,options=contextOptions(item?.maxContext)) {
+        const saved=this.contexts.get(item?.usageID || item?.id) ?? this.contexts.get(item?.id);
+        return options.includes(saved) ? saved:options.at(-1);
     }
     restoreContext(item) {
         const s=this.s;
@@ -763,29 +815,22 @@ class Backend {
             return;
         }
         const options=s.contextOptions=contextOptions(item?.maxContext);
-        const saved=this.contexts.get(item?.usageID || item?.id) ?? this.contexts.get(item?.id);
-        s.context=options.includes(saved) ? saved:options.at(-1);
+        s.context=this.preferredContext(item,options);
     }
     remember(item,persist=true) {
         this.lastId=item?.id;
         this.lastName=item?.name;
         if (persist) this.save();
     }
-    apply(item,persist=true,request=false,entries) {
+    chatID(item) {
+        return this.serviceChats.observe(item) ?? conversationId(item);
+    }
+    switchConversation(item) {
         const s=this.s;
-        if (item && s.unifiedAccess && this.lan?.snapshot) this.lan.item=item;
-        else if (this.lan && this.lan.item.id!==item?.id) this.closeShare(s.unifiedAccess);
-        this.usage.cancelQueries();
         if (s.selected && !this.album && s.turns.length) this.histories.set(s.conversationId,s.turns);
         if (this.album && !this.album.items.length && !this.album.pending.size && !fs.existsSync(this.album.dir))
             this.albums.delete(s.selected.id);
-        s.selected=item || null;
-        s.conversationId=conversationId(item);
-        // A client switching engines cannot turn on sharing or grant a new model LAN access.
-        s.shareEnabled=this.sharedModels.has(item?.id) && (s.unifiedAccess || !request || s.shareEnabled);
-        this.networkError=this.oneNetworkError='';
-        s.shareError=s.oneShareError='';
-        s.shareKeyError=s.oneShareKeyError='';
+        s.conversationId=this.chatID(item);
         this.album=null;
         if (images.enabled(item)) {
             this.album=this.albums.get(item.id) || new images.History(path.dirname(this.path),item.id);
@@ -795,6 +840,19 @@ class Backend {
         this.histories.delete(s.conversationId);
         // Old releases saved images on disk. Keep explicit cleanup available without reopening them.
         s.imageHistory=!!this.album && !s.turns.length && this.album.hasFiles();
+    }
+    apply(item,persist=true,request=false,entries) {
+        const s=this.s;
+        if (item && s.unifiedAccess && this.lan?.snapshot) this.lan.item=item;
+        else if (this.lan && this.lan.item.id!==item?.id) this.closeShare(s.unifiedAccess);
+        this.usage.cancelQueries();
+        this.switchConversation(item);
+        s.selected=item || null;
+        // A client switching engines cannot turn on sharing or grant a new model LAN access.
+        s.shareEnabled=this.sharedModels.has(item?.id) && (s.unifiedAccess || !request || s.shareEnabled);
+        this.networkError=this.oneNetworkError='';
+        s.shareError=s.oneShareError='';
+        s.shareKeyError=s.oneShareKeyError='';
         s.actualContext=null;
         s.error='';
         this.restoreContext(item);
@@ -832,7 +890,7 @@ class Backend {
         const active=()=>ticket===this.revision;
         this.push({scanning:true,error:''});
         try {
-            let models,entries,notice='',folders=this.s.folders;
+            let models,entries,notice='',folders=this.s.folders,studioRows=[];
             let missingStrata=false;
             const installed=apiPort || remove ? {}:await direct.discover(this.home,this.env);
             if (!apiPort && !remove) installed.InferSSD=await infer.discover(this.home,this.env);
@@ -897,6 +955,7 @@ class Backend {
                 ]);
                 if (!active()) return;
                 models=combine(files,ollama,studioModels,apis,this.s.models,recheck);
+                studioRows=studioModels.models;
                 const aliases=await this.fileAliases(models,apis.models,await found,entries);
                 if (!active()) return;
                 const replacement=aliases.get(this.lastId);
@@ -936,25 +995,66 @@ class Backend {
                 return true;
             }
             if (running) {
-                // Active requests and sharing hold this object. Update only display metadata of
-                // the same source, and keep the loaded row even when its listing disappears.
-                const item=this.s.selected;
-                const same=m=>m.id===item.id || (m.backend===item.backend && m.name===item.name && m.owner===item.owner &&
-                    item.servicePort && m.servicePort===item.servicePort);
+                const current=this.s.selected;
+                const endpoint=m=>m.backend===current.backend && m.name===current.name && m.owner===current.owner &&
+                    current.servicePort && m.servicePort===current.servicePort && m.apiEngine===current.apiEngine;
+                const same=m=>m.id===current.id || endpoint(m);
                 const fresh=models.find(same);
-                if (fresh && fresh.servicePort===item.servicePort && fresh.size===item.size &&
-                    fresh.owner===item.owner && fresh.digest===item.digest && fresh.manifest?.digest===item.manifest?.digest) {
+                let item=current;
+                const api=fresh && current.backend===API && endpoint(fresh);
+                const resident=fresh && endpoint(fresh) && await this.confirmedServiceRevision(current,fresh,studioRows);
+                if (!active()) return;
+                if (api || resident || (fresh && fresh.size===current.size && fresh.ggufProjector===current.ggufProjector && matchesSource(fresh,current))) {
                     if (recheck.has(fresh)) await this.serviceDetails(fresh,recheck.get(fresh));
                     if (!active()) return;
+                    const priorLimit=current.maxContext;
+                    let changed=false;
+                    if (resident) {
+                        changed=true;
+                        item={...fresh,id:current.id,scoped:current.scoped};
+                    } else if (api) {
+                        // The same wire ID can be reloaded with other weights. Sparse listings alone prove nothing.
+                        changed=replacedWeights(current,fresh);
+                        item=changed ? {...fresh,id:current.id,scoped:current.scoped,usageID:current.usageID} :
+                            {...current,digest:current.digest || fresh.digest,size:current.size || fresh.size};
+                    }
                     if (fresh.path || fresh.format || hasPrecision(fresh) || fresh.detectedTags) replaceTechnical(item,fresh);
                     if (fresh.modelName) item.modelName=fresh.modelName;
                     else if (fresh.path) delete item.modelName;
                     if (fresh.capabilities.length) item.capabilities=fresh.capabilities;
+                    if (!item.path && validLimit(fresh.maxContext)) item.maxContext=fresh.maxContext;
+                    if (priorLimit!==item.maxContext) this.restoreContext(item);
+                    // A training limit alone cannot replace the context reported by the active instance.
+                    if (api || resident) {
+                        if (fresh.serviceContext) item.serviceContext=fresh.serviceContext;
+                        if (routingKey(item)===routingKey(current)) {
+                            replaceTechnical(current,item);
+                            item=Object.assign(current,item);
+                        }
+                        // In-flight replies and queued clients must retain the version they started with.
+                        if (this.s.conversationId!==this.chatID(item))
+                            this.switchConversation(item);
+                        this.s.selected=item;
+                        if (this.lan?.item===current) this.lan.item=item;
+                        if (this.track?.item===current) {
+                            this.track.item=item;
+                            if (resident) {
+                                // An externally loaded replacement is not ours to unload.
+                                this.track.loaded=false;
+                                this.s.borrowed=this.track.borrowed=true;
+                                this.s.readySince=null;
+                                this.s.actualContext=this.track.actual=validLimit(resident.context_length) ? resident.context_length:null;
+                                this.armIdle(this.track);
+                            } else if (!this.s.sleeping && (fresh.serviceContext || changed))
+                                this.s.actualContext=this.track.actual=item.serviceContext ?? null;
+                        }
+                    }
                 }
                 readMetadata(item);
                 const index=fresh ? models.indexOf(fresh):this.s.models.indexOf(item);
                 models=models.filter(m=>!same(m) && m.id!==item.usageID && m.usageID!==item.id);
                 models.splice(index,0,item);
+                this.serviceChats.refresh(models);
                 this.s.models=models;
                 if (notice) this.s.error=notice;
                 this.save(true);
@@ -985,9 +1085,10 @@ class Backend {
                 if (!active()) return;
             } while (prior!==this.s.selected);
             this.s.folders=folders;
+            this.serviceChats.refresh(models);
             this.s.models=models;
             this.s.catalogReady=true;
-            if (this.s.selected?.id!==next?.id || this.s.conversationId!==conversationId(next)) this.apply(next,false,false,entries);
+            if (this.s.selected?.id!==next?.id || this.s.conversationId!==this.chatID(next)) this.apply(next,false,false,entries);
             else if (next) {
                 this.s.selected=next;this.restoreContext(next);
                 this.s.endpoint='http://'+HOST+':'+this.portFor(next,this.clientFor(next,entries));
@@ -1031,10 +1132,12 @@ class Backend {
         } else {
             args=['--host',HOST,'--port',String(track.port),'--offline','-m',item.path,'--alias',item.name,
                 '-c',String(ctx),'-np','1'];
+            if (plan.fresh?.ggufProjector) args.push('--mmproj',plan.fresh.ggufProjector);
         }
         const child=launchChild(track,exe,args,{env,cwd:plan.cwd || path.dirname(exe),
             stdio:image ? ['pipe','pipe','ignore']:profileEngines.has(item.backend) ? ['pipe','ignore','ignore']:'ignore'},code=>{
             if (this.track!==track) return;
+            track.engineExited=typeof code==='number' || code===null || failedEngine(code);
             this.s.error=(code>>>0)===0xc0000135 ?
                 '缺少运行依赖，请检查 Visual C++ x64 运行库。' : profileEngines.has(item.backend) ?
                 item.backend+' 启动失败 请检查组件和可用内存' :
@@ -1050,7 +1153,7 @@ class Backend {
                 const line=child.stdout.read('GLIMMER_PORT=00000\n'.length);
                 if (!line && !child.stdout.destroyed && Date.now()<portDeadline) continue;
                 const port=Number(/^GLIMMER_PORT=(\d{5})\n$/.exec(line?.toString('latin1'))?.[1]);
-                if (!portsAPI.valid(port) || port===track.clientPort) throw new NoticeError('未收到有效的引擎端口');
+                if (!portsAPI.valid(port) || port===track.clientPort) throw new EngineUnavailable('未收到有效的引擎端口');
                 track.port=port;
                 child.stdout.resume();
             }
@@ -1077,10 +1180,10 @@ class Backend {
                 }
                 const model=ok.data.find(m=>m?.id===(track.instance || item.name) && !m.alias_of);
                 if (!model) throw new NoticeError('引擎返回的模型与所选模型不符');
-                if (!localChat(model)) throw new NoticeError('模型加载失败 请检查模型格式和可用内存');
+                if (!localChat(model)) throw new EngineUnavailable('模型加载失败 请检查模型格式和可用内存');
                 const activity=serviceActivity(model);
                 if (activity==='pending') continue;
-                if (activity==='unloaded' && item.backend==='mistral.rs') throw new NoticeError('引擎未加载所选模型');
+                if (activity==='unloaded' && item.backend==='mistral.rs') throw new EngineUnavailable('引擎未加载所选模型');
                 if (activity==='invalid') throw new NoticeError('未确认引擎模型状态');
                 readMetadata(item,model);
                 track.actual=[model.context_length,model.meta?.n_ctx,model.max_model_len].find(validLimit) ||
@@ -1089,7 +1192,7 @@ class Backend {
                 if (!Array.isArray(ok.data) || !ok.data.length) continue;
                 const model=ok.data.find(m=>m?.id===item.name && !m.alias_of);
                 if (!model) throw new NoticeError('引擎返回的模型与所选模型不符');
-                if (!localChat(model)) throw new NoticeError('模型加载失败 请检查模型配套文件');
+                if (!localChat(model)) throw new EngineUnavailable('模型加载失败 请检查模型配套文件');
                 const activity=serviceActivity(model);
                 if (activity==='pending') continue;
                 if (activity==='invalid') throw new NoticeError('未确认引擎模型状态');
@@ -1100,7 +1203,7 @@ class Backend {
             }
             return;
         }
-        throw new NoticeError('本机推理引擎启动超时。');
+        throw new EngineUnavailable('本机推理引擎启动超时。');
     }
     // Both the catalogue and a subsequent launch must be able to prove the file identity.
     async fileService(models,signal,found,entries) {
@@ -1165,8 +1268,8 @@ class Backend {
                 (item.videoSizes && JSON.stringify(item.videoSizes)!==JSON.stringify(fresh.videoSizes)))
                 throw new NoticeError(images.video(item)?'视频模型文件已变更 请刷新模型列表':'图片模型文件已变更 请刷新模型列表');
             const plan=await images.runtime(this.home,this.env,images.runtimeKey(item),signal,fresh);
-            if (!plan && images.video(item)) throw new NoticeError('视频模型需要 Diffusers 和 PyAV');
-            if (!plan) throw new NoticeError(item.backend==='Diffusers'?'未找到可用的 Diffusers 环境':'未找到 Python 或 sd-cli');
+            if (!plan && images.video(item)) throw new EngineUnavailable('视频模型需要 Diffusers 和 PyAV');
+            if (!plan) throw new EngineUnavailable(item.backend==='Diffusers'?'未找到可用的 Diffusers 环境':'未找到 Python 或 sd-cli');
             return {...plan,fresh};
         }
         if (managed.has(item.backend)) {
@@ -1174,9 +1277,9 @@ class Backend {
             const installed=item.backend==='InferSSD' ? {InferSSD:await infer.discover(this.home,this.env)}:
                 await direct.discover(this.home,this.env);
             signal.throwIfAborted();
-            if (!installed[item.backend]) throw new NoticeError('未找到 '+item.backend+' 引擎 请检查安装位置');
+            if (!installed[item.backend]) throw new EngineUnavailable('未找到 '+item.backend+' 引擎 请检查安装位置');
             const active=()=>!signal.aborted;
-            const gguf=/\.gguf$/i.test(item.path) ? await inspectGGUF(item.path,active).catch(()=>null):null;
+            const gguf=/\.gguf$/i.test(item.path) ? await launchGGUF(item,signal):null;
             const engine=item.backend==='InferSSD'?infer:direct;
             const plan=await engine.inspect(item.path,installed,gguf,active,item.backend);
             signal.throwIfAborted();
@@ -1189,7 +1292,7 @@ class Backend {
             }
             if (item.backend==='mistral.rs' && !await direct.supportsMistral(plan,this.env,signal)) {
                 signal.throwIfAborted();
-                throw new NoticeError('请更新 mistral.rs 命令行引擎');
+                throw new EngineUnavailable('请更新 mistral.rs 命令行引擎');
             }
             return {...plan,fresh};
         }
@@ -1212,8 +1315,11 @@ class Backend {
             return plan;
         }
         if (item.backend===GG) {
-            const fresh=await inspectGGUF(item.path,()=>!signal.aborted).catch(()=>null);
-            if (!fresh) throw new NoticeError('找不到完整的 GGUF 文件，请刷新模型列表。');
+            const pinned=this.activating?.item===item;
+            const fresh=await launchGGUF(item,signal);
+            // Manual launches can refresh a replaced file. A queued API request must keep its scanned source.
+            if (pinned && item.size && fresh.size!==item.size)
+                throw new NoticeError('模型文件已变更 请刷新模型列表');
             const existing=await this.runningFile(item,signal);
             if (existing) return {...existing,fresh};
             return {exe:findEngine(GG,this.resources,this.env),fresh};
@@ -1222,7 +1328,8 @@ class Backend {
         if (item.backend===API) {
             const found=await portsAPI.listeners();
             signal.throwIfAborted();
-            const matches=m=>m.id===item.name && catalogChat(m) && (item.owner===undefined || apiOwner(m)===item.owner);
+            const matches=m=>m.id===item.name && catalogChat(m) && (item.owner===undefined || apiOwner(m)===item.owner) &&
+                (!item.digest || item.digest===digestOf(m)) && (!item.size || item.size===apiWeightSize(m));
             const service=async (meta,listing)=>{
                 const port=meta.servicePort;
                 if (llamaAPI(item.apiEngine) && listing.models.length===1 &&
@@ -1251,7 +1358,8 @@ class Backend {
         const kind=studio?'studio':'ollama';
         const matches=m=>{
             if (m.remote_host || m.remote_model) return false;
-            if (studio) return m.key===item.name && m.type==='llm' && (!item.size || item.size===m.size_bytes);
+            if (studio) return m.key===item.name && m.type==='llm' && (!item.size || item.size===m.size_bytes) &&
+                (!item.digest || item.digest===digestOf(m));
             if (m.name!==item.name || m.size!==item.size || !ollamaCompletion(m)) return false;
             const digest=disk ? item.manifest?.digest:item.digest;
             return digest ? digest===digestOf(m):!disk;
@@ -1369,6 +1477,7 @@ class Backend {
         signal.throwIfAborted();
         if (plan.fresh || profileEngines.has(item.backend) && plan.exe) {
             if (plan.fresh) {
+                if (item.backend===GG) item.ggufProjector=plan.fresh.ggufProjector;
                 const {modelName,quant,ggufQuant,detectedTags,layerPrecisions,capabilities,badges,size,maxContext,format}=plan.fresh;
                 Object.assign(item,{modelName,quant,ggufQuant,detectedTags,layerPrecisions,capabilities,badges,size,maxContext,format});
                 if (images.enabled(item)) item.imageLimit=plan.fresh.imageLimit;
@@ -1428,7 +1537,7 @@ class Backend {
             }
             const result=await query('/v1/chat/completions',{model:track.instance || name,messages:[{role:'user',content:'Hi'}],max_tokens:1,stream:false});
             if (!Array.isArray(result.choices) || !result.choices[0] || ReplyUsage.failed(result))
-                throw new NoticeError('模型未能通过聊天测试 请检查引擎');
+                throw new EngineUnavailable('模型未能通过聊天测试 请检查引擎');
         } else if (item.backend===LM) {
             const {meta}=plan;
             readMetadata(item,meta);
@@ -1440,7 +1549,7 @@ class Backend {
                 track.actual=existing.config?.context_length || null;
             } else {
                 const result=await loadModel('/api/v1/models/load',{model:name,context_length:track.ctx});
-                if (!result.instance_id) throw new NoticeError('未能加载 LM Studio 模型。');
+                if (!result.instance_id) throw new EngineUnavailable('未能加载 LM Studio 模型。');
                 track.instance=result.instance_id;
                 track.loaded=true;
                 track.actual=result.load_config?.context_length || track.ctx;
@@ -1449,12 +1558,18 @@ class Backend {
             const show=await query('/api/show',{model:name});
             if (show.remote_host || show.remote_model) throw new NoticeError('仅支持本机模型。');
             if (!ollamaCompletion(show,false))
-                throw new NoticeError('该模型不支持文字对话。');
+                throw new EngineUnavailable('该模型不支持文字对话。');
             readMetadata(item,show);
             updateLimit(contextLimit(show.model_info));
             const running=async()=>{
                 const data=await query('/api/ps');
-                return data.models?.find(m=>m.name===name || m.model===name);
+                const rows=data.models?.filter(m=>m?.name===name || m?.model===name) || [];
+                const expected=item.digest || item.manifest?.digest,actual=rows[0] && digestOf(rows[0]);
+                if (rows.length>1 || (actual && expected && actual!==expected)) {
+                    track.loaded=false;
+                    throw new NoticeError('Ollama 驻留模型与所选版本不符 请刷新列表');
+                }
+                return rows[0];
             };
             let model=!track.child && await running();
             if (model) track.borrowed=true;
@@ -1463,7 +1578,7 @@ class Backend {
                 track.loaded=true;
                 signal.throwIfAborted();
                 model=await running();
-                if (!model) throw new NoticeError('模型未驻留，请检查本机 Ollama。');
+                if (!model) throw new EngineUnavailable('模型未驻留，请检查本机 Ollama。');
             }
             track.actual=model.context_length || null;
         }
@@ -1550,8 +1665,16 @@ class Backend {
         await this.openShare();
     }
     routingSnapshot() {
-        return {models:this.s.models,selected:this.s.selected,one:this.s.unifiedAccess,recent:this.recent,
-            instance:this.track?.instance,ready:this.s.phase==='ready' && !this.s.sleeping};
+        const {selected,models,unifiedAccess,actualContext,phase,sleeping}=this.s;
+        const ready=phase==='ready' && !sleeping;
+        return {models,selected,one:unifiedAccess,recent:this.recent,instance:this.track?.instance,ready,
+            lowMemory:()=>memoryPressure()==='low',speed:m=>this.usage.speed(m),
+            contextLimit:m=>{
+                if (m===selected && ready && validLimit(actualContext)) return actualContext;
+                if (m.backend===API && validLimit(m.serviceContext)) return m.serviceContext;
+                if (m.backend===API || m.backend==='OpenVINO') return m.maxContext;
+                return this.preferredContext(m)*1024;
+            }};
     }
     // A queued One client is not using the engine. Explicit switches and
     // single-model sharing retain their independent authorization boundaries.
@@ -1565,7 +1688,12 @@ class Backend {
         const busy=()=>{throw new RequestError(409,'模型正在使用 请稍后重试');};
         const available=()=>!this.closed && this.track?.item===item && this.s.phase==='ready' && !this.track.signal.aborted;
         signal.throwIfAborted();
-        if (this.closed || !item || !this.s.models.includes(item) ||
+        // A full scan can replace a queued row. Keep its source and usage attribution pinned.
+        if (item && !this.s.models.includes(item)) {
+            const fresh=this.s.models.find(m=>m.id===item.id);
+            item=fresh && matchesSource(fresh,item) && fresh.usageID===item.usageID ? fresh:undefined;
+        }
+        if (this.closed || !item ||
             (remote && (remote!==this.lan || one!==this.s.unifiedAccess ||
                 (item!==this.s.selected && !(one && remote.snapshot && this.s.oneShareEnabled)))))
             throw new RequestError(503,'当前模型不可用');
@@ -1598,7 +1726,7 @@ class Backend {
                 }
                 if (!['off','ready'].includes(this.s.phase) || this.s.generating || this.switchingBlocked(request)) busy();
                 if (!available()) return this.select(item.id,request);
-                if (this.s.sleeping) await this.wake(this.track);
+                if (this.s.sleeping) await this.wakeRequest(this.track);
                 if (!available() || !request.wanted()) return;
                 if (!this.setMode(one,true)) throw new RequestError(503,saveError);
                 await this.openShare();
@@ -1608,7 +1736,7 @@ class Backend {
         }
         signal.throwIfAborted();
         if (!available() || one!==this.s.unifiedAccess) throw new RequestError(503,'模型启动失败 请检查本机引擎');
-        return this.gateway(this.track);
+        return this.gateway(this.track,one);
     }
     start(prepared,automatic=false,request=false) {
         const item=this.s.selected;
@@ -1626,18 +1754,35 @@ class Backend {
         this.push({phase:'starting',error:'',scanning:false,endpoint:'http://'+HOST+':'+track.clientPort});
         track.loading=this.load(track,prepared);
         return track.loading.catch(async error=>{
-            if (track.signal.aborted || this.track!==track) return track.closing;
-            this.s.error=errorText(error);
-            await this.stop(null,true);
+            if (track.signal.aborted || this.track!==track) {
+                if (!track.engineExited) return track.closing;
+                await track.closing;
+            } else {
+                this.s.error=errorText(error);
+                await this.stop(null,true);
+            }
+            if (request && track.one && !this.closed && track.released && this.s.phase==='off' && this.s.selected===item &&
+                (track.engineExited || failedEngine(error))) throw new StartupError(503,'模型启动失败 请检查本机引擎');
         });
+    }
+    async wakeRequest(track,signal) {
+        try {await this.wake(track,signal);}
+        catch (error) {
+            if (track.engineExited) await track.closing;
+            if (!signal?.aborted && !this.closed && track.released && this.s.selected===track.item &&
+                (track.engineExited || !track.signal.aborted && failedEngine(error)))
+                throw new StartupError(502,'本机请求失败。');
+            throw error;
+        }
     }
     // The listeners outlive each engine instance. Read credentials only after the
     // shared wake has finished, since the port, key and Studio ID can all change.
-    gateway(track) {
+    gateway(track,one=false) {
         return {
             upstream:async signal=>{
                 if (track.control && this.s.phase!=='ready') throw new NoticeError('正在停止模型');
-                await this.wake(track,signal);
+                if (one && this.s.sleeping) await this.wakeRequest(track,signal);
+                else await this.wake(track,signal);
                 track.signal.throwIfAborted();
                 return {port:track.port,model:track.instance || track.item.name,key:track.upstreamKey};
             },
@@ -1702,7 +1847,7 @@ class Backend {
             if (track.control) this.watchControl(track);
         } catch (error) {
             if (!track.signal.aborted) {
-                await this.unload(track);
+                track.released=await this.unload(track);
                 if (!track.signal.aborted) this.push({waking:false,error:errorText(error)});
             }
             throw error;
@@ -1773,7 +1918,7 @@ class Backend {
         const owned=track.child || (track.loaded && !track.borrowed);
         const switching=()=>track.next && !this.closed && !this.s.error && this.s.selected===track.item &&
             (!track.next.request || track.next.request.wanted());
-        const released=await this.unload(track);
+        const released=track.released=await this.unload(track);
         if (released && owned && switching()) await waitForRelease(switching);
         this.track=null;
         if (released && switching()) {
@@ -1854,7 +1999,11 @@ class Backend {
                 (!request || request.wanted() && this.s.models.includes(item));
             let plan;
             try {plan=await this.resolveEngine(item,prior ? AbortSignal.any([probe.signal,prior.signal]):probe.signal);}
-            catch (error) {if (current()) throw error;return;}
+            catch (error) {
+                if (!current()) return;
+                if (request?.one && failedEngine(error)) throw new StartupError(502,'本机请求失败。');
+                throw error;
+            }
             finally {if (this.preflight===probe) this.preflight=null;}
             if (!current()) return;
             checkRequests();
@@ -1934,23 +2083,26 @@ class Backend {
     }
     send(input) {
         if (this.s.phase!=='ready' || this.s.generating || typeof input!=='string' || !input.trim()) return;
-        const track=this.track;
+        const track=this.track,item=track.item;
+        const conversation=this.s.conversationId;
+        const current=()=>this.s.conversationId===conversation;
         const chat=new AbortController();
         track.chat=chat;
         const previous=this.s.turns;
         const messages=previous.slice(2-images.messageLimit).concat({role:'user',content:input.trim()});
         const payload={messages,stream:true};
-        const ollama=[OL,LIVE].includes(track.item.backend);
+        const ollama=[OL,LIVE].includes(item.backend);
         const answer={role:'assistant',content:''};
         const replyId=this.s.replyId+1;
         this.push({turns:messages.concat(answer),error:'',generating:true,replyId});
         // Full snapshots bookend the stream. In between, only send new text.
         const usage=new ReplyUsage();
-        let offset=0,pending='',timer,limit=false;
+        let offset=0,pending='',leading='',timer,limit=false;
         const publish=()=>{
             timer=undefined;
             if (chat.signal.aborted) return;
-            this.notify('reply',{replyId,offset,text:pending});
+            // The archived transcript still owns the answer object after a live refresh.
+            if (current()) this.notify('reply',{replyId,offset,text:pending});
             pending='';
             offset=answer.content.length;
         };
@@ -1963,9 +2115,15 @@ class Backend {
             usage.update(obj);
             const choice=obj.choices?.[0];
             if ((choice?.finish_reason ?? obj.done_reason)==='length') limit=true;
-            const text=ollama ? obj.message?.content :
-                choice?.delta?.content ?? (!answer.content ? choice?.message?.content : undefined);
-            if (typeof text==='string' && text && !chat.signal.aborted) {
+            let text=ReplyUsage.messageText(ollama ? obj.message : choice?.delta);
+            // Preserve indentation until the first real delta or a complete replacement message.
+            if (!answer.content && !text.trim()) {
+                leading+=text;
+                const full=ReplyUsage.messageText(choice?.message);
+                text=full.trim() ? full : '';
+            } else if (!answer.content && leading) text=leading+text;
+            if (text && !chat.signal.aborted) {
+                leading='';
                 answer.content+=text;
                 pending+=text;
                 if (!offset) publish();
@@ -1977,6 +2135,7 @@ class Backend {
         const route=ollama?'/api/chat':'/v1/chat/completions';
         track.reply=this.chatUpstream(track).then(({port,model,key})=>{
             chat.signal.throwIfAborted();
+            if (!current()) return;
             payload.model=model;
             if (ollama) {
                 if (!track.borrowed) {
@@ -1990,16 +2149,19 @@ class Backend {
             const counts=usage.result();
             // A reasoning-only response can consume the entire output budget without visible text.
             if (!chat.signal.aborted && (answer.content.trim() || (limit && counts?.output>0)))
-                return this.usage.record(track.item,'chat',counts);
+                return this.usage.record(item,'chat',counts);
         }).catch(e=>{
-            if (chat.signal.aborted) return;
+            if (chat.signal.aborted || !current()) return;
             this.s.error=e instanceof SyntaxError || e.code==='ECONNRESET' ? interruptedReply : errorText(e);
         }).finally(()=>{
             clearTimeout(timer);
             if (!answer.content.trim()) {
                 answer.content='';
-                this.s.turns=previous;
-                if (!chat.signal.aborted && !this.s.error) this.s.error=limit ? outputLimitMessage:'未收到文本回复，请重试。';
+                if (current()) {
+                    this.s.turns=previous;
+                    if (!chat.signal.aborted && !this.s.error) this.s.error=limit ? outputLimitMessage:'未收到文本回复，请重试。';
+                } else if (previous.length) this.histories.set(conversation,previous);
+                else this.histories.delete(conversation);
             }
             this.finishChat(track);
         });

@@ -207,3 +207,20 @@ test('同名图片或视频的显示别名不能绕过 One 选择器判重，手
         assert.equal(choose('Canvas'),current);
     }
 });
+
+test('One 按实际上下文、内存与历史速度选模，保持会话和备选约束',()=>{
+    for (const row of require('./one-routing.json')) {
+        const models=['base','light','fast'].map((name,i)=>({name,id:name,backend:'Ollama',
+            size:[100,row.lightSize??50,120][i],maxContext:[row.baseLimit??8192,4096,32768][i],
+            capabilities:i===0 && row.tools ? ['文本','工具','思考']:['文本']}));
+        if (row.fastTools) models[2].capabilities.push('工具');
+        if (row.afterMedia) models.push({id:'photo',name:'photo',backend:'Diffusers',imageMode:'both'});
+        const state={models,selected:row.afterMedia ? models[3]:models[0],recent:row.afterMedia ? ['photo','base']:[],one:true,ready:row.ready===true,
+            lowMemory:()=>row.low,speed:m=>row.speeds?.[models.indexOf(m)],
+            contextLimit:m=>m===models[0] ? row.actual || row.saved*1024 || m.maxContext:m.maxContext};
+        const body={model:row.model??alias,messages:[{role:'user',content:'字'.repeat(row.chars??1)}],...row.body};
+        if (row.toolChars) body.input=[{type:'custom_tool_call',name:'read',call_id:'a',input:'字'.repeat(row.toolChars)},
+            {type:'custom_tool_call_output',call_id:'a',output:'ok'},{role:'user',content:'next'}];
+        assert.equal(localTarget(state,row.route??'/v1/chat/completions',body,row.exclude)?.name??null,row.pick,row.case);
+    }
+});

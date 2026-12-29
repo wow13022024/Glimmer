@@ -15,6 +15,7 @@ precondition(shared.wait(timeout:.now()) == .timedOut)
 scheduler.ready(first)
 relay.sync {}
 precondition(shared.wait(timeout:.now()) == .success)
+precondition(!scheduler.retarget(first,textModel:"B"))
 
 // Simulate a long but active stream. Only waiting jobs may borrow the
 // current owner's deadline; a stale caller must never keep the engine busy.
@@ -51,6 +52,19 @@ scheduler.leave(clip)
 relay.sync {}
 precondition(after.wait(timeout:.now()) == .success)
 scheduler.leave(late)
+// Switching after a failed startup retains the permit, never sharing the new engine with old peers.
+scheduler.enter(first,textModel:"A",on:relay) {active.signal()}
+scheduler.enter(second,textModel:"A",on:relay) {shared.signal()}
+relay.sync {}
+precondition(active.wait(timeout:.now()) == .success)
+precondition(scheduler.retarget(first,textModel:"B"))
+scheduler.ready(first)
+relay.sync {}
+precondition(shared.wait(timeout:.now()) == .timedOut)
+scheduler.leave(first)
+relay.sync {}
+precondition(shared.wait(timeout:.now()) == .success)
+scheduler.leave(second)
 // A single shared cap protects the engine even when local and LAN each
 // admit a pair of overlapping chats. Cancellations must release both slots.
 for _ in 0..<100 {

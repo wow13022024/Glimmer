@@ -27,7 +27,7 @@ async function wait(fn) {
 
 // Only bind to loopback in tests. Simulate the private interface and peer
 // address at the socket boundary without requiring access to the host LAN.
-async function local(t, answer, autostart=true, owned, preferredPort) {
+async function local(t, answer, autostart=true, owned, preferredPort, secondSize=1000) {
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-local-'));
     const events=[],devices=[],activity=[],calls=[];
     let interfaces=wifi(), peer='192.168.45.89', base='', busy=false;
@@ -36,7 +36,7 @@ async function local(t, answer, autostart=true, owned, preferredPort) {
         for await(const data of req) body+=data;
         const reply=obj=>res.end(JSON.stringify(obj));
         switch (req.url) {
-            case '/api/tags':return reply({models:[{name:'local-a',size:1000},{name:'local-b',size:1000}]});
+            case '/api/tags':return reply({models:[{name:'local-a',size:1000},{name:'local-b',size:secondSize}]});
             case '/api/v1/models':return reply({models:[]});
             case '/api/show':return reply({capabilities:['completion']});
             case '/api/ps':return reply({models:owned && !owned.loaded ? []:[{name:'local-a'},{name:'local-b'}]});
@@ -852,6 +852,18 @@ test('共享默认关闭，认证、网段与路由隔离，冲突端口回退�
     for (const name of fs.readdirSync(dir)) assert.equal(fs.readFileSync(path.join(dir,name),'utf8').includes(token),false);
 });
 
+test('共享对话保留历史拒答，单独的拒答或损坏的内容不能触发生成',async t=>{
+    const {b,calls,chat}=await local(t);
+    await b.invoke('share',true);
+    const history={role:'assistant',content:null,refusal:'无法回答'};
+    const user={role:'user',content:'继续'};
+    for (const messages of [[history],[{...history,content:[null]},user],[{...history,refusal:' '},user]])
+        assert.equal((await chat({messages})).status,400);
+    assert.equal(calls.length,0);
+    assert.equal((await chat({messages:[history,user]})).status,200);
+    assert.deepEqual(calls[0].payload.messages,[{...history,content:''},user]);
+});
+
 test('仅向本机固定模型转发已验证的文本、函数调用和生成参数，不转发密钥及自定义字段',async t=>{
     const {b,calls,chat,base}=await local(t);
     await b.invoke('share',true);
@@ -1329,10 +1341,7 @@ test('写入或加密失败时原密钥和服务保持有效，不传递底层�
     await assertIntact();
 });
 
-test('同名不同来源模型不继承共享偏好，加载中关停可阻止自动监听',async t=>{
-    const {b,dir,attempts}=await local(t,null,false);
-    const a=b.snapshot().selected;
-    await b.invoke('share',true);
+function installGGUF(b,dir,name) {
     fs.mkdirSync(path.join(dir,'Models'));
     b.resources=dir;
     fs.mkdirSync(path.join(dir,'Engine'));
@@ -1347,7 +1356,16 @@ test('同名不同来源模型不继承共享偏好，加载中关停可阻止�
     gguf.writeUInt32LE(8,52);
     gguf.writeBigUInt64LE(5n,56);
     gguf.write('llama',64);
-    fs.writeFileSync(path.join(dir,'Models',a.name+'.gguf'),gguf);
+    const file=path.join(dir,'Models',name+'.gguf');
+    fs.writeFileSync(file,gguf);
+    return file;
+}
+
+test('同名不同来源模型不继承共享偏好，加载中关停可阻止自动监听',async t=>{
+    const {b,dir,attempts}=await local(t,null,false);
+    const a=b.snapshot().selected;
+    await b.invoke('share',true);
+    installGGUF(b,dir,a.name);
     const {models}=await b.invoke('scan');
     const other=models.find(m=>m.name===a.name && m.id!==a.id);
     assert.equal((await b.invoke('select',other.id)).shareEnabled,false);
@@ -1969,6 +1987,26 @@ test('One 以 UTF-8 字节限制单帧，长中文 Responses 终帧正确计量�
     }
 });
 
+test('SSE 进度修订和乱序计时只记一次，保留总量与同一批分项',async t=>{
+    const {usageStreams}=require('./reply-events.json');
+    const {b}=await local(t,(_,res,index)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        for (const frame of usageStreams[index-1].frames) res.write('data: '+JSON.stringify(frame)+'\n\n');
+        res.end('data: [DONE]\n\n');
+    });
+    const sum={};
+    for (const {responses,expected} of usageStreams) {
+        const route=responses ? '/v1/responses':'/v1/chat/completions';
+        const fields=responses ? {input:'hello'}:{messages:[{role:'user',content:'hello'}]};
+        const res=await fetch(b.s.endpoint+route,{method:'POST',headers:{'Content-Type':'application/json'},
+            signal:AbortSignal.timeout(4000),body:JSON.stringify({model:'Glimmer One',stream:true,...fields})});
+        assert.equal(res.status,200);
+        await res.text();
+        for (const [key,value] of Object.entries(expected)) sum[key]=(sum[key] ?? 0)+value;
+        assert.deepEqual((await b.usageReport(false)).periods[2].local,sum);
+    }
+});
+
 test('Responses API 普通和流式按实际终态计量，保留截断时返回的用量',async t=>{
     const {b}=await local(t,({stream,input},res)=>{
         const response={status:input.status,error:null,usage:input.metrics ?
@@ -2019,7 +2057,7 @@ test('聊天流结束时只有角色或空白不计量，保留先前有效内�
     }
 });
 
-test('SSE 支持混合换行与空数据错误事件 仅成功回复计量',{timeout:6000},async t=>{
+test('SSE 支持混合换行，受保护的流在空数据错误事件或非对象帧中止且不计量',{timeout:6000},async t=>{
     const {streams}=require('./reply-events.json');
     let input;
     const {b,chat}=await local(t,(_,res)=>{
@@ -2029,19 +2067,23 @@ test('SSE 支持混合换行与空数据错误事件 仅成功回复计量',{tim
         // A terminal event must release the request without waiting for HTTP EOF.
     });
     await b.invoke('share',true);
-    const calls=[()=>chat({stream:true}),()=>localPost(b.s.endpoint,'local-a',{stream:true}),
+    const calls=[()=>chat({stream:true}),()=>localPost(b.s.endpoint,'local-a',{stream:true,stream_options:{include_usage:true}}),
         ()=>localPost(b.s.endpoint,'Glimmer One',{stream:true}),
         ()=>chat({stream:true,model:'Glimmer One'},{token:b.shareKey(true)})];
     let expected=0;
     for (const [index,call] of calls.entries()) {
-        for (const {separator:eol,event,success} of streams) {
+        for (const {separator:eol,event,success:valid,localTokens} of streams) {
+            const success=valid || (index===1 && localTokens!=null);
             const prefix='data: {"choices":[{"delta":{"content":"正文"}}],"usage":{"completion_tokens":8}}'+eol+eol;
             input=prefix+event+'data: [DONE]'+eol+eol;
             const text=await (await call()).text();
             assert.match(text,/正文/);
             assert.equal(text.includes('[DONE]'),success);
             if (index===1) assert.equal(text,success?input:prefix+event);
-            else assert.equal(text.includes('本机模型服务不可用'),!success);
+            else {
+                assert.equal(text.includes('本机模型服务不可用'),!success);
+                assert.doesNotMatch(text,/private-path/);
+            }
             if (success) expected++;
             assert.equal((await b.usageReport(false)).periods[2].total.calls,expected);
         }
@@ -2187,6 +2229,73 @@ function localPost(base,model,fields={},route='/v1/chat/completions',headers={})
     return fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json',...headers},
         body:JSON.stringify({model,messages:[{role:'user',content:'hello'}],...fields})});
 }
+
+test('One 冷启动读取真实用量样本，已有模型不按速度重载，超出当前上下文时切换',async t=>{
+    t.mock.method(os,'freemem',()=>Math.floor(os.totalmem()/2));
+    const {b,calls}=await local(t,null,false);
+    const [a,other]=b.s.models,model='Glimmer One';
+    const base=b.s.endpoint;
+    for (let i=0;i<3;i++) for (const [item,rate] of [[a,12],[other,40]]) {
+        b.usage.record(item,item===a?'chat':'lan',{calls:1,reported:1,input:1,cache:0,output:rate,timedTokens:rate,seconds:1});
+    }
+    assert.deepEqual([b.usage.speed(a),b.usage.speed(other)],[12,40]);
+    assert.equal((await localPost(base,model)).status,200);
+    assert.equal((await localPost(base,model,{text_model:a.name})).status,200);
+    assert.equal((await localPost(base,model)).status,200);
+    b.s.actualContext=4096;
+    assert.equal((await localPost(base,model,{max_tokens:6000})).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),[other.name,a.name,a.name,other.name]);
+});
+
+test('One 使用系统内存压力与已知权重大小，处于会话中时不切换',async t=>{
+    const {b,calls}=await local(t,null,true,undefined,undefined,500);
+    const [a,other]=b.s.models,model='Glimmer One';
+    t.mock.method(os,'freemem',()=>1024);
+    const messages=[{role:'assistant',content:'ok'},{role:'user',content:'continue'}];
+    assert.equal((await localPost(b.s.endpoint,model,{messages})).status,200);
+    assert.equal((await localPost(b.s.endpoint,model)).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),[a.name,other.name]);
+});
+
+test('排队期间同 ID 的权重、来源或计量归属变更时不允许替代原模型',async t=>{
+    const {b,calls}=await local(t);
+    const [active,queued]=b.s.models;
+    const {signal}=new AbortController();
+    for (const change of [null,{servicePort:1},{size:1},{digest:'a'.repeat(64)},{usageID:'changed'}]) {
+        b.s.models=change?[active,{...queued,...change}]:[active];
+        await assert.rejects(b.activateRequest(queued,signal,true,false),{statusCode:503});
+        assert.equal(b.s.selected,active);
+    }
+    assert.equal(calls.length,0);
+});
+
+for (const shared of [false,true]) test((shared?'共享':'本机')+' One 排队切换时完整刷新，保留目标和用量归属',{timeout:8000},async t=>{
+    const hold=Promise.withResolvers(),model='Glimmer One';
+    const {b,chat,calls}=await local(t,async(_,res,n)=>{
+        if (n===1) await hold.promise;
+        res.end(JSON.stringify({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:3,completion_tokens:2}}));
+    });
+    await b.invoke('unifiedAccess',true);
+    if (shared) await b.invoke('oneShare',true);
+    const first=localPost(b.s.endpoint,model,{text_model:'local-a'});
+    await wait(()=>calls.length===1);
+    const target=b.s.models.find(m=>m.name==='local-b');
+    // The first scan after restoring a cached row can also fill in an unknown size.
+    if (shared) target.size=0;
+    const second=shared ? chat({model,text_model:target.name},{token:b.shareKey(true)}):
+        localPost(b.s.endpoint,model,{text_model:target.name});
+    try {
+        await wait(()=>b.oneJobs.waiting.length===1);
+        assert.equal(await b.scan(),true);
+        assert.equal(b.s.selected.name,'local-a');
+        assert.equal(calls.length,1);
+    } finally {hold.resolve();}
+    for (const response of await Promise.all([first,second])) assert.equal(response.status,200,await response.text());
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a','local-b']);
+    assert.equal(b.s.selected.id,target.id);
+    const {local:here,lan}=b.usage.snapshot(target).periods[2];
+    assert.deepEqual([here.calls,lan.calls],shared?[0,1]:[1,0]);
+});
 
 for (const shared of [false,true]) test((shared?'共享':'本机')+'流式对话只回收写入停滞的连接，保留等待首字的请求',{timeout:6000},async t=>{
     let engine,downstream;
@@ -2506,6 +2615,150 @@ test('启动失败或引擎退出后恢复 One 预检失败保留已有模式',a
     assert(!b.s.unifiedAccess);
     await b.stop(null,true);
     assert(b.s.unifiedAccess && b.s.phase==='off' && b.s.endpoint===base);
+});
+
+for (const remote of [false,true]) test((remote?'共享':'本机')+' One 启动失败只向兼容备选转发和计量一次',async t=>{
+    const {b,chat,calls}=await local(t,(body,res)=>res.end(JSON.stringify({
+        model:body.model,choices:[{message:{content:'ok'}}],usage:{prompt_tokens:3,completion_tokens:2}})),false);
+    const model='Glimmer One',[first,second]=b.s.models,attempts=[];
+    if (remote) {
+        await b.invoke('unifiedAccess',true);
+        await b.invoke('oneShare',true);
+    }
+    const token=b.shareKey(true),share=b.lan;
+    const send=fields=>remote ? chat({model,...fields},{token}):localPost(b.s.endpoint,model,fields);
+    // Cover failure during preflight (before changing mode) and after the load begins.
+    const method=remote?'load':'resolveEngine',original=b[method].bind(b);
+    t.mock.method(b,method,async (arg,...rest)=>{
+        const item=remote?arg.item:arg;
+        attempts.push(item.name);
+        if (item===first) throw Error('engine missing');
+        return original(arg,...rest);
+    });
+    assert.equal((await send({text_model:first.name})).status,remote?503:502);
+    assert.deepEqual(attempts,[first.name]);
+    assert.equal(calls.length,0);
+    const response=await send({max_tokens:10});
+    assert.equal(response.status,200);
+    assert.equal((await response.json()).model,model);
+    assert.deepEqual(attempts,[first.name,first.name,second.name]);
+    assert.deepEqual(calls.map(c=>[c.payload.model,c.payload.max_tokens]),[[second.name,10]]);
+    assert.equal(b.s.selected,second);
+    assert(b.s.unifiedAccess);
+    assert.equal(b.lan ?? null,share ?? null);
+    assert.equal(b.usage.snapshot(first).periods[2].total.calls,0);
+    assert.equal(b.usage.snapshot(second).periods[2][remote?'lan':'local'].calls,1);
+    assert.equal(b.oneJobs.running.size+b.oneJobs.waiting.length,0);
+});
+
+test('One 同时唤醒失败后合并备选启动，原请求不重放',async t=>{
+    const {b,calls}=await local(t,null,false,{events:[]});
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('idleEnabled',true);
+    await b.invoke('start');
+    await b.sleep(b.track);
+    const gate=Promise.withResolvers(),load=b.load.bind(b),loads=[];
+    t.mock.method(b,'load',async (track,plan)=>{
+        loads.push(track.item.name);
+        if (track.item.name==='local-a') {await gate.promise;throw Error('failed to resume');}
+        return load(track,plan);
+    });
+    const pair=Promise.all([1,2].map(()=>localPost(b.s.endpoint,'Glimmer One')));
+    try {await wait(()=>b.track.wakeClients?.clients.size===2);} finally {gate.resolve();}
+    assert.deepEqual((await pair).map(r=>r.status),[200,200]);
+    assert.deepEqual(loads,['local-a','local-b']);
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-b','local-b']);
+    assert.equal(b.oneJobs.running.size+b.oneJobs.waiting.length,0);
+});
+
+for (const remote of [false,true]) test('One 启动失败前'+(remote?'撤销共享':'取消本机请求')+'不会继续加载备选',async t=>{
+    const {b,calls,chat}=await local(t,null,false);
+    await b.invoke('unifiedAccess',true);
+    if (remote) await b.invoke('oneShare',true);
+    const attempts=[],gate=Promise.withResolvers(),model='Glimmer One',abort=new AbortController();
+    t.mock.method(b,'load',async track=>{
+        attempts.push(track.item.name);
+        await gate.promise;
+        throw Error('failed');
+    });
+    const cancelled=assert.rejects(remote ? chat({model},{token:b.shareKey(true)}):
+        fetch(b.s.endpoint+'/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+            signal:abort.signal,body:JSON.stringify({model,messages:[{role:'user',content:'test'}]})}));
+    try {
+        await wait(()=>attempts.length===1);
+        if (remote) await b.invoke('oneShare',false);
+        else abort.abort();
+        await cancelled;
+        await wait(()=>!b.activating.wanted());
+    } finally {gate.resolve();}
+    await wait(()=>!b.activating && !b.oneJobs.preparing);
+    assert.deepEqual(attempts,['local-a']);
+    assert.equal(calls.length+b.oneJobs.running.size+b.oneJobs.waiting.length,0);
+});
+
+test('One 启动失败最多回退一次，忙、权限、刷新失效与生成错误不触发回退',async t=>{
+    const {b,calls}=await local(t,(_,res)=>res.writeHead(500).end(),false);
+    await b.invoke('unifiedAccess',true);
+    const [first,second]=b.s.models,attempts=[];
+    b.s.models.push({...second,name:'third',id:'third'});
+    const send=()=>localPost(b.s.endpoint,'Glimmer One');
+    const {NoticeError}=require('../Windows/lan.cjs');
+    let failure;
+    const mocked=t.mock.method(b,'load',async track=>{attempts.push(track.item.name);throw failure;});
+    for (failure of [new NoticeError('模型文件已变更'),Object.assign(Error(),{code:'EACCES'}),
+        ...[401,403,409,429].map(statusCode=>Object.assign(Error(),{statusCode}))]) {
+        assert.equal((await send()).status,503);
+        assert.deepEqual(attempts.splice(0),[first.name]);
+    }
+    failure=Error('out of memory');
+    assert.equal((await send()).status,503);
+    assert.deepEqual(attempts,[first.name,second.name]);
+    assert.equal(calls.length,0);
+    mocked.mock.restore();
+    assert.equal((await send()).status,500);
+    assert.deepEqual(calls.map(c=>c.payload.model),[second.name]);
+    assert.equal(b.usage.snapshot(second).periods[2].total.calls,0);
+});
+
+for (const video of [false,true]) test('One '+(video?'视频':'图片')+' 备选沿用请求参数并读取自身默认分辨率',async t=>{
+    const b64_json=video?Buffer.from('000000106674797069736f6d00000001000000096d6f6f7600000000016d6461740000000000000011ff','hex').toString('base64'):png;
+    const {b,calls,send}=await local(t,(_,res)=>res.end(JSON.stringify({data:[{b64_json}]})),false);
+    const [first,second]=b.s.models;
+    for (const [i,item] of b.s.models.entries()) {
+        Object.assign(item,{backend:'Diffusers',imageMode:video?'video':'both',videoSizes:[i?'448x704':'704x448']});
+        b.imageSettings.set(item.id,{size:i?'1024x1024':'768x768'});
+    }
+    b.apply(first,false);
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    t.mock.method(b,'resolveEngine',async()=>({}));
+    t.mock.method(b,'prepareEngine',async track=>{
+        if (track.item===first) throw Error('engine startup failed');
+        track.borrowed=true;
+        track.port=b.ports.ollama;
+    });
+    const route=video?'/v1/videos/generations':'/v1/images/generations',field=video?'seconds':'steps';
+    const post=extra=>send(route,{token:b.shareKey(true),body:{model:'Glimmer One',prompt:'test',[field]:3,...extra}});
+    assert.equal((await post({[video?'video_model':'image_model']:first.name})).status,503);
+    assert.equal((await post()).status,200);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].payload.model,second.name);
+    assert.equal(calls[0].payload.size,video?'448x704':'1024x1024');
+    assert.equal(calls[0].payload[field],3);
+    assert.equal(b.usage.snapshot(second).periods[2].lan.calls,1);
+});
+
+test('Ollama 按工具名配对的空结果不阻止下一轮问题唤醒 One',async t=>{
+    const {b,calls}=await local(t,null,false);
+    const post=tool_name=>localPost(b.s.endpoint,'Glimmer One',{stream:false,messages:[
+        {role:'assistant',content:'',tool_calls:[{function:{name:'list',arguments:{}}}]},
+        {role:'tool',tool_name,content:''},{role:'user',content:'继续'}
+    ]},'/api/chat');
+    assert.equal((await post('missing')).status,400);
+    assert.equal(b.s.phase,'off');
+    assert.equal((await post('list')).status,200);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].payload.messages[1].tool_name,'list');
 });
 
 test('Agent 的空工具结果可唤醒模型，缺失或不匹配的调用 ID 不唤醒',async t=>{
@@ -2932,6 +3185,97 @@ test('取消正在运行的内置生图后，排队的指定文本模型可切�
     assert.equal(b.usage.snapshot(b.s.selected).periods[0].total.calls,1);
 });
 
+test('One 续接按实际响应来源绑定，切换、冷启动、重复 ID 和权重替换均不串模型',async t=>{
+    const {alias,StartupError}=require('../Windows/lan.cjs');
+    const a={id:'a',name:'a',backend:'Ollama',size:10,maxContext:8192};
+    const b={...a,id:'b',name:'b',size:5,maxContext:131072};
+    const state={models:[a,b],selected:a,recent:[],one:true,ready:true};
+    const attempts=[],recorded=[];
+    const engine=http.createServer(async(req,res)=>{
+        let data='';
+        for await (const chunk of req) data+=chunk;
+        const body=JSON.parse(data);
+        const native=req.url==='/api/generate';
+        const id=Array.isArray(body.input)?'reused':body.input;
+        const reply=native ? {done:true,response:'ok',context:[1,2,3],model:body.model}:
+            {id,status:id==='invalid'?'failed':'completed',model:body.model,output_text:'ok',output:[{id:'msg-'+id,type:'message'}]};
+        if (body.prompt==='long') reply.context=Array(50000).fill(12345);
+        if (body.prompt==='bad') reply.context=Array(50000).fill(-12345);
+        if (body.prompt==='excess') reply.response='x'.repeat(300000);
+        if (!body.stream) return res.end(JSON.stringify(reply));
+        res.setHeader('Content-Type',native?'application/x-ndjson':'text/event-stream');
+        if (native) return res.end(JSON.stringify(reply)+'\n');
+        res.write('event: response.created\ndata: '+JSON.stringify({response:{id:reply.id}})+'\n\n');
+        res.write('event: response.output_item.done\ndata: '+JSON.stringify({item:reply.output[0]})+'\n\n');
+        delete reply.id;
+        delete reply.output;
+        res.end('event: response.completed\ndata: '+JSON.stringify({response:reply})+'\n\n');
+    });
+    engine.listen(0,'127.0.0.1');
+    await once(engine,'listening');
+    t.after(()=>engine.close());
+    let failure;
+    const stop=await openLocal({port:0,snapshot:()=>state,activate:async item=>{
+        attempts.push(item.id);
+        if (item.id===failure) throw new StartupError(503,'fixture');
+        return {activity(){},idle(){},upstream:async()=>({port:engine.address().port,model:item.name})};
+    },onUsage:item=>recorded.push(item.id)});
+    t.after(stop);
+    const post=async(body,code=200)=>{
+        const route=body.prompt?'/api/generate':'/v1/responses';
+        const res=await fetch('http://127.0.0.1:'+stop.port+route,{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model:alias,...body})});
+        const text=await res.text();
+        assert.equal(res.status,code,text);
+        return text;
+    };
+    await post({input:'first',stream:true});
+    await post({input:'second'});
+    await post({prompt:'start',stream:true});
+    await post({input:'invalid'});
+    state.selected=b;
+    const next={input:'follow',previous_response_id:'first'},native={prompt:'next',context:[1,2,3]};
+    await post(next);
+    await post(native);
+    await post({...next,previous_response_id:'second'});
+    assert.deepEqual(recorded,Array(6).fill('a'));
+    const refs=(...ids)=>({input:ids.map(id=>({type:'item_reference',id}))});
+    await post(refs('msg-first'));
+    await post({...refs('msg-first','msg-second'),previous_response_id:'second'});
+    assert.deepEqual(recorded,Array(8).fill('a'));
+    attempts.length=0;
+    await post(refs('msg-invalid'),409);
+    await post(refs('msg-unknown'),409);
+    await post(refs(''),400);
+    for (const id of ['invalid','unknown']) await post({...next,previous_response_id:id},409);
+    await post({...native,options:{num_predict:8190}},409);
+    await post({...native,context:[1,true]},400);
+    assert.deepEqual(attempts,[]);
+    failure='a';
+    await post(next,503);
+    await post(native,503);
+    assert.deepEqual(attempts,['a','a']);
+    failure=null;
+    await post({input:'first'});
+    await post(next,409);
+    await post(refs('msg-first'),409);
+    await post({input:'other'});
+    await post({...refs('msg-second'),previous_response_id:'other'},409);
+    await post(refs('msg-second','msg-other'),409);
+    a.size++;
+    await post(native,409);
+    await post(refs('msg-second'),409);
+    assert.deepEqual(attempts,['a','a','b','b']);
+    assert.deepEqual(recorded.slice(8),['b','b']);
+    for (const prompt of ['bad','excess']) assert.match(await post({prompt,stream:true}),/本机模型服务不可用/);
+    const long=JSON.parse(await post({prompt:'long',stream:true}));
+    assert.equal(long.context?.length,50000);
+    assert.equal(long.model,alias);
+    state.selected=a;
+    await post({prompt:'more',context:long.context});
+    assert.deepEqual(recorded.slice(10),['b','b']);
+});
+
 test('One 视频任务不重叠，短对话可提前一次，连续对话不会饿死视频',{timeout:6000},async t=>{
     const {alias,openLocal}=require('../Windows/lan.cjs');
     const text={id:'t',name:'text',backend:'Ollama'},film={id:'v',name:'clip',backend:'Diffusers',imageMode:'video'};
@@ -2993,6 +3337,44 @@ test('One 带图提问在唤醒前跳过纯文本和生图模型，保留能力�
     for (const req of requests) await send(req);
     await send(requests[0],text.name);
     assert.deepEqual(calls,['u','u','u','u','v','v','v','v','t']);
+});
+
+test('普通共享和 One 校验结构化输出，仅按实际转发的格式和消息选模',async t=>{
+    const {b,chat,calls}=await local(t);
+    const schema={type:'object',properties:{answer:{$ref:'#/$defs/value'}},$defs:{value:{type:'string'}}};
+    const specification={name:'reply',strict:true,description:'回答',schema};
+    await b.invoke('share',true);
+    for (const one of [false,true]) {
+        if (one) {
+            b.s.selected.maxContext=b.s.actualContext=b.track.actual=8192;
+            b.s.models.find(m=>m.name==='local-b').maxContext=32768;
+            await b.invoke('unifiedAccess',true);
+            await b.invoke('oneShare',true);
+        }
+        const model=one ? 'Glimmer One':'local-a';
+        const send=(response_format,extra={})=>chat({model,response_format,...extra},{token:b.shareKey(one)});
+        const count=calls.length;
+        for (const bad of ['json',{}, {type:'unknown'}, {type:'json_schema'},
+            ...[{name:''},{schema:[]},{strict:1},{description:2},{schema:{items:{$ref:'https://example.invalid'}}}]
+                .map(fields=>({type:'json_schema',json_schema:{...specification,...fields}}))]) {
+            assert.equal((await send(bad)).status,400);
+        }
+        assert.equal(calls.length,count);
+        for (const format of [{type:'text'},{type:'json_object'},{type:'json_schema',json_schema:specification}]) {
+            // These extension fields are filtered before estimating the context.
+            const junk='字'.repeat(10000);
+            assert.equal((await send({...format,extra:junk},{instructions:junk})).status,200);
+            assert.equal(calls.at(-1).payload.model,'local-a');
+            assert.deepEqual(calls.at(-1).payload.response_format,format);
+            assert.equal(calls.at(-1).payload.instructions,undefined);
+        }
+        if (one) {
+            const large={type:'json_schema',json_schema:{...specification,description:'字'.repeat(10000)}};
+            assert.equal((await send(large)).status,200);
+            assert.equal(calls.at(-1).payload.model,'local-b');
+            assert.deepEqual(calls.at(-1).payload.response_format,large);
+        }
+    }
 });
 
 test('One 局域网带图对话仅允许内嵌图片 优先视觉模型 不暴露内部名称',async t=>{
@@ -3240,4 +3622,161 @@ test('运行灯只跟随实际生成 并发到最后一个结束 断开、错误
     assert.equal((await b.invoke('stop')).apiGenerating,false);
     await interrupted;
     assert.equal((await b.invoke('start')).apiGenerating,false);
+});
+
+for (const remote of [false,true]) test((remote?'共享':'本机')+' One 扫描后 GGUF 消失才自动改选，损坏、替换、无权限或点名时不转发',async t=>{
+    const {b,dir,calls,chat}=await local(t,null,false);
+    const file=installGGUF(b,dir,'Atlas-7B');
+    await b.invoke('scan');
+    const disk=b.s.models.find(m=>m.path===file);
+    assert.ok(disk);
+    await b.invoke('select',disk.id);
+    await b.invoke('unifiedAccess',true);
+    if (remote) await b.invoke('oneShare',true);
+    const model='Glimmer One',token=b.shareKey(true);
+    const send=fields=>remote ? chat({model,...fields},{token}):localPost(b.s.endpoint,model,fields);
+    const realpath=fs.promises.realpath;
+    const denied=t.mock.method(fs.promises,'realpath',async (name,...args)=>{
+        if (name===file) throw Object.assign(Error(),{code:'EACCES',path:name});
+        return realpath(name,...args);
+    });
+    assert.equal((await send()).status,503);
+    denied.mock.restore();
+    fs.appendFileSync(file,Buffer.alloc(64));
+    assert.equal((await send()).status,503);
+    fs.writeFileSync(file,Buffer.alloc(disk.size));
+    assert.equal((await send()).status,503);
+    fs.unlinkSync(file);
+    assert.equal((await send({text_model:disk.name})).status,503);
+    assert.equal(calls.length,0);
+    assert.equal((await send()).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a']);
+    assert.equal(b.usage.snapshot(disk).periods[2].total.calls,0);
+    assert.equal(b.usage.snapshot(b.s.selected).periods[2][remote?'lan':'local'].calls,1);
+});
+
+test('One 运行时刷新同一 API 的能力和实际上下文，空响应或来源变化不覆盖',async t=>{
+    const {b,calls}=await local(t,null,false);
+    let row={id:'Atlas-7B',owned_by:'local',capabilities:['completion','tools','vision'],context_length:32768};
+    const api=http.createServer((req,res)=>{
+        if (req.url==='/v1/models') return res.end(JSON.stringify({data:[row]}));
+        assert.equal(req.url,'/v1/chat/completions');
+        res.end('{"choices":[{"message":{"content":"ok"}}]}');
+    });
+    api.listen({port:0,host:'127.0.0.1'});
+    await once(api,'listening');
+    t.after(()=>{api.closeAllConnections();api.close();});
+    b.env.GLIMMER_API_PORTS=String(api.address().port);
+    await b.invoke('scan');
+    const active=b.s.models.find(m=>m.name===row.id);
+    await b.invoke('select',active.id);
+    await b.invoke('unifiedAccess',true);
+    assert.equal((await b.invoke('start')).phase,'ready');
+    const track=b.track;
+    assert.equal(b.s.actualContext,32768);
+    assert.deepEqual(active.capabilities,['文本','视觉','工具']);
+    row={id:row.id,owned_by:'local',capabilities:['completion'],context_length:4096};
+    await b.invoke('scan');
+    for (const partial of [{id:row.id,owned_by:'local'},{id:row.id,owned_by:'other',context_length:65536}]) {
+        row=partial;
+        await b.invoke('scan');
+        assert.equal(b.s.selected,active);
+        assert.equal(b.track,track);
+        assert.deepEqual(active.capabilities,['文本']);
+        assert.deepEqual(b.s.contextOptions,[4]);
+        assert.deepEqual([active.maxContext,track.actual,b.s.actualContext,b.routingSnapshot().contextLimit(active)],[4096,4096,4096,4096]);
+    }
+    assert.equal((await localPost(b.s.endpoint,'Glimmer One',{max_tokens:6000})).status,200);
+    assert.deepEqual(calls.map(c=>c.payload.model),['local-a']);
+});
+
+for (const shared of [false,true]) for (const stage of ['启动','并发启动','结构化并发启动','唤醒','排队'])
+test((shared?'共享':'本机')+' One '+stage+'后按实际上下文改选，仅转发一次',{timeout:8000},async t=>{
+    const {b,chat,calls}=await local(t,null,false,{events:[]});
+    const [first,second]=b.s.models,model='Glimmer One',loads=[];
+    for (const item of [first,second]) item.maxContext=32768;
+    await b.invoke('unifiedAccess',true);
+    if (shared) await b.invoke('oneShare',true);
+    const count=stage.endsWith('并发启动')?4:1;
+    if (!stage.endsWith('启动')) {
+        await b.invoke('idleEnabled',true);
+        await b.invoke('start');
+        if (stage==='唤醒') await b.sleep(b.track);
+    }
+    const load=b.load.bind(b);
+    t.mock.method(b,'load',async (track,...args)=>{
+        loads.push(track.item.name);
+        if (loads.length===1 && count>1) await wait(()=>b.oneJobs.running.size+b.oneJobs.waiting.length===count);
+        await load(track,...args);
+        b.s.actualContext=track.actual=track.item===first ? 4096:32768;
+    });
+    const fields=stage==='结构化并发启动' ? {max_tokens:128,response_format:{type:'json_schema',
+        json_schema:{name:'reply',schema:{type:'object',description:'字'.repeat(5000)}}}}:{max_tokens:12000};
+    const send=()=>shared ? chat({model,...fields},{token:b.shareKey(true)}):localPost(b.s.endpoint,model,fields);
+    const release=stage==='排队' && await b.oneJobs.enter({id:'clip',backend:'Diffusers',imageMode:'video'},new AbortController().signal);
+    const result=Promise.all(Array.from({length:count},send));
+    if (release) {
+        try {
+            await wait(()=>b.oneJobs.waiting.length===1);
+            b.s.actualContext=b.track.actual=4096;
+        } finally {release();}
+    }
+    assert.deepEqual((await result).map(r=>r.status),Array(count).fill(200));
+    assert.deepEqual(calls.map(c=>c.payload.model),Array(count).fill(second.name));
+    for (const {payload} of calls) assert.deepEqual(payload.response_format,fields.response_format);
+    assert.deepEqual(loads,stage==='排队' ? [second.name]:[first.name,second.name]);
+    assert.equal(b.oneJobs.running.size+b.oneJobs.waiting.length,0);
+});
+
+for (const shared of [false,true]) for (const scenario of ['点名失配','自动改选','并发改选','启动失败后改选'])
+test((shared?'共享':'本机')+' One 排队刷新后重新核对视觉能力 '+scenario,{timeout:8000},async t=>{
+    const hold=Promise.withResolvers(),model='Glimmer One',forwarded=[],attempts=[];
+    const {b,chat,calls}=await local(t,async(_,res)=>{
+        await hold.promise;
+        res.end('{"choices":[{"message":{"content":"ok"}}]}');
+    });
+    const vision={id:'Atlas-7B',owned_by:'local',capabilities:['completion','vision']};
+    let rows=[vision];
+    const api=http.createServer(async(req,res)=>{
+        if (req.url==='/v1/models') return res.end(JSON.stringify({data:rows}));
+        let data='';
+        for await (const chunk of req) data+=chunk;
+        const body=JSON.parse(data);
+        if (Array.isArray(body.messages[0].content)) forwarded.push(body.model);
+        res.end('{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}');
+    });
+    api.listen({port:0,host:'127.0.0.1'});
+    await once(api,'listening');
+    t.after(()=>{api.closeAllConnections();api.close();});
+    b.env.GLIMMER_API_PORTS=String(api.address().port);
+    await b.invoke('scan');
+    await b.invoke('unifiedAccess',true);
+    if (shared) await b.invoke('oneShare',true);
+    const send=fields=>shared ? chat({model,...fields},{token:b.shareKey(true)}):localPost(b.s.endpoint,model,fields);
+    const active=localPost(b.s.endpoint,model,{text_model:'local-a'});
+    const messages=[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,'+png}}]}];
+    const named=scenario==='点名失配',fallback=scenario==='启动失败后改选';
+    const resolve=b.resolveEngine.bind(b);
+    t.mock.method(b,'resolveEngine',async(item,...args)=>{
+        attempts.push(item.name);
+        if (fallback && item.name===vision.id) throw Error('engine missing');
+        return resolve(item,...args);
+    });
+    const count=scenario==='并发改选'?3:1;
+    let queued;
+    try {
+        await wait(()=>calls.length===1);
+        queued=Promise.all(Array.from({length:count},()=>send({messages,...(named && {text_model:vision.id})})));
+        await wait(()=>b.oneJobs.waiting.length===count);
+        rows=[fallback ? vision:{...vision,capabilities:['completion']},{...vision,id:'Vega-7B'}];
+        assert.equal(await b.scan(),true);
+    } finally {hold.resolve();}
+    assert.equal((await active).status,200);
+    assert.deepEqual((await queued).map(r=>r.status),Array(count).fill(named ? 404:200));
+    assert.deepEqual(attempts,named ? []:fallback ? [vision.id,'Vega-7B']:['Vega-7B']);
+    assert.deepEqual(forwarded,named ? []:Array(count).fill('Vega-7B'));
+    assert.equal(b.s.selected.name,named ? 'local-a':'Vega-7B');
+    const target=b.s.models.find(m=>m.name==='Vega-7B');
+    assert.equal(b.usage.snapshot(target).periods[2][shared?'lan':'local'].calls,named ? 0:count);
+    assert.equal(b.oneJobs.running.size+b.oneJobs.waiting.length,0);
 });

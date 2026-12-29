@@ -160,6 +160,34 @@ test('流式累计输出修订时，单独到达的计时只对应同一份计�
     }
 });
 
+test('带累计输出量的计时先到或后到都能补齐同一批用量，不提前替换已匹配的计时',()=>{
+    const {timingRevisions}=require('./reply-events.json');
+    for (const order of [[0,1],[0,1,2],[0,2,1],[0,1,0,2],[0,1,2,1],[1,0,2],[0,1,3,2]]) {
+        const meter=new ReplyUsage();
+        for (const index of order) meter.update(timingRevisions[index]);
+        const expected=order.includes(2) ? {calls:1,reported:1,input:12,output:10,cache:10,timedTokens:10,seconds:0.5}:
+            {calls:1,reported:1,input:0,output:5,cache:0,timedTokens:5,seconds:0.2,missingInput:1};
+        assert.deepEqual(meter.result(),expected,order.join(','));
+    }
+});
+
+test('同帧合并用量后再比较进度，累计计时不倒退，显式总量与分项优先',()=>{
+    for (const {responses,frames,expected,cumulative} of require('./reply-events.json').usageStreams) {
+        const orders=responses ? [frames,frames.slice(-1)] : [frames,[frames[1],frames[0],...frames.slice(2)]];
+        if (cumulative) orders.push(frames.toReversed(),[...frames,...frames]);
+        for (const order of orders) {
+            const meter=new ReplyUsage();
+            for (const frame of order) meter.update(frame);
+            assert.deepEqual(meter.result(),expected);
+        }
+    }
+    const wrapper={usage:{prompt_tokens:15,completion_tokens:5,total_tokens:20,prompt_cache_hit_tokens:9,total_completion_time_sec:0.1}};
+    const response={usage:{input_tokens:22,output_tokens:10}};
+    assert.deepEqual(responseCounts({...wrapper,response}),responseCounts(response));
+    assert.deepEqual(responseCounts({...wrapper,response:{usage:{output_tokens:10}}}),
+        responseCounts({usage:{prompt_tokens:15,completion_tokens:10,prompt_cache_hit_tokens:9}}));
+});
+
 test('外层取消或其他候选明确失败时不能被成功状态掩盖',()=>{
     for (const obj of [{status:'cancelled',response:{status:'completed'}},
         {status:'completed',response:{status:'failed'}},{done_reason:'error',choices:[{finish_reason:'stop'}]},
@@ -202,6 +230,91 @@ test('服务重新关联到另一份本机权重时，使用实际身份刷新�
     model.usageID='b';
     assert.equal(book.snapshot(model).periods[2].lan.calls,0);
     assert.equal(book.snapshot({id:'a',name:'renamed'}).periods[2].lan.calls,1);
+});
+
+test('调度按真实模型的最近有效样本取中位速度，忽略短回复、过期和无计时请求',async t=>{
+    const {open}=profile(t),book=open({background:true});
+    const model={name:'same',id:'local'},other={name:'same',id:'other'};
+    const timed=(n,seconds=1)=>({calls:1,reported:1,input:0,output:n,cache:0,timedTokens:n,seconds});
+    for (let i=0;i<3;i++) await book.record(model,'lan',timed(100),new Date(Date.now()-31*86400000));
+    for (const sample of [null,timed(1),timed(31,0),timed(50,0.001),timed(20),timed(40)])
+        await book.record(model,'chat',sample);
+    assert.equal(book.speed(model),undefined);
+    await book.record(model,'lan',timed(1000));
+    assert.equal(book.speed(model),40);
+    assert.equal(book.speed(other),undefined);
+    assert.equal(book.speed({id:'live',usageID:model.id}),40);
+    await book.close();
+    const reopened=open();
+    assert.equal(reopened.speed(model),40);
+    for (let i=0;i<9;i++) reopened.record(model,'chat',timed(i+10));
+    assert.equal(reopened.speed(model),14);
+    const picture={...other,backend:'Diffusers',imageMode:'both'},video={...picture,imageMode:'video'};
+    for (let i=0;i<3;i++) reopened.record(picture,'lan',{...timed(100),estimated:true,images:1,imageSeconds:4});
+    assert.equal(reopened.speed(picture),0.25);
+    assert.equal(reopened.speed(video),undefined);
+    assert.equal(reopened.speed(other),undefined);
+    for (let i=0;i<3;i++) reopened.record(video,'chat',{...timed(0,0),reported:0,images:1,imageSeconds:8});
+    assert.equal(reopened.speed(video),0.125);
+    reopened.reset();
+    assert.equal(reopened.speed(model),undefined);
+    assert.equal(open().speed(video),undefined);
+});
+
+test('同批写入同一 ID 下不同权重的速度，重启后分别学习且总用量只记一次',async t=>{
+    const {open}=profile(t),book=open({background:true});
+    const first={id:'model',digest:'a'},next={...first,digest:'b'};
+    await Promise.all([first,next,first,next,first,next].map(item=>
+        book.record(item,'chat',responseCounts({eval_count:item===first ? 90:45,eval_duration:1e9}))));
+    assert.deepEqual([book.speed(first),book.speed(next)],[90,45]);
+    await book.close();
+    const reopened=open(),total=reopened.snapshot(first).periods[2].total;
+    assert.deepEqual([total.calls,total.output],[6,405]);
+    assert.deepEqual([reopened.speed(first),reopened.speed(next)],[90,45]);
+});
+
+test('同 ID 换权重后只保留累计用量，估算速度和旧调度缓存不参与选模',t=>{
+    const {open}=profile(t),book=open();
+    const disk={name:'local',id:'original',size:100,manifest:{digest:'first'}};
+    const live={name:'local',id:'live',usageID:disk.id,size:100,digest:'first'};
+    const next={...live,digest:'next'};
+    const file={name:'file',id:'file',size:20,quant:'Q4_K_M'};
+    const timed=responseCounts({eval_count:90,eval_duration:1e9});
+    for (let i=0;i<3;i++) {
+        book.record(disk,'chat',timed);
+        book.record(file,'chat',timed);
+    }
+    assert.equal(book.speed(live),90);
+    assert.equal(book.speed(next),undefined);
+    assert.equal(book.speed({...live,quant:'Q8_0'}),90);
+    assert.equal(book.speed({...file,detectedTags:['gguf','abliterated']}),90);
+    assert.equal(book.speed({...file,quant:undefined,detectedTags:['gguf','q4_k_m']}),90);
+    assert.equal(book.speed({...file,size:30}),undefined);
+    assert.equal(book.speed({...file,quant:'Q8_0'}),undefined);
+    const meter=new ReplyUsage();
+    meter.update({response:'a'},1000);
+    meter.update({response:'b',eval_count:100},1030);
+    const burst=meter.result();
+    assert.equal(burst.estimated,true);
+    const estimate=responseCounts({usage:{estimated:true,output_tokens:20,total_completion_time_sec:0.04}});
+    assert.equal(estimate.estimated,true);
+    for (let i=0;i<3;i++) {
+        book.record(next,'lan',burst);
+        book.record(next,'chat',estimate);
+    }
+    // Simulate an older installation with unversioned samples.
+    const id=book.rows[0].modelID;
+    book.store.prepare('INSERT INTO routing_speed VALUES(?,?)').run('text.'+id,JSON.stringify(Array(3).fill([Date.now(),3300])));
+    book.close();
+    const reopened=open();
+    assert.equal(reopened.speed(live),90);
+    assert.equal(reopened.speed(next),undefined);
+    assert.equal(reopened.speed({id:disk.id}),undefined);
+    const total=reopened.snapshot(next).periods[2].total;
+    assert.deepEqual([total.calls,total.output,total.timedTokens],[9,630,627]);
+    for (let i=0;i<3;i++) reopened.record(next,'lan',responseCounts({eval_count:20,eval_duration:1e9}));
+    assert.equal(reopened.speed(next),20);
+    assert.equal(reopened.speed(live),90);
 });
 
 test('旧 JSON 保持只读，新用量按日期、身份与来源增量保存，重开不重复累计',t=>{
@@ -470,22 +583,25 @@ test('逐条隔离损坏的历史与 SQLite 计数，同日同模型新用量仍
 
 test('启动时数据库暂不可读，恢复后将未写入的同日计数与存量合并一次',t=>{
     const {open}=profile(t),item={name:'local',id:'a'};
+    const timed=n=>responseCounts({usage:{completion_tokens:n,total_completion_time_sec:1}});
     const seed=open();
-    seed.record(item,'chat',null);
+    seed.record(item,'chat',timed(20));
     seed.close();
     const locker=new DatabaseSync(seed.file);
     let restored;
     try {
         locker.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
         restored=open();
-        restored.record(item,'chat',null);
+        restored.record(item,'chat',timed(40));
         assert(restored.snapshot(item,true,null).failed);
         locker.exec('ROLLBACK');
     } finally {locker.close();}
-    restored.record(item,'chat',null);
+    restored.record(item,'chat',timed(60));
     assert(!restored.snapshot(item,true,null).failed);
     restored.close();
-    assert.equal(open().snapshot(item,true,null).periods[2].total.calls,3);
+    const checked=open();
+    assert.equal(checked.snapshot(item,true,null).periods[2].total.calls,3);
+    assert.equal(checked.speed(item),40);
 });
 
 test('分帧接收速度与用量，保留准确计时及缓存命中，不能混用不同输出量',()=>{
@@ -514,19 +630,21 @@ test('Ollama 用量和计时分帧时保留速度，Responses 嵌套元数据不
         assert.equal(meter.result().seconds,0.35);
         assert.equal(meter.result().timedTokens,7);
     }
-    const meter=new ReplyUsage();
-    for (const now of [10,210])
-        meter.update({type:'response.output_text.delta',delta:'a',response:{status:'in_progress'}},now);
-    meter.update({type:'response.completed',response:{usage:{input_tokens:2,output_tokens:5}}},400);
-    assert.equal(meter.result().timedTokens,4);
-    assert.equal(meter.result().seconds,0.2);
+    for (const type of ['response.output_text.delta','response.refusal.delta']) {
+        const meter=new ReplyUsage();
+        for (const now of [10,210]) meter.update({type,delta:'a',response:{status:'in_progress'}},now);
+        meter.update({type:'response.completed',response:{usage:{input_tokens:2,output_tokens:5}}},400);
+        assert.equal(meter.result().timedTokens,4);
+        assert.equal(meter.result().seconds,0.2);
+    }
 });
 
 test('多候选或并行工具分段输出也能计时，忽略空候选和工具元数据',()=>{
-    for (const delta of [{content:'ok'},{function_call:{arguments:'{}'}},
+    for (const delta of [{content:'ok'},{function_call:{arguments:'{}'}},{refusal:'拒绝'},
+        {content:[null,{type:'output_text',text:'正文'}]},{content:[{type:'refusal',refusal:'拒绝'}]},
         {tool_calls:[{id:'a'},{function:{arguments:'{}'}}]}]) {
         const meter=new ReplyUsage();
-        meter.update({choices:[{delta:{tool_calls:[{id:'x'}]}}]},0);
+        meter.update({choices:[{delta:{tool_calls:[{id:'x'}],content:[null,{type:'text',text:''}]}}]},0);
         for (const now of [2000,2250]) meter.update({choices:[{delta:{}},{delta}]},now);
         meter.update({usage:{completion_tokens:11}},5000);
         assert.equal(meter.result().seconds,0.25);

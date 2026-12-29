@@ -3,6 +3,7 @@ from threading import Thread
 from pathlib import Path
 import hashlib,json,os,sqlite3,subprocess,sys,tempfile,time
 posts=[]
+chat_replies=json.loads(Path(__file__).with_name('reply-events.json').read_text(encoding='utf-8'))['chatReplies']
 compat_probes=[]
 def pause(stage):
  (signals/stage).touch()
@@ -31,12 +32,28 @@ class Echo(BaseHTTPRequestHandler):
         '/api/ps':{'models':[{'model':'qwen4:fixture','context_length':4096}]},
         '/api/v1/models':{'models':[{'key':'lm/fixture','type':'llm','max_context_length':4096,'loaded_instances':[]}]}}
   if self.path=='/api/tags':
+   if (signals/'ollama-versioned').exists():
+    data['/api/tags']['models'][0]['digest']='sha256:'+('b' if (signals/'ollama-replaced').exists() else 'a')*64
    manifest=signals/'manifests/registry.ollama.ai/library/local/a'
    digest=hashlib.sha256(manifest.read_bytes()).hexdigest()
    data['/api/tags']['models'].append({'name':'local:a','size':1409,'digest':'sha256:'+digest})
+  if (signals/'ollama-versioned').exists():
+   data['/api/ps']['models'][0].update(digest=('b' if (signals/'ollama-resident').exists() else 'a')*64,
+                                      context_length=2048 if (signals/'ollama-resident').exists() else 4096)
   data['/api/ps']['models'].append({'name':'local:a','context_length':2048})
-  data['/v1/models']={'error':False,'data':[None,{'id':'other-model','object':'group'},
-                              {'id':'other-model','object':'model','max_model_len':8192}]}
+  if self.path=='/api/v1/models' and (signals/'studio-instance').exists():
+   replaced=(signals/'studio-replaced').exists()
+   name='other' if (signals/'studio-other').exists() else 'running'
+   data[self.path]['models'][0].update(size_bytes=2700 if replaced else 1500,
+     loaded_instances=[dict(id=name,config=dict(context_length=2048 if replaced else 4096))])
+  api={'id':'other-model','object':'model'}
+  if (signals/'api-replaced').exists():api.update(digest='b'*64,size_bytes=1000000,context_length=16384,capabilities=['completion','tools'])
+  elif (signals/'api-limits').exists():api.update(context_length=4096,capabilities=['completion'])
+  elif not (signals/'api-sparse').exists():api.update(max_model_len=8192,capabilities=['completion','vision','tools'])
+  if not (signals/'api-sparse').exists() and 'digest' not in api:
+   api.update(size_bytes=1000000)
+   if (signals/'api-verified').exists():api.update(digest='a'*64)
+  data['/v1/models']={'error':False,'data':[None,{'id':'other-model','object':'group'},api]}
   self.answer(json.dumps(data[self.path]))
  def do_POST(self):
   body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -46,6 +63,8 @@ class Echo(BaseHTTPRequestHandler):
    try:self.answer('{}')
    except (BrokenPipeError,ConnectionResetError):pass
   elif self.path=='/api/show':
+   if body['model']=='qwen4:fixture' and (signals/'ollama-replaced').exists():
+    return self.answer('{"capabilities":["completion"],"model_info":{"context_length":8192},"details":{"quantization_level":"Q4_K_M"}}')
    if body['model']=='qwen4:fixture' and (signals/'refresh-requested').exists():
     pause('refresh')
    try:self.answer('{"remote_host":null,"capabilities":["COMPLETION","tools","thinking","vision"],"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
@@ -56,7 +75,11 @@ class Echo(BaseHTTPRequestHandler):
   elif self.path=='/api/chat':
    assert body['think']=='high' and body['model']=='qwen4:fixture'
    prompt=body['messages'][-1]['content']
-   if prompt=='empty':self.answer('{"message":{"thinking":"test"},"done":true}\n')
+   if prompt=='revision':
+    self.answer('{"message":{"content":"old"}}\n')
+    pause('revision')
+    self.wfile.write(b'{"message":{"content":" answer"},"done":true}\n')
+   elif prompt=='empty':self.answer('{"message":{"thinking":"test"},"done":true}\n')
    elif prompt=='blank':self.answer(json.dumps({'message':{'content':' \n\t'},'done':True,'eval_count':1})+'\n')
    elif prompt=='bad':self.answer('{"error":{"message":"服务繁忙"}}',503)
    elif prompt=='truncated-json':
@@ -85,6 +108,13 @@ class Echo(BaseHTTPRequestHandler):
     self.answer('{"choices":[{"delta":{"content":"one"}}]}\n{"choices":[{"delta":{"content":"two"},"finish_reason":"stop"}]}\n{"usage":{"prompt_tokens":7,"completion_tokens":2}}\n',mime='application/json')
    elif body['messages'][-1]['content']=='pretty':
     self.answer('{\n  "choices":[{"message":{"content":"ok"}}],\n  "usage":{"prompt_tokens":1,"completion_tokens":1}\n}\n',mime='application/json')
+   elif body['messages'][-1]['content'].startswith('reply-'):
+    frames=chat_replies[int(body['messages'][-1]['content'][6:])]['frames']
+    usage={'prompt_tokens':5,'completion_tokens':2}
+    if len(frames)==1 and 'message' in frames[0]:self.answer(json.dumps({'choices':frames,'usage':usage}),mime='application/json')
+    else:
+     events=[{'choices':[choice]} for choice in frames]+[{'choices':[],'usage':usage}]
+     self.answer(''.join('data: '+json.dumps(event)+'\n\n' for event in events)+'data: [DONE]\n\n')
    else:self.answer(': heartbeat\nid: 1\nretry: 1000\nevent: message\ndata: {"choices":[\ndata: {"delta":{"content":"test-ok"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],\ndata: "usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
   else:self.answer('{"instance_id":"test-instance"}')
  def answer(self,msg,status=200,mime=None):

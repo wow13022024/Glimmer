@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 import SQLite3
 import class AppKit.NSWorkspace
 
@@ -71,9 +72,28 @@ struct ReplyUsage {
     }
     var explicitZeroCache:Bool {cacheHits(prompt)==0}
     var explicitTotal:Int? {total}
-    private var breakdown:UsageCount?
-    private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
+    private typealias Timing=(tokens:Int?,seconds:Double,rate:Double?)
+    private var breakdown:UsageCount?,nextBreakdown:UsageCount?
+    private var timing:Timing?,nextTiming:Timing?
+    private var estimated=false
     private var first:TimeInterval?, last:TimeInterval?
+
+    private func matchingBreakdown(_ input:Int?)->UsageCount? {
+        func matches(_ t:UsageCount)->Bool {
+            (input==nil || input==t.input+t.cache) && (generated==nil || generated==t.output) && (total==nil || total==t.total)
+        }
+        let latest=breakdown.flatMap{matches($0) ? $0:nil}
+        guard let saved=nextBreakdown else{return latest}
+        // A reported total can confirm a split only if that split is unambiguous.
+        if total != nil,matches(saved) {
+            if let latest,latest.output != saved.output {return nil}
+            return latest ?? saved
+        }
+        // Without an explicit count, progress is cumulative only for the same prompt and cache.
+        if total==nil,generated==nil,let latest,latest.input==saved.input,
+           latest.cache==saved.cache,saved.output>latest.output {return saved}
+        return latest
+    }
 
     private var counts:UsageCount? {
         var input=prompt,output=generated,cache=0
@@ -83,8 +103,7 @@ struct ReplyUsage {
             let fits=total.map { sum in output.map{paired+$0==sum} ?? (paired<=sum) } ?? true
             if paired<=Int32.max,fits {input=paired}
         }
-        if let t=breakdown,(input==nil || input==t.input+t.cache),(generated==nil || generated==t.output),
-           (total==nil || total==t.total) {
+        if let t=matchingBreakdown(input) {
             input=t.input+t.cache; output=t.output; cache=t.cache
         }
         guard input != nil || output != nil || total != nil else{return nil}
@@ -114,26 +133,76 @@ struct ReplyUsage {
             || failureEvent(obj["type"] as? String ?? "")
     }
 
+    // Only visible text belongs in the transcript, never reasoning, tool arguments or media.
+    private static func partText(_ value:Any)->String {
+        if let text=value as? String {return text}
+        guard let part=value as? Object else{return ""}
+        if let type=part["type"],!["text","output_text","refusal"].contains(type as? String ?? "") {return ""}
+        if let text=part["text"] as? String,!text.isEmpty {return text}
+        return part["refusal"] as? String ?? ""
+    }
+    static func messageText(_ message:Object?)->String {
+        let content=message?["content"]
+        let body=content as? String ?? (content as? [Any])?.map(partText).joined() ?? ""
+        if let refusal=message?["refusal"] as? String,!refusal.isEmpty,body.allSatisfy(\.isWhitespace) {return refusal}
+        return body
+    }
     private func hasOutput(_ obj:Object)->Bool {
         func text(_ value:Any?)->Bool {(value as? String)?.isEmpty==false}
         func hasDelta(_ value:Any?)->Bool {
             guard let delta=value as? Object else{return false}
-            if text(delta["content"]) || text(delta["reasoning_content"]) || text(delta["reasoning"]) ||
+            if text(delta["content"]) || text(delta["refusal"]) ||
+                (delta["content"] as? [Any])?.contains(where:{!Self.partText($0).isEmpty})==true ||
+                text(delta["reasoning_content"]) || text(delta["reasoning"]) ||
                 text(delta["thinking"]) || text((delta["function_call"] as? Object)?["arguments"]) {return true}
             return (delta["tool_calls"] as? [Object])?.contains{text(($0["function"] as? Object)?["arguments"])}==true
         }
         if text(obj["response"]) || hasDelta(obj["message"]) {return true}
         if (obj["choices"] as? [Object])?.contains(where:{text($0["text"]) || hasDelta($0["delta"])})==true {return true}
-        return text(obj["delta"]) && ["response.output_text.delta","response.reasoning_text.delta",
+        return text(obj["delta"]) && ["response.output_text.delta","response.refusal.delta","response.reasoning_text.delta",
                                       "response.function_call_arguments.delta"].contains(obj["type"] as? String ?? "")
     }
 
-    @discardableResult mutating func update(_ obj:Object,now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
-        func number(_ value:Any?)->Int? {
-            guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
-                  let value=Int(exactly:n),value>=0,value<=Int32.max else{return nil}
-            return value
+    private func number(_ value:Any?)->Int? {
+        guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let value=Int(exactly:n),value>=0,value<=Int32.max else{return nil}
+        return value
+    }
+
+    // A Responses wrapper and its payload describe one event. Resolve aliases before comparing it to prior progress.
+    private func replyMetrics(_ outer:Object?,_ inner:Object?)->Object? {
+        guard let outer,let inner else{return inner ?? outer}
+        let prompt=number(outer["prompt_tokens"]) ?? number(outer["input_tokens"])
+        let output=number(outer["completion_tokens"]) ?? number(outer["output_tokens"])
+        let input=number(inner["prompt_tokens"]) ?? number(inner["input_tokens"]) ?? prompt
+        let generated=number(inner["completion_tokens"]) ?? number(inner["output_tokens"]) ?? output
+        let sameInput=prompt==nil || prompt==input,sameOutput=output==nil || output==generated
+        var merged=inner
+        merged["prompt_tokens"]=input; merged["completion_tokens"]=generated
+        if sameInput && sameOutput && number(inner["total_tokens"])==nil {merged["total_tokens"]=outer["total_tokens"]}
+        if sameInput {
+            let cached=[inner,outer].flatMap{usage in
+                ["prompt_tokens_details","input_tokens_details"].compactMap{(usage[$0] as? Object)?["cached_tokens"]}
+            }
+            if let value=cached.first(where:{number($0) != nil}) ?? cached.first {
+                merged["prompt_tokens_details"]=["cached_tokens":value]
+            }
+            for key in ["prompt_cache_hit_tokens","prompt_cache_miss_tokens"] where inner[key]==nil {merged[key]=outer[key]}
         }
+        if sameOutput {
+            for key in ["total_completion_time_sec","avg_compl_tok_per_sec"] where inner[key]==nil {merged[key]=outer[key]}
+        }
+        if let flag=outer["estimated"] as? NSNumber,CFGetTypeID(flag)==CFBooleanGetTypeID(),flag.boolValue {merged["estimated"]=true}
+        return merged
+    }
+
+    // Keep the most advanced other sample until an explicit count or total disambiguates the two.
+    private func retainPrior(_ active:Int?,_ saved:Int?,_ incoming:Int?)->Bool {
+        guard let active,active != incoming else{return false}
+        return saved==incoming || active>=(saved ?? 0)
+    }
+
+    @discardableResult mutating func update(_ obj:Object,now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
         func metric(_ value:Any?)->Double? {
             guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
                   n.doubleValue.isFinite,n.doubleValue>=0 else{return nil}
@@ -143,11 +212,9 @@ struct ReplyUsage {
             if first==nil {first=now}
             last=now
         }
-        let outer=obj["usage"] as? Object,nested=(obj["response"] as? Object)?["usage"] as? Object
-        // Treat wrapper counts and the Responses payload as two snapshots of one reply.
+        let usage=replyMetrics(obj["usage"] as? Object,(obj["response"] as? Object)?["usage"] as? Object)
         var reported=false
-        if let outer,nested != nil {reported=update(["usage":outer],now:now)}
-        let usage=nested ?? outer
+        if let flag=usage?["estimated"] as? NSNumber,CFGetTypeID(flag)==CFBooleanGetTypeID(),flag.boolValue {estimated=true}
         let times=obj["timings"] as? Object
         let predicted=number(times?["predicted_n"])
         let input=number(usage?["prompt_tokens"]) ?? number(usage?["input_tokens"]) ?? number(obj["prompt_eval_count"])
@@ -158,6 +225,7 @@ struct ReplyUsage {
         let alternate=(usage?["input_tokens_details"] as? Object)?["cached_tokens"]
         let native=obj["prompt_eval_cached_count"],direct=usage?["prompt_cache_hit_tokens"]
         let miss=number(usage?["prompt_cache_miss_tokens"])
+        let unconfirmed=generated==nil
         if input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil || direct != nil || miss != nil {
             reported=true
             // A cache-only frame can precede the first prompt, but not carry across a revision.
@@ -174,18 +242,31 @@ struct ReplyUsage {
                 misses=miss
             }
         }
+        // Keep the highest unconfirmed cumulative count, even if earlier progress arrives late.
+        if let output,nextBreakdown?.output==output {
+            let prior=breakdown
+            breakdown=nextBreakdown
+            nextBreakdown=unconfirmed && prior?.output != output ? prior:nil
+        }
         if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
             // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
+            let counts=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)
             if generated==nil || generated==predicted {
-                breakdown=UsageCount(calls:1,reported:1,input:fresh,output:predicted,cache:cached)
-            }
+                if unconfirmed,retainPrior(breakdown?.output,nextBreakdown?.output,predicted) {nextBreakdown=breakdown}
+                breakdown=counts
+            } else if predicted>=(nextBreakdown?.output ?? 0) {nextBreakdown=counts}
             reported=true
         }
         let tokens=predicted ?? output,current=generated ?? breakdown?.output
+        if let current,nextTiming?.tokens==current {
+            let prior=timing
+            timing=nextTiming
+            nextTiming=unconfirmed && prior?.tokens != current ? prior:nil
+        }
         // Bind an unnumbered duration once. A later output revision needs a new duration.
         if let current,current>0 {
             if timing?.tokens==nil {timing?.tokens=current}
-            if timing?.tokens==current,tokens != current {return reported}
+            if timing?.tokens==current,tokens==nil {return reported}
         }
         if times?["predicted_n"] == nil || predicted != nil {
             let eval=metric(obj["eval_duration"]) ?? 0
@@ -194,7 +275,13 @@ struct ReplyUsage {
             let seconds=eval>0 ? eval/1e9:ms>0 ? ms/1000:(metric(usage?["total_completion_time_sec"]) ?? 0)
             let rate=metric(times?["predicted_per_second"] ?? (obj["stats"] as? Object)?["tokens_per_second"] ??
                             usage?["avg_compl_tok_per_sec"])
-            if seconds<86400,seconds>0 || (rate ?? 0)>0 {timing=(tokens ?? current,seconds,eval>0 ? nil:rate)}
+            if seconds<86400,seconds>0 || (rate ?? 0)>0 {
+                let sample:Timing=(tokens ?? current,seconds,eval>0 ? nil:rate)
+                if current==nil || current==sample.tokens {
+                    if unconfirmed,retainPrior(timing?.tokens,nextTiming?.tokens,sample.tokens) {nextTiming=timing}
+                    timing=sample
+                } else if let count=sample.tokens,count>=(nextTiming?.tokens ?? 0) {nextTiming=sample}
+            }
         }
         return reported
     }
@@ -202,13 +289,15 @@ struct ReplyUsage {
     var result:UsageCount? {
         guard var result=counts else{return nil}
         guard result.output>0 else{return result}
-        if let timing,timing.tokens==nil || timing.tokens==result.output {
+        let matched=timing?.tokens==result.output ? timing:nextTiming
+        if let timing=matched,timing.tokens==result.output {
             // A single end token can have a placeholder duration and an explicit zero rate.
             if result.output==1 && timing.rate==0 {return result}
             var duration=timing.seconds
             if duration==0,let rate=timing.rate,rate>0 {duration=Double(result.output)/rate}
             if duration>0,duration<86400 {
                 result.timedTokens=result.output; result.seconds=duration
+                if estimated {result.estimated=true}
                 return result
             }
         }
@@ -247,18 +336,52 @@ struct ReplyMeter {
         return sawOutput ? UsageCount(calls:1):nil
     }
     var terminalUsage:UsageCount? {terminal ? usage:nil}
+    private(set) var continuation:SHA256.Digest?
+    private(set) var outputItems=Set<SHA256.Digest>()
+    static func responseKey(_ value:Any?)->SHA256.Digest? {
+        guard let id=value as? String,id.utf8.count<=1024,outputText(id) else{return nil}
+        return SHA256.hash(data:Data(id.utf8))
+    }
+    private mutating func rememberItem(_ item:Object?) {
+        if outputItems.count<256,let key=Self.responseKey(item?["id"]) {outputItems.insert(key)}
+    }
     private var lineHasContent=false
     private var pendingCR=false
     private(set) var streamEnded=false
     // Responses terminal events can repeat the full output. Count UTF-8 wire
     // bytes, including separators, without raising the ordinary delta limit.
-    private var eventLimit:Int {responses ? 1024*1024:256*1024}
+    var acceptsContext=false
+    static let generateLimit=12*1024*1024 // up to 1M Int32 tokens on a final /api/generate row
+    private static let deltaLimit=256*1024,jsonLimit=4*1024*1024
+    private var eventLimit:Int {
+        if native && acceptsContext {return Self.generateLimit}
+        return responses ? 1024*1024:Self.deltaLimit
+    }
+    static func tokenKey(_ value:Any?)->SHA256.Digest? {
+        guard let list=value as? [NSNumber],(1...1048576).contains(list.count) else{return nil}
+        var tokens=[Int32]()
+        tokens.reserveCapacity(list.count)
+        for n in list {
+            guard CFGetTypeID(n) != CFBooleanGetTypeID(),let token=Int32(exactly:n),token>=0 else{return nil}
+            tokens.append(token)
+        }
+        return tokens.withUnsafeBytes{SHA256.hash(data:$0)}
+    }
+    private mutating func validRow(_ obj:Object,bytes:Int,limit:Int)->Bool {
+        guard bytes>limit else{return true}
+        guard acceptsContext,obj["done"] as? Bool==true,let key=Self.tokenKey(obj["context"]) else{return false}
+        var metadata=obj
+        metadata["context"]=[Int]()
+        guard let data=try? JSONSerialization.data(withJSONObject:metadata),data.count<=limit else{return false}
+        continuation=key
+        return true
+    }
 
     mutating func receive(_ data:Data)->Data {
         guard !streamEnded else{return Data()}
         var output=Data()
         if !streaming {
-            let limit=4*1024*1024
+            let limit=acceptsContext ? Self.generateLimit:Self.jsonLimit
             // Pass large plain replies through before the pending HTTP write reaches its 4 MiB limit.
             if holdingJSON && !protectErrors && buffer.count+data.count>limit/2 {
                 skipLimit=true
@@ -278,6 +401,10 @@ struct ReplyMeter {
                                   obj["done"] is Bool || ReplyUsage.failed(obj) else {
                                 native=false // Retain a pretty-printed document for finish().
                                 break
+                            }
+                            guard validRow(obj,bytes:line.count,limit:Self.jsonLimit) else {
+                                failed=true;streamEnded=true;buffer.removeAll()
+                                return output+streamError
                             }
                             _=consume(obj)
                             if let publicID {
@@ -400,6 +527,10 @@ struct ReplyMeter {
             failed=true;streamEnded=true
             return streamError
         }
+        if native,!validRow(obj,bytes:buffer.count,limit:Self.deltaLimit) {
+            failed=true;streamEnded=true
+            return streamError
+        }
         if consume(obj,event:event) {return Data()}
         if shared,failed {return streamError}
         if emptyLimit {
@@ -458,8 +589,8 @@ struct ReplyMeter {
     }
     // Reasoning alone can be metered, but is not a visible answer at the output limit.
     private static func chatOutput(_ choice:Object,reasoning:Bool=false)->Bool {
-        let msg=(choice["delta"] as? Object) ?? (choice["message"] as? Object)
-        return outputText(choice["text"]) || messageOutput(msg,reasoning:reasoning)
+        return outputText(choice["text"]) || messageOutput(choice["delta"],reasoning:reasoning)
+            || messageOutput(choice["message"],reasoning:reasoning)
     }
 
     private mutating func consume(_ obj:[String:Any],event:String="",now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
@@ -469,6 +600,21 @@ struct ReplyMeter {
         if ReplyUsage.failed(obj) {failed=true}
         let choices=obj["choices"] as? [[String:Any]]
         let completed=status=="completed" || type=="response.completed" || event=="response.completed"
+        if responses,completed || !streaming || type=="response.created" || event=="response.created" {
+            if let id=response["id"] {continuation=Self.responseKey(id)}
+        }
+        if responses,!failed {
+            if ["response.output_item.added","response.output_item.done"].contains(where:{$0==type || $0==event}) {
+                rememberItem(obj["item"] as? Object)
+            }
+            if let output=response["output"] as? [Object] {
+                for item in output {
+                    rememberItem(item)
+                    if outputItems.count>=256 {break}
+                }
+            }
+        }
+        if acceptsContext,obj["done"] as? Bool==true,continuation==nil {continuation=Self.tokenKey(obj["context"])}
         if !sawOutput,let choices {sawOutput=choices.contains{Self.chatOutput($0,reasoning:true)}}
         if !sawOutput,responses {
             sawOutput=completed || Self.outputText(response["output_text"]) || Self.outputText(response["output"]) ||
@@ -486,6 +632,8 @@ struct ReplyMeter {
         let hasCounts=measured.update(obj,now:now)
         // Responses can stop at the token limit without a separate [DONE] event.
         if status=="incomplete" || type=="response.incomplete" || event=="response.incomplete" {
+            continuation=nil
+            outputItems.removeAll()
             if measured.result==nil {failed=true}
             terminal=true;finished=true
         }else if let done=obj["done"] as? Bool {
@@ -513,7 +661,7 @@ struct ReplyMeter {
             if !buffer.isEmpty {tail=consumeFrame()}
         }else if let publicID,overflow || !native || !buffer.allSatisfy({$0==9 || $0==13 || $0==32}) {
             let object=overflow ? nil : (try? JSONSerialization.jsonObject(with:buffer)) as? Object
-            if let object {_=consume(object)} else {failed=true}
+            if let object,validRow(object,bytes:buffer.count,limit:Self.jsonLimit) {_=consume(object)} else {failed=true}
             tail=relabeled(object ?? [:],publicID)
         }else if shared {
             if !overflow,let object=(try? JSONSerialization.jsonObject(with:buffer)) as? Object {_=consume(object)}
@@ -598,8 +746,72 @@ struct UsageSchedule:Equatable {
     var interval:Duration {visible ? .seconds(3):.seconds(60)}
 }
 
+extension LocalModel {
+    // Usage follows a stable model ID. Routing must also follow the weights behind it.
+    var routingKey:String {
+        let kind=isVideo ? "video.":isImage ? "image.":"text."
+        var fields=[usageID,String(size),imagePipeline ?? "",manifestDigest ?? ""]
+        // A refresh can add labels to the same weights. Only use precision as a fallback.
+        if manifestDigest?.isEmpty != false {
+            let quant=notes.first{$0 != "DFlash2"} ?? (detectedTags ?? []).compactMap{Self.quantization($0,exact:true)}.sorted().joined(separator:",")
+            fields.append(quant)
+            fields.append(contentsOf:layerPrecisions ?? [])
+        }
+        let signature=fields.map{"\($0.utf8.count):"+$0}.joined()
+        return "v2."+kind+Data(SHA256.hash(data:Data(signature.utf8))).base64EncodedString()
+    }
+}
+
+// Both listeners read this on their own queues. Only the main actor writes samples.
+final class RoutingPerformance:@unchecked Sendable {
+    fileprivate static let prefix="usage.speed."
+    private static let lifetime:TimeInterval=30*86400
+    private struct Sample:Codable {
+        let date:Date,rate:Double
+        var current:Bool {
+            let age = -date.timeIntervalSinceNow
+            return age>=0 && age<=lifetime && rate.isFinite && rate>0 && rate<=100_000
+        }
+    }
+    private let lock=NSLock()
+    private var recent=[String:[Sample]]()
+    fileprivate func restore(_ value:Any,key:String) {
+        guard key.hasPrefix(Self.prefix+"v2."),let data=value as? Data,data.count<=2048,
+              let samples=try? JSONDecoder().decode([Sample].self,from:data),samples.count<=9 else{return}
+        let valid=samples.filter(\.current)
+        if !valid.isEmpty {lock.withLock {recent[key]=valid}}
+    }
+    fileprivate func reset() {lock.withLock {recent.removeAll()}}
+
+    fileprivate func record(_ count:UsageCount,model:LocalModel,now:Date,defaults:UserDefaults) {
+        // A media worker may also return token counts. Compare finished outputs, never those tokens.
+        guard count.calls==1,model.isImage ? count.images==1 && (count.imageSeconds ?? 0)>=0.02 :
+                count.estimated != true && count.reported==1 && count.timedTokens==count.output &&
+                count.timedTokens>=8 && count.seconds>=0.02 && (count.images ?? 0)==0,
+              let rate=model.isImage ? count.pictureSpeed:count.speed else{return}
+        let sample=Sample(date:now,rate:rate)
+        guard sample.current else{return}
+        let key=Self.prefix+model.routingKey
+        let window=lock.withLock {
+            let next=Array((recent[key] ?? []).suffix(8))+[sample]
+            recent[key]=next
+            return next
+        }
+        if let data=try? JSONEncoder().encode(window) {defaults.set(data,forKey:key)}
+    }
+
+    func speed(for model:LocalModel)->Double? {
+        let key=Self.prefix+model.routingKey
+        guard let window=lock.withLock({recent[key]}),window.count>=3 else{return nil}
+        let rates=window.filter(\.current).map(\.rate).sorted()
+        guard rates.count>=3 else{return nil}
+        return (rates[(rates.count-1)/2]+rates[rates.count/2])/2
+    }
+}
+
 @MainActor final class UsageBook:ObservableObject {
     private let defaults:UserDefaults
+    nonisolated let performance=RoutingPerformance()
     // Keep usage.v1 read-only until reset. Each v2 entry holds one day, model and source.
     private var slots=[String:(index:Int,delta:UsageCount)]()
     private var damaged=Set<String>()
@@ -628,7 +840,9 @@ struct UsageSchedule:Equatable {
                 }
             }else{failed=true}
         }
-        for (key,value) in defaults.dictionaryRepresentation() where key.hasPrefix("usage.v2.") {
+        for (key,value) in defaults.dictionaryRepresentation() {
+            if key.hasPrefix(RoutingPerformance.prefix) {performance.restore(value,key:key);continue}
+            guard key.hasPrefix("usage.v2.") else{continue}
             guard let data=value as? Data,let row=try? decoder.decode(UsageRow.self,from:data),
                   let base=row.storageKey,key==base || key==base+".recovered",
                   row.values.valid,row.source=="chat" || row.source=="lan" else{
@@ -653,9 +867,10 @@ struct UsageSchedule:Equatable {
         defaults.set(0,forKey:"legacyBefore")
         reader=nil
         defaults.removeObject(forKey:"usage.v1")
-        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("usage.v2.") {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("usage.v2.") || key.hasPrefix(RoutingPerformance.prefix) {
             defaults.removeObject(forKey:key)
         }
+        performance.reset()
         slots.removeAll()
         damaged.removeAll()
         rows.removeAll()
@@ -728,6 +943,7 @@ struct UsageSchedule:Equatable {
         let key=damaged.contains(base) ? base+".recovered":base
         // Notify once per request without making @Published copy the whole array on each mutation.
         objectWillChange.send()
+        performance.record(count,model:model,now:now,defaults:defaults)
         row.values=merge(row,key:key)
         guard !damaged.contains(key) else{return}
         do {defaults.set(try JSONEncoder().encode(row),forKey:key)}

@@ -51,7 +51,7 @@ struct ChatStream {
     }
 
     func read(_ request:URLRequest,using session:URLSession,publish:@MainActor (String)->Void) async ->Result {
-        var answer=""
+        var answer="",leading=""
         var nextUpdate=ContinuousClock.now
         do {
             try Task.checkCancellation()
@@ -137,8 +137,15 @@ struct ChatStream {
                 let choice=(obj["choices"] as? [Object])?.first
                 let message=choice?["message"] as? Object
                 if (choice?["finish_reason"] as? String ?? obj["done_reason"] as? String)=="length" {limit=true}
-                let msg=(obj["message"] as? Object) ?? (choice?["delta"] as? Object) ?? (answer.isEmpty ? message:nil)
-                if let text=msg?["content"] as? String,!text.isEmpty {
+                var text=ReplyUsage.messageText((obj["message"] as? Object) ?? (choice?["delta"] as? Object))
+                // Preserve indentation until the first real delta or a complete replacement message.
+                if answer.isEmpty,text.allSatisfy(\.isWhitespace) {
+                    leading+=text
+                    let full=ReplyUsage.messageText(message)
+                    text=full.allSatisfy(\.isWhitespace) ? "":full
+                }else if answer.isEmpty,!leading.isEmpty {text=leading+text}
+                if !text.isEmpty {
+                    leading=""
                     answer+=text
                     // Publish the first text immediately, then coalesce bursts of tokens.
                     if ContinuousClock.now >= nextUpdate {

@@ -74,7 +74,7 @@ function guardPress(...ids) {
 }
 const cancelTogglePress=guardPress('toggle');
 const cancelContextPress=guardPress('contextControl');
-const cancelChatPress=guardPress('clear','send','attach','addImage');
+const cancelChatPress=guardPress('clear','confirmClear','send','attach','addImage');
 const cancelSharePress=guardPress('shareToggle','shareReset','shareLocalURL','shareURL','shareModel','shareKeyMask');
 
 function setText(el, text) {
@@ -477,6 +477,13 @@ function syncDraft() {
   const id=conversationId(state.selected), current=typing || attachments.has(id);
   const empty=!state.turns.length && !state.imageHistory && !current;
   $('clear').toggleAttribute('disabled',state.generating || empty);
+  if (imageModel()) {
+    setAttr($('clear'),'aria-haspopup','dialog');
+    setAttr($('clear'),'aria-controls','clearDialog');
+  } else {
+    $('clear').removeAttribute('aria-haspopup');
+    $('clear').removeAttribute('aria-controls');
+  }
   // The updater needs to know about all drafts, but only this conversation can reopen offline.
   const media=imageModel() && current ? id : null;
   if (media!==mediaDraft) {
@@ -491,7 +498,10 @@ function syncDraft() {
 function updateChat(old) {
   const previous=conversationId(old.selected), current=conversationId(state.selected);
   if (previous!==current || old.selected?.id!==state.selected?.id || old.replyId!==state.replyId ||
-      old.generating!==state.generating || old.phase!==state.phase) cancelChatPress();
+      old.generating!==state.generating || old.phase!==state.phase || old.selected?.imageMode!==state.selected?.imageMode) {
+    cancelChatPress();
+    cancelChatClear();
+  }
   if (previous!==current) {
     const field=$('message');
     if (previous && field.value) drafts.set(previous,field.value);
@@ -1242,25 +1252,28 @@ function renderUpdate(data) {
 document.addEventListener('focusout',()=>{
   if (deferredUpdate) requestAnimationFrame(()=>{if (deferredUpdate) renderUpdate(deferredUpdate);});
 });
-const resetDialog=$('resetDialog');
-function cancelUsageReset() {
-  if (resetDialog.open) resetDialog.close();
+function bindConfirmation(dialog,viewport,cancelButton) {
+  const dismiss=()=>{if (dialog.open) dialog.close();};
+  cancelButton.onclick=dismiss;
+  viewport.addEventListener('scroll',dismiss,{passive:true});
+  window.addEventListener('blur',dismiss);
+  document.addEventListener('visibilitychange',()=>{if (document.hidden) dismiss();});
+  dialog.addEventListener('wheel',e=>{
+    if (e.deltaY) {
+      e.preventDefault();
+      dismiss();
+    }
+  },{passive:false});
+  return dismiss;
 }
-$('settingRows').addEventListener('scroll',cancelUsageReset,{passive:true});
-window.addEventListener('blur',cancelUsageReset);
-document.addEventListener('visibilitychange',()=>{if (document.hidden) cancelUsageReset();});
-resetDialog.addEventListener('wheel',e=>{
-  if (e.deltaY) {
-    e.preventDefault();
-    cancelUsageReset();
-  }
-},{passive:false});
+const resetDialog=$('resetDialog'), clearDialog=$('clearDialog');
+const cancelUsageReset=bindConfirmation(resetDialog,$('settingRows'),$('cancelReset'));
+const cancelChatClear=bindConfirmation(clearDialog,$('turns'),$('cancelClear'));
 $('resetUsage').onclick=()=>{
   if (resetDialog.open || updateDialog.open || $('settingsPanel').hidden || $('settingRows').hidden) return;
   dismissNotice();
   resetDialog.showModal();
 };
-$('cancelReset').onclick=cancelUsageReset;
 $('confirmReset').onclick=async e=>{
   const button=$('resetUsage');
   if (!e.isTrusted || !resetDialog.open || button.disabled || $('settingsPanel').hidden || $('settingRows').hidden) return;
@@ -1793,7 +1806,7 @@ document.addEventListener('keydown',e => {
     e.preventDefault();
     return;
   }
-  if (updateDialog.open || resetDialog.open) return;
+  if (updateDialog.open || resetDialog.open || clearDialog.open) return;
   if (chatWindow) {
     if (e.key==='Escape') { e.preventDefault(); previewID ? closePreview():command('chat',false); }
     return;
@@ -2025,6 +2038,7 @@ function setChatOpen(visible) {
     showPageEntries($('turns'),$('messages'),$('turns').scrollHeight);
     transcript.refresh();
   } else {
+    cancelChatClear();
     transcript.suspend();
     for (const thumb of $('messages').querySelectorAll('.imageResult img')) releaseThumbnail(thumb);
   }
@@ -2034,13 +2048,24 @@ $('dismissChat').onclick = () => command('chat',false);
 $('composer').onclick = e => {
   if (e.target === $('composer')) focusMessage();
 };
-$('clear').onclick = async () => {
-  if (sending || clearing) return;
+$('clear').onclick = () => {
+  if (sending || clearing || clearDialog.open || !chatOpen || $('clear').disabled) return;
+  if (!imageModel()) return clearConversation();
+  dismissNotice();
+  setText($('clearHeading'),state.selected.imageMode==='video' ? '清空此模型的对话和视频？' : '清空此模型的对话和图片？');
+  clearDialog.showModal();
+};
+$('confirmClear').onclick = e => {
+  if (!e.isTrusted || !clearDialog.open || !chatOpen || $('clear').disabled || !imageModel() || sending || clearing) return;
+  cancelChatClear();
+  return clearConversation(true);
+};
+async function clearConversation(confirmed) {
   focusMessage();
   const model=conversationId(state.selected), sources=attachments.get(model);
   clearing={model,edited:false};
   try {
-    const result=await invoke('clear');
+    const result=await invoke('clear',confirmed);
     if (!result?.chatCleared) {
       if (!result?.chatStale && result?.error) showNotice(result.error);
       return;
@@ -2055,7 +2080,7 @@ $('clear').onclick = async () => {
     showAttachment();
     focusMessage();
   } finally { clearing=null; }
-};
+}
 $('send').onclick = e => {
   focusMessage();
   if (e.detail > 1) return;

@@ -22,7 +22,8 @@ func dict(_ file:URL)->Object? {
 }
 struct Issue:LocalizedError {
     let message:String
-    init(_ text:String){message=text}
+    let allowsFallback:Bool
+    init(_ text:String,allowsFallback:Bool=true){message=text;self.allowsFallback=allowsFallback}
     var errorDescription:String? {message}
 }
 enum Backend:String,Codable {
@@ -77,6 +78,8 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var modelName:String?
     var splashDraft:String?
     var ggufArch:String?
+    var ggufEmbedding:Int?
+    var ggufProjector:String?
     var strataFamily:Bool {backend == .strata || backend == .polyStrata || backend == .projectMaya}
     var appleCLI:Bool {backend == .basalt || backend == .splash}
     var serviceContext:Int?
@@ -98,9 +101,15 @@ struct LocalModel:Identifiable,Equatable,Codable {
         return id
     }
     var contextKey:String {"ctx."+localIdentity}
+    var usesServiceChats:Bool {backend == .compatible || backend == .studio}
+    func replacesWeights(digest:String?,bytes:Int64)->Bool {
+        if let digest,let manifestDigest {return digest != manifestDigest}
+        return bytes>0 && size>0 && bytes != size
+    }
     var conversationID:String {
-        guard let manifestDigest else{return id}
-        return localIdentity+"|"+manifestDigest
+        if let manifestDigest {return localIdentity+"|"+manifestDigest}
+        if (usesServiceChats || backend == .external) && size>0 {return id+"|bytes:\(size)"}
+        return id
     }
     // Preferences use K units. Division by 1024 also preserves a non-round token limit exactly.
     var contexts:[Double] {
@@ -158,8 +167,11 @@ enum Catalog {
                old.st_ctimespec.tv_sec==info.st_ctimespec.tv_sec,old.st_ctimespec.tv_nsec==info.st_ctimespec.tv_nsec {
                 return cached
             }
-            var meta=LocalModel(backend:.ollama,name:"")
-            guard let data=ggufHeader(file,size:info.st_size),readGGUF(data,size:info.st_size,into:&meta) else{return nil}
+            var meta=LocalModel(backend:.ollama,name:""),offsets=GGUFOffsets()
+            guard ggufHeader(file,size:info.st_size,inspect:{data in
+                meta=LocalModel(backend:.ollama,name:"")
+                return parseGGUF(data,size:info.st_size,into:&meta,offsets:&offsets)
+            }) != nil else{return nil}
             if parsed.count<256,(meta.ggufArch?.utf8.count ?? 0)<=256 {parsed[file]=(info,meta)}
             return meta
         }
@@ -314,9 +326,17 @@ enum Catalog {
         0:(1,4),1:(1,2),2:(32,18),3:(32,20),6:(32,22),7:(32,24),8:(32,34),9:(32,36),
         10:(256,84),11:(256,110),12:(256,144),13:(256,176),14:(256,210),15:(256,292),
         24:(1,1),25:(1,2),26:(1,4),27:(1,8),28:(1,8),30:(1,2)]
+    // A long string array may span several reads. Offsets belong only to a single append-only prefix.
+    private typealias GGUFOffsets=[Int:(index:UInt64,offset:Int)]
     // Read a bounded prefix only. Skip metadata by GGUF type, never search arbitrary tokenizer strings.
-    static func readGGUF(_ data:Data,size:Int64,into model:inout LocalModel,part:Int=0,total:Int=1)->Bool {
-        data.withUnsafeBytes { bytes -> Bool in
+    static func readGGUF(_ data:Data,size:Int64,into model:inout LocalModel,part:Int=0,total:Int=1,projectorFor target:LocalModel?=nil)->Bool {
+        var offsets=GGUFOffsets()
+        return parseGGUF(data,size:size,into:&model,part:part,total:total,projectorFor:target,offsets:&offsets) ?? true
+    }
+    // nil requests more bytes only when metadata crosses the first volume's current prefix.
+    private static func parseGGUF(_ data:Data,size:Int64,into model:inout LocalModel,part:Int=0,total:Int=1,
+                                  projectorFor target:LocalModel?=nil,offsets:inout GGUFOffsets)->Bool? {
+        data.withUnsafeBytes { bytes -> Bool? in
             var offset=4
             func read<T:FixedWidthInteger>(_ type:T.Type)->T? {
                 let width=MemoryLayout<T>.size
@@ -332,14 +352,16 @@ enum Catalog {
             guard let version=read(UInt32.self),version==2 || version==3,
                   let tensors=read(UInt64.self),let count=read(UInt64.self),count>0 else{return false}
             // Tokenizer metadata can extend past the bounded prefix of a valid file.
-            let partial=tensors>0 && data.count==headerLimit(part) && size>data.count
+            let partial=target==nil && tensors>0 && data.count>=headerLimit(part) && size>data.count
+            let incomplete:Bool?=partial && part==0 && data.count<maxMetadataBytes ? nil:partial
+            var projectorType:String?,projection:Int?
             let widths=[1,1,2,2,4,4,4,1,0,0,8,8,8]
             var alignment=32
-            var contextKey:String?
-            var earlyContexts=[String:Int]()
+            var contextKey:String?,embeddingKey:String?
+            var earlyLimits=[String:Int]()
             var hasIndex=false,hasTotal=false
             for _ in 0..<count {
-                guard let key=string(),var type=read(UInt32.self) else{return partial}
+                guard let key=string(),var type=read(UInt32.self) else{return incomplete}
                 if key=="split.no" || key=="split.count" {
                     let value:UInt64?
                     switch type {
@@ -360,22 +382,26 @@ enum Catalog {
                     continue
                 }
                 if key=="general.alignment",type==4 {
-                    guard let value=read(UInt32.self) else{return partial}
+                    guard let value=read(UInt32.self) else{return incomplete}
                     guard value>0 else{return false}
                     alignment=Int(value)
                     continue
                 }
                 if key=="general.file_type",type==4,part==0,model.backend == .gguf || model.backend == .ollama {
-                    guard let index=read(UInt32.self) else{return partial}
+                    guard let index=read(UInt32.self) else{return incomplete}
                     if index<ggufTypes.count,let tag=ggufTypes[Int(index)],model.notes.isEmpty,
                        LocalModel.quantization(model.name)==nil {model.notes=[tag]}
                     continue
                 }
-                if key=="general.name",type==8,part==0,model.backend == .gguf {
-                    guard let raw=string() else{return partial}
+                if key=="general.name",type==8,part==0,model.backend == .gguf || model.backend == .ollama {
+                    guard let raw=string() else{return incomplete}
                     let title=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard !title.isEmpty,title.count<=256 else{continue}
+                    // Generic filenames and Ollama blob hashes can hide a dedicated embedding or reranking model.
+                    guard !nonChatName(title) else{return false}
+                    guard model.backend == .gguf else{continue}
                     let size=#"(?i)(?:^|[\s_:-])\d+(?:\.\d+)?[bm](?=$|[\s_:-])"#
-                    if !title.isEmpty,title.count<=256,title.rangeOfCharacter(from:.controlCharacters)==nil,
+                    if title.rangeOfCharacter(from:.controlCharacters)==nil,
                        !title.contains("\u{FFFD}"),!ModelRules.isEngineName(title),
                        title.range(of:#"(?i)^(?:trunk\d*|model|unknown|gguf)$"#,options:.regularExpression)==nil,
                        model.name.range(of:size,options:.regularExpression)==nil || title.range(of:size,options:.regularExpression) != nil {
@@ -383,54 +409,94 @@ enum Catalog {
                     }
                     continue
                 }
+                if target != nil {
+                    if key=="clip.projector_type" || key=="clip.vision.projector_type" {
+                        guard type==8,let value=string(),projectorType==nil || projectorType==value else{return false}
+                        projectorType=value
+                        continue
+                    }
+                    if key=="clip.has_vision_encoder" {
+                        guard type==7,read(UInt8.self)==1 else{return false}
+                        continue
+                    }
+                    if key=="clip.vision.projection_dim" {
+                        guard type==4 || type==5,let dim=read(UInt32.self),dim>0,dim<=Int32.max,projection==nil else{return false}
+                        projection=Int(dim)
+                        continue
+                    }
+                }
                 if key=="general.architecture",type==8 {
-                    guard let arch=string(),!arch.isEmpty,contextKey==nil,
+                    guard let arch=string() else{return incomplete}
+                    guard !arch.isEmpty,contextKey==nil,
                           part==0 || model.ggufArch==nil || model.ggufArch==arch,
-                          !["clip","bert","nomic-bert","nomic-bert-moe","modernbert","jina-bert","roberta","t5encoder","wavtokenizer-dec"].contains(arch.lowercased()) else{return false}
+                          (arch.lowercased()=="clip") == (target != nil),
+                          !["bert","nomic-bert","nomic-bert-moe","modernbert","jina-bert","roberta","t5encoder","wavtokenizer-dec"].contains(arch.lowercased()) else{return false}
                     if part==0 {model.ggufArch=arch}
-                    let target=arch+".context_length"
-                    contextKey=target
-                    if let limit=earlyContexts[target] {model.maxContext=limit}
+                    contextKey=arch+".context_length"
+                    embeddingKey=arch+".embedding_length"
+                    if let limit=earlyLimits[arch+".context_length"] {model.maxContext=limit}
+                    if let dim=earlyLimits[arch+".embedding_length"] {model.ggufEmbedding=dim}
                     continue
                 }
                 if key=="general.type",type==8 {
-                    guard let kind=string(),kind != "adapter",kind != "imatrix" else{return false}
+                    guard let kind=string() else{return incomplete}
+                    guard kind != "adapter",kind != "imatrix" else{return false}
                     continue
                 }
-                if key.hasSuffix(".context_length"),key.split(separator:".").count==2,
-                   contextKey==nil || key==contextKey,[4,5,10,11].contains(type) {
+                if key.hasSuffix(".context_length") || key.hasSuffix(".embedding_length"),key.split(separator:".").count==2,
+                   contextKey==nil || key==contextKey || key==embeddingKey,[4,5,10,11].contains(type) {
                     let n=type<10 ? read(UInt32.self).map(UInt64.init):read(UInt64.self)
-                    guard let n,n>0,n<=Int32.max else{return partial}
+                    guard let n else{return incomplete}
+                    guard n>0,n<=Int32.max else{
+                        if key.hasSuffix(".embedding_length") {continue}
+                        return partial
+                    }
                     // GGUF metadata has no ordering guarantee. Wait for the primary architecture.
-                    if contextKey==nil {earlyContexts[key]=Int(n)}
+                    if contextKey==nil {earlyLimits[key]=Int(n)}
+                    else if key==embeddingKey {model.ggufEmbedding=Int(n)}
                     else {model.maxContext=Int(n)}
                     continue
                 }
                 if key=="tokenizer.chat_template",type==8 {
-                    guard let template=string() else{return partial}
+                    guard let template=string() else{return incomplete}
                     if model.capabilities==nil {model.readMetadata(["chat_template":template])}
                     continue
                 }
                 var length:UInt64=1
                 if type==9 {
-                    guard let element=read(UInt32.self),let n=read(UInt64.self) else{return partial}
+                    guard let element=read(UInt32.self),let n=read(UInt64.self) else{return incomplete}
                     type=element;length=n
                 }
                 guard type<widths.count,type != 9 else{return false}
                 if type==8 {
+                    guard length<=(size-Int64(offset))/8 else{return false}
                     let collect=part==0 && key=="general.tags"
                     var tags=[String]()
-                    for index in 0..<length {
-                        guard let n=read(UInt64.self),n<=bytes.count-offset else{return partial}
-                        if collect,index<64,n<=32 {tags.append(String(decoding:bytes[offset..<offset+Int(n)],as:UTF8.self))}
+                    let start=offset
+                    var index:UInt64=0
+                    if let cursor=offsets[start] {index=cursor.index;offset=cursor.offset}
+                    while index<length && offset<=bytes.count-8 {
+                        if index.isMultiple(of:16384),Task.isCancelled {return false}
+                        guard let n=read(UInt64.self) else{return incomplete}
+                        guard n<=size-Int64(offset) else{return false}
+                        if collect,index<64,n<=32,n<=bytes.count-offset {tags.append(String(decoding:bytes[offset..<offset+Int(n)],as:UTF8.self))}
                         offset+=Int(n)
+                        index+=1
                     }
+                    if !collect,length>=4096,offsets.count<64 {offsets[start]=(index,offset)}
+                    guard index==length,offset<=bytes.count else{return incomplete}
                     if !tags.isEmpty {model.detectTags(["tags":tags])}
                 }else{
                     let width=widths[Int(type)]
-                    guard length<=(bytes.count-offset)/width else{return partial}
+                    guard length<=(size-Int64(offset))/Int64(width) else{return false}
+                    guard length<=(bytes.count-offset)/width else{return incomplete}
                     offset+=Int(length)*width
                 }
+            }
+            if let target {
+                guard let arch=target.ggufArch,let projectorType,
+                      ModelRules.shared.ggufVisionProjectors?[arch]==projectorType,
+                      projection==nil || target.ggufEmbedding==nil || projection==target.ggufEmbedding else{return false}
             }
             // Some writers include only the split metadata after the first volume.
             if tensors==0 {return part==0 && total>1 && hasIndex && hasTotal && contextKey != nil}
@@ -464,24 +530,27 @@ enum Catalog {
         }
     }
     private static func headerLimit(_ part:Int)->Int {part==0 ? 1024*1024 : 64*1024}
-    static func ggufHeader(_ url:URL,size knownSize:Int64?=nil,part:Int=0,total:Int=1)->Data? {
+    private static let maxMetadataBytes=32*1024*1024
+    static func ggufHeader(_ url:URL,size knownSize:Int64?=nil,part:Int=0,total:Int=1,
+                           inspect:(Data)->Bool?={_ in true})->Data? {
         guard let size=knownSize ?? regularSize(url),size>=24,let f=try? FileHandle(forReadingFrom:url) else{return nil}
         defer {try? f.close()}
-        guard let data=try? f.read(upToCount:headerLimit(part)),data.count>=24,data.starts(with:"GGUF".utf8),
+        guard var data=try? f.read(upToCount:headerLimit(part)),data.count>=24,data.starts(with:"GGUF".utf8),
               [2,3].contains(data[4]),data[5..<8].allSatisfy({$0==0}) else{return nil}
         let tensors=data.withUnsafeBytes{UInt64(littleEndian:$0.loadUnaligned(fromByteOffset:8,as:UInt64.self))}
         let fields=data.withUnsafeBytes{UInt64(littleEndian:$0.loadUnaligned(fromByteOffset:16,as:UInt64.self))}
         let bytes=UInt64(size)-24
         guard fields>0,tensors<=bytes/24,fields<=(bytes-tensors*24)/13 else{return nil}
         // gguf-split can put the vocabulary and split markers alone in the first volume.
-        if tensors==0 {
-            guard part==0,total>1,size<=32*1024*1024 else{return nil}
-            if size>data.count {
-                guard let tail=try? f.read(upToCount:Int(size)-data.count),data.count+tail.count==size else{return nil}
-                return data+tail
-            }
+        if tensors==0 && (part != 0 || total<=1 || size>maxMetadataBytes) {return nil}
+        // A single file handle and geometric growth bound I/O even for large tokenizers.
+        while !Task.isCancelled {
+            if tensors>0 || size==data.count,let ok=inspect(data) {return ok ? data:nil}
+            let limit=min(Int(size),maxMetadataBytes,tensors==0 ? Int(size):data.count*2)
+            guard limit>data.count,let tail=try? f.read(upToCount:limit-data.count),data.count+tail.count==limit else{return nil}
+            data.append(tail)
         }
-        return data
+        return nil
     }
     static func isRemote(_ info:Object)->Bool {
         ["remote_host","remote_model"].contains{info[$0] != nil && !(info[$0] is NSNull)}
@@ -623,12 +692,68 @@ enum Catalog {
         }
         return String(parts.last ?? "")
     }
-    private static func nonChatName(_ path:String)->Bool {
+    static func nonChatName(_ path:String)->Bool {
         let name=modelLeaf(path).trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:" ",with:"-")
         return nonChatPattern?.firstMatch(in:name,range:NSRange(name.startIndex...,in:name)) != nil
     }
     private static func auxiliaryGGUF(_ path:String)->Bool {
         strataPart(path) || nonChatName(path) || path.range(of:#"(?i)(?:mmproj|dflash2-draft)[^/]*$|(?:^|[/_. -])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$"#,options:.regularExpression) != nil
+    }
+    // A scan shares directory listings only. At launch both the target and the projector are reopened.
+    final class Projectors {
+        private var listings=[String:[String]]()
+        private func files(_ root:URL)->[String] {
+            if let cached=listings[root.path] {return cached}
+            let files=(try? fm.contentsOfDirectory(atPath:root.path))?.filter{
+                !$0.hasPrefix(".") && $0.lowercased().hasSuffix(".gguf")
+            } ?? []
+            if listings.count<64 && files.count<=4096 {listings[root.path]=files}
+            return files
+        }
+        private func match(_ model:LocalModel)->String? {
+            guard let arch=model.ggufArch,ModelRules.shared.ggufVisionProjectors?[arch] != nil else{return nil}
+            let file=URL(fileURLWithPath:model.path),folder=file.deletingLastPathComponent()
+            var roots=[folder]
+            if LocalModel.quantization(folder.lastPathComponent,exact:true) != nil {
+                roots.append(folder.deletingLastPathComponent())
+            }
+            func stem(_ name:String)->String {
+                name.lowercased().replacingOccurrences(of:#"(?:-\d{5}-of-\d{5})?\.gguf$"#,with:"",options:.regularExpression)
+            }
+            let base=stem(file.lastPathComponent)
+            for root in roots {
+                let all=files(root)
+                let candidates=all.filter{$0.lowercased().contains("mmproj")}
+                if candidates.isEmpty {continue}
+                guard candidates.count<=16 else{return nil}
+                // A generic projector beside unrelated weights does not identify its target.
+                let mixed=all.contains{!auxiliaryGGUF($0) && stem($0) != base}
+                var named=Set<String>(),generic=Set<String>()
+                for name in candidates {
+                    if Task.isCancelled {return nil}
+                    let hint=stem(name).replacingOccurrences(of:#"(?:^|[._ -])mmproj(?=$|[._ -])"#,with:"-",options:.regularExpression)
+                        .replacingOccurrences(of:#"[._ -](?:bf16|fp?16|fp?32|q[458]_[01])$"#,with:"",options:.regularExpression)
+                        .trimmingCharacters(in:CharacterSet(charactersIn:"._ -"))
+                    guard hint.isEmpty ? !mixed : (base==hint || base.hasPrefix(hint+"-") || base.hasPrefix(hint+"_")) else{continue}
+                    let url=root.appendingPathComponent(name).resolvingSymlinksInPath()
+                    var meta=LocalModel(backend:.gguf,name:name)
+                    guard localItem(url),let bytes=regularSize(url),let header=ggufHeader(url,size:bytes),
+                          readGGUF(header,size:bytes,into:&meta,projectorFor:model) else{continue}
+                    if hint.isEmpty {generic.insert(url.path)} else {named.insert(url.path)}
+                }
+                let matches=named.isEmpty ? generic:named
+                return matches.count==1 ? matches.first:nil
+            }
+            return nil
+        }
+        func paired(_ model:LocalModel)->LocalModel {
+            guard let path=match(model) else{return model}
+            var paired=model
+            paired.ggufProjector=path
+            let flags=Set((model.capabilities ?? [])+["文本","视觉"])
+            paired.capabilities=ModelRules.shared.capabilityOrder.filter(flags.contains)
+            return paired
+        }
     }
     // Lives only across one preflight and launch. Always reopen each shard and compare
     // the exact header used by the parser. Never cache a path, port or executable as trusted.
@@ -643,6 +768,9 @@ enum Catalog {
         fileprivate var remaining=16*1024*1024
     }
     static func inspectedGGUF(_ model:LocalModel,headers:SwitchHeaders?=nil)->LocalModel? {
+        try? checkedGGUF(model,headers:headers)
+    }
+    static func checkedGGUF(_ model:LocalModel,headers:SwitchHeaders?=nil)throws->LocalModel? {
         guard model.backend == .gguf,model.path.hasPrefix("/") else{return nil}
         let u=URL(fileURLWithPath:model.path)
         let name=u.deletingPathExtension().lastPathComponent
@@ -661,20 +789,36 @@ enum Catalog {
             let file=part==0 ? u:u.deletingLastPathComponent().appendingPathComponent(
                 prefix+String(format:"-%05d-of-%05d.",part+1,total)+u.pathExtension)
             let real=file.resolvingSymlinksInPath()
-            guard volumes.insert(real.path).inserted,localItem(real),!auxiliaryGGUF(real.path),
-                  let bytes=regularSize(real),bytes<=Int64.max-fresh.size,let header=ggufHeader(real,size:bytes,part:part,total:total) else{return nil}
-            if let previous=headers?.gguf[part],previous.path==real.path,previous.size==bytes,
-               previous.total==total,previous.metadata.id==fresh.id,previous.header==header,
-               part==0 || previous.metadata.ggufArch==fresh.ggufArch {
-                if part==0 {fresh=previous.metadata}
-            }else{
-                var check=fresh
-                guard readGGUF(header,size:bytes,into:&check,part:part,total:total) else{return nil}
-                if part==0 {fresh=check}
-                if let headers,header.count<=headers.remaining {
-                    headers.gguf[part]=(real.path,bytes,total,header,fresh)
-                    headers.remaining-=header.count
+            guard volumes.insert(real.path).inserted,!auxiliaryGGUF(real.path) else{return nil}
+            guard localItem(real),let bytes=regularSize(real) else{
+                // Only a confirmed missing local shard is eligible for automatic retry.
+                var info=stat()
+                if localItem(real.deletingLastPathComponent()),stat(real.path,&info) != 0,errno==ENOENT {
+                    throw Issue("GGUF 文件异常，请刷新模型列表。")
                 }
+                return nil
+            }
+            guard bytes<=Int64.max-fresh.size else{return nil}
+            let previous=headers?.gguf[part]
+            var offsets=GGUFOffsets()
+            let header=ggufHeader(real,size:bytes,part:part,total:total) {data in
+                if let previous,previous.path==real.path,previous.size==bytes,previous.total==total,
+                   previous.metadata.id==fresh.id,part==0 || previous.metadata.ggufArch==fresh.ggufArch {
+                    if data.count<previous.header.count {return nil}
+                    if previous.header==data {
+                        if part==0 {fresh=previous.metadata}
+                        return true
+                    }
+                }
+                var check=fresh
+                let result=parseGGUF(data,size:bytes,into:&check,part:part,total:total,offsets:&offsets)
+                if result==true,part==0 {fresh=check}
+                return result
+            }
+            guard let header else{return nil}
+            if let headers,previous==nil,header.count<=headers.remaining {
+                headers.gguf[part]=(real.path,bytes,total,header,fresh)
+                headers.remaining-=header.count
             }
             fresh.size+=bytes
         }
@@ -685,6 +829,11 @@ enum Catalog {
     }
     static func inspectedMLX(_ dir:URL,headers:SwitchHeaders?=nil)->LocalModel? {
         inspectedSnapshot(dir,mistral:nil,headers:headers)?.mlx
+    }
+    static func templateFile(in dir:URL)->String? {
+        let file=dir.appendingPathComponent("chat_template.jinja").resolvingSymlinksInPath()
+        guard localItem(file),let size=regularSize(file),size>0,size<=4*1024*1024 else{return nil}
+        return chatTemplate(try? String(contentsOf:file,encoding:.utf8))
     }
     static func inspectedSnapshot(_ dir:URL,mistral:URL?,headers:SwitchHeaders?=nil)->(mlx:LocalModel,mistral:LocalModel?)? {
         guard localItem(dir.appendingPathComponent("config.json").resolvingSymlinksInPath()) else{return nil}
@@ -717,10 +866,7 @@ enum Catalog {
         let template=chatTemplate(tokenizer?["chat_template"])
         var plainTemplate=tokenizer?["chat_template"] is String ? template:nil
         if template==nil || (mistral != nil && plainTemplate==nil) {
-            let file=dir.appendingPathComponent("chat_template.jinja").resolvingSymlinksInPath()
-            if localItem(file),let size=regularSize(file),size>0,size<=4*1024*1024 {
-                plainTemplate=chatTemplate(try? String(contentsOf:file,encoding:.utf8))
-            }
+            plainTemplate=templateFile(in:dir)
         }
         if let text=template ?? plainTemplate {meta["chat_template"]=text}
         model.readMetadata(meta)
@@ -740,6 +886,7 @@ enum Catalog {
     static func inventory(_ custom:[String],defaults:Bool,environment:[String:String],userHome:URL,useIndex:Bool)
         -> (models:[LocalModel],missingStrata:Bool) {
         var found=[LocalModel](), seen=Set<String>()
+        let projectors=Projectors()
         var repositories=Set<String>()
         let infer=InferSSD.executable(environment,userHome)
         let splash=AppleCLI.executable(.splash,environment,userHome)
@@ -860,7 +1007,7 @@ enum Catalog {
                 let name=u.deletingPathExtension().lastPathComponent
                 guard let model=inspectedGGUF(LocalModel(backend:.gguf,name:name,path:u.path)) else{return}
                 visited.insert(key)
-                add(model)
+                add(projectors.paired(model))
                 if let infer,let variant=InferSSD.variant(model,infer) {add(variant)}
             } else if u.lastPathComponent=="config.json" {
                 visited.insert(key)
@@ -932,7 +1079,7 @@ enum Catalog {
     private static func canonical(_ value:String)->String {
         value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().replacingOccurrences(of:"_",with:"-")
     }
-    static func supportsChat(_ item:Object,name:String?=nil)->Bool {
+    static func supportsChat(_ item:Object,name:String?=nil,requireChatHint:Bool=false)->Bool {
         func excluded(_ value:String)->Bool {
             ModelRules.shared.nonChatTasks?.contains(canonical(value))==true
         }
@@ -951,12 +1098,11 @@ enum Catalog {
             else if chat(key) {blocked=true}
         }
         if blocked {return active.contains(where:chat)}
-        // A runtime alias or generic "llm" type can mask a dedicated embedding or media model.
-        if (output==nil && active.contains(where:excluded)) ||
+        // A repository's pipeline tag or name can describe only one capability of a hybrid model.
+        if requireChatHint || (item["pipeline_tag"] as? String).map(excluded)==true || (output==nil && active.contains(where:excluded)) ||
             (name ?? item["id"] as? String).map(nonChatName)==true ||
-            (item["display_name"] as? String).map(nonChatName)==true {
-            let hints=[item["type"],item["task"]].compactMap{$0 as? String}+active
-            return hints.contains(where:chat)
+            ["display_name","alias_of","root"].contains(where:{(item[$0] as? String).map(nonChatName)==true}) {
+            return ["type","task","pipeline_tag"].contains(where:{(item[$0] as? String).map(chat)==true}) || active.contains(where:chat)
         }
         return true
     }
@@ -976,50 +1122,75 @@ enum Catalog {
         }
         return byteCount(item["size"])>0 || byteCount(item["size_bytes"])>0
     }
+    private static func modelRecord(_ item:Object,_ name:String)->Bool {
+        guard name.count<=512,isLocal(name,item),item["owned_by"] as? String != "glimmer" else{return false}
+        if let object=item["object"],!(object is NSNull),object as? String != "model" {return false}
+        return !["type","task","pipeline_tag"].contains(where:{ key in
+            guard let role=item[key] as? String else{return false}
+            return ModelRules.shared.engineTasks?.contains(canonical(role))==true
+        })
+    }
+    private static func compatibleRows(_ rows:[Object],_ engines:[Int:APIEngine])->[Object] {
+        var ids=[Int:Set<String>]()
+        for item in rows {
+            if let port=item["servicePort"] as? Int,let id=item["id"] as? String {ids[port,default:[]].insert(id)}
+        }
+        var children=[String:[String]](),reachable=Set<String>(),queue=[String]()
+        var candidates=[(item:Object,parent:String?)]()
+        func add(_ id:String) {if reachable.insert(id).inserted {queue.append(id)}}
+        for item in rows {
+            guard let port=item["servicePort"] as? Int,(1024...65535).contains(port),
+                  let name=item["id"] as? String,modelRecord(item,name),supportsChat(item) else{continue}
+            // A runtime wire ID needs proof of a loaded model.
+            if ModelRules.isEngineName(name) && (modelLabel(item["display_name"] as? String)==nil || !hasModelEvidence(item)) {continue}
+            let owner=item["owned_by"] as? String ?? ""
+            // Apple Basalt lists its entire cache but sends generation to the loaded model.
+            if engines[port] == .basalt || owner=="basalt" {
+                if item["is_loaded"] as? Bool == false {continue}
+                if name.hasPrefix("claude-local/"),item["is_loaded"] as? Bool != true {continue}
+            }
+            let id="\(port)|"+name
+            if let alias=item["alias_of"] as? String,!alias.isEmpty {
+                if engines[port]?.strataFamily == true || ["strata","polystrata","projectmaya"].contains(owner) {continue}
+                if ids[port]?.contains(alias)==true {
+                    children["\(port)|"+alias,default:[]].append(id)
+                    continue
+                }
+            }
+            if let root=item["root"] as? String,!root.isEmpty,root != name,ids[port]?.contains(root)==true {
+                if engines[port] == .splash || owner=="splash" {continue}
+                if !supportsChat(item,requireChatHint:true) {
+                    let parent="\(port)|"+root
+                    children[parent,default:[]].append(id)
+                    candidates.append((item,parent))
+                    continue
+                }
+            }
+            add(id)
+            candidates.append((item,nil))
+        }
+        // Visit each reachable ID once. Cycles without a chat source stay hidden.
+        while let id=queue.popLast() {for child in children[id] ?? [] {add(child)}}
+        return candidates.compactMap{row in row.parent.map(reachable.contains)==false ? nil:row.item}
+    }
     static func serviceModels(_ kind:Backend,_ listing:Object?,previous:[LocalModel]=[],engines:[Int:APIEngine]=[:],
                               scannedDigests:Set<String>=[]) -> [LocalModel] {
         let key=kind == .studio ? "key":kind == .compatible ? "id":"name"
         let prior=Dictionary(grouping:previous.filter{$0.backend==kind},by:\.name)
         var seen=Set<String>(), found=[LocalModel]()
         let rows=listing?["models"] as? [Object] ?? []
-        var ids=[Int:Set<String>]()
-        if kind == .compatible {
-            for item in rows where item["alias_of"]==nil {
-                if let port=item["servicePort"] as? Int,let id=item["id"] as? String {ids[port,default:[]].insert(id)}
-            }
-        }
-        for item in rows {
+        for item in kind == .compatible ? compatibleRows(rows,engines):rows {
             let field=kind == .external && (item[key]==nil || item[key] is NSNull) ? "model":key
-            guard let name=item[field] as? String,name.count<=512,isLocal(name,item),
-                  item["owned_by"] as? String != "glimmer" else{continue}
-            if let object=item["object"],!(object is NSNull),object as? String != "model" {continue}
-            if ["type","task"].contains(where:{ key in
-                guard let role=item[key] as? String else{return false}
-                return ModelRules.shared.engineTasks?.contains(canonical(role))==true
-            }) {continue}
+            guard let name=item[field] as? String,kind == .compatible || modelRecord(item,name) else{continue}
             let port=item["servicePort"] as? Int
-            let bytes=byteCount(item[kind == .studio ? "size_bytes":"size"])
+            let explicitBytes=byteCount(item["size_bytes"])
+            let bytes=kind == .studio || (kind == .compatible && explicitBytes>0) ? explicitBytes:byteCount(item["size"])
             if kind == .studio {
                 guard item["type"] as? String=="llm",bytes>0 || !ModelRules.isEngineName(name),
                       supportsChat(item,name:name) else{continue}
             }
             let engineAlias=kind == .compatible && ModelRules.isEngineName(name)
             let label=modelLabel(item["display_name"] as? String)
-            if kind == .compatible {
-                guard let port,(1024...65535).contains(port) else{continue}
-                // A service may expose its runtime as the wire ID. Never invent a model from the listener alone.
-                if engineAlias && (label==nil || !hasModelEvidence(item)) {continue}
-                guard supportsChat(item) else{continue}
-                // Apple Basalt lists its entire cache but sends generation to the loaded model.
-                if engines[port] == .basalt || item["owned_by"] as? String=="basalt" {
-                    if item["is_loaded"] as? Bool == false {continue}
-                    if name.hasPrefix("claude-local/"),item["is_loaded"] as? Bool != true {continue}
-                }
-                if engines[port] == .splash || item["owned_by"] as? String=="splash",
-                   let root=item["root"] as? String,root != name,ids[port]?.contains(root)==true {continue}
-                if let alias=item["alias_of"] as? String,
-                   engines[port]?.strataFamily == true || ["strata","polystrata","projectmaya"].contains(item["owned_by"] as? String ?? "") || ids[port]?.contains(alias)==true {continue}
-            }
             if kind == .external {
                 guard bytes>0,ollamaCompletion(item,name:name) else{continue}
                 if let state=status(item),["failed","error"].contains(state) {continue}
@@ -1053,12 +1224,15 @@ enum Catalog {
                 }
                 model.apiOwner=Data(SHA256.hash(data:Data(owner.utf8))).base64EncodedString()
             }
-            if kind == .external,let digest=item["digest"] as? String,!digest.isEmpty {
-                model.manifestDigest=digest.lowercased().replacingOccurrences(of:#"^sha256:"# ,with:"",options:.regularExpression)
+            if let digest=item["digest"] as? String,!digest.isEmpty {
+                let value=digest.lowercased().replacingOccurrences(of:#"^sha256:"# ,with:"",options:.regularExpression)
+                if kind == .external || ((kind == .compatible || kind == .studio) && value.wholeMatch(of:#/[a-f0-9]{64}/#) != nil) {
+                    model.manifestDigest=value
+                }
             }
             model.readMetadata(item)
             // /api/tags often omits /api/show fields. Never inherit paths or service identity.
-            if let port,let digest=model.manifestDigest,!digest.isEmpty,
+            if kind == .external,let port,let digest=model.manifestDigest,!digest.isEmpty,
                let cached=prior[name]?.first(where:{$0.servicePort==port && $0.size==bytes && $0.manifestDigest==digest}) {
                 if model.maxContext==nil {model.maxContext=cached.maxContext}
                 if model.capabilities==nil {model.capabilities=cached.capabilities}
@@ -1091,7 +1265,10 @@ enum Catalog {
                     let current=found[i]
                     if let old=prior[current.name]?.first(where:{$0.id==current.id}) {
                         found[i].legacyAPIUsageID=old.legacyAPIUsageID
-                    }else if let legacy=prior[current.name]?.first(where:{$0.apiOwner==nil && $0.servicePort==current.servicePort}) {
+                    }else if let legacy=prior[current.name]?.first(where:{
+                        ($0.apiOwner==nil && $0.servicePort==current.servicePort) ||
+                        (current.separateService==true && current.sameEndpoint(as:$0))
+                    }) {
                         found[i].legacyAPIUsageID=legacy.usageID
                     }
                 }
@@ -1102,6 +1279,10 @@ enum Catalog {
         let scoped=Set(previous.filter{$0.backend==kind && $0.separateService==true}.map(\.name))
         for i in found.indices where scoped.contains(found[i].name) || byName[found[i].name]!.count>1 {
             found[i].separateService=true
+            // Only the original endpoint inherits the formerly unscoped counter, never a disk link.
+            if let old=prior[found[i].name]?.first(where:{found[i].sameEndpoint(as:$0)}),old.diskUsageID==nil {
+                found[i].legacyAPIUsageID=old.separateService==true ? old.legacyAPIUsageID:old.usageID
+            }
         }
         return found
     }
@@ -1386,7 +1567,10 @@ enum AppleCLI {
         if let draft {
             model.splashDraft=draft
             if !(family(source) ?? "").hasPrefix("Muse-") {model.notes.append("DFlash2")}
-            if source.backend == .gguf {model.capabilities=["文本"]}
+            if source.backend == .gguf {
+                model.ggufProjector=source.ggufProjector
+                model.capabilities=source.capabilities ?? ["文本"]
+            }
             if let limit=model.maxContext {model.maxContext=min(limit,1048576)}
         }
         return model
@@ -1435,12 +1619,25 @@ enum AppleCLI {
                   let bytes=entry["bytes"] as? Int64,bytes>=0,regularSize(url)==bytes,bytes<=Int64.max-size else{return nil}
             size+=bytes
         }
-        let vision=["gguf","safetensors"].contains(record["vision_format"] as? String ?? "")
+        let vision:Bool
+        switch record["vision_format"] as? String {
+        case "gguf":vision=files["vision/mmproj.gguf"] != nil
+        case "safetensors":vision=files.keys.contains{$0.hasPrefix("vision/") && $0.hasSuffix(".safetensors")}
+        default:vision=false
+        }
+        let tokenizer=dir.appendingPathComponent("tokenizer")
+        var capabilities:Object=["capabilities":vision ? ["completion","vision"]:["completion"]]
+        if files["tokenizer/chat_template.jinja"] != nil {
+            capabilities["chat_template"]=Catalog.templateFile(in:tokenizer)
+        }
+        if capabilities["chat_template"]==nil,files["tokenizer/tokenizer_config.json"] != nil {
+            capabilities["chat_template"]=dict(tokenizer.appendingPathComponent("tokenizer_config.json"))?["chat_template"]
+        }
         let config=dict(dir.appendingPathComponent("config.json"))
         let limit=Catalog.contextLimit(config)
         let notes=name.lowercased().contains("muse-glimmer") ? []:["DFlash2"]
         var model=LocalModel(backend:.splash,name:name,path:link.path,notes:notes,size:size,maxContext:limit.map{min($0,1048576)},
-                          capabilities:vision ? ["文本","视觉"]:["文本"],modelFormat:format=="gguf" ? "GGUF":"MLX")
+                          capabilities:Catalog.features(capabilities),modelFormat:format=="gguf" ? "GGUF":"MLX")
         // Only the validated target describes the model. The draft may have its own precision.
         if format=="mlx-affine",let config {
             model.detectTags(config)
@@ -1471,7 +1668,8 @@ enum AppleCLI {
               let expected=family(raw),draft(in:URL(fileURLWithPath:path))==expected else{
             throw Issue("缺少匹配的 Splash 草稿模型 请刷新列表")
         }
-        return (variant(raw,kind,path),runtime)
+        let target=raw.backend == .gguf ? Catalog.Projectors().paired(raw):raw
+        return (variant(target,kind,path),runtime)
     }
     static func identifier(_ model:LocalModel)->String {
         if model.backend == .splash && model.splashDraft==nil {return model.name}

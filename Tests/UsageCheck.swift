@@ -225,10 +225,13 @@ func checkReplyUsage() throws {
     meter.update(counts,now:5)
     let estimate=try JSONDecoder().decode(UsageCount.self,from:JSONEncoder().encode(meter.result))
     precondition(estimate.estimated==true && estimate.speed==56 && estimate.output==15)
-    for delta:Object in [["content":"ok"],["function_call":["arguments":"{}"]],
+    for delta:Object in [["content":"ok"],["function_call":["arguments":"{}"]],["refusal":"拒绝"],
+                          ["content":[NSNull(),["type":"output_text","text":"正文"]] as [Any]],
+                          ["content":[["type":"refusal","refusal":"拒绝"]]],
                           ["tool_calls":[["id":"a"],["function":["arguments":"{}"]]] as [Object]]] {
         var multiple=ReplyUsage()
-        multiple.update(["choices":[["delta":["tool_calls":[["id":"x"]]]]]],now:0)
+        let empty:Object=["tool_calls":[["id":"x"]],"content":[NSNull(),["type":"text","text":""]] as [Any]]
+        multiple.update(["choices":[["delta":empty]]],now:0)
         for t in [2.0,2.25] {multiple.update(["choices":[["delta":[:]],["delta":delta]] as [Object]],now:t)}
         multiple.update(counts,now:5)
         precondition(multiple.result==estimate)
@@ -238,6 +241,12 @@ func checkReplyUsage() throws {
     precondition(total.estimated==true && total.calls==2 && total.speed==58)
     meter.update(times,now:6)
     precondition(meter.result==exact)
+    for type in ["response.output_text.delta","response.refusal.delta"] {
+        var responses=ReplyUsage()
+        for t in [2.0,2.25] {responses.update(["type":type,"delta":"x"],now:t)}
+        responses.update(counts,now:5)
+        precondition(responses.result==estimate)
+    }
     var burst=ReplyUsage()
     for t in [2.0,2.001] {burst.update(["type":"response.output_text.delta","delta":"x"],now:t)}
     burst.update(counts,now:4)
@@ -334,6 +343,36 @@ func checkReplyEvents() throws {
     let cases=try JSONSerialization.jsonObject(with:bytes) as! [String:[Object]]
     for item in cases["success"]! {precondition(!ReplyUsage.failed(item))}
     for item in cases["failure"]! {precondition(ReplyUsage.failed(item))}
+    let revisions=cases["timingRevisions"]!
+    for order in [[0,1],[0,1,2],[0,2,1],[0,1,0,2],[0,1,2,1],[1,0,2],[0,1,3,2]] {
+        var meter=ReplyUsage()
+        for index in order {meter.update(revisions[index])}
+        let expected=order.contains(2) ? UsageCount(calls:1,reported:1,input:12,output:10,cache:10,timedTokens:10,seconds:0.5):
+            UsageCount(calls:1,reported:1,output:5,timedTokens:5,seconds:0.2,missingInput:1)
+        precondition(meter.result==expected,"timing revisions \(order)")
+    }
+    for item in cases["usageStreams"]! {
+        let frames=item["frames"] as! [Object],responses=item["responses"] as! Bool
+        let expected=try JSONDecoder().decode(UsageCount.self,from:JSONSerialization.data(withJSONObject:item["expected"]!))
+        let alternate=responses ? [frames.last!]:[frames[1],frames[0]]+frames.dropFirst(2)
+        var orders=[frames,alternate]
+        if item["cumulative"] as? Bool==true {orders += [Array(frames.reversed()),frames+frames]}
+        for order in orders {
+            var meter=ReplyMeter(streaming:true,includeUsage:true,responses:responses)
+            for frame in order {
+                let payload=try JSONSerialization.data(withJSONObject:frame)
+                let bytes=Data("data: ".utf8)+payload+Data("\n\n".utf8)
+                for byte in bytes {_=meter.receive(Data([byte]))}
+            }
+            _=meter.receive(Data("data: [DONE]\n\n".utf8))
+            precondition(meter.streamEnded && meter.finish().usage==expected,"usage stream \(order)")
+        }
+    }
+    let wrapper:Object=["prompt_tokens":15,"completion_tokens":5,"total_tokens":20,"prompt_cache_hit_tokens":9,"total_completion_time_sec":0.1]
+    let nested:Object=["usage":["input_tokens":22,"output_tokens":10]]
+    precondition(UsageCount.response(["usage":wrapper,"response":nested])==UsageCount.response(nested))
+    precondition(UsageCount.response(["usage":wrapper,"response":["usage":["output_tokens":10]]]) ==
+                 UsageCount(calls:1,reported:1,input:6,output:10,cache:9))
     for item in cases["documents"]! {
         let body=item["body"] as! Object
         let json=try JSONSerialization.data(withJSONObject:body)
@@ -392,11 +431,13 @@ func checkReplyEvents() throws {
         }
     }
     for item in cases["streams"]! {
-        let eol=item["separator"] as! String,event=item["event"] as! String,success=item["success"] as! Bool
+        let eol=item["separator"] as! String,event=item["event"] as! String
         let prefix="data: {\"choices\":[{\"delta\":{\"content\":\"正文\"}}],\"usage\":{\"completion_tokens\":8}}"+eol+eol
         let input=prefix+event+"data: [DONE]"+eol+eol
         for mode in ["local","shared","one","shared-one"] {
-            var meter=ReplyMeter(streaming:true)
+            let direct=mode=="local"
+            let success=(item["success"] as! Bool) || (direct && item["localTokens"] != nil)
+            var meter=ReplyMeter(streaming:true,includeUsage:direct)
             meter.shared=mode.hasPrefix("shared")
             if mode.hasSuffix("one") {meter.publicID="Glimmer One"}
             var wire=Data()
@@ -405,7 +446,8 @@ func checkReplyEvents() throws {
             precondition(meter.streamEnded && output.contains("正文") && output.contains("[DONE]")==success)
             if mode=="local" {precondition(output==(success ? input:prefix+event))}
             else {precondition(output.contains("本机模型服务不可用") != success)}
-            precondition(meter.finish().usage?.total==(success ? 8:nil))
+            let counted=item["localTokens"] as? Int ?? 8
+            precondition(meter.finish().usage?.total==(success ? counted:nil))
         }
     }
     for item in cases["events"]! {
@@ -666,6 +708,99 @@ do {try await checkHistoricalUsage()} catch {print("历史用量读取失败",er
     print("Incremental usage, legacy totals, reset, restarts, isolated damage and model separation OK")
 }
 try checkIncrementalUsage()
+
+@MainActor func checkRoutingPerformance() async {
+    let domain="local.mooebing.glimmer.performance."+UUID().uuidString
+    let prefs=UserDefaults(suiteName:domain)!
+    defer {prefs.removePersistentDomain(forName:domain)}
+    let book=UsageBook(prefs),a=LocalModel(backend:.gguf,name:"same",path:"/a")
+    let b=LocalModel(backend:.gguf,name:"same",path:"/b")
+    func timed(_ n:Int,_ seconds:Double=1)->UsageCount {
+        UsageCount(calls:1,reported:1,output:n,timedTokens:n,seconds:seconds)
+    }
+    for _ in 0..<3 {book.record(timed(100),model:a,now:Date().addingTimeInterval(-31*86400))}
+    for sample in [UsageCount(calls:1),timed(1),timed(31,0),timed(50,0.001),timed(20),timed(40)] {
+        book.record(sample,model:a)
+    }
+    precondition(book.performance.speed(for:a)==nil)
+    book.record(timed(1000),model:a,lan:true)
+    let speed=await Task.detached {book.performance.speed(for:a)}.value
+    precondition(speed==40 && book.performance.speed(for:b)==nil)
+    precondition(book.performance.speed(for:LocalModel(backend:.external,name:"live",diskUsageID:a.usageID))==40)
+    let reopened=UsageBook(prefs)
+    precondition(reopened.performance.speed(for:a)==40)
+    for i in 10...18 {reopened.record(timed(i),model:a)}
+    precondition(reopened.performance.speed(for:a)==14)
+    let picture=LocalModel(backend:.image,name:"same",diskUsageID:b.usageID)
+    var video=picture
+    video.imagePipeline="ltx-mlx"
+    var result=timed(100)
+    result.images=1;result.imageSeconds=4;result.estimated=true
+    for _ in 0..<3 {reopened.record(result,model:picture,lan:true)}
+    precondition(reopened.performance.speed(for:picture)==0.25)
+    precondition(reopened.performance.speed(for:video)==nil && reopened.performance.speed(for:b)==nil)
+    for _ in 0..<3 {reopened.record(UsageCount(calls:1,images:1,imageSeconds:8),model:video)}
+    precondition(reopened.performance.speed(for:video)==0.125)
+    reopened.reset()
+    precondition(reopened.performance.speed(for:a)==nil && UsageBook(prefs).performance.speed(for:video)==nil)
+    print("Local/LAN rolling speed, background read, stale or noisy timing, media, restart and reset OK")
+}
+await checkRoutingPerformance()
+
+@MainActor func checkReplacedWeights() throws {
+    let domain="local.mooebing.glimmer.weights."+UUID().uuidString
+    let prefs=UserDefaults(suiteName:domain)!
+    defer {prefs.removePersistentDomain(forName:domain)}
+    let book=UsageBook(prefs)
+    let disk=LocalModel(backend:.ollama,name:"local",size:100,manifestDigest:"first")
+    let live=LocalModel(backend:.external,name:"local",size:100,diskUsageID:disk.usageID,manifestDigest:"first")
+    var next=live
+    next.manifestDigest="next"
+    let file=LocalModel(backend:.gguf,name:"file",notes:["Q4_K_M"],size:20)
+    let timed=UsageCount.response(["eval_count":90,"eval_duration":1e9])!
+    for _ in 0..<3 {
+        book.record(timed,model:disk)
+        book.record(timed,model:file)
+    }
+    precondition(book.performance.speed(for:live)==90 && book.performance.speed(for:next)==nil)
+    var labeled=live
+    labeled.notes=["Q8_0"]
+    precondition(book.performance.speed(for:labeled)==90)
+    labeled=file
+    labeled.detectedTags=["gguf","abliterated"]
+    precondition(book.performance.speed(for:labeled)==90)
+    labeled.notes=[]
+    labeled.detectedTags=["gguf","q4_k_m"]
+    precondition(book.performance.speed(for:labeled)==90)
+    var changed=file
+    changed.size=30
+    precondition(book.performance.speed(for:changed)==nil)
+    changed=file
+    changed.notes=["Q8_0"]
+    precondition(book.performance.speed(for:changed)==nil)
+    var meter=ReplyUsage()
+    meter.update(["response":"a"],now:1)
+    meter.update(["response":"b","eval_count":100],now:1.03)
+    let burst=meter.result!
+    precondition(burst.estimated==true)
+    let estimate=UsageCount.response(["usage":["estimated":true,"output_tokens":20,"total_completion_time_sec":0.04] as Object])!
+    precondition(estimate.estimated==true)
+    for _ in 0..<3 {
+        book.record(burst,model:next,lan:true)
+        book.record(estimate,model:next)
+    }
+    let stale=["date":Date().timeIntervalSinceReferenceDate,"rate":3300]
+    prefs.set(try JSONEncoder().encode(Array(repeating:stale,count:3)),forKey:"usage.speed.text."+disk.usageID)
+    let reopened=UsageBook(prefs)
+    precondition(reopened.performance.speed(for:live)==90 && reopened.performance.speed(for:next)==nil)
+    precondition(reopened.performance.speed(for:LocalModel(backend:.ollama,name:"local"))==nil)
+    let total=UsageReport(reopened.rows,period:2,selected:next,models:[next,file]).total
+    precondition(total.calls==9 && total.output==630 && total.timedTokens==627)
+    for _ in 0..<3 {reopened.record(UsageCount.response(["eval_count":20,"eval_duration":1e9])!,model:next,lan:true)}
+    precondition(reopened.performance.speed(for:next)==20 && reopened.performance.speed(for:live)==90)
+    print("Routing separates revisions, excludes estimated bursts and preserves accumulated usage OK")
+}
+try checkReplacedWeights()
 
 @MainActor func checkUsageRollover() async {
     let domain="local.mooebing.glimmer.usage-day."+UUID().uuidString

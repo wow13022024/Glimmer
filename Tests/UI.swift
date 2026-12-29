@@ -534,25 +534,54 @@ extension Delegate {
                     click(240,323);await pause()
                     precondition(m.chat && m.phase == .off && w.chatPanel != nil)
                     let expanded=w.frame
-                    // The glass padding to the left of the trash symbol is also clickable.
-                    click(308,31,in:w.chatPanel!);await pause()
-                    guard let popup=NSApp.windows.first(where:{$0.isVisible && $0.accessibilityRole()?.rawValue=="AXPopover"})
-                    else{fatalError("清空确认应附着在对话按钮上")}
-                    precondition(w.attachedSheet==nil && w.frame==expanded)
-                    snapshot("ImageClear")
-                    let capture=try! Data(contentsOf:URL(fileURLWithPath:NSTemporaryDirectory()+"ImageClear.png"))
-                    let bitmap=NSBitmapImageRep(data:capture)!
-                    let middle=bitmap.pixelsHigh*373/Int(expanded.height)
-                    precondition(bitmap.colorAt(x:bitmap.pixelsWide/2,y:middle)!.alphaComponent==0,"对话间隔必须保持透明")
+                    @MainActor func confirmationFrame(_ view:AnyObject,_ identifier:String)->NSRect? {
+                        if view.accessibilityIdentifier?()==identifier {return view.accessibilityFrame?()}
+                        for child in view.accessibilityChildren?() ?? [] {
+                            if let frame=confirmationFrame(child as AnyObject,identifier) {return frame}
+                        }
+                        return nil
+                    }
                     @MainActor func confirm(_ view:AnyObject,_ label:String)->Bool {
                         if view.accessibilityRole?()?.rawValue=="AXButton",view.accessibilityLabel?()==label {
                             return view.accessibilityPerformPress?()==true
                         }
                         return (view.accessibilityChildren?() ?? []).contains{confirm($0 as AnyObject,label)}
                     }
-                    precondition(confirm(popup,"清空"))
-                    await pause()
-                    precondition(!m.hasChatContent && !fm.fileExists(atPath:store.directory.path) && w.frame==expanded)
+                    let chatPanel=w.chatPanel!
+                    let chatBounds=w.convertToScreen(chatPanel.convert(chatPanel.bounds,to:nil))
+                    for action in ["取消","空白","Esc","滚动","清空"] {
+                        // The glass padding to the left of the eraser symbol is also clickable.
+                        click(308,31,in:chatPanel);await pause()
+                        guard let card=confirmationFrame(w,"chatClearConfirmation") else{fatalError("缺少清空确认框")}
+                        precondition(abs(card.midX-chatBounds.midX)<=1 && abs(card.midY-chatBounds.midY)<=1 && chatBounds.contains(card),
+                                     "清空确认框应在下方对话区正中")
+                        precondition(!NSApp.windows.contains{$0.isVisible && $0.accessibilityRole()?.rawValue=="AXPopover"})
+                        precondition(w.attachedSheet==nil && w.frame==expanded)
+                        switch action {
+                        case "空白":
+                            click(195,chatPanel.bounds.midY-32,in:chatPanel);await pause()
+                            precondition(confirmationFrame(w,"chatClearConfirmation") != nil)
+                            click(24,145,in:chatPanel)
+                        case "Esc":escape()
+                        case "滚动":
+                            let wheel=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:8,wheel2:0,wheel3:0)!
+                            wheel.location=CGPoint(x:card.midX,y:NSScreen.screens[0].frame.maxY-card.midY)
+                            NSApp.sendEvent(NSEvent(cgEvent:wheel)!)
+                        default:
+                            if action=="清空" {
+                                snapshot("ImageClear")
+                                let capture=try! Data(contentsOf:URL(fileURLWithPath:NSTemporaryDirectory()+"ImageClear.png"))
+                                let bitmap=NSBitmapImageRep(data:capture)!
+                                let middle=bitmap.pixelsHigh*373/Int(expanded.height)
+                                precondition(bitmap.colorAt(x:bitmap.pixelsWide/2,y:middle)!.alphaComponent==0,"对话间隔必须保持透明")
+                            }
+                            precondition(confirm(w,action))
+                        }
+                        await pause()
+                        precondition(confirmationFrame(w,"chatClearConfirmation")==nil && w.frame==expanded && m.chat)
+                        if action != "清空" {precondition(m.turns==history && m.hasChatContent)}
+                    }
+                    precondition(!m.hasChatContent && !fm.fileExists(atPath:store.directory.path))
                     m.chat=false
                     m.page = .usage
                     let sd=LocalModel(backend:.image,name:"SDXL",modelFormat:"SD.CPP")
@@ -576,19 +605,12 @@ extension Delegate {
                     settings.reflectScrolledClipView(settings.contentView)
                     await pause()
                     let resetY=w.frame.height-settings.convert(settings.bounds,to:nil).maxY+28+66*6-settings.contentView.bounds.minY
-                    @MainActor func resetCard(_ view:AnyObject)->NSRect? {
-                        if view.accessibilityIdentifier?()=="usageResetConfirmation" {return view.accessibilityFrame?()}
-                        for child in view.accessibilityChildren?() ?? [] {
-                            if let frame=resetCard(child as AnyObject) {return frame}
-                        }
-                        return nil
-                    }
                     let idle=m.idleEnabled
                     for action in ["滚动","框内滚轮","空白","Esc","取消","重置"] {
                         precondition(!m.usage.rows.isEmpty)
                         click(322,resetY);await pause()
                         if action=="滚动" {snapshot("GlimmerUsageReset")}
-                        guard let card=resetCard(w) else{fatalError("Missing inline usage confirmation")}
+                        guard let card=confirmationFrame(w,"usageResetConfirmation") else{fatalError("Missing inline usage confirmation")}
                         let panel=w.convertToScreen(w.mainPanel.convert(w.mainPanel.bounds,to:nil))
                         precondition(abs(card.midX-panel.midX)<=1 && abs(card.midY-panel.midY)<=1,"重置确认框需在主面板中间")
                         precondition(!NSApp.windows.contains{$0.isVisible && $0.accessibilityRole()?.rawValue=="AXPopover"})
@@ -600,13 +622,13 @@ extension Delegate {
                             NSApp.sendEvent(NSEvent(cgEvent:wheel)!)
                         case "空白":
                             click(195,145);await pause()
-                            precondition(resetCard(w) != nil,"点确认框内的标题不应触发背景操作")
+                            precondition(confirmationFrame(w,"usageResetConfirmation") != nil,"点确认框内的标题不应触发背景操作")
                             click(329,resetY-66)
                         case "Esc":escape()
                         default:precondition(confirm(w,action))
                         }
                         await pause()
-                        precondition(resetCard(w)==nil && m.page == .settings && w.frame==initial)
+                        precondition(confirmationFrame(w,"usageResetConfirmation")==nil && m.page == .settings && w.frame==initial)
                         precondition(m.idleEnabled==idle && m.usage.rows.isEmpty==(action=="重置"))
                     }
                     print("Image settings, three cards, text/image paste, history, attachment removal and usage reset OK")

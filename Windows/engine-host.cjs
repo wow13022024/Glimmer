@@ -9,7 +9,7 @@ const portsAPI=require('./ports.cjs');
 const images=require('./images.cjs');
 const {localPath}=require('./discovery.cjs');
 const {GG,OL}=require('./model-metadata.cjs');
-const {NoticeError,multilineJSON,sseFields}=require('./lan.cjs');
+const {NoticeError,EngineUnavailable,multilineJSON,sseFields}=require('./lan.cjs');
 const HOST='127.0.0.1';
 const interruptedReply='模型回复中断，请重试。';
 const authError='本机引擎拒绝接入 请选本地模型启动';
@@ -140,8 +140,8 @@ function findEngine(backend, resources, env) {
             return full;
         } catch {}
     }
-    if (backend===GG) throw new NoticeError('未找到 llama-server.exe，请检查 llama.cpp。');
-    throw new NoticeError('未找到 Ollama，请安装或启动后刷新。');
+    if (backend===GG) throw new EngineUnavailable('未找到 llama-server.exe，请检查 llama.cpp。');
+    throw new EngineUnavailable('未找到 Ollama，请安装或启动后刷新。');
 }
 
 module.exports={request,freePort,findEngine,HOST,interruptedReply};

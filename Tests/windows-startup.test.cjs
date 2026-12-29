@@ -82,11 +82,19 @@ test('One 识别共用本机地址的模型组，跳过重名提供商和混用�
     assert.equal(b.clientFor(item),undefined);
 });
 
+test('旧版缓存的向量 GGUF 不得出现在对话候选，普通同名文件保留',async t=>{
+    const {first,models,boot}=fixture(t);
+    models[1].modelName='Qwen3 Embedding 4B';
+    first.save();
+    const restored=boot();
+    assert.deepEqual(restored.s.models.map(m=>m.id),[models[0].id]);
+});
+
 test('升级后旧索引保留选中的原始 ID，只要求刷新一次',async t=>{
     const {first,models,boot}=fixture(t);
     await first.invoke('select',models[1].id);
     const saved=JSON.parse(fs.readFileSync(first.path,'utf8'));
-    saved.catalogVersion=6;
+    saved.catalogVersion=9;
     fs.writeFileSync(first.path,JSON.stringify(saved));
     const interrupted=boot(),gate=Promise.withResolvers();
     interrupted.scanCatalog=async()=>{await gate.promise;throw new Error('scan interrupted');};

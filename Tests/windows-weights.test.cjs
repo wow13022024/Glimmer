@@ -6,17 +6,57 @@ const os=require('node:os');
 const path=require('node:path');
 const {Backend}=require('../Windows/backend.cjs');
 
-function gguf(rows,bytes,alignment=32,contexts={},tags=[]) {
+function gguf(rows,bytes,alignment=32,contexts={},tags=[],title) {
     const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
     const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
     const str=s=>Buffer.concat([u64(s.length),Buffer.from(s)]);
-    const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(rows.length),u64(2+Object.keys(contexts).length+(tags.length ? 2:0)),
+    const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(rows.length),u64(2+Object.keys(contexts).length+(tags.length ? 2:0)+(title ? 1:0)),
+        ...title ? [str('general.name'),u32(8),str(title)]:[],
         ...tags.length ? [str('general.file_type'),u32(4),u32(15),str('general.tags'),u32(9),u32(8),u64(tags.length),...tags.map(str)]:[],
         ...Object.entries(contexts).flatMap(([arch,n])=>[str(arch+'.context_length'),u32(4),u32(n)]),
         str('general.architecture'),u32(8),str('llama'),str('general.alignment'),u32(4),u32(alignment),
         ...rows.flatMap(([type,start,...dims],i)=>[str('w'+i),u32(dims.length),...dims.map(u64),u32(type),u64(start)])]);
     return Buffer.concat([header,Buffer.alloc(Math.ceil(header.length/alignment)*alignment-header.length+bytes)]);
 }
+
+test('GGUF 大词表前后的模板识别一致，忽略词表内伪模板并复核张量范围',async t=>{
+    const {inspectGGUF,inspectOllamaWeight}=require('../Windows/gguf.cjs');
+    const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-tokenizer-')));
+    t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+    const file=path.join(home,'Orbit-7B.gguf');
+    const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
+    const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
+    const str=s=>Buffer.concat([u64(s.length),Buffer.from(s)]);
+    const template=Buffer.concat([str('tokenizer.chat_template'),u32(8),str('tools tool_calls enable_thinking')]);
+    const vocab=Buffer.concat([str('tokenizer.ggml.tokens'),u32(9),u32(8),u64(100000),
+        Buffer.alloc(99999*18,str('0123456789')),u64(template.length),template]);
+    function write(fields) {
+        const header=Buffer.concat([Buffer.from('GGUF'),u32(3),u64(1),u64(fields.length+1),
+            str('general.architecture'),u32(8),str('llama'),...fields,str('w'),u32(1),u64(1),u32(0),u64(0)]);
+        fs.writeFileSync(file,Buffer.concat([header,Buffer.alloc(Math.ceil(header.length/32)*32-header.length+4)]));
+    }
+    for (const fields of [[template,vocab],[vocab,template]]) {
+        write(fields);
+        const {capabilities}=await inspectGGUF(file);
+        assert.deepEqual(capabilities,['文本','工具','思考']);
+        const alias={capabilities:[]};
+        assert(await inspectOllamaWeight(file,fs.statSync(file),alias));
+        assert.deepEqual(alias.capabilities,capabilities);
+    }
+    fs.truncateSync(file,fs.statSync(file).size-1);
+    assert.equal(await inspectGGUF(file),undefined);
+    write([vocab]);
+    assert(!(await inspectGGUF(file)).capabilities.includes('工具'));
+});
+
+test('混合量化支持语言层两种嵌套顺序，排除视觉与草稿层',()=>{
+    const {entry,readMetadata}=require('../Windows/model-metadata.cjs');
+    for (const prefix of ['language_model.model','model.language_model']) {
+        const meta={mode:'mxfp8',bits:8,[prefix+'.layers.0.mlp.down_proj']:{mode:'nvfp4',bits:4},
+            'vision_model.model.layers.0.q_proj':{mode:'fp16'},'draft.language_model.layers.0.q_proj':{mode:'int8'}};
+        assert.deepEqual(readMetadata(entry('LM Studio','Orbit-7B'),{quantization:meta}).layerPrecisions,['MXFP8','NVFP4']);
+    }
+});
 
 test('GGUF 核对每卷数据范围，保留乱序、量化、自定义对齐及新编码',async t=>{
     const home=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-weights-'));
@@ -48,7 +88,11 @@ test('GGUF 核对每卷数据范围，保留乱序、量化、自定义对齐及
     assert.deepEqual(await scan(),['custom','mixed','plain']);
     put('late',gguf([[0,0,1]],4,32,{llama:98000,vision:2048}));
     put('unrelated',gguf([[0,0,1]],4,32,{vision:2048}));
+    put('archive',gguf([[0,0,1]],4,32,{},[],'Qwen3 Embedding 4B'));
+    put('chat',gguf([[0,0,1]],4,32,{},[],'Qwen3 4B Instruct'));
     const {models}=await b.invoke('addFolder',folder);
+    assert(!models.some(m=>m.name==='archive'));
+    assert.equal(models.find(m=>m.name==='chat').modelName,'Qwen3 4B Instruct');
     assert.equal(models.find(m=>m.name==='late').maxContext,98000);
     assert(!models.find(m=>m.name==='unrelated').maxContext);
 });
@@ -65,7 +109,7 @@ test('同次扫描只读取一次 Ollama 共享权重头，保留各标签的身
         return file;
     };
     write('Engine/ollama.exe','MZ');
-    const weight=gguf([[0,0,1]],4,32,{llama:8192},['uncensored','user/Q8_0','trial NVFP4']),digest='a'.repeat(64);
+    const weight=gguf([[0,0,1]],4,32,{llama:8192},['uncensored','user/Q8_0','trial NVFP4'],'Qwen3-Instruct'),digest='a'.repeat(64);
     const blob=write('repo/blobs/sha256-'+digest,weight);
     const tag='repo/manifests/registry.ollama.ai/library/test/';
     const alias={layers:[{mediaType:'application/vnd.ollama.image.model',size:weight.length,digest:'sha256:'+digest}]};
@@ -92,6 +136,9 @@ test('同次扫描只读取一次 Ollama 共享权重头，保留各标签的身
         assert.equal(m.capabilities.includes('视觉'),m.name!=='test:latest');
     }
     assert.equal(reads,1);
+    weight.write('Qwen3-Reranker',weight.indexOf('Qwen3-Instruct'));
+    fs.writeFileSync(blob,weight);
+    assert.equal((await scan()).length,0);
     fs.writeFileSync(blob,Buffer.alloc(weight.length));
     assert.equal((await scan()).length,0);
 });

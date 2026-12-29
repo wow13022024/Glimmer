@@ -134,8 +134,8 @@ private func check(_ condition: Bool, _ description: String) throws {
             defer {server.stop()}
             var usage=UsageCount()
             let clip=LocalModel(backend:.image,name:"clip",path:"fixture",imagePipeline:"ltx-mlx")
-            let routing=LocalRouting(current:text,models:[text,clip],preferences:.standard,prepare:{id,wake,one in
-                guard id==text.id && wake && one else{return nil}
+            let routing=LocalRouting(current:text,models:[text,clip],preferences:.standard,prepare:{target,wake,one in
+                guard target.matchesSource(of:text) && wake && one else{return nil}
                 return EngineRoute(port:backend,model:text.name,key:nil)
             },record:{count,target in
                 precondition(target.id==text.id)
@@ -226,8 +226,8 @@ private func check(_ condition: Bool, _ description: String) throws {
         let text=LocalModel(backend:.ollama,name:"text",capabilities:["text"])
         let clip=LocalModel(backend:.image,name:"clip",path:"fixture",imagePipeline:"ltx-mlx")
         var order=[String](),release=false
-        let routing=LocalRouting(current:text,models:[text,clip],preferences:.standard,prepare:{id,_,_ in
-            order.append(id)
+        let routing=LocalRouting(current:text,models:[text,clip],preferences:.standard,prepare:{target,_,_ in
+            order.append(target.id)
             while !release && !Task.isCancelled {try? await Task.sleep(for:.milliseconds(5))}
             return nil // Observe scheduling without starting an engine.
         },record:{_,_ in preconditionFailure("failed activation counted")})
@@ -276,6 +276,133 @@ private func check(_ condition: Bool, _ description: String) throws {
         release=true
         try check(try await active.value==503,"Unexpected active request result")
         try check(try await stale.value==400 && order==[text.id],"Expired preload reached the engine after a mode switch")
+    }
+
+    @MainActor static func continuations(port:Int,backend:Int) async throws {
+        let server=LANServer(),root="http://127.0.0.1:\(port)"
+        var a=LocalModel(backend:.ollama,name:"state-a",size:10,maxContext:8192)
+        let b=LocalModel(backend:.ollama,name:"state-b",size:5,maxContext:131072)
+        var attempts=[String](),recorded=[String](),fail=false
+        func state(_ selected:LocalModel)->LocalRouting {
+            LocalRouting(current:selected,models:[a,b],preferences:.standard,isReady:true,prepare:{item,_,_ in
+                attempts.append(item.name)
+                if attempts.count==1 && a.notes.isEmpty {
+                    a.notes=["Q4_K_M"]
+                    server.updateRouting(state(a),unified:true)
+                }
+                if fail && item.name==a.name {throw EngineStartFailure()}
+                return EngineRoute(port:backend,model:item.name,key:nil)
+            },record:{_,item in
+                precondition(item.name != "state-a" || item.notes==["Q4_K_M"])
+                recorded.append(item.name)
+            })
+        }
+        try server.startLocal(port:port,backendPort:backend,name:a.name,model:a.name,ollama:true,
+                              unified:true,scheduler:EngineScheduler(),routing:state(a),onUsage:{_ in})
+        defer {server.stop()}
+        @discardableResult func post(_ body:Object,_ expected:Int=200)async throws -> Data {
+            let route=body["prompt"]==nil ? "/v1/responses":"/api/generate"
+            let result=try await fetch(request(root+route,body:body.merging(["model":LANAccess.alias]){_,v in v}))
+            try check(result.0==expected,"Continuation \(route) \(result.0) expected \(expected)")
+            return result.1
+        }
+        try await post(["input":"first","stream":true])
+        try await post(["input":"second"])
+        try await post(["prompt":"start","stream":true])
+        try await post(["input":"invalid"])
+        server.updateRouting(state(b),unified:true)
+        let next:Object=["input":"follow","previous_response_id":"first"],native:Object=["prompt":"next","context":[1,2,3]]
+        try await post(next)
+        try await post(native)
+        try await post(["input":"follow","previous_response_id":"second"])
+        try check(recorded==Array(repeating:a.name,count:6),"Wrong continuation owner \(recorded)")
+        func refs(_ ids:String...)->Object {["input":ids.map{["type":"item_reference","id":$0]}]}
+        try await post(refs("msg-first"))
+        var combined=refs("msg-first","msg-second")
+        combined["previous_response_id"]="second"
+        try await post(combined)
+        try check(recorded==Array(repeating:a.name,count:8),"Wrong item owner")
+        attempts.removeAll()
+        try await post(refs("msg-invalid"),409)
+        try await post(refs("msg-unknown"),409)
+        try await post(refs(""),400)
+        for id in ["invalid","unknown"] {try await post(["input":"follow","previous_response_id":id],409)}
+        try await post(["prompt":"next","context":[1,2,3],"options":["num_predict":8190]],409)
+        try await post(["prompt":"next","context":[1,true] as [Any]],400)
+        try check(attempts.isEmpty,"Invalid continuation started a model")
+        fail=true
+        try await post(next,503)
+        try await post(native,503)
+        try check(attempts==[a.name,a.name],"Stateful startup retried elsewhere")
+        fail=false
+        try await post(["input":"first"])
+        try await post(next,409)
+        try await post(refs("msg-first"),409)
+        try await post(["input":"other"])
+        var mixed=refs("msg-second")
+        mixed["previous_response_id"]="other"
+        try await post(mixed,409)
+        try await post(refs("msg-second","msg-other"),409)
+        a.size+=1
+        server.updateRouting(state(b),unified:true)
+        try await post(native,409)
+        try await post(refs("msg-second"),409)
+        try check(attempts==[a.name,a.name,b.name,b.name] && recorded.dropFirst(8)==[b.name,b.name],"Ambiguous or stale owner reused")
+        for prompt in ["bad","excess"] {
+            let bad=try await post(["prompt":prompt,"stream":true])
+            try check(String(decoding:bad,as:UTF8.self).contains("本机模型服务不可用"),"Invalid or oversized native response")
+        }
+        let large=try await post(["prompt":"long","stream":true])
+        let reply=try JSONSerialization.jsonObject(with:large) as? Object
+        guard let tokens=reply?["context"] as? [Int],tokens.count==50000,reply?["model"] as? String==LANAccess.alias
+        else{throw Failure("Long native context truncated")}
+        server.updateRouting(state(a),unified:true)
+        try await post(["prompt":"more","context":tokens])
+        try check(recorded.dropFirst(10)==[b.name,b.name],"Large context owner or usage")
+    }
+
+    @MainActor static func loadedContext(port:Int,backend:Int,host:LANHost) async throws {
+        let a=LocalModel(backend:.ollama,name:"ctx-a",maxContext:32768)
+        let b=LocalModel(backend:.ollama,name:"ctx-b",maxContext:32768)
+        let key=String(repeating:"b",count:64)
+        for shared in [false,true] {
+            for (named,count,structured) in [(false,1,false),(true,1,false),(false,4,false),(false,4,true)] {
+                let server=LANServer(),scheduler=EngineScheduler()
+                defer {server.stop()}
+                var attempts=[String]()
+                func routing(_ current:LocalModel,_ ready:Bool)->LocalRouting {
+                    LocalRouting(current:current,models:[a,b],preferences:.standard,isReady:ready,
+                        actualContext:ready ? (current.id==a.id || count==1 ? 4096:32768):nil,prepare:{model,_,_ in
+                            attempts.append(model.id)
+                            if attempts.count==1 && count>1 {try await Task.sleep(for:.milliseconds(80))}
+                            // A second small window or a queued batch must never bounce back to A.
+                            server.updateRouting(routing(model,true),unified:true)
+                            return EngineRoute(port:backend,model:"fixture-b",key:nil)
+                        },record:{_,_ in})
+                }
+                let base:String
+                if shared {
+                    base=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:LANVerifier(key),
+                        preferredPort:port,one:true,scheduler:scheduler,routing:routing(a,false),onLoss:{}).url
+                }else {
+                    try server.startLocal(port:port,backendPort:backend,name:a.name,model:a.name,ollama:true,
+                                          unified:true,scheduler:scheduler,routing:routing(a,false),onUsage:{_ in})
+                    base="http://127.0.0.1:\(port)/v1"
+                }
+                var body:Object=["model":LANAccess.alias,"messages":[["role":"user","content":"partial"]],"max_tokens":12000]
+                if structured {
+                    body["max_tokens"]=128
+                    let schema=["type":"object","description":String(repeating:"字",count:5000)]
+                    body["response_format"]=["type":"json_schema","json_schema":["name":"reply","schema":schema] as Object] as Object
+                }
+                if named {body["text_model"]=a.name}
+                let req=try request(base+"/chat/completions",key:shared ? key:nil,body:body)
+                let requests=(0..<count).map{_ in Task {try await fetch(req).0}}
+                for request in requests {try check(try await request.value==200,"Post-load request failed")}
+                let expected=named ? [a.id]:[a.id]+Array(repeating:b.id,count:count)
+                try check(attempts==expected,"Post-load routing \(shared) \(named) \(attempts)")
+            }
+        }
     }
 
     @MainActor static func run() async throws {
@@ -331,7 +458,10 @@ private func check(_ condition: Bool, _ description: String) throws {
         let invalidParameters:[Object]=[
             ["max_tokens":true],["max_completion_tokens":"8"],["stream":1],["parallel_tool_calls":0],
             ["temperature":-1],["top_p":1.5],["frequency_penalty":3],["presence_penalty":false],
-            ["stop":["ok",42] as [Any]],["tool_choice":"invalid"],["modalities":["audio"]]
+            ["stop":["ok",42] as [Any]],["tool_choice":"invalid"],["modalities":["audio"]],
+            ["response_format":"json"],["response_format":["type":"unknown"]],["response_format":["type":"json_schema"]],
+            ["response_format":["type":"json_schema","json_schema":["name":"x","schema":["type":"object"],"strict":1] as Object] as Object],
+            ["response_format":["type":"json_schema","json_schema":["name":"x","schema":["items":["$ref":"https://example.invalid"]]] as Object] as Object]
         ]
         for fields in invalidParameters {
             let body=fields.merging(["model":a.model,"messages":[text]]){v,_ in v}
@@ -345,6 +475,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(server.activity.count()==0 && devices==[1,0],"only the authorized model list should have counted")
         let call = try request(endpoint, key: a.key, body: [
             "model": a.model, "messages": [text], "reasoning_effort": "off",
+            "response_format":["type":"json_object","extra":"drop"],
             "tools": [["type": "function", "function": ["name": "get_time"]]]
         ])
         let (code, body) = try await fetch(call)
@@ -579,6 +710,12 @@ private func check(_ condition: Bool, _ description: String) throws {
         }
         try check(try await emptyResult("missing")==400 && wakes==6,"Unrelated tool result woke engine")
         try check(try await emptyResult("call1")==503 && wakes==7,"An empty tool result should resume its call")
+        let refusal:Object=["role":"assistant","content":NSNull(),"refusal":"无法回答"]
+        func replay(_ messages:[Object])async throws->Int {
+            try await fetch(request(shared.url+"/chat/completions",key:next.key,body:["model":shared.model,"messages":messages])).0
+        }
+        try check(try await replay([refusal])==400 && wakes==7,"A refusal alone woke the engine")
+        try check(try await replay([refusal,["role":"user","content":"继续"]])==503 && wakes==8,"Refusal in history blocked wake")
         localServer.stop()
         server.stop()
         let repository="registry:5000/library/example"
@@ -610,6 +747,8 @@ private func check(_ condition: Bool, _ description: String) throws {
         }
         try check(completed==UsageCount(calls:5,reported:5,input:35,output:10),"incorrect per-stream usage")
         localServer.stop()
+        try await continuations(port:taken,backend:backend)
+        try await loadedContext(port:taken,backend:backend,host:host)
         try await parallelQueue(port:taken,backend:backend,host:host,verifier:rotated,key:next.key)
         try await mixedQueue(port:taken,backend:backend)
         try await stalledReader(port:taken,backend:backend)
@@ -621,6 +760,23 @@ private func check(_ condition: Bool, _ description: String) throws {
         let plain=LocalModel(backend:.ollama,name:"text",path:"/private/hidden.gguf",maxContext:32768,capabilities:["text"])
         let vision=LocalModel(backend:.ollama,name:"fixture-a",capabilities:["vision"])
         let disk=LocalModel(backend:.gguf,name:vision.name,path:"/private/same.gguf")
+        let spare=LocalModel(backend:.ollama,name:"spare")
+        for fault in ["busy","start","generation"] {
+            var attempts=[String]()
+            let route=LocalRouting(current:plain,models:[plain,vision,spare],preferences:.standard,prepare:{target,wake,one in
+                attempts.append(target.id)
+                if fault=="start" {throw EngineStartFailure()}
+                if fault=="generation" {return EngineRoute(port:backend,model:vision.name,key:nil)}
+                return nil
+            },record:{_,_ in preconditionFailure("Failed generation counted")})
+            try localServer.startLocal(port:taken,backendPort:backend,name:plain.name,model:plain.name,ollama:true,
+                                       scheduler:EngineScheduler(),routing:route,onUsage:{_ in})
+            let body:Object=["model":LANAccess.alias,"messages":[["role":"user","content":"partial-json"]]]
+            let code=try await fetch(request(endpoint,body:body)).0
+            try check(code==(fault=="generation" ? 502:503) && attempts.count==(fault=="start" ? 2:1) &&
+                      Set(attempts).count==attempts.count,"Incorrect retry on \(fault): \(attempts)")
+            localServer.stop()
+        }
         let mixed=LocalRouting(current:disk,models:[disk,vision],preferences:.standard,
                                prepare:{_,_,_ in preconditionFailure("Listing models attempted to start an engine")},record:{_,_ in})
         try localServer.startLocal(port:taken,backendPort:backend,name:disk.name,model:disk.name,ollama:false,routing:mixed) {_ in}
@@ -629,8 +785,8 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(tagStatus==200 && (tags?["models"] as? [Object])?.compactMap{$0["name"] as? String}==[vision.name,LANAccess.alias],
                   "A selected GGUF masked the native Ollama catalog")
         localServer.stop()
-        let routing=LocalRouting(current:plain,models:[plain,vision],preferences:.standard,prepare:{id,wake,one in
-            guard id==vision.id && wake && one else{return nil}
+        let routing=LocalRouting(current:plain,models:[plain,vision],preferences:.standard,prepare:{target,wake,one in
+            guard target.matchesSource(of:vision) && wake && one else{return nil}
             return EngineRoute(port:backend,model:vision.name,key:nil)
         },record:{_,_ in})
         let one=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:rotated,one:true,routing:routing,onLoss:{})
@@ -676,7 +832,9 @@ private func check(_ condition: Bool, _ description: String) throws {
                 let body:Object=["model":LANAccess.alias,"text_model":name,"messages":[["role":"user","content":"pinned"]]]
                 return try await fetch(request(address,key:key,body:body.merging(overrides){_,v in v})).0
             }
-            try check(try await pinned(vision.name)==200,"Explicit One text model was ignored")
+            let schema:Object=["type":"object","properties":["value":["$ref":"#/$defs/item"]],"$defs":["item":["type":"string"]]]
+            let format:Object=["type":"json_schema","json_schema":["name":"answer","schema":schema,"strict":true] as Object]
+            try check(try await pinned(vision.name,["response_format":format])==200,"Explicit One text model was ignored")
             for bad in [LANAccess.alias,"","  ",42,NSNull()] as [Any] {
                 try check(try await pinned(bad)==400,"Invalid text selector")
             }

@@ -49,6 +49,31 @@ class Backend(BaseHTTPRequestHandler):
         if self.path in ('/v1/responses', '/api/generate'):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             responses = self.path == '/v1/responses'
+            if body['model'] in ('state-a', 'state-b'):
+                if not responses:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/x-ndjson')
+                    self.end_headers()
+                    context = [12345]*50000 if body['prompt'] == 'long' else [1,2,3]
+                    result = dict(done=True, context=context, response='ok', model=body['model'])
+                    if body['prompt'] == 'bad':
+                        result.update(context=[-12345]*50000)
+                    if body['prompt'] == 'excess':
+                        result.update(response='x'*300000)
+                    self.wfile.write(json.dumps(result).encode()+b'\n')
+                    return
+                if not body.get('stream'):
+                    name = body['input'] if isinstance(body['input'], str) else 'reused'
+                    return self.reply({'id': name, 'done': True, 'output_text': 'ok',
+                                       'output': [{'id': 'msg-'+name, 'type': 'message'}],
+                                       'status': 'failed' if body['input'] == 'invalid' else 'completed'})
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(b'event: response.created\ndata: {"response":{"id":"first"}}\n\n'
+                                 b'event: response.output_item.done\ndata: {"item":{"id":"msg-first"}}\n\n'
+                                 b'event: response.completed\ndata: {"response":{"status":"completed"}}\n\n')
+                return
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream' if responses else body['prompt'])
             self.end_headers()
@@ -68,6 +93,16 @@ class Backend(BaseHTTPRequestHandler):
         if 'text_model' in data:
             self.server.failures.append('routing hint forwarded to backend')
         prompt = data['messages'][-1]['content']
+        if prompt == '你好' and data.get('response_format') != {'type':'json_object'}:
+            self.server.failures.append('shared JSON mode lost or not sanitized')
+        if prompt == 'partial' and data.get('max_tokens') == 128:
+            schema = {'type':'object','description':'字' * 5000}
+            if data.get('response_format') != {'type':'json_schema','json_schema':{'name':'reply','schema':schema}}:
+                self.server.failures.append('structured response lost after retargeting')
+        if prompt == 'pinned':
+            schema = {'type':'object','properties':{'value':{'$ref':'#/$defs/item'}},'$defs':{'item':{'type':'string'}}}
+            if data.get('response_format') != {'type':'json_schema','json_schema':{'name':'answer','strict':True,'schema':schema}}:
+                self.server.failures.append('structured response contract changed')
         limited = prompt in ('limit', 'partial', 'tool')
         if data.get('model') != ('fixture-b' if limited else 'fixture-a'):
             self.server.failures.append('unexpected upstream model')

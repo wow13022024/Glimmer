@@ -10,7 +10,14 @@ const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seco
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
 const positive=n=>Number.isFinite(n) && n>0;
 const text=value=>typeof value==='string' && value.length>0;
-const hasDelta=delta=>delta && (text(delta.content) || text(delta.reasoning_content) || text(delta.reasoning) ||
+// Only visible text belongs in the transcript, never reasoning, tool arguments or media.
+function partText(part) {
+    if (typeof part==='string') return part;
+    if (!part || ![undefined,'text','output_text','refusal'].includes(part.type)) return '';
+    return text(part.text) ? part.text : text(part.refusal) ? part.refusal : '';
+}
+const hasDelta=delta=>delta && (text(delta.content) || text(delta.refusal) ||
+    (Array.isArray(delta.content) && delta.content.some(partText)) || text(delta.reasoning_content) || text(delta.reasoning) ||
     text(delta.thinking) || text(delta.function_call?.arguments) ||
     (Array.isArray(delta.tool_calls) && delta.tool_calls.some(call=>text(call?.function?.arguments))));
 function responseCounts(obj) {
@@ -19,9 +26,41 @@ function responseCounts(obj) {
     return meter.result();
 }
 
+// A Responses wrapper and its payload describe one event. Resolve aliases before comparing it to prior progress.
+function replyMetrics(outer,inner) {
+    if (inner==null || outer==null) return inner ?? outer;
+    const prompt=[outer.prompt_tokens,outer.input_tokens].find(valid);
+    const output=[outer.completion_tokens,outer.output_tokens].find(valid);
+    const input=[inner.prompt_tokens,inner.input_tokens,prompt].find(valid);
+    const generated=[inner.completion_tokens,inner.output_tokens,output].find(valid);
+    const sameInput=prompt==null || prompt===input,sameOutput=output==null || output===generated;
+    const cached=[inner.prompt_tokens_details?.cached_tokens,inner.input_tokens_details?.cached_tokens];
+    if (sameInput) cached.push(outer.prompt_tokens_details?.cached_tokens,outer.input_tokens_details?.cached_tokens);
+    const hit=inner.prompt_cache_hit_tokens ?? (sameInput ? outer.prompt_cache_hit_tokens:undefined);
+    return {
+        input_tokens:input,output_tokens:generated,estimated:inner.estimated===true || outer.estimated===true,
+        total_tokens:valid(inner.total_tokens) ? inner.total_tokens : sameInput && sameOutput ? outer.total_tokens:undefined,
+        input_tokens_details:{cached_tokens:cached.find(valid) ?? cached.find(n=>n!==undefined)},
+        prompt_cache_hit_tokens:hit,
+        prompt_cache_miss_tokens:inner.prompt_cache_miss_tokens ?? (sameInput ? outer.prompt_cache_miss_tokens:undefined),
+        total_completion_time_sec:inner.total_completion_time_sec ?? (sameOutput ? outer.total_completion_time_sec:undefined),
+        avg_compl_tok_per_sec:inner.avg_compl_tok_per_sec ?? (sameOutput ? outer.avg_compl_tok_per_sec:undefined)
+    };
+}
+
+// Keep the most advanced other sample until an explicit count or total disambiguates the two.
+function retainPrior(active,saved,incoming) {
+    return active!=null && active!==incoming && (saved===incoming || active>=(saved ?? 0));
+}
+
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
+    static messageText(message) {
+        const content=message?.content;
+        const body=Array.isArray(content) ? content.map(partText).join('') : text(content) ? content : '';
+        return text(message?.refusal) && !body.trim() ? message.refusal : body;
+    }
     // Explicit details win. Validate a split hit/miss pair only once its input is known.
     cacheHits(prompt) {
         if (this.cacheDetail!=null && (prompt==null || this.cacheDetail<=prompt)) return this.cacheDetail;
@@ -30,8 +69,20 @@ class ReplyUsage {
     }
     // Distinguish a reported zero from a missing cache breakdown.
     get explicitZeroCache() {return this.cacheHits(this.prompt)===0;}
+    matchingBreakdown(prompt) {
+        const matches=t=>t && (prompt==null || prompt===t.input+t.cache) &&
+            (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
+        const latest=matches(this.breakdown) ? this.breakdown:null;
+        const saved=this.nextBreakdown;
+        // A reported total can confirm a split only if that split is unambiguous.
+        if (this.total!=null && matches(saved))
+            return latest && latest.output!==saved.output ? null:latest ?? saved;
+        // Without an explicit count, progress is cumulative only for the same prompt and cache.
+        if (this.total==null && this.output==null && latest && saved && latest.input===saved.input &&
+            latest.cache===saved.cache && saved.output>latest.output) return saved;
+        return latest;
+    }
     get counts() {
-        const t=this.breakdown;
         let prompt=this.prompt;
         // An explicit hit/miss pair takes priority over the timing snapshot.
         const hits=this.cacheDetail ?? this.cacheHit;
@@ -39,13 +90,12 @@ class ReplyUsage {
             const paired=this.cacheMiss+hits;
             if (valid(paired) && (this.total==null || (this.output==null ? this.total>=paired:this.total===paired+this.output))) prompt=paired;
         }
-        const match=t && (prompt==null || prompt===t.input+t.cache) &&
-            (this.output==null || this.output===t.output) && (this.total==null || this.total===t.input+t.cache+t.output);
-        if (prompt==null && match) prompt=t.input+t.cache;
-        const output=this.output ?? (match ? t.output:null);
+        const t=this.matchingBreakdown(prompt);
+        if (prompt==null && t) prompt=t.input+t.cache;
+        const output=this.output ?? t?.output;
         if (prompt==null && output==null && this.total==null) return null;
         const cached=this.cacheHits(prompt);
-        const cache=prompt!=null && cached<=prompt ? cached:(match ? t.cache:0);
+        const cache=prompt!=null && cached<=prompt ? cached:(t?.cache ?? 0);
         const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
         if (prompt==null) c.missingInput=1;
         if (output==null) c.missingOutput=1;
@@ -69,19 +119,18 @@ class ReplyUsage {
     update(obj,now=performance.now()) {
         if (text(obj?.response) || hasDelta(obj?.message) ||
             (Array.isArray(obj?.choices) && obj.choices.some(c=>text(c?.text) || hasDelta(c?.delta))) ||
-            (text(obj?.delta) && /^response\.(?:output_text|reasoning_text|function_call_arguments)\.delta$/.test(obj.type))) {
+            (text(obj?.delta) && /^response\.(?:output_text|refusal|reasoning_text|function_call_arguments)\.delta$/.test(obj.type))) {
             this.first??=now;
             this.last=now;
         }
-        // Treat wrapper counts and the Responses payload as two snapshots of one reply.
-        const outer=obj?.usage,nested=obj?.response?.usage;
-        const wrapped=outer!=null && nested!=null && this.update({usage:outer},now);
-        const usage=nested ?? outer;
+        const usage=replyMetrics(obj?.usage,obj?.response?.usage);
+        if (usage?.estimated===true) this.estimated=true;
         const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
         const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
         // Identify cache-only events for stream filtering even when a count is invalid.
         const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,obj?.prompt_eval_cached_count];
         const hit=usage?.prompt_cache_hit_tokens,miss=usage?.prompt_cache_miss_tokens;
+        const unconfirmed=this.output==null;
         const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || hit!==undefined || details.some(n=>n!==undefined);
         if (explicit) {
             // A cache-only frame can precede the first prompt, but not carry across a revision.
@@ -106,31 +155,58 @@ class ReplyUsage {
         // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
         const {prompt_n:fresh,predicted_n:predicted,cache_n:cache=0}=obj?.timings ?? {};
         const breakdown=valid(fresh) && valid(predicted) && valid(cache);
-        if (breakdown && (this.output==null || this.output===predicted))
-            this.breakdown={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
+        // Keep the highest unconfirmed cumulative count, even if earlier progress arrives late.
+        if (output!=null && this.nextBreakdown?.output===output) {
+            const prior=this.breakdown;
+            this.breakdown=this.nextBreakdown;
+            this.nextBreakdown=unconfirmed && prior?.output!==output ? prior:undefined;
+        }
+        if (breakdown) {
+            const counts={...empty(),calls:1,reported:1,input:fresh,output:predicted,cache};
+            if (this.output==null || predicted===this.output) {
+                const prior=this.breakdown;
+                if (unconfirmed && retainPrior(prior?.output,this.nextBreakdown?.output,predicted))
+                    this.nextBreakdown=prior;
+                this.breakdown=counts;
+            } else if (predicted>=(this.nextBreakdown?.output ?? 0)) this.nextBreakdown=counts;
+        }
         const tokens=predicted ?? output, current=this.output ?? this.breakdown?.output;
+        if (current!=null && this.nextTiming?.tokens===current) {
+            const prior=this.timing;
+            this.timing=this.nextTiming;
+            this.nextTiming=unconfirmed && prior?.tokens!==current ? prior:undefined;
+        }
         // Bind an unnumbered duration once. A later output revision needs a new duration.
         if (current && this.timing && this.timing.tokens==null) this.timing.tokens=current;
-        if (current && this.timing?.tokens===current && tokens!==current) return explicit || breakdown || wrapped;
+        if (current && this.timing?.tokens===current && tokens==null) return explicit || breakdown;
         if (tokens==null || valid(tokens)) {
             const duration=obj?.eval_duration,ms=obj?.timings?.predicted_ms;
             const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
             const seconds=positive(duration) ? duration/1e9 : positive(ms) ? ms/1000 :
                 positive(usage?.total_completion_time_sec) ? usage.total_completion_time_sec:0;
             if (seconds<86400 && (seconds || positive(rate))) {
-                this.timing={tokens:tokens ?? current,seconds,rate:!positive(duration) && Number.isFinite(rate) ? rate:undefined};
+                const timing={tokens:tokens ?? current,seconds,rate:!positive(duration) && Number.isFinite(rate) ? rate:undefined};
+                if (current==null || timing.tokens===current) {
+                    if (unconfirmed && retainPrior(this.timing?.tokens,this.nextTiming?.tokens,timing.tokens))
+                        this.nextTiming=this.timing;
+                    this.timing=timing;
+                } else if (timing.tokens>=(this.nextTiming?.tokens ?? 0)) this.nextTiming=timing;
             }
         }
-        return explicit || breakdown || wrapped;
+        return explicit || breakdown;
     }
     result() {
         const c=this.counts;
         if (!c) return c;
-        if (c.output && this.timing?.tokens===c.output) {
+        const timing=this.timing?.tokens===c.output ? this.timing:this.nextTiming;
+        if (c.output && timing?.tokens===c.output) {
             // llama.cpp can return a placeholder duration and a zero rate for a single end token.
-            if (c.output===1 && this.timing.rate===0) return c;
-            const seconds=this.timing.seconds || (positive(this.timing.rate) ? c.output/this.timing.rate:0);
-            if (seconds>0 && seconds<86400) return {...c,timedTokens:c.output,seconds};
+            if (c.output===1 && timing.rate===0) return c;
+            const seconds=timing.seconds || (positive(timing.rate) ? c.output/timing.rate:0);
+            if (seconds>0 && seconds<86400) {
+                if (this.estimated) c.estimated=true;
+                return {...c,timedTokens:c.output,seconds};
+            }
         }
         // Exclude time to first token. Reject buffered bursts and trailing usage-only events.
         const seconds=(this.last-this.first)/1000;
@@ -225,11 +301,15 @@ function saveRows(store,rows) {
     const statements={};
     store.exec('BEGIN IMMEDIATE');
     try {
-        for (const [recovery,...values] of rows) {
+        for (const [recovery,speeds,...values] of rows) {
             const table=recovery ? 'daily_recovery':'daily';
             const stmt=statements[table] ??=store.prepare('INSERT OR REPLACE INTO '+table+
                 '(day,modelID,source,totals) VALUES(?,?,?,?)');
             stmt.run(...values);
+            for (const performance of speeds) {
+                statements.speed ??=store.prepare('INSERT OR REPLACE INTO routing_speed(id,samples) VALUES(?,?)');
+                statements.speed.run(...performance);
+            }
         }
         store.exec('COMMIT');
     } catch (error) {
@@ -262,6 +342,24 @@ const validTotals=values=>Number.isFinite(values?.seconds) &&
     values.calls>=values.reported && values.output>=values.timedTokens;
 const validDay=value=>typeof value==='string' && /^\d{4}-\d\d-\d\d$/.test(value);
 const bucket=(day,modelID,source)=>day+':'+modelID+':'+source;
+const performanceKind=item=>item.imageMode==='video' ? 'video':
+    item.backend==='Diffusers' || item.backend==='SD.cpp' ? 'image':'text';
+// Usage follows a stable model ID. Routing must also follow the weights behind it.
+function routingKey(item) {
+    const digest=item.digest || item.manifest?.digest;
+    // A refresh can add labels to the same weights. Only use precision as a fallback.
+    let quant=item.quant || item.ggufQuant || '';
+    if (!digest && !quant && item.detectedTags?.length)
+        quant=item.detectedTags.map(require('./model-metadata.cjs').exactQuant).filter(Boolean).sort().join(',');
+    const revision=digest || [quant,item.layerPrecisions ?? []];
+    const fields=[item.usageID || item.id,item.size || 0,item.imagePipeline,revision];
+    return 'v2.'+performanceKind(item)+'.'+createHash('sha256').update(JSON.stringify(fields)).digest('base64');
+}
+function currentSample(sample) {
+    if (!Array.isArray(sample) || sample.length!==2 || !Number.isSafeInteger(sample[0])) return false;
+    const [date,rate]=sample,age=Date.now()-date;
+    return age>=0 && age<=30*86400000 && positive(rate) && rate<=100000;
+}
 
 class UsageBook {
     constructor(dataDir,home,env,notify,{background=false}={}) {
@@ -273,7 +371,8 @@ class UsageBook {
         this.queries=new Set();
         this.rows=[];
         this.daily=new Map();
-        this.pending=new Set();
+        this.recentSpeeds=new Map();
+        this.pending=new Map();
         // Check the reset marker before importing anything, including on a locked database retry.
         if (fs.existsSync(this.file)) this.flush();
         else this.readLegacy();
@@ -346,10 +445,13 @@ class UsageBook {
             // Preserve malformed primary records, even when the same model generates more tokens today.
             const repair=recovery.size || store.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_recovery'").get();
             if (repair) read('daily_recovery',true);
-            const serialize=row=>{
+            store.exec('CREATE TABLE IF NOT EXISTS routing_speed(id TEXT PRIMARY KEY,samples TEXT NOT NULL) WITHOUT ROWID');
+            const history=store.prepare("SELECT id,samples FROM routing_speed WHERE id GLOB 'v2.*' AND length(samples)<=2048").all();
+            const serialize=([row,keys])=>{
                 const {day,modelID,source}=row,key=bucket(day,modelID,source);
                 if (blocked.has(key)) return;
-                return [recovery.has(key),day,modelID,source,JSON.stringify({...row.values,estimated:row.estimated})];
+                const speeds=Array.from(keys,id=>[id,JSON.stringify(this.recentSpeeds.get(id))]);
+                return [recovery.has(key),speeds,day,modelID,source,JSON.stringify({...row.values,estimated:row.estimated})];
             };
             // Merge only after both reads succeed, so retrying a locked database cannot double count.
             if (reset) this.includeLegacy=false;
@@ -358,12 +460,21 @@ class UsageBook {
                 if (!r.backup && recovery.has(bucket(r.day,r.modelID,r.source))) this.rows.push(r);
                 else this.accumulate(r.day,r.modelID,r.source,r.values);
             }
+            for (const {id,samples} of history) {
+                let old;
+                try {old=JSON.parse(samples);} catch {continue;}
+                if (!Array.isArray(old) || old.length>9) continue;
+                // Live samples can predate a successful open if the database was locked.
+                const valid=old.filter(currentSample);
+                if (valid.length) this.recentSpeeds.set(id,valid.concat(this.recentSpeeds.get(id) || []).slice(-9));
+            }
             this.store=store;
             this.serialize=serialize;
             this.clearStore=()=>{
                 store.exec('BEGIN IMMEDIATE');
                 try {
                     store.exec('DELETE FROM daily');
+                    store.exec('DELETE FROM routing_speed');
                     if (repair) store.exec('DELETE FROM daily_recovery');
                     store.exec("INSERT OR IGNORE INTO usage_flags(name) VALUES('reset'); COMMIT");
                 } catch(e) {
@@ -398,12 +509,35 @@ class UsageBook {
             writer.postMessage(null);
         });
     }
+    speed(item) {
+        if (!this.recentSpeeds.size) return;
+        const window=this.recentSpeeds.get(routingKey(item));
+        if (!window || window.length<3) return;
+        const rates=window.filter(currentSample).map(s=>s[1]).sort((a,b)=>a-b);
+        if (rates.length>=3) return (rates[(rates.length-1)>>1]+rates[rates.length>>1])/2;
+    }
     record(item,source,count,now=new Date()) {
-        const day=dateKey(now),id=modelKey(item);
+        const day=dateKey(now),id=modelKey(item),kind=performanceKind(item);
         const append=()=>{
             // Restore previous totals before exposing the first in-memory snapshot.
             if (!this.store && !this.writing && !this.pending.size) this.flush();
-            this.pending.add(this.accumulate(day,id,source,count));
+            const row=this.accumulate(day,id,source,count);
+            // One daily total may have multiple weight revisions in the same write batch.
+            const keys=this.pending.get(row) ?? new Set();
+            this.pending.set(row,keys);
+            // Media workers may report tokens as well. Compare only completed outputs per second.
+            if (count?.calls===1 && validTotals(count) && (kind!=='text' ?
+                count.images===1 && count.imageSeconds>=0.02 :
+                !count.images && !count.estimated && count.reported===1 && count.timedTokens===count.output &&
+                count.timedTokens>=8 && count.seconds>=0.02)) {
+                const sample=[now.getTime(),kind!=='text' ? 1/count.imageSeconds:count.timedTokens/count.seconds];
+                if (currentSample(sample)) {
+                    const key=routingKey(item);
+                    keys.add(key);
+                    const window=this.recentSpeeds.get(key) || [];
+                    this.recentSpeeds.set(key,[...window.slice(-8),sample]);
+                }
+            }
             this.cache=null;
             if (!this.background) {this.flush();this.notify('usageChanged');return;}
             // One in-flight transaction and at most one follow-up, even during a burst.
@@ -420,7 +554,7 @@ class UsageBook {
     async writePending() {
         this.queued=null;
         const batch=this.pending;
-        this.pending=new Set();
+        this.pending=new Map();
         try {
             if (!this.store) this.openStore();
             clearTimeout(this.idleTimer);
@@ -442,7 +576,10 @@ class UsageBook {
             if (!ok) throw Error('Usage write failed');
             this.failed=false;
         } catch {
-            for (const row of batch) this.pending.add(row);
+            for (const [row,keys] of batch) {
+                for (const key of this.pending.get(row) ?? []) keys.add(key);
+                this.pending.set(row,keys);
+            }
             this.failed=true;
         } finally {
             this.ack=null;
@@ -483,6 +620,7 @@ class UsageBook {
         this.external=this.cache=null;
         this.rows=[];
         this.daily.clear();
+        this.recentSpeeds.clear();
         this.pending.clear();
         this.failed=this.corrupt=false;
         this.notify('usageChanged');
@@ -551,4 +689,4 @@ class UsageBook {
         return data;
     }
 }
-module.exports={UsageBook,responseCounts,ReplyUsage,report};
+module.exports={UsageBook,responseCounts,ReplyUsage,report,routingKey};

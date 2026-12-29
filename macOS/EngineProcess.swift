@@ -144,6 +144,7 @@ enum MemoryCondition {
         case .gguf:
             p.executableURL=runtime
             p.arguments=local+["--offline","-m",model.path,"--alias",model.name,"-c",String(contextTokens),"-np","1"]
+            if let projector=model.ggufProjector {p.arguments?.append(contentsOf:["--mmproj",projector])}
         case .mistralrs:
             guard let runtime else{throw Issue("未找到 mistral.rs 请刷新模型列表")}
             p.executableURL=runtime
@@ -196,7 +197,8 @@ enum MemoryCondition {
                 args+=["--offline","--max-context",String(contextTokens),"--idle-release","off"]
                 if let draft=model.splashDraft {
                     args+=["--model-dir",model.path,"--draft-model",draft]
-                    if model.modelFormat=="GGUF" {args.append("--language-only")}
+                    if let projector=model.ggufProjector {args+=["--mmproj",projector]}
+                    else if model.modelFormat=="GGUF" {args.append("--language-only")}
                 }
             }
             p.arguments=args

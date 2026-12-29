@@ -681,6 +681,33 @@ test('纯文字每个模型仅保留 100 条，满额后新回复成功可见，
     assert.deepEqual(failure.turns,success.turns);
 });
 
+test('内置对话保留分块正文和拒绝提示，空白分片允许完整回复补位，计量只记一次',async t=>{
+    const {chatReplies}=require('./reply-events.json');
+    const {b}=await fixture(t,null,(url,data,json,res)=>{
+        if (url==='/api/v1/models') return json({models:[{key:'studio',type:'llm',loaded_instances:[{id:'borrowed'}]}]});
+        if (url!=='/v1/chat/completions') return res.writeHead(404).end();
+        const {frames}=chatReplies[Number(data.messages.at(-1).content)];
+        const usage={prompt_tokens:5,completion_tokens:2};
+        if (frames.length===1 && frames[0].message) return json({choices:frames,usage});
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        for (const choice of frames) res.write('data: '+JSON.stringify({choices:[choice]})+'\n\n');
+        res.end('data: '+JSON.stringify({choices:[],usage})+'\n\ndata: [DONE]\n\n');
+    });
+    await b.invoke('scan');
+    await b.invoke('start');
+    let calls=0;
+    for (const [index,{answer}] of chatReplies.entries()) {
+        const sent=await b.invoke('send',String(index));
+        if (answer) {
+            assert.equal(sent.error,'');
+            assert.equal(sent.turns.at(-1).content,answer);
+            calls++;
+        } else assert(sent.chatRolledBack);
+        const row=(await b.usageReport(false)).periods[2].local;
+        assert.deepEqual([row.calls,row.input,row.output],[calls,5*calls,2*calls]);
+    }
+});
+
 test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空回复和手动停止各自处理', {timeout:5000},async t=>{
     const reply=(data,res,ollama)=>{
         const prompt=data.messages.at(-1).content;
@@ -796,6 +823,71 @@ test('本地服务重定向不会被跟随',async t=>{
     const state=await b.invoke('scan');
     assert.equal(hits,0);
     assert.equal(state.models.length,0);
+});
+
+test('GGUF 按投影头、模型名称和维度配对，保留工具与思考，启动时重查',async t=>{
+    const {b,home,opts}=await fixture(t);
+    const dir=path.join(home,'Models'),name='Qwen4-35B-A3B-UD-Q4_K_XL';
+    const model=name+'.gguf',sidecar='mmproj-BF16.gguf';
+    const engine=file(home,'Engine/llama-server.exe',`#!/usr/bin/env node
+const fs=require('node:fs'),http=require('node:http');
+fs.writeFileSync(__filename+'.args',JSON.stringify(process.argv.slice(2)));
+http.createServer((req,res)=>res.end(JSON.stringify(req.url==='/v1/chat/completions'
+  ? {choices:[{finish_reason:'length'}]}:{default_generation_settings:{n_ctx:8192}})))
+  .listen(+process.argv[process.argv.indexOf('--port')+1],'127.0.0.1');`);
+    fs.chmodSync(engine,0o755);
+    opts.env.PATH=path.dirname(process.execPath);
+    function weight(arch,kind,dim=64) {
+        const n=(v,len=8)=>{const b=Buffer.alloc(len);b.writeUInt32LE(v);return b;};
+        const str=s=>Buffer.concat([n(s.length),Buffer.from(s)]);
+        return Buffer.concat([Buffer.from('GGUF'),n(3,4),n(1),n(3),
+            str(arch==='clip'?'clip.vision.projection_dim':arch+'.embedding_length'),n(4,4),n(dim,4),
+            str('general.architecture'),n(8,4),str(arch),
+            str(kind?'clip.projector_type':'tokenizer.chat_template'),n(8,4),str(kind || 'tools tool_calls enable_thinking'),
+            str('weight'),n(1,4),n(1),n(0,4),n(0),Buffer.alloc(64)]);
+    }
+    const check=async (projector=null)=>{
+        await b.invoke('scan');
+        const m=b.s.models.find(m=>m.name===name);
+        assert.ok(m);
+        assert.ok(!b.s.models.some(m=>m.name.includes('mmproj')));
+        assert.deepEqual(m.capabilities,projector?['文本','视觉','工具','思考']:['文本','工具','思考']);
+        if (projector) assert.equal(m.ggufProjector,fs.realpathSync(path.join(dir,projector)));
+        else assert.equal(m.ggufProjector,undefined);
+    };
+    const target=weight('qwen4exp'),vision=weight('clip','qwen3vl_merger');
+    file(dir,model,target);
+    await check();
+    for (const invalid of [target,weight('clip','inkling2v'),weight('clip','qwen3vl_merger',32),vision.subarray(0,-70)]) {
+        file(dir,sidecar,invalid);
+        await check();
+    }
+    file(dir,sidecar,vision);
+    await check(sidecar);
+    const another=file(dir,'mmproj-F16.gguf',vision);
+    await check();
+    const specific=file(dir,'Qwen4-35B-A3B-mmproj-BF16.gguf',vision);
+    await check(path.basename(specific));
+    fs.unlinkSync(another);
+    fs.unlinkSync(specific);
+    const other=file(dir,'Other.gguf',target);
+    await check();
+    fs.unlinkSync(other);
+    await check(sidecar);
+    if (process.platform==='win32') return; // The fake executable uses a Unix shebang.
+    const args=()=>JSON.parse(fs.readFileSync(engine+'.args','utf8'));
+    const running=await b.invoke('start');
+    assert.equal(running.phase,'ready',running.error);
+    assert.ok(args().includes('--mmproj'));
+    assert.equal(args()[args().indexOf('--mmproj')+1],fs.realpathSync(path.join(dir,sidecar)));
+    fs.unlinkSync(path.join(dir,sidecar));
+    await b.invoke('scan');
+    assert.ok(b.s.selected.capabilities.includes('视觉'));
+    await b.invoke('stop');
+    const fallback=await b.invoke('start');
+    assert.equal(fallback.phase,'ready',fallback.error);
+    assert.ok(!args().includes('--mmproj'));
+    assert.deepEqual(fallback.selected.capabilities,['文本','工具','思考']);
 });
 
 test('用真实本机子进程模拟 GGUF 服务，验证端口回退、启动中止及停止', {skip:process.platform==='win32'}, async t=>{
@@ -2106,6 +2198,249 @@ test('本地服务按模型统计不同客户端，流式和普通响应均只�
     await assert.rejects(fetch(base+'/v1/models'));
 });
 
+test('Ollama 同名换权重只跟随已确认的驻留摘要，旧回复不进入新会话',{timeout:10000},async t=>{
+    const original={name:'Atlas:latest',size:2000,digest:'sha256:'+'a'.repeat(64),context_length:32768,
+        capabilities:['completion','vision','tools'],details:{quantization_level:'Q8_0'}};
+    const next={...original,digest:'b'.repeat(64),context_length:8192,capabilities:['completion'],details:{quantization_level:'Q4_K_M'}};
+    const paused=Promise.withResolvers(),requests=[];
+    let listed=original,resident=original;
+    const {b}=await fixture(t,(route,body,json,res)=>{
+        if (route==='/api/tags') return json({models:[listed]});
+        if (route==='/api/show') return json(listed);
+        if (route==='/api/ps') return json({models:[{...resident,context_length:4096}]});
+        assert.equal(route,'/api/chat');
+        requests.push(body.messages.map(m=>m.content));
+        if (body.messages.at(-1).content==='old') {
+            res.write('{"message":{"content":"partial"}}\n');
+            return paused.resolve(()=>res.end('{"message":{"content":" reply"},"done":true}\n'));
+        }
+        res.end('{"message":{"content":"new answer"},"done":true}\n');
+    });
+    await b.invoke('initialize');
+    const before=await b.invoke('start');
+    assert.equal(before.phase,'ready');
+    const reply=b.invoke('send','old'),release=await paused.promise;
+    listed=next;
+    await b.invoke('scan');
+    assert.equal(b.s.selected.digest,'a'.repeat(64));
+    assert.equal(b.s.conversationId,before.conversationId);
+    resident=next;
+    const swapped=await b.invoke('scan');
+    assert.equal(swapped.selected.id,before.selected.id);
+    assert.equal(swapped.endpoint,before.endpoint);
+    assert.equal(swapped.selected.digest,next.digest);
+    assert.notEqual(swapped.conversationId,before.conversationId);
+    assert.deepEqual(swapped.turns,[]);
+    assert.deepEqual(swapped.selected.capabilities,['文本']);
+    assert.deepEqual(swapped.selected.badges,['Ollama 服务','Q4_K_M']);
+    assert.equal(swapped.context,8);
+    assert.equal(swapped.actualContext,4096);
+    release();
+    assert.deepEqual((await reply).turns,[]);
+    await b.invoke('stop');
+    resident=original;
+    const blocked=await b.invoke('start');
+    assert.equal(blocked.phase,'off');
+    assert.match(blocked.error,/驻留模型/);
+    resident=next;
+    assert.equal((await b.invoke('start')).phase,'ready');
+    await b.invoke('send','new');
+    assert.deepEqual(requests,[['old'],['new']]);
+    listed=resident=original;
+    assert.deepEqual((await b.invoke('scan')).turns.map(t=>t.content),['old','partial reply']);
+});
+
+test('LM Studio 同名模型换权重后隔离旧消息，切回同一版本可继续',async t=>{
+    const prompts=[];
+    const row={key:'Orbit-7B',type:'llm',size_bytes:1500,loaded_instances:[],quantization:{name:'Q4_K_M'}};
+    const {b}=await fixture(t,null,(route,body,json)=>{
+        if (route==='/api/v1/models') return json({models:[row]});
+        if (route==='/api/v1/models/load') return json({instance_id:'inst'+row.size_bytes});
+        if (route==='/api/v1/models/unload') return json({});
+        assert.equal(route,'/v1/chat/completions');
+        prompts.push([body.model,body.messages.map(m=>m.content)]);
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    await b.invoke('initialize');
+    const before=await b.invoke('start');
+    assert.equal(before.phase,'ready');
+    await b.invoke('send','first');
+    await b.invoke('stop');
+    Object.assign(row,{size_bytes:2700,quantization:{name:'Q8_0'}});
+    const next=await b.invoke('scan');
+    assert.equal(next.selected.id,before.selected.id);
+    assert.notEqual(next.conversationId,before.conversationId);
+    assert.deepEqual(next.turns,[]);
+    assert.equal((await b.invoke('start')).phase,'ready');
+    await b.invoke('send','second');
+    assert.deepEqual(prompts,[['inst1500',['first']],['inst2700',['second']]]);
+    await b.invoke('stop');
+    Object.assign(row,{size_bytes:1500,quantization:{name:'Q4_K_M'}});
+    const restored=await b.invoke('scan');
+    assert.equal(restored.conversationId,before.conversationId);
+    assert.deepEqual(restored.turns.map(t=>t.content),['first','ok']);
+});
+
+test('LM Studio 运行时刷新仅跟随原端口已连接实例，确认换权重后不卸载外部实例',async t=>{
+    const row={key:'Orbit-7B',type:'llm',size_bytes:1500,loaded_instances:[{id:'running'}]};
+    const {b}=await fixture(t,null,(route,body,json)=>{
+        assert.equal(route,'/api/v1/models');
+        json({models:[row]});
+    });
+    await b.invoke('initialize');
+    const before=await b.invoke('start');
+    assert.equal(before.phase,'ready');
+    b.s.turns=[{role:'user',content:'first'}];
+    row.size_bytes=2700;
+    row.loaded_instances=[{id:'unrelated'}];
+    const deferred=await b.invoke('scan');
+    assert.equal(deferred.selected.size,1500);
+    assert.equal(deferred.turns[0].content,'first');
+    row.loaded_instances=[{id:'running',config:{context_length:4096}}];
+    const changed=await b.invoke('scan');
+    assert.equal(changed.selected.size,2700);
+    assert.equal(changed.actualContext,4096);
+    assert.notEqual(changed.conversationId,before.conversationId);
+    assert.deepEqual(changed.turns,[]);
+    await b.invoke('stop');
+});
+
+test('停止或切到别的模型后补全兼容服务的大小和摘要，稀疏清单不重置对话',async t=>{
+    const {b}=await fixture(t);
+    let row={id:'Orbit-7B'};
+    const port=await service(t,(route,body,json)=>{
+        if (route==='/v1/models') return json({data:[row,{id:'Zed-4B'}]});
+        assert.equal(route,'/v1/chat/completions');
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    b.env.GLIMMER_API_PORTS=String(port);
+    const {models}=await b.invoke('initialize');
+    await b.invoke('start');
+    const before=await b.invoke('send','old');
+    await b.invoke('stop');
+    row.size_bytes=1500;
+    const sized=await b.invoke('scan');
+    assert.equal(sized.conversationId,before.conversationId);
+    assert.deepEqual(sized.turns,before.turns);
+    await b.invoke('select',models.find(m=>m.name==='Zed-4B').id);
+    row.digest='a'.repeat(64);
+    await b.invoke('scan');
+    row={id:row.id};
+    await b.invoke('scan');
+    const original=await b.invoke('select',before.selected.id);
+    assert.equal(original.conversationId,before.conversationId);
+    assert.deepEqual(original.turns,before.turns);
+    row.digest='b'.repeat(64);
+    const changed=await b.invoke('scan');
+    assert.notEqual(changed.conversationId,before.conversationId);
+    assert.deepEqual(changed.turns,[]);
+    row.digest='a'.repeat(64);
+    assert.deepEqual((await b.invoke('scan')).turns,before.turns);
+});
+
+test('兼容服务逐步补全大小和摘要时不重置对话，后续换权重仍隔离旧草稿键',async t=>{
+    const {b}=await fixture(t);
+    const row={id:'Orbit-7B'};
+    const port=await service(t,(route,body,json)=>{
+        if (route==='/v1/models') return json({data:[row]});
+        assert.equal(route,'/v1/chat/completions');
+        json({choices:[{message:{content:'ok'}}]});
+    });
+    b.env.GLIMMER_API_PORTS=String(port);
+    await b.invoke('initialize');
+    const original=await b.invoke('start');
+    assert.equal(original.phase,'ready');
+    b.s.turns=[{role:'user',content:'prompt'}];
+    for (const field of [{size_bytes:1000},{digest:'a'.repeat(64)}]) {
+        Object.assign(row,field);
+        const enriched=await b.invoke('scan');
+        assert.equal(enriched.conversationId,original.conversationId);
+        assert.equal(enriched.turns[0].content,'prompt');
+    }
+    row.digest='b'.repeat(64);
+    const changed=await b.invoke('scan');
+    assert.notEqual(changed.conversationId,original.conversationId);
+    assert.deepEqual(changed.turns,[]);
+    row.digest='a'.repeat(64);
+    const restored=await b.invoke('scan');
+    assert.equal(restored.conversationId,original.conversationId);
+    assert.equal(restored.turns[0].content,'prompt');
+});
+
+test('同一兼容端点运行时换权重，旧回复与续接仍绑定原权重，缺字段不触发换代',{timeout:8000},async t=>{
+    const {b}=await fixture(t);
+    const pending=Promise.withResolvers(),requests=[];
+    const {routingKey}=require('../Windows/usage.cjs');
+    const base={id:'Atlas-7B',owned_by:'local'};
+    let row={...base,size_bytes:1000000,digest:'a'.repeat(64),context_length:32768,capabilities:['completion','vision','tools']};
+    const port=await service(t,(route,body,json)=>{
+        if (route==='/v1/models') return json({data:[row]});
+        if (route==='/v1/chat/completions') return json({choices:[{message:{content:'ok'}}]});
+        assert.equal(route,'/v1/responses');
+        requests.push(body.input);
+        const result={id:body.input,model:row.id,status:'completed',output_text:'ok'};
+        if (body.input==='waiting') return pending.resolve(()=>json(result));
+        json(result);
+    });
+    b.env.GLIMMER_API_PORTS=String(port);
+    await b.invoke('initialize');
+    await b.invoke('unifiedAccess',true);
+    assert.equal((await b.invoke('start')).phase,'ready');
+    const current=b.s.selected,version=routingKey(current),track=b.track;
+    const post=async(input,previous_response_id)=>{
+        const r=await fetch(b.s.endpoint+'/v1/responses',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({model:'Glimmer One',input,previous_response_id})});
+        await r.text();
+        return r.status;
+    };
+    assert.equal(await post('first'),200);
+    const originalChat=b.s.conversationId;
+    b.s.turns=[{role:'user',content:'old draft context'}];
+    row={...base};
+    await b.invoke('scan');
+    assert.equal(b.s.conversationId,originalChat);
+    assert.equal(b.s.turns[0].content,'old draft context');
+    assert.equal(b.s.selected,current);
+    assert.equal(routingKey(current),version);
+    assert.equal(b.s.actualContext,32768);
+    const waiting=post('waiting','first'),release=await pending.promise;
+    row={...base,size_bytes:1000000,digest:'b'.repeat(64),context_length:4096,capabilities:['completion']};
+    await b.invoke('scan');
+    release();
+    assert.equal(await waiting,200);
+    assert.equal(b.s.selected.digest,row.digest);
+    assert.notEqual(b.s.conversationId,originalChat);
+    assert.deepEqual(b.s.turns,[]);
+    assert.equal(b.track,track);
+    assert.equal(b.track.item,b.s.selected);
+    assert.equal(current.digest,'a'.repeat(64));
+    assert.notEqual(routingKey(b.s.selected),version);
+    assert.equal(b.s.selected.id,current.id);
+    assert.deepEqual(b.s.selected.capabilities,['文本']);
+    assert.deepEqual([b.s.actualContext,b.track.actual,b.s.selected.serviceContext,b.s.selected.maxContext],[4096,4096,4096,4096]);
+    assert.equal(await post('wrong','first'),409);
+    assert.equal(await post('wrong','waiting'),409);
+    assert.equal(await post('new'),200);
+    assert.equal(await post('follow','new'),200);
+    row={...base,size_bytes:2000000};
+    await b.invoke('scan');
+    assert.equal(b.s.selected.digest,undefined);
+    assert.equal(b.s.selected.maxContext,null);
+    assert.equal(b.s.actualContext,null);
+    assert.equal(await post('wrong','new'),409);
+    assert.deepEqual(requests,['first','waiting','new','follow']);
+    const sized=b.s.conversationId;
+    b.s.turns=[{role:'user',content:'size only'}];
+    row={...base,size_bytes:3000000};
+    await b.invoke('scan');
+    assert.notEqual(b.s.conversationId,sized);
+    assert.deepEqual(b.s.turns,[]);
+    row={...base,size_bytes:1000000,digest:'a'.repeat(64)};
+    await b.invoke('scan');
+    assert.equal(b.s.conversationId,originalChat);
+    assert.equal(b.s.turns[0].content,'old draft context');
+});
+
 test('本机兼容引擎经模型列表发现，启动预热不计量，停止后保留原服务',async t=>{
     const {opts,b}=await fixture(t);
     const upstream=await service(t,(route,body,json)=>{
@@ -2541,6 +2876,16 @@ test('自动发现的 API 要求引擎和原始 ID 一致，跨端口保留身�
     const duplicate=await again.invoke('scan');
     assert.equal(new Set(duplicate.models.map(m=>m.id)).size,2);
     assert(duplicate.models.every(m=>m.scoped));
+    for (const state of [duplicate,await again.invoke('scan')]) {
+        const original=state.models.find(m=>m.servicePort===second);
+        assert.equal(original.usageID,initial.selected.id);
+        assert(!state.models.find(m=>m.servicePort===third).usageID);
+    }
+    const reopened=new Backend(opts);
+    t.after(()=>reopened.invoke('quit'));
+    const restored=await reopened.invoke('initialize');
+    assert.equal(restored.selected.servicePort,second);
+    assert.equal(restored.selected.usageID,initial.selected.id);
     list=[id(third)];
     await again.invoke('select',duplicate.models.find(m=>m.servicePort===second).id);
     assert.equal((await again.invoke('start')).phase,'off');

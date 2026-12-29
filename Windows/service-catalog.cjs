@@ -3,7 +3,7 @@
 // Probe results live for one scan. Never carry a service's ownership or credentials
 // across a refresh, even if another process reused the same port.
 const path=require('node:path');
-const {createHash}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const {OL,LIVE,LM,API,ST,GG,key,apiLabels,engineRole,supportsChat,modelLeaf,readMetadata,detectTags,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,exactQuant}=require('./model-metadata.cjs');
 const {ggufTitle}=require('./gguf.cjs');
 const {request}=require('./engine-host.cjs');
@@ -44,25 +44,97 @@ function digestOf(item) {
     return typeof item.digest==='string' ? item.digest.toLowerCase().replace(/^sha256:/,''):undefined;
 }
 
+function weightDigest(item) {
+    const raw=digestOf(item);
+    return /^[a-f0-9]{64}$/.test(raw) ? raw:undefined;
+}
+
+function replacedWeights(previous,fresh) {
+    if (previous.digest && fresh.digest) return previous.digest!==fresh.digest;
+    return previous.size>0 && fresh.size>0 && previous.size!==fresh.size;
+}
+
+// Private conversations follow the observed weights, not the usage counter. Keep
+// this evidence in memory only: it must never authorize starting a stale service.
+class ServiceChats {
+    #sources=new Map();
+    observe(item,create=true) {
+        if (item?.backend!==API && item?.backend!==LM) return;
+        const scope=JSON.stringify([item.backend,item.servicePort,item.apiEngine,item.owner,item.name]);
+        let state=this.#sources.get(scope);
+        if (!state) {
+            if (!create) return;
+            state={keys:new Map()};
+            this.#sources.set(scope,state);
+        }
+        const replaced=replacedWeights(state,item);
+        if (replaced || item.digest) state.digest=item.digest;
+        if (replaced || item.size>0) state.size=item.size;
+        const revision=state.digest || state.size || 0;
+        if (state.revision!==revision) {
+            // Bind a provisional chat to its first confirmed revision only.
+            const previous=replaced ? undefined:state.keys.get(state.revision);
+            if (!replaced) state.keys.delete(state.revision);
+            if (!state.keys.has(revision)) state.keys.set(revision,previous ?? randomUUID());
+            state.revision=revision;
+        }
+        return state.keys.get(revision);
+    }
+    refresh(models) {
+        if (this.#sources.size) for (const item of models) this.observe(item,false);
+    }
+}
+
 function ollamaCompletion(info,listing=true,name=info?.name) {
     const caps=info?.capabilities;
     if (listing && (!Array.isArray(caps) || !caps.length)) return supportsChat(info,name);
     return !Array.isArray(caps) || caps.some(c=>typeof c==='string' && c.toLowerCase()==='completion');
 }
-const modelRecord=m=>m && (m.object==null || m.object==='model') && !engineRole(m.type) && !engineRole(m.task) &&
+const modelRecord=m=>m && (m.object==null || m.object==='model') && !engineRole(m.type) && !engineRole(m.task) && !engineRole(m.pipeline_tag) &&
     m.owned_by!=='glimmer' && !['failed','error'].includes(serviceStatus(m));
 const weightSize=n=>Number.isSafeInteger(n) && n>0;
+function apiWeightSize(item) {
+    return weightSize(item.size_bytes) ? item.size_bytes:weightSize(item.size) ? item.size:0;
+}
 const localOllama=m=>modelRecord(m) && cleanName(m.name) && !m.remote_host && !m.remote_model && weightSize(m.size) && ollamaCompletion(m);
 const localStudio=m=>modelRecord(m) && m.type==='llm' && cleanName(m.key) && !m.remote_host && !m.remote_model &&
     (weightSize(m.size_bytes) || !isEngineName(m.key)) && supportsChat(m,m.key);
+const unavailableRoot=Symbol('unavailableRoot');
 function localChat(item) {
-    if ((profileAPI(item?.apiEngine) || profileAPI(item?.owned_by)) && item.alias_of) return false;
+    if (item?.[unavailableRoot] || (profileAPI(item?.apiEngine) || profileAPI(item?.owned_by)) && item.alias_of) return false;
     return modelRecord(item) && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model && supportsChat(item);
 }
 // A managed worker may echo its own name in a handshake. Advertising a model requires more evidence.
 function catalogChat(item) {
     return localChat(item) && (!isEngineName(item.id) || (validModelTitle(item.display_name) &&
         (item.is_loaded===true || item.is_ready===true || weightSize(item.size) || weightSize(item.size_bytes))));
+}
+function compatibleRows(rows) {
+    if (!rows.some(m=>m?.alias_of || m?.root && m.root!==m.id)) return rows;
+    const key=(m,id=m.id)=>m.servicePort+'|'+id;
+    const ids=new Set(rows.filter(m=>typeof m?.id==='string').map(m=>key(m)));
+    const reachable=new Set(),children=new Map(),aliases=new Set(),dependent=new Map();
+    for (const m of rows) {
+        if (typeof m?.id!=='string') continue;
+        const alias=typeof m.alias_of==='string' && m.alias_of && ids.has(key(m,m.alias_of));
+        if (alias) aliases.add(m);
+        if (!catalogChat(m)) continue;
+        const parent=alias ? m.alias_of:m.root;
+        if (!alias && (typeof parent!=='string' || !parent || parent===m.id || !ids.has(key(m,parent)) ||
+            supportsChat(m,m.id,true))) {
+            reachable.add(key(m));
+            continue;
+        }
+        const source=key(m,parent);
+        if (!children.has(source)) children.set(source,[]);
+        children.get(source).push(key(m));
+        dependent.set(m,source);
+    }
+    // Set iteration visits newly added IDs once. Cycles with no chat source stay unreachable.
+    for (const id of reachable) for (const child of children.get(id) || []) reachable.add(child);
+    // Keep non-chat roots in ownership counts even when they cannot be selected.
+    return rows.filter(m=>!aliases.has(m)).map(m=>dependent.has(m) && !reachable.has(dependent.get(m)) ?
+        {...m,[unavailableRoot]:true}:m);
 }
 function apiOwner(item) {
     const owner=item.owned_by;
@@ -83,6 +155,8 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
     const ollama=(api?.models || []).filter(localOllama);
     const lm=(studio?.models || []).filter(localStudio);
     const scoped=new Set(previous.filter(m=>m.scoped).map(m=>m.id));
+    // Only the port that previously held an unscoped counter inherits it when names collide.
+    const priorPorts=new Map(previous.filter(m=>m.servicePort).map(m=>[m.usageID || m.id,m.servicePort]));
     const olByName=Map.groupBy(ollama,m=>m.name);
     const lmByName=Map.groupBy(lm,m=>m.key);
     function setService(m,item,multiple) {
@@ -90,6 +164,7 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
         // Preserve a port-scoped identity if another server with the same name disappears.
         const scopedID=[m.backend,item.servicePort,m.name].join('|');
         if (multiple || scoped.has(scopedID)) {
+            if (priorPorts.get(m.id)===m.servicePort) m.usageID=m.id;
             m.scoped=true;
             m.id=scopedID;
         }
@@ -167,12 +242,14 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
         readMetadata(m);
     }
     for (const item of lm) {
-        const m = entry(LM, item.key, '', item.size_bytes);
+        const m = entry(LM, item.key, '', weightSize(item.size_bytes) ? item.size_bytes:0);
+        const digest=weightDigest(item);
+        if (digest) m.digest=digest;
         setService(m,item,lmByName.get(m.name).length>1);
         m.maxContext=contextLimit(item);
         models.set(m.id,readMetadata(m,item));
     }
-    const apis=(compatible?.models || []).filter(item=>catalogChat(item) && !nativePorts.has(item.servicePort));
+    const apis=compatibleRows(compatible?.models || []).filter(item=>catalogChat(item) && !nativePorts.has(item.servicePort));
     const installed=Map.groupBy(files.filter(m=>profileEngines.has(m.backend)),m=>m.backend+'|'+m.name);
     const profileKey=m=>m.apiEngine+'|'+m.id;
     const strataPorts=Map.groupBy(apis.filter(item=>profileAPI(item.apiEngine)),profileKey);
@@ -180,7 +257,9 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
     for (const records of bySource.values()) for (const item of records) {
         if (profileAPI(item.apiEngine) && strataPorts.get(profileKey(item))?.length===1 &&
             installed.get(apiLabels.get(item.apiEngine)+'|'+item.id)?.length===1) continue;
-        const m=entry(API,item.id);
+        const m=entry(API,item.id,'',apiWeightSize(item));
+        const digest=weightDigest(item);
+        if (digest) m.digest=digest;
         if (path.win32.isAbsolute(item.id) || /\.gguf$/i.test(item.id)) {
             m.modelName=ggufTitle(modelLeaf(item.id)) || undefined;
         }
@@ -189,9 +268,12 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
         if (item.apiEngine) {
             m.apiEngine=item.apiEngine;
             m.scoped=records.length>1 || scoped.has(apiID({...m,scoped:true}));
+            const original=apiID({...m,scoped:false});
+            if (m.scoped && priorPorts.get(original)===m.servicePort) m.usageID=original;
         }
         m.id=apiID(m);
         m.maxContext=contextLimit(item);
+        m.serviceContext=[item.context_length,item.meta?.n_ctx,item.max_model_len].find(validLimit);
         models.set(m.id,readMetadata(m,item));
     }
     return [...models.values()].sort((a,b)=>modelOrder.compare(a.modelName || a.name,b.modelName || b.name) || a.backend.localeCompare(b.backend));
@@ -223,12 +305,9 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
         const apiEngine=compatible ? engineFor(port):undefined;
         // Preserve malformed rows for ownership checks, but never display them as models.
         const rows=compatible ? items.map(m=>m && typeof m==='object' && !Array.isArray(m) ? m:{}):items;
-        if (apiEngine==='mistralrs') return mistralModels(rows).map(m=>({...m,servicePort:port,apiEngine}));
-        // A manually connected server may omit its owner. Prefer its real ID over advertised aliases.
-        const ids=compatible && items.some(m=>m?.alias_of) &&
-            new Set(items.filter(m=>!m?.alias_of && catalogChat(m)).map(m=>m.id));
-        return rows.filter(m=>m && typeof m==='object' && !(ids && m.alias_of && ids.has(m.alias_of)))
-            .map(m=>({...m,servicePort:port,apiEngine}));
+        const listed=apiEngine==='mistralrs' ? mistralModels(rows):rows;
+        const models=listed.filter(m=>m && typeof m==='object').map(m=>({...m,servicePort:port,apiEngine}));
+        return compatible ? compatibleRows(models):models;
     }));
     const byName=new Map(),ambiguous=new Set();
     const field=compatible?'id':studio?'key':'name';
@@ -251,4 +330,4 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
     return {models:[...byName.values()],fallback,native,denied,ambiguous};
 }
 
-module.exports={selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus,hasPrecision};
+module.exports={ServiceChats,replacedWeights,selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,apiWeightSize,combine,listServices,mistralModels,serviceStatus,hasPrecision};

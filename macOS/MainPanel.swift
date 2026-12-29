@@ -385,13 +385,13 @@ struct ChatPanel:View {
     @State private var scrollOrigin:CGFloat?
     @State private var confirmingClear:LocalModel?
     @State private var playingVideo:URL?
-    private var canWrite:Bool {m.chat && m.phase == .ready && confirmingClear==nil}
+    private var chatReady:Bool {m.chat && m.phase == .ready}
+    private var canWrite:Bool {chatReady && confirmingClear==nil}
     private var creating:Bool {m.selected?.isImage==true}
     private var attachments:Bool {m.selected?.canEditImage==true}
 
-    private func headerIcon(_ name:String)->some View {
-        Image(systemName:name).font(.system(size:11,weight:.semibold))
-            .foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
+    private func headerIcon(@ViewBuilder _ icon:()->some View)->some View {
+        icon().foregroundStyle(.secondary).frame(width:26,height:26).haloSurface(HaloShape.compact)
     }
 
     private func submit(){
@@ -405,7 +405,7 @@ struct ChatPanel:View {
     }
 
     private var prompt:String {
-        guard canWrite else{return "模型就绪后可输入"}
+        guard chatReady else{return "模型就绪后可输入"}
         if !creating {return "输入消息"}
         if m.selected?.isVideo==true {return m.imageInputs.isEmpty ? "输入视频描述":"输入画面变化要求"}
         if !m.imageInputs.isEmpty {return "输入修改要求"}
@@ -421,30 +421,12 @@ struct ChatPanel:View {
                     if creating {confirmingClear=m.selected}
                     else {m.clearChat();writing=canWrite}
                 } label:{
-                    headerIcon("trash")
+                    headerIcon {lucideIcon("eraser",size:13)}
                 }.disabled(m.generating || !m.hasChatContent).buttonStyle(QuietButton())
                     .accessibilityLabel("清空对话")
-                    .id(m.selected?.conversationID).id(m.generating)
-                    // A window-modal dialog dims the transparent gap between both panels.
-                    .popover(item:$confirmingClear,arrowEdge:.bottom) {model in
-                        VStack(spacing:10) {
-                            Text(model.isVideo ? "清空此模型的对话和视频？":"清空此模型的对话和图片？").font(.glimmer(14,600))
-                            if !model.isVideo,fm.fileExists(atPath:m.imageStore(model).legacyDirectory.path) {
-                                Text("同时删除此模型的旧版图片记录")
-                            }
-                            Text("导入的原图和另存副本会保留").foregroundStyle(.secondary)
-                            HStack(spacing:10) {
-                                Button("取消"){confirmingClear=nil}.keyboardShortcut(.cancelAction)
-                                Button("清空",role:.destructive) {
-                                    confirmingClear=nil
-                                    guard m.chat,model.conversationID==m.selected?.conversationID,!m.generating else{return}
-                                    m.clearChat()
-                                }.foregroundStyle(.red)
-                            }.buttonStyle(.bordered).controlSize(.large).padding(.top,4)
-                        }.padding(18).font(.glimmer(13))
-                    }
+                    .id(m.displayedChatID).id(m.generating)
                 Button {m.chat=false} label:{
-                    headerIcon("xmark")
+                    headerIcon {Image(systemName:"xmark").font(.system(size:11,weight:.semibold))}
                 }.buttonStyle(QuietButton()).acceptChatClick().accessibilityLabel("收起对话")
             }.frame(height:26)
             ScrollViewReader{reader in
@@ -481,7 +463,7 @@ struct ChatPanel:View {
                     }
                 }
                 .onAppear{reader.scrollTo("end",anchor:.bottom)}
-                .onChange(of:m.selected?.conversationID){_,_ in
+                .onChange(of:m.displayedChatID){_,_ in
                     confirmingClear=nil
                     playingVideo=nil
                     followingReply=true
@@ -503,7 +485,7 @@ struct ChatPanel:View {
                 if attachments {
                     // A press on the old attachment must not remove the next model's draft image.
                     ImageAttachmentButton(m:m,writing:$writing)
-                        .id(m.selected?.conversationID).id(m.generating)
+                        .id(m.displayedChatID).id(m.generating)
                 }
                 SpacedField(query:$m.draft,prompt:prompt,focus:$writing,pasteImage:attachments ? {ChatAttachment.paste($0,to:m)}:nil) {submit()}
                     .id(attachments).frame(height:19) // Keep the editor at its typing height even with a placeholder.
@@ -520,7 +502,7 @@ struct ChatPanel:View {
                         .font(.system(size:20)).foregroundStyle(accent)
                         .frame(width:40,height:40).contentShape(Rectangle())
                 }.buttonStyle(QuietButton())
-                .id(m.selected?.conversationID).id(m.generating)
+                .id(m.displayedChatID).id(m.generating)
                 .accessibilityLabel(m.generating ? "停止生成":"发送")
             }.id(m.chatRevision).haloSurface(HaloShape.control).disabled(!canWrite)
             .task(id:canWrite){
@@ -545,6 +527,25 @@ struct ChatPanel:View {
             ChatAttachment.attach(urls,to:m)
             writing=true
             return true
+        }
+        .allowsHitTesting(confirmingClear==nil)
+        .accessibilityHidden(confirmingClear != nil)
+        .overlay {
+            if let model=confirmingClear {
+                PanelConfirmation(
+                    title:model.isVideo ? "清空此模型的对话和视频？":"清空此模型的对话和图片？",
+                    warning:!model.isVideo && fm.fileExists(atPath:m.imageStore(model).legacyDirectory.path) ? "同时删除此模型的旧版图片记录":nil,
+                    detail:"导入的原图和另存副本会保留",action:"清空",identifier:"chatClearConfirmation",
+                    panel:{$0.chatPanel},cancel:{confirmingClear=nil}) {
+                        guard confirmingClear?.conversationID==model.conversationID else{return}
+                        confirmingClear=nil
+                        guard m.chat,model.conversationID==m.selected?.conversationID,!m.generating else{return}
+                        m.clearChat()
+                    }
+            }
+        }
+        .onChange(of:m.generating) { _,active in
+            if active {confirmingClear=nil}
         }
         .onExitCommand {
             if confirmingClear != nil {confirmingClear=nil}

@@ -453,9 +453,8 @@ test('主窗切换模型或新一轮回复开始后，子窗的旧发送、取�
 test('离线图片历史可预览和另存，清空需确认，拒绝来自旧会话或主窗口的图片操作',async t=>{
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-save-'));
     t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-    let response=0;
     const saved=path.join(dir,'sample.png');
-    const dialog={showSaveDialog:async()=>({filePath:saved}),showMessageBox:async()=>({response})};
+    const dialog={showSaveDialog:async()=>({filePath:saved})};
     const {main,windows,update,command,invoke,calls,instance}=await fixture({dialog});
     const item={id:'sd',name:'SDXL',imageMode:'strength',imageLimit:1},target={modelId:'sd',conversationId:'sd',replyId:0};
     main.emit('ready-to-show');
@@ -488,9 +487,11 @@ test('离线图片历史可预览和另存，清空需确认，拒绝来自旧�
     assert.deepEqual(fs.readFileSync(copy),jpeg);
     instance.album=album;
     await invoke('clear',null,child,target);
+    main.focus();
+    await invoke('clear',true,child,target);
     assert.deepEqual(calls,['state','state']);
-    response=1;
-    await invoke('clear',null,child,target);
+    child.focus();
+    await invoke('clear',true,child,target);
     assert.deepEqual(calls,['state','state','clear']);
     const pending=Promise.withResolvers();
     dialog.showSaveDialog=()=>pending.promise;
@@ -505,8 +506,8 @@ test('离线图片历史可预览和另存，清空需确认，拒绝来自旧�
     update({imageHistory:true});
     assert.equal(await command('chat',true),true,'索引丢失后仍可清空残留文件');
     assert.equal((await invoke('state',null,child)).imageHistory,true);
-    dialog.showMessageBox=async()=>{update({replyId:2});return {response:1};};
-    await invoke('clear',null,child,{...target,replyId:1});
+    update({replyId:2});
+    assert.equal((await invoke('clear',true,child,{...target,replyId:1})).chatStale,true);
     assert.deepEqual(calls,['state','state','clear']);
 });
 
@@ -669,7 +670,7 @@ test('重置统计仅允许当前主窗明确确认一次，拒绝后台、重�
     assert.deepEqual(calls,['resetUsage']);
 });
 
-test('预加载桥拒绝直接重置和合成点击，只在确认按钮的本次可信点击内授权一次',async()=>{
+test('重置统计和清空媒体记录仅在各自确认按钮的本次可信点击内授权一次',async()=>{
     const source=fs.readFileSync(path.join(path.dirname(main),'preload.cjs'),'utf8');
     let api,click;
     const calls=[];
@@ -678,15 +679,17 @@ test('预加载桥拒绝直接重置和合成点击，只在确认按钮的本�
         ipcRenderer:{invoke(...args){calls.push(args);}}
     };
     const window={addEventListener(name,fn,capture){assert.equal(name,'click');assert(capture);click=fn;}};
-    vm.runInNewContext(source,{window,location:{hash:''},require:()=>electron});
-    const reset=()=>api.invoke('resetUsage',true);
-    await reset();
-    for(const [isTrusted,matching,eventPhase] of [[false,true,2],[true,false,2],[true,true,0],[true,true,2]]){
-        click({isTrusted,eventPhase,target:{matches:selector=>matching && selector==='#resetDialog:modal #confirmReset'}});
-        await reset();
-        await reset();
+    for(const [hash,action,selector] of [['','resetUsage','#resetDialog:modal #confirmReset'],['#chat','clear','#clearDialog:modal #confirmClear']]){
+        vm.runInNewContext(source,{window,location:{hash},require:()=>electron});
+        const confirm=()=>api.invoke(action,true);
+        await confirm();
+        for(const [isTrusted,matching,eventPhase] of [[false,true,2],[true,false,2],[true,true,0],[true,true,2]]){
+            click({isTrusted,eventPhase,target:{matches:value=>matching && value===selector}});
+            await confirm();
+            await confirm();
+        }
+        assert.deepEqual(calls.splice(0),[['glimmer:action',action,true,undefined]]);
     }
-    assert.deepEqual(calls,[['glimmer:action','resetUsage',true,undefined]]);
 });
 
 test('仅主窗口可操作当前共享模式，重置确认后须复核窗口与共享模式',async()=>{

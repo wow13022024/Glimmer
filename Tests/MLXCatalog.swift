@@ -1,5 +1,46 @@
 // cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift | swift -
+private func checkLateGGUFTemplate() throws {
+    let file=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString+".gguf")
+    defer {try? fm.removeItem(at:file)}
+    func u32(_ n:Int)->Data {withUnsafeBytes(of:UInt32(n).littleEndian){Data($0)}}
+    func u64(_ n:Int)->Data {withUnsafeBytes(of:UInt64(n).littleEndian){Data($0)}}
+    func str(_ s:String)->Data {u64(s.utf8.count)+Data(s.utf8)}
+    let template=str("tokenizer.chat_template")+u32(8)+str("tools tool_calls enable_thinking")
+    var vocab=str("tokenizer.ggml.tokens")+u32(9)+u32(8)+u64(100000)
+    let word=str("0123456789")
+    for _ in 0..<99999 {vocab.append(word)}
+    vocab+=u64(template.count)+template
+    func write(_ fields:[Data])throws->Data {
+        var bytes=Data("GGUF".utf8)+u32(3)+u64(1)+u64(fields.count+1)
+        bytes+=str("general.architecture")+u32(8)+str("llama")
+        for field in fields {bytes.append(field)}
+        bytes+=str("w")+u32(1)+u64(1)+u32(0)+u64(0)
+        bytes+=Data(count:(32-bytes.count%32)%32+4)
+        try bytes.write(to:file)
+        return bytes
+    }
+    let model=LocalModel(backend:.gguf,name:"Orbit-7B",path:file.path),cache=Catalog.SwitchHeaders()
+    for fields in [[template,vocab],[vocab,template]] {
+        let data=try write(fields)
+        precondition(Catalog.inspectedGGUF(model,headers:cache)?.capabilities==["文本","工具","思考"])
+        try data.dropLast().write(to:file)
+        precondition(Catalog.inspectedGGUF(model,headers:cache)==nil)
+    }
+    _=try write([vocab])
+    precondition(Catalog.inspectedGGUF(model)?.capabilities?.contains("工具") != true)
+}
 func checkMLXCatalog() throws {
+    try checkLateGGUFTemplate()
+    for prefix in ["language_model.model","model.language_model"] {
+        let mixed:Object=["mode":"mxfp8","bits":8,prefix+".layers.0.mlp.down_proj":["mode":"nvfp4","bits":4] as Object,
+                          "vision_model.model.layers.0.q_proj":["mode":"fp16"],"draft.language_model.layers.0.q_proj":["mode":"int8"]]
+        precondition(ModelRules.layerPrecisions(["quantization":mixed])==["MXFP8","NVFP4"])
+    }
+    let engines=["llama-server-cuda12.exe","llama-server-avx2.exe","koboldcpp-windows-cuda.exe",
+                 "org/llama-server_CUDA12.4:latest","koboldcpp-1.84.1-vulkan.exe"]
+    let names=["llama-server-Qwen4","Qwen4-cuda12","koboldcpp/Atlas-7B","LLAMA-3.2"]
+    let binaries=(engines+names).map{["id":$0,"object":"model","servicePort":14210] as Object}
+    precondition(Set(Catalog.serviceModels(.compatible,["models":binaries]).map(\.name))==Set(names))
     let badges=try JSONDecoder().decode([[String]].self,from:Data(contentsOf:URL(fileURLWithPath:"Tests/model-badges.json")))
     for row in badges {
         precondition(LocalModel.compactBadge(row[0])==row[1],row[0])
@@ -34,9 +75,27 @@ func checkMLXCatalog() throws {
     detail.maxContext=131072
     let repaired=stale.refreshingDisplay(from:detail)
     precondition(repaired.notes==["NVFP4"] && repaired.layerPrecisions==nil && !repaired.badges.contains("ABLITERATED"))
-    precondition(repaired.maxContext==stale.maxContext && repaired.usageID==stale.usageID && repaired.capabilities==stale.capabilities)
+    precondition(repaired.maxContext==131072 && repaired.usageID==stale.usageID && repaired.capabilities==["文本"])
     detail.manifestDigest="different"
     precondition(stale.refreshingDisplay(from:detail)==stale)
+    func live(_ fields:Object)->LocalModel {
+        let row=fields.merging(["id":"Atlas-7B","servicePort":14211,"owned_by":"local"]){a,_ in a}
+        return Catalog.serviceModels(.compatible,["models":[row]])[0]
+    }
+    let loaded=live(["capabilities":["completion","vision","tools"],"context_length":32768])
+    let changed=loaded.refreshingDisplay(from:live(["capabilities":["completion"],"context_length":4096]))
+    precondition(changed.capabilities==["文本"] && changed.maxContext==4096 && changed.serviceContext==4096)
+    precondition(loaded.refreshingDisplay(from:live([:]))==loaded)
+    precondition(loaded.refreshingDisplay(from:live(["owned_by":"other","context_length":4096]))==loaded)
+    let initial=live(["digest":String(repeating:"a",count:64),"size_bytes":1234,"context_length":32768,
+                      "capabilities":["completion","tools","vision"]])
+    precondition(initial.refreshingDisplay(from:live([:]))==initial)
+    let replacement=live(["digest":String(repeating:"b",count:64),"size_bytes":1234,"context_length":4096,
+                          "capabilities":["completion"]])
+    let swapped=initial.refreshingDisplay(from:replacement)
+    precondition(swapped==replacement && swapped.usageID==initial.usageID && !swapped.matchesSource(of:initial))
+    let resized=live(["size_bytes":1234,"context_length":8192]).refreshingDisplay(from:live(["size_bytes":4567]))
+    precondition(resized.size==4567 && resized.serviceContext==nil && resized.maxContext==nil)
     let diskCopy=LocalModel(backend:.ollama,name:stale.name,path:"/test",notes:["MXFP8"],size:42,
                             manifestDigest:"digest",modelFormat:"MLX",layerPrecisions:["MXFP8","NVFP4"])
     let rediscovered=Catalog.merge([diskCopy],["models":[serviceInfo]],nil,previous:[stale])
@@ -98,9 +157,18 @@ func checkMLXCatalog() throws {
     let aliasRows:[Object]=[
         ["id":"qwen4-35b-a3b","type":"engine","servicePort":14212],
         ["id":"qwen4-35b-a3b","owned_by":"polystrata","display_name":"PolyStrata","servicePort":14212],
-        ["id":"llama.cpp","display_name":"Llama-3.2-3B","size_bytes":Int64(8_000_000_000),"servicePort":14213]]
+        ["id":"llama.cpp","display_name":"Llama-3.2-3B","size_bytes":Int64(8_000_000_000),"servicePort":14213,
+         "digest":"sha256:"+String(repeating:"A",count:64)]]
     let aliasModels=Catalog.serviceModels(.compatible,["models":aliasRows])
+    precondition(aliasModels.last?.size==8_000_000_000 && aliasModels.last?.manifestDigest==String(repeating:"a",count:64))
     precondition(aliasModels.map(\.title)==["Qwen4 35B-A3B","Llama-3.2 3B"] && aliasModels.last?.name=="llama.cpp")
+    let scoped:[Object]=[
+        ["id":"vec","task":"embedding","servicePort":14212],["id":"same","root":"vec","servicePort":14212],
+        ["id":"via","alias_of":"vec","servicePort":14213],["id":"same","root":"vec","servicePort":14213],
+        ["id":"vec","task":"embedding","servicePort":14214],["id":"vec","type":"llm","servicePort":14214],
+        ["id":"adapter","root":"vec","servicePort":14214]]
+    let byPort=Catalog.serviceModels(.compatible,["models":scoped])
+    precondition(byPort.map(\.name)==["via","same","vec","adapter"] && byPort.first{$0.name=="same"}?.servicePort==14213)
     let runtimes:[Object]=[["name":"runner","type":"runtime","size":14],["name":"fake","size":true]]
     precondition(Catalog.serviceModels(.external,["models":runtimes]).isEmpty)
     let studioRows:[Object]=[["key":"LM Studio","type":"llm"],["key":"MLX","type":"llm","size_bytes":400],

@@ -104,28 +104,44 @@ test('父目录扫描只替换能遍历到的模型，移除重叠目录按剩�
 test('引擎名不是模型，真实模型保留服务 ID，已验证的本地权重不按名称删除',()=>{
     const {combine}=require('../Windows/service-catalog.cjs');
     const {rules}=require('../Windows/model-metadata.cjs');
-    const names=['Llama','Mistral','Qwen4-35B-MLX','mlx-community/Qwen4','OpenVINO/Qwen3-int4','Strata-Qwen4','default'];
+    const names=['Llama','Mistral','Qwen4-35B-MLX','mlx-community/Qwen4','OpenVINO/Qwen3-int4','Strata-Qwen4','default',
+        'llama-server-Qwen4','Qwen4-cuda12','koboldcpp/Atlas-7B','LLAMA-3.2'];
     const rows=[
         ...rules.engineIdentifiers.map(id=>({id,object:'model'})),
+        ...['llama-server-cuda12.exe','llama-server-avx2.exe','koboldcpp-windows-cuda.exe',
+            'org/llama-server_CUDA12.4:latest','koboldcpp-1.84.1-vulkan.exe'].map(id=>({id,object:'model'})),
         ...rules.engineTasks.map(type=>({type,id:'fake-'+type})),
         {id:'C:\\bin\\llama-server.EXE'},{id:'org/MLX_LM.Server.py'},{id:'  LM Studio.app  '},{id:'Ollama:latest'},
         {id:'other-service',task:'  Backend '},{id:'qwen4',owned_by:'polystrata',display_name:'PolyStrata'},
         {id:'Strata',display_name:'Qwen4'},{id:'llama.cpp',display_name:'default',is_loaded:true},
         {id:'vLLM',display_name:'Qwen4-35B',size:'8'},{id:'vLLM',display_name:'MLX',size:128},
         {id:'Basalt-Ada',display_name:'Qwen4-35B',is_ready:true},
-        {id:'mistral.rs',display_name:'Mistral Small',size_bytes:42},
+        {id:'mistral.rs',display_name:'Mistral Small',size_bytes:42,digest:'sha256:'+'A'.repeat(64)},
         ...names.map(id=>({id}))
     ];
     const models=combine([],null,null,{models:rows.map(m=>({...m,servicePort:15432}))});
     assert.deepEqual(models.map(m=>m.name).sort(),[...names,'qwen4','Basalt-Ada','mistral.rs'].sort());
     assert.equal(models.find(m=>m.name==='Basalt-Ada').modelName,'Qwen4-35B');
     assert.equal(models.find(m=>m.name==='mistral.rs').modelName,'Mistral Small');
+    assert.equal(models.find(m=>m.name==='mistral.rs').size,42);
+    assert.equal(models.find(m=>m.name==='mistral.rs').digest,'a'.repeat(64));
     assert.equal(models.find(m=>m.name==='qwen4').modelName,undefined);
     assert.deepEqual(combine([],{models:[{name:'Ollama',size:400},{name:'worker',size:400,type:'engine'}]},
         {models:[{key:'LM Studio',type:'llm'},{key:'MLX',type:'llm',size_bytes:400},
             {key:'vectors',type:'llm',task:'embedding'},{key:'video-worker',type:'llm',output_modalities:['video']},
             {key:'broken',type:'llm',state:{value:' FAILED '}},
             {key:'runtime',type:'llm',task:'runtime'}]}).map(m=>m.name).sort(),['MLX','Ollama']);
+});
+
+test('别名和基础模型仅在同一端口解析，模型继承可用的同名记录',()=>{
+    const {combine}=require('../Windows/service-catalog.cjs');
+    const models=combine([],null,null,{models:[
+        {id:'vec',task:'embedding',servicePort:14212},{id:'same',root:'vec',servicePort:14212},
+        {id:'via',alias_of:'vec',servicePort:14213},{id:'same',root:'vec',servicePort:14213},
+        {id:'vec',task:'embedding',servicePort:14214},{id:'vec',type:'llm',servicePort:14214},
+        {id:'adapter',root:'vec',servicePort:14214}]});
+    assert.deepEqual(models.map(m=>m.name).sort(),['adapter','same','vec','via']);
+    assert.equal(models.find(m=>m.name==='same').servicePort,14213);
 });
 
 test('相同名称的无效、嵌入或远程记录不遮挡后续本机对话模型',async t=>{

@@ -5,18 +5,28 @@
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
-const {timingSafeEqual} = require('node:crypto');
+const {timingSafeEqual,createHash} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
 const {once}=require('node:events');
 
 const images=require('./images.cjs');
-const {alias,ollama,vision,modelInfo,localCatalog,localTarget,mayWake,Invalid,requireValid}=require('./model-routing.cjs');
-const {ReplyUsage}=require('./usage.cjs');
+const {alias,ollama,vision,modelInfo,localCatalog,localTarget,matchesSource,mayWake,usesReasoning,Invalid,requireValid}=require('./model-routing.cjs');
+const {ReplyUsage,routingKey}=require('./usage.cjs');
 const outputLimitMessage='输出上限不足 请提高上限或关闭思考';
 const outputLimitError=JSON.stringify({error:{message:outputLimitMessage,type:'invalid_request_error',code:'empty_output_limit'}});
 const generationIdleMs = 20*60*1000;
 const controlIdleMs = 4*60*1000;
 const maxBody = 1024*1024;
+// A final /api/generate row may carry up to 1M Int32 token IDs.
+const generateLimit=12*maxBody,deltaLimit=256*1024,jsonLimit=4*maxBody;
+function validContext(value) {
+    return Array.isArray(value) && value.length>0 && value.length<=1048576 &&
+        value.every(n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff);
+}
+function contextFrame(obj,limit) {
+    if (obj?.done!==true || !validContext(obj.context)) return false;
+    return Buffer.byteLength(JSON.stringify({...obj,context:[]}))<=limit;
+}
 const {OneQueue,maxJobs,RequestError,videoIdleMs}=require('./scheduler.cjs');
 const privateIP = ip => net.isIPv4(ip) && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
 const bits = ip => ip.split('.').reduce((n,next)=>(n<<8)|Number(next),0);
@@ -85,6 +95,27 @@ function validateSchema(root) {
     return root;
 }
 
+function responseFormat(raw) {
+    requireValid(object(raw));
+    const {type,json_schema:spec}=raw;
+    if (type==='text' || type==='json_object') {
+        requireValid(spec==null);
+        return {type};
+    }
+    requireValid(type==='json_schema' && object(spec) && typeof spec.name==='string' &&
+        /^[a-zA-Z0-9_-]{1,64}$/.test(spec.name));
+    const clean={name:spec.name,schema:validateSchema(spec.schema)};
+    if (spec.description!=null) {
+        requireValid(typeof spec.description==='string');
+        clean.description=spec.description;
+    }
+    if (spec.strict!=null) {
+        requireValid(typeof spec.strict==='boolean');
+        clean.strict=spec.strict;
+    }
+    return {type,json_schema:clean};
+}
+
 function toolFunction(raw,kind) {
     requireValid(raw?.type==='function' && identifier(raw.function?.name));
     const fn=raw.function;
@@ -109,6 +140,10 @@ function textMessage(m,vision) {
     const msg={role:m.role};
     if (m.role==='assistant') {
         if (typeof m.reasoning_content==='string') msg.reasoning_content=m.reasoning_content;
+        if (typeof m.refusal==='string' && m.refusal.trim()) {
+            msg.refusal=m.refusal;
+            content??='';
+        }
         if (m.tool_calls!=null) {
             requireValid(Array.isArray(m.tool_calls) && m.tool_calls.length<=256);
             msg.tool_calls=m.tool_calls.map(c=>toolFunction(c,'call'));
@@ -163,12 +198,20 @@ function preferDirectAnswer(body,raw,item,route,shared=false) {
     else body.reasoning_effort='none';
 }
 
-function payload(raw,model,legacyID,vision=false) {
+// Validate the wire content once, before selection. The two optional routing hints
+// are consumed by One and never forwarded to the engine.
+function sharedChat(raw,model,legacyID,one) {
     requireValid(object(raw) && (raw.model===model || (legacyID && raw.model===legacyID)) && Array.isArray(raw.messages) &&
         raw.messages.length>0 && raw.messages.length<=4096);
-    requireValid(!['image_url','images','audio','files','attachments','web_search_options','input_audio','video_url','text_model','image_model','video_model'].some(k=>k in raw));
+    requireValid(!['image_url','images','audio','files','attachments','web_search_options','input_audio','video_url','image_model','video_model'].some(k=>k in raw));
     if (raw.modalities!=null) requireValid(Array.isArray(raw.modalities) && raw.modalities.every(m=>m==='text'));
-    const out={model,messages:raw.messages.map(m=>textMessage(m,vision))};
+    const out={model,messages:raw.messages.map(m=>textMessage(m,one))};
+    if (Object.hasOwn(raw,'text_model')) {
+        requireValid(one);
+        out.text_model=raw.text_model;
+    }
+    if (one && usesReasoning(raw)) out.think=true;
+    if (raw.response_format!=null) out.response_format=responseFormat(raw.response_format);
     for (const field of ['stream','parallel_tool_calls']) {
         if (raw[field]==null) continue;
         requireValid(typeof raw[field]==='boolean');
@@ -265,30 +308,45 @@ function messageOutput(msg,reasoning) {
 }
 // Reasoning alone can be metered, but is not a visible answer at the output limit.
 function chatOutput(choice,reasoning=false) {
-    return outputText(choice?.text) || messageOutput(choice?.delta ?? choice?.message,reasoning);
+    return outputText(choice?.text) || messageOutput(choice?.delta,reasoning) || messageOutput(choice?.message,reasoning);
+}
+
+// Validate before accounting. A JSON scalar or array is not a reply, even if
+// a previous delta had text and a later event would otherwise confirm usage.
+function replyObject(data) {
+    let value;
+    try {value=JSON.parse(data);} catch {return;}
+    if (object(value)) return value;
 }
 
 // Buffer at most one bounded SSE event or NDJSON row, never the whole stream.
 async function* meter(source,{stream,include,onUsage,native,publicID,chatResponse,route,shared}) {
     const responses=route==='/v1/responses',chat=route==='/v1/chat/completions';
     const usage=new ReplyUsage(),protectErrors=shared || !!publicID;
+    const generate=route==='/api/generate',documentLimit=generate ? generateLimit:jsonLimit;
     let complete=false,failed=false,overflow=false,done=false,sawOutput=false,saving,reply;
-    let firstEvent=!native;
+    let firstEvent=!native,reference;
+    const items=responses ? new Set():null;
+    function rememberItem(item) {
+        if (items.size>=256) return;
+        const key=referenceKey(route,item?.id);
+        if (key) items.add(key);
+    }
     // Clients may disconnect at [DONE] before the upstream HTTP stream closes.
     function record() {
         // An empty HTTP 200, role-only delta or stop marker alone is not a generation.
-        if (!failed && onUsage && (sawOutput || usage.counts)) saving=onUsage(usage.result());
+        if (!failed && onUsage && (sawOutput || usage.counts)) saving=onUsage(usage.result(),reference,items);
         onUsage=null;
     }
     // Keep the requested One ID and hide managed mistral.rs paths without
     // rewriting generated text, tool arguments or other user data.
     const backendError=JSON.stringify({error:{message:'本机模型服务不可用'}});
     function serialize(obj) {
-        if (!object(obj) || ReplyUsage.failed(obj)) return backendError;
+        if (ReplyUsage.failed(obj)) return backendError;
         for (const row of [obj,obj.response]) if (object(row) && Object.hasOwn(row,'model')) row.model=publicID;
         return JSON.stringify(obj);
     }
-    function frame(raw) {
+    function frame(raw,large=false) {
         // SSE ignores one initial UTF-8 BOM, including before an error event.
         if (firstEvent) {
             firstEvent=false;
@@ -308,8 +366,12 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
             if (!responses && (sawOutput || usage.counts)) record();
             return publicID ? meta+'data: [DONE]\n\n':raw;
         }
-        let obj;
-        try {obj=JSON.parse(data);} catch {
+        const obj=replyObject(data);
+        if (large && !contextFrame(obj,stream ? deltaLimit:jsonLimit)) {
+            failed=done=true;
+            return backendError;
+        }
+        if (!obj) {
             if (!protectErrors) return raw;
             failed=done=true;
             return native ? backendError:'data: '+backendError+'\n\n';
@@ -330,13 +392,25 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
         return choice?.finish_reason==='length';
     }
     function consume(obj,event) {
-        if (!object(obj)) return true;
         if (native && (typeof obj.done==='boolean' || ReplyUsage.failed(obj))) stream=true;
         const status=obj.response?.status ?? obj.status;
         if (ReplyUsage.failed(obj) || (obj.done===true && ['load','unload'].includes(obj.done_reason))) failed=true;
         const counts=usage.update(obj);
         const incomplete=status==='incomplete' || obj.type==='response.incomplete' || event==='response.incomplete';
         const completed=status==='completed' || obj.type==='response.completed' || event==='response.completed';
+        if (responses && !incomplete && (completed || !stream || obj.type==='response.created' || event==='response.created'))
+            reference=(obj.response ?? obj).id ?? reference;
+        if (responses && !failed) {
+            if (['response.output_item.added','response.output_item.done'].some(t=>t===obj.type || t===event))
+                rememberItem(obj.item);
+            const output=(obj.response ?? obj).output;
+            if (Array.isArray(output)) for (const item of output) {
+                rememberItem(item);
+                if (items.size>=256) break;
+            }
+        }
+        if (incomplete) {reference=undefined;items?.clear();}
+        if (route==='/api/generate' && obj.done===true) reference=obj.context;
         if (!sawOutput && Array.isArray(obj.choices)) sawOutput=obj.choices.some(choice=>chatOutput(choice,true));
         if (!sawOutput && responses) {
             const response=obj.response ?? obj;
@@ -358,7 +432,8 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
     if (stream) {
         // Responses terminal events can repeat the full output. Count wire bytes
         // once per fragment, including CRLF, even if a UTF-8 character was split.
-        const eventLimit=responses ? 1024*1024:256*1024;
+        const longContext=native && generate;
+        const eventLimit=longContext ? generateLimit:responses ? maxBody:deltaLimit;
         let event='',size=0,lineHasContent=false,pendingCR=false;
         const breaks=native ? /\n/g:/\r\n?|\n/g;
         source.setEncoding('utf8');
@@ -389,7 +464,7 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
                 } else {
                     event+=part;
                     if (!end) continue;
-                    const value=frame(native ? event.slice(0,-1):event);
+                    const value=frame(native ? event.slice(0,-1):event,longContext && size>deltaLimit);
                     if (value!==null) send+=native ? value+'\n':value;
                 }
                 event='';
@@ -404,7 +479,7 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
             if (send) yield send;
         }
         if (event) {
-            const value=frame(event);
+            const value=frame(event,longContext && size>deltaLimit);
             if (saving) {await saving;saving=null;}
             if (value!==null) yield value;
         }
@@ -418,7 +493,7 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
             if (!overflow) {
                 const text=decoder.decode(chunk,{stream:true});
                 pending+=text;
-                if ((size+=chunk.length)>4194304) {
+                if ((size+=chunk.length)>documentLimit) {
                     if (protectErrors) throw new Invalid();
                     pending='';overflow=true;
                 }
@@ -429,7 +504,7 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
                         pending=lines.pop();
                         size=Buffer.byteLength(pending);
                         for (const line of lines) {
-                            const value=frame(line);
+                            const value=frame(line,generate && Buffer.byteLength(line)>jsonLimit);
                             if (publicID && value!==null) send+=value+'\n';
                             if (done) break;
                         }
@@ -449,25 +524,26 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
         }
         if (overflow) complete=!stream;
         else if (pending.trim()) {
-            const last=frame(pending);
+            const last=frame(pending,generate && size>jsonLimit);
             if (publicID) reply=last;
         }
     } else {
         const parts=[];
         let size=0;
         for await (const chunk of source) {
-            if ((size+=chunk.length)<=4194304) parts.push(chunk);
+            if ((size+=chunk.length)<=documentLimit) parts.push(chunk);
             else if (protectErrors) throw new Invalid();
             else {
                 if (parts.length) {yield Buffer.concat(parts);parts.length=0;}
                 yield chunk;
             }
         }
-        if (size>4194304) complete=true;
+        if (size>documentLimit) complete=true;
         else {
-            let obj;
             reply=Buffer.concat(parts);
-            try {obj=JSON.parse(new TextDecoder().decode(reply));} catch {
+            const obj=replyObject(new TextDecoder().decode(reply));
+            if (size>jsonLimit && !contextFrame(obj,jsonLimit)) throw new Invalid();
+            if (!obj) {
                 yield protectErrors ? backendError:reply;
                 return;
             }
@@ -475,7 +551,7 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
             if (emptyLimit(obj)) {
                 chatResponse.statusCode=422;
                 reply=outputLimitError;
-            } else if (shared && (failed || !object(obj))) reply=backendError;
+            } else if (shared && failed) reply=backendError;
             else if (publicID) reply=serialize(obj);
         }
     }
@@ -484,8 +560,7 @@ async function* meter(source,{stream,include,onUsage,native,publicID,chatRespons
     if (reply) yield reply;
 }
 
-async function forward(gateway,body,res,signal,onUsage,localRoute,publicID,active=true) {
-    const {port,model,key}=await gateway.upstream(signal);
+async function forward({gateway,port,model,key},body,res,signal,onUsage,localRoute,publicID,active=true) {
     signal.throwIfAborted();
     if (body) {
         body.model=model;
@@ -629,8 +704,116 @@ function sendModels(res,route,list,localPort) {
     const found=list(id).find(row=>row.id===id);
     return found ? json(res,200,found):fail(res,404,'未找到模型');
 }
+// A refresh can remove capabilities without changing the source. Reapply the
+// original options and validation before activation, never replay a generation.
+function queuedRoute(initial,target,route,raw,prepare,snapshot,owner) {
+    if (raw.model!==alias) return;
+    const automatic=!owner && !['text_model','image_model','video_model'].some(k=>Object.hasOwn(raw,k));
+    const input={...raw};
+    const capacity=(state,item)=>images.enabled(item) ? undefined:state.contextLimit?.(item) ?? item.maxContext;
+    let failedID,models=initial.models,limit=capacity(initial,target);
+    return (original,{retry=false,loaded=false,queue,signal})=>{
+        if (retry && (!automatic || failedID!==undefined)) return;
+        let state=snapshot();
+        // Actual context can shrink on wake without the catalog changing.
+        const current=loaded ? state.selected:original;
+        if (loaded && (!state.ready || current?.id!==original.id)) return;
+        let effective=capacity(state,current);
+        if (loaded) {
+            if (effective>0) queue.rememberContext(current,effective);
+            if (failedID!==undefined || (!automatic && !owner)) return;
+        } else if (!retry && !(state.ready && state.selected?.id===original.id)) {
+            const observed=queue.queuedContext(signal);
+            if (observed>0 && (!effective || observed<effective)) {
+                const resolve=state.contextLimit;
+                state={...state,contextLimit:m=>m.id===original.id ? observed:resolve?.(m)};
+                effective=observed;
+            }
+        }
+        if (!retry && (loaded || models===state.models) && !(effective>0 && (!limit || effective<limit))) return;
+        models=state.models;
+        let queued;
+        if (retry) failedID=original.id;
+        else if (loaded) queued=current;
+        else {
+            queued=models.find(m=>m.id===original.id);
+            if (!queued || !matchesSource(queued,original) || queued.usageID!==original.usageID)
+                throw new RequestError(503,'当前模型不可用');
+        }
+        const item=localTarget(state,route,input,failedID,owner,queued);
+        if (!item || (!automatic && item!==queued)) {
+            if (owner) throw new RequestError(409,'原模型无法继续 请重新发送完整对话');
+            throw new RequestError(404,'未找到匹配此接口的模型');
+        }
+        if (loaded && item.id===original.id) return;
+        if (loaded) failedID=original.id;
+        limit=capacity(state,item);
+        return {item,body:prepare(item,{...input})};
+    };
+}
+// Never retry forward(): once a generation has been sent it may have side effects.
+async function launchRoute({item,body,recheck,leave,queue,signal,activate,remote,busy}) {
+    for (;;) {
+        try {
+            signal.throwIfAborted();
+            if (remote && (remote.closed || !remote.validNetwork())) throw new Error();
+            const fresh=recheck?.(item,{queue,signal});
+            if (fresh && fresh.item.id!==item.id && !queue.retarget(signal,fresh.item)) {
+                // Other clients were admitted for the same old target. Rejoin under the new ID.
+                leave();
+                ({item,body}=fresh);
+                leave=await queue.enter(item,signal,remote,true);
+                continue;
+            }
+            if (fresh) ({item,body}=fresh);
+            const gateway=await activate(item);
+            signal.throwIfAborted();
+            busy?.(true);
+            const upstream=await gateway.upstream(signal);
+            signal.throwIfAborted();
+            const replacement=recheck?.(item,{loaded:true,queue});
+            if (replacement) {
+                busy?.(false);
+                leave();
+                ({item,body}=replacement);
+                leave=await queue.enter(item,signal,remote,true);
+                continue;
+            }
+            return {item,body,leave,target:{gateway,...upstream}};
+        } catch (error) {
+            busy?.(false);
+            leave?.();
+            if (!(error instanceof StartupError) || !recheck) throw error;
+            signal.throwIfAborted();
+            let next;
+            try {next=recheck(item,{retry:true});} catch {throw error;}
+            if (!next) throw error;
+            ({item,body}=next);
+            // Other streams may still own the first engine. Rejoin under the new ID.
+            leave=await queue.enter(item,signal,remote,true);
+        }
+    }
+}
+// Keep only fingerprints on this listener. Two engines can issue the same
+// response ID (or token list), in which case guessing an owner is unsafe.
+function referenceKey(route,value) {
+    if (route==='/v1/responses' && outputText(value) && Buffer.byteLength(value)<=1024)
+        return 'r'+createHash('sha256').update(value).digest('base64');
+    if (route==='/api/generate' && validContext(value))
+        return 't'+createHash('sha256').update(new Uint32Array(value)).digest('base64');
+}
 async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,oneJobs=new OneQueue()}) {
     const active=new Set(),generating=new Set(),users=new Set();
+    // Item IDs and response IDs occupy separate namespaces and eviction windows.
+    const references=new Map(),itemOwners=new Map();
+    const sameOwner=(a,b)=>a.id===b.id && a.port===b.port && a.version===b.version;
+    function remember(table,key,owner) {
+        const old=table.get(key);
+        const conflict=old===null || old && !sameOwner(old,owner);
+        table.delete(key);
+        table.set(key,conflict ? null:owner);
+        if (table.size>256) table.delete(table.keys().next().value);
+    }
     let mediaJobs=0;
     const server=http.createServer(async (req,res)=>{
         const abort=new AbortController();
@@ -649,7 +832,7 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
             const route=['/models','/chat/completions','/completions','/responses','/images/generations','/images/edits','/videos/generations'].includes(req.url) ||
                 req.url.startsWith('/models/') ? '/v1'+req.url:req.url;
             const image=images.routes.includes(route),native=route.startsWith('/api/');
-            let body,item,one,validInput=false;
+            let body,item,one,recheck,validInput=false;
             if (req.method==='GET') {
                 const state=snapshot();
                 item=state.selected;
@@ -689,23 +872,46 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
                 } else body=JSON.parse(takeBytes(parts,size));
                 requireValid(object(body));
                 const state=snapshot();
-                item=localTarget(state,route,body);
+                const ref=route==='/v1/responses' ? body.previous_response_id:route==='/api/generate' ? body.context:null;
+                let owner;
+                if (body.model===alias) {
+                    let original;
+                    const bind=(table,value)=>{
+                        const key=referenceKey(route,value);
+                        requireValid(key);
+                        const saved=table.get(key);
+                        if (!saved || original && !sameOwner(original,saved))
+                            throw new RequestError(409,'无法确认原模型 请指定模型或重新发送完整对话');
+                        original=saved;
+                    };
+                    if (ref!=null && !(Array.isArray(ref) && !ref.length && route==='/api/generate')) bind(references,ref);
+                    if (route==='/v1/responses' && Array.isArray(body.input)) {
+                        for (const part of body.input) if (part?.type==='item_reference') bind(itemOwners,part.id);
+                    }
+                    if (original) owner=m=>m.id===original.id && m.servicePort===original.port && routingKey(m)===original.version;
+                }
+                item=localTarget(state,route,body,undefined,owner);
+                if (owner && !item) return fail(res,409,'原模型无法继续 请重新发送完整对话');
                 if (!item || native && !ollama(item) || image!==images.enabled(item))
                     return fail(res,404,'未找到匹配此接口的模型');
                 one=body.model===undefined ? state.one:body.model===alias;
-                delete body.text_model;
-                if (image) {
-                    if (size>images.maxBody && !(item.imageLimit>1)) return fail(res,413,'请求过大。');
-                    const id=one ? alias:item.name;
-                    body.model=id;
-                    delete body[route===images.videoRoute?'video_model':'image_model'];
-                    try {body=images.localPayload(body,id,route,item,imageSize?.(item));}
-                    catch {return fail(res,400,route===images.videoRoute?'视频参数无效':'图片参数无效');}
-                }
+                const prepare=(target,input)=>{
+                    delete input.text_model;
+                    if (image) {
+                        if (size>images.maxBody && !(target.imageLimit>1)) throw new RequestError(413,'请求过大。');
+                        input.model=one ? alias:target.name;
+                        delete input[route===images.videoRoute?'video_model':'image_model'];
+                        try {return images.localPayload(input,input.model,route,target,imageSize?.(target));}
+                        catch {throw new RequestError(400,route===images.videoRoute?'视频参数无效':'图片参数无效');}
+                    }
+                    if (native) delete input.keep_alive;
+                    else preferDirectAnswer(input,input,target,route);
+                    return input;
+                };
                 validInput=image || mayWake(route,body);
                 if (route!=='/api/show' && (!state.ready || item!==state.selected || one!==state.one)) requireValid(validInput);
-                if (native) delete body.keep_alive;
-                else preferDirectAnswer(body,body,item,route);
+                if (validInput) recheck=queuedRoute(state,item,route,body,prepare,snapshot,owner);
+                body=prepare(item,body);
             }
             // Model lists, health checks and model details never start an engine.
             const generation=!!body && route!=='/api/show';
@@ -722,11 +928,21 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
                     requireValid(current.ready && current.one===one && current.selected===item);
                 }
             }
-            const gateway=await activate(item,abort.signal,validInput,one);
-            abort.signal.throwIfAborted();
-            if (generation) generating.add(abort);
+            let target;
+            ({item,body,leave,target}=await launchRoute({item,body,leave,recheck,queue:oneJobs,signal:abort.signal,
+                activate:m=>activate(m,abort.signal,validInput,one),
+                busy:generation ? value=>value?generating.add(abort):generating.delete(abort):undefined}));
+            recheck=undefined;
             const publicID=one && generation ? alias:item.backend==='mistral.rs' ? item.name:undefined;
-            await forward(gateway,body,res,abort.signal,count=>onUsage(item,count),route,publicID,validInput);
+            await forward(target,body,res,abort.signal,(count,reference,items)=>{
+                const key=referenceKey(route,reference);
+                if (key || items?.size) {
+                    const owner={id:item.id,port:item.servicePort,version:routingKey(item)};
+                    if (key) remember(references,key,owner);
+                    if (items) for (const id of items) remember(itemOwners,id,owner);
+                }
+                return onUsage(item,count);
+            },route,publicID,validInput);
         } catch(e) {
             if (res.headersSent) res.destroy();
             else if (e instanceof RequestError) fail(res,e.statusCode,e.message);
@@ -760,6 +976,8 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
 }
 
 class NoticeError extends Error {}
+class EngineUnavailable extends NoticeError {}
+class StartupError extends RequestError {}
 const firstPort=11434,lastPort=11524;
 const fixedPort=(port,reserved)=>Number.isInteger(port) && port>=firstPort && port<=lastPort && port!==reserved;
 // Displaying a stopped endpoint must not bind it. Use the same candidate when it starts.
@@ -940,30 +1158,39 @@ class LANShare {
             chunks.push(chunk);
         }
         if (job.signal.aborted || this.closed) return;
-        let body,item=this.item;
+        let body,recheck,item=this.item;
         try {
             const bytes=takeBytes(chunks,size);
             const raw=upload ? await images.editForm(bytes,type):JSON.parse(bytes.toString('utf8'));
             if (job.signal.aborted || this.closed) return;
+            if (one) requireValid(raw?.model===alias);
+            const request=image ? raw:sharedChat(raw,this.model,this.legacyID,one);
+            const prepare=(target,input)=>{
+                if (one) delete input[video?'video_model':image?'image_model':'text_model'];
+                if (image) return images.payload(input,this.model,req.url,target.imageMode,this.imageSize?.(target),target.videoSizes);
+                // Only validated inline images remain as multipart content.
+                requireValid(vision(target) || !input.messages.some(m=>Array.isArray(m.content)));
+                delete input.think;
+                preferDirectAnswer(input,raw,target,req.url,true);
+                return input;
+            };
             if (one) {
-                requireValid(raw?.model===alias);
-                item=localTarget(this.snapshot(),req.url,raw);
+                const state=this.snapshot();
+                item=localTarget(state,req.url,request);
                 if (!item) return fail(res,404,'未找到匹配此接口的模型');
                 requireValid(image===images.enabled(item));
-                delete raw[video?'video_model':image?'image_model':'text_model'];
+                recheck=queuedRoute(state,item,req.url,request,prepare,this.snapshot);
             }
-            body=image ? images.payload(raw,this.model,req.url,item.imageMode,this.imageSize?.(item),item.videoSizes)
-                :payload(raw,this.model,this.legacyID,one && vision(item));
-            if (!image) preferDirectAnswer(body,raw,item,req.url,true);
+            body=prepare(item,request);
         } catch {return fail(res,400,video?'视频参数无效':image?'图片参数无效':'请检查模型和对话内容');}
         active();
         try {
             leave=await this.queue.enter(item,job.signal,this,one);
-            job.signal.throwIfAborted();
-            if (this.closed || !this.validNetwork()) return;
-            const gateway=await this.activate(job.signal,item);
-            job.signal.throwIfAborted();
-            await forward(gateway,body,res,job.signal,count=>this.onUsage?.(count,item),image ? req.url:undefined,
+            let target;
+            ({item,body,leave,target}=await launchRoute({item,body,leave,recheck,queue:this.queue,remote:this,
+                signal:job.signal,activate:m=>this.activate(job.signal,m)}));
+            recheck=undefined;
+            await forward(target,body,res,job.signal,count=>this.onUsage?.(count,item),image ? req.url:undefined,
                 this.model===alias || item.backend==='mistral.rs' ? this.model:undefined);
         } catch (e) {
             // Admission errors come from our scheduler. Never expose upstream details.
@@ -972,4 +1199,4 @@ class LANShare {
         }
     }
 }
-module.exports={LANShare,openLocal,network,onSubnet,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,sharePort,multilineJSON,sseFields,outputLimitMessage};
+module.exports={LANShare,openLocal,network,onSubnet,RequestError,NoticeError,EngineUnavailable,StartupError,generationIdleMs,videoIdleMs,alias,sharePort,multilineJSON,sseFields,outputLimitMessage};

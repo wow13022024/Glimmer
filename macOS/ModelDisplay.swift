@@ -10,6 +10,9 @@ struct ModelRules:Decodable {
     let nonChatNames:[String]?
     let chatHints:Set<String>?
     let engineIdentifiers:Set<String>?
+    let engineBuildSuffix:String?
+    let languageLayerPattern:String?
+    let ggufVisionProjectors:[String:String]?
     let engineTasks:Set<String>?
     let variantBadges:[[String]]?
     let ablationPattern:String?
@@ -31,19 +34,24 @@ struct ModelRules:Decodable {
         guard let data=try? Data(contentsOf:file),let rules=try? JSONDecoder().decode(Self.self,from:data),
               rules.prefixes.allSatisfy({$0.count==2}),rules.capabilities.allSatisfy({$0.count==2}) else{
             // A damaged resource must not prevent startup or recognition by the original model ID.
-            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,nonChatNames:nil,chatHints:nil,engineIdentifiers:nil,engineTasks:nil,
+            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,nonChatNames:nil,chatHints:nil,engineIdentifiers:nil,engineBuildSuffix:nil,languageLayerPattern:nil,ggufVisionProjectors:nil,engineTasks:nil,
                         variantBadges:nil,ablationPattern:nil,precisionAliases:nil,weightWidth:nil,quantization:[],ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
         }
         return rules
     }()
     static let names=shared.spellings.reduce(into:[String:String]()) {$0[$1.lowercased()]=$1}
-    // Only match the whole leaf. A repository owner or a suffix like "-MLX" is not an engine ID.
+    private static let engineBuild=shared.engineBuildSuffix.flatMap{try? NSRegularExpression(pattern:$0)}
+    // Only a known engine can carry a binary build suffix. Keep model IDs and repository owners intact.
     static func isEngineName(_ value:String)->Bool {
         guard let leaf=value.split(whereSeparator:{$0=="/" || $0=="\\"}).last else{return false}
         var key=leaf.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
         if key.hasSuffix(":latest") {key.removeLast(7)}
         if let suffix=[".exe",".app",".py"].first(where:key.hasSuffix) {key.removeLast(suffix.count)}
-        return shared.engineIdentifiers?.contains(key.filter{!".-_ ".contains($0)})==true
+        func known(_ name:String)->Bool {shared.engineIdentifiers?.contains(name.filter{!".-_ ".contains($0)})==true}
+        if known(key) {return true}
+        guard key.utf16.count<=256,let match=engineBuild?.firstMatch(in:key,range:NSRange(key.startIndex...,in:key)),
+              let suffix=Range(match.range,in:key) else{return false}
+        return known(String(key[..<suffix.lowerBound]))
     }
     // Compile once for all catalog entries. A decimal version such as Q4.1 is not Q4.
     static let precision:NSRegularExpression? = {
@@ -128,6 +136,7 @@ struct ModelRules:Decodable {
     }
 
     // A mixed export can use different formats for language and vision. Keep only language-layer declarations.
+    private static let languageLayer=shared.languageLayerPattern.flatMap{try? NSRegularExpression(pattern:$0)}
     static func layerPrecisions(_ config:Object)->[String]? {
         // MLX may publish a default mode and a separate per-layer declaration together.
         let text=config["text_config"] as? Object
@@ -145,7 +154,7 @@ struct ModelRules:Decodable {
         var formats=Set<String>()
         for (key,value) in layers {
             guard let raw=(value as? Object)?[inline ? "mode":"quant_algo"] as? String,raw.utf8.count<=32,
-                  key.utf8.count<=256,key.firstMatch(of:#/^(?:(?:model\.)?(?:language_model\.)?layers|transformer\.(?:h|blocks))\.[0-9]+\./#) != nil else{continue}
+                  key.utf8.count<=256,languageLayer?.firstMatch(in:key,range:NSRange(key.startIndex...,in:key)) != nil else{continue}
             formats.insert(raw.uppercased()=="W4A16_NVFP4" ? "NVFP4":raw.uppercased())
             if formats.count>16 {return nil}
         }
@@ -203,14 +212,42 @@ struct ModelRules:Decodable {
 }
 
 extension LocalModel {
-    // A rescan can correct labels without rebinding the live session to a new file or endpoint.
-    func refreshingDisplay(from fresh:LocalModel)->LocalModel {
-        guard id==fresh.id,path==fresh.path,servicePort==fresh.servicePort,apiOwner==fresh.apiOwner,
-              manifestDigest==fresh.manifestDigest,size==fresh.size else{return self}
+    // A cold launch can fill in an unknown size before the next queued client is admitted.
+    func matchesSource(of requested:LocalModel)->Bool {
+        id==requested.id && path==requested.path && servicePort==requested.servicePort && apiOwner==requested.apiOwner &&
+            manifestDigest==requested.manifestDigest && manifestPath==requested.manifestPath &&
+            imagePipeline==requested.imagePipeline && (requested.size==0 || size==requested.size)
+    }
+
+    // Port scoping can change the catalog ID when a second server announces the same name.
+    func sameEndpoint(as other:LocalModel)->Bool {
+        servicePort != nil && servicePort==other.servicePort && backend==other.backend && name==other.name &&
+            apiOwner==other.apiOwner && apiEngine==other.apiEngine
+    }
+
+    func refreshingDisplay(from fresh:LocalModel,confirmedRevision:Bool=false)->LocalModel {
+        guard ggufProjector==fresh.ggufProjector else{return self}
         var model=self
+        if (backend == .compatible || confirmedRevision),sameEndpoint(as:fresh) {
+            // A confirmed revision supersedes every old capability. Omitted fields alone do not.
+            let changed=fresh.replacesWeights(digest:manifestDigest,bytes:size)
+            if changed || confirmedRevision {
+                model=fresh
+                model.separateService=separateService
+                model.legacyAPIUsageID=legacyAPIUsageID
+                return model
+            }
+            model.manifestDigest=manifestDigest ?? fresh.manifestDigest
+            if size==0 {model.size=fresh.size}
+        }else if size != fresh.size || !matchesSource(of:fresh) {return self}
         // A busy API may report just the wire ID. Its missing fields are not a rename.
         let remote=backend == .compatible || backend == .studio || backend == .external
         model.modelName=fresh.modelName ?? (remote ? modelName:nil)
+        if remote {
+            model.capabilities=fresh.capabilities ?? capabilities
+            model.maxContext=fresh.maxContext ?? maxContext
+            model.serviceContext=fresh.serviceContext ?? serviceContext
+        }
         if remote,fresh.modelFormat==nil,fresh.notes.isEmpty,fresh.detectedTags==nil,
            fresh.layerPrecisions==nil,fresh.engineLabel==nil {return model}
         model.engineLabel=fresh.engineLabel

@@ -314,13 +314,7 @@ function bind(){
                     return true;
                 }catch{return false;}
             }
-            if(action==='clear' && album && !current.generating){
-                const {response}=await dialog.showMessageBox(chat,{
-                    type:'warning',title:'清空对话',message:current.selected.imageMode==='video'?'清空此模型的对话和视频？':'清空此模型的对话和图片？',
-                    detail:'将删除本次会话和旧版记录、临时文件及草稿。导入的原图和另存副本会保留。',buttons:['取消','清空'],defaultId:0,cancelId:0
-                });
-                if(response!==1 || stale())return;
-            }
+            if(action==='clear' && album && (arg!==true || !chat.isFocused() || current.generating))return;
             const result=await backend.invoke(action,arg);
             const next=chatState(result);
             if(result.chatCleared)next.chatCleared=true;

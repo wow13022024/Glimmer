@@ -132,7 +132,7 @@ function preload(rules){
           break;
         case 'cancel':state.generating=false;window.endReply?.();break;
         case 'clear':
-          if (window.cancelClear) return;
+          if (state.selected?.imageMode && arg!==true) throw Error('图片和视频清空需要明确确认');
           window.setState({turns:[],imageHistory:false,replyId:(state.replyId || 0)+1,error:''});
           if (window.delayClear) await new Promise(resolve=>window.finishClear=resolve);
           return {...snapshot(),chatCleared:true};
@@ -1492,7 +1492,7 @@ async function checkComposerAlignment(chat){
         const matching=['color','backgroundImage','border','borderRadius','cornerShape'].every(
           key=>getComputedStyle(clear)[key]===getComputedStyle(close)[key]);
         return matching && [clear,close].every(button=>{
-          const box=button.getBoundingClientRect(),icon=button.querySelector('svg').getBoundingClientRect();
+          const box=button.getBoundingClientRect(),icon=button.querySelector('img,svg').getBoundingClientRect();
           return !button.disabled && box.width===26 && box.height===26 && icon.width===13 && icon.height===13 &&
             icon.x+icon.width/2===box.x+box.width/2 && icon.y+icon.height/2===box.y+box.height/2;
         });
@@ -1734,6 +1734,20 @@ async function checkThumbnailWindow(chat) {
   await chat.evaluate(()=>window.finishThumbnail(window.png));
   assert((await stats()).unloaded,'延迟返回的图片不能重新占用远处气泡');
 }
+async function checkClearDialog(chat,medium) {
+  const modal=chat.getByRole('dialog',{name:'清空此模型的对话和'+medium+'？',exact:true});
+  await modal.waitFor();
+  assert(await modal.evaluate(el=>{
+    const r=el.getBoundingClientRect(), area=document.getElementById('chat').getBoundingClientRect();
+    const style=getComputedStyle(el);
+    return el.matches(':modal') && Math.abs(r.x+r.width/2-area.x-area.width/2)<1 &&
+      Math.abs(r.y+r.height/2-area.y-area.height/2)<1 && r.width===260 &&
+      r.height<area.height && style.borderRadius==='16px' && document.activeElement.id==='cancelClear' &&
+      getComputedStyle(el,'::after').content==='none' && getComputedStyle(el,'::before').content==='none';
+  }),'清空确认应居中在下方对话窗口内，默认取消且没有引导角');
+  assert.equal(await modal.getAttribute('aria-describedby'),'clearWarning');
+  assert.equal(await chat.textContent('#clearWarning'),'将删除本次会话和旧版记录、临时文件及草稿。导入的原图和另存副本会保留。');
+}
 async function checkImageBubbles(chat,picture,png) {
   const shot=async name=>{
     if (process.env.UI_OUTPUT) await chat.screenshot({path:path.join(process.env.UI_OUTPUT,name+'.png'),omitBackground:true});
@@ -1752,6 +1766,7 @@ async function checkImageBubbles(chat,picture,png) {
   assert.equal(await chat.inputValue('#message'),'未发送的图片描述');
   assert(await chat.isEnabled('#clear') && await chat.isDisabled('#message') && await chat.isDisabled('#send'));
   await chat.click('#clear');
+  await chat.click('#confirmClear');
   assert.equal(await mediaDraft(),null);
   await set({phase:'ready'});
   await chat.setInputFiles('#imageFile',file);
@@ -1890,6 +1905,7 @@ async function checkImageBubbles(chat,picture,png) {
   assert.equal(await chat.locator('.bubble').last().textContent(),'消息 99');
   assert.equal(await chat.textContent('#sourceCount'),'2');
   await chat.click('#clear');
+  await chat.click('#confirmClear');
   assert.equal(await chat.locator('.bubble, #sourceImage[src], #previewImage[src]').count(),0);
   await set({selected:{id:'text'},turns});
   await chat.fill('#message','失败后保留');
@@ -3494,7 +3510,8 @@ async function run(){
     const clearChat=chat.getByRole('button',{name:'清空对话',exact:true});
     assert(await clearChat.isDisabled());
     assert.equal(await clearChat.textContent(),'');
-    assert.equal(await clearChat.locator('svg use').getAttribute('href'),'#i-trash');
+    assert.equal(await clearChat.locator('img').getAttribute('src'),'Lucide/eraser.svg');
+    assert(await clearChat.locator('img').evaluate(async img=>{await img.decode();return img.naturalWidth>0 && !img.draggable;}));
     assert.equal(await chat.textContent('#chatTitle'),'本地对话');
     let previousTurnsHeight;
     for (const height of [160,229,230,300,350]) {
@@ -3624,6 +3641,7 @@ async function run(){
     assert.equal(await calls('cancel'),2);
     await chat.fill('#message','下一条草稿');
     await chat.click('#clear',{position:{x:5,y:13}});
+    assert(await chat.isHidden('#clearDialog') && !await chat.getAttribute('#clear','aria-haspopup'));
     assert.equal(await chat.locator('.bubble').count(),0);
     assert.equal(await chat.inputValue('#message'),'');
     assert(await chat.isDisabled('#clear'));
@@ -3842,12 +3860,36 @@ async function run(){
     assert(await chat.evaluate(()=>window.calls.at(-1)[1].image===window.png));
     await chat.evaluate(()=>window.finishSend('chatRolledBack'));
     await chat.waitForFunction(()=>document.querySelector('#message').value==='改成蓝色');
-    await chat.evaluate(()=>{window.cancelClear=true;});
+    const mediaClears=await calls('clear');
+    assert.equal(await clearChat.getAttribute('aria-haspopup'),'dialog');
     await clearChat.press('Space');
+    await checkClearDialog(chat,'图片');
+    await chat.evaluate(()=>document.getElementById('confirmClear').click());
+    assert(await chat.isVisible('#clearDialog'),'脚本点击不能清空');
+    await chat.keyboard.press('Enter');
+    assert(await chat.isHidden('#clearDialog') && await clearChat.evaluate(el=>el===document.activeElement));
+    await clearChat.click();
+    await chat.keyboard.press('Escape');
+    assert(await chat.isHidden('#clearDialog') && await chat.isVisible('#chat'));
+    await clearChat.click();
+    await chat.mouse.click(20,30);
+    assert(await chat.isHidden('#clearDialog'));
+    await clearChat.click();
+    await chat.mouse.move(195,175);
+    await chat.mouse.wheel(0,25);
+    await chat.locator('#clearDialog').waitFor({state:'hidden'});
+    await clearChat.click();
+    await chat.evaluate(()=>window.dispatchEvent(new Event('blur')));
+    assert(await chat.isHidden('#clearDialog'));
+    await clearChat.click();
+    await chat.click('#cancelClear');
+    assert.equal(await calls('clear'),mediaClears);
     assert.equal(await chat.inputValue('#message'),'改成蓝色');
     assert(await chat.isVisible('#sourceImage') && await chat.isVisible('.imageResult'));
-    await chat.evaluate(()=>{window.cancelClear=false;});
     await chat.click('#clear');
+    await chat.focus('#confirmClear');
+    await chat.keyboard.press('Enter');
+    assert.equal(await calls('clear'),mediaClears+1);
     assert.equal(await chat.inputValue('#message'),'');
     assert(await chat.isDisabled('#clear'));
     assert.equal(await chat.locator('.bubble, #sourceImage[src], #previewImage[src]').count(),0);
@@ -3857,6 +3899,7 @@ async function run(){
     assert.equal(await chat.inputValue('#message'),'');
     assert(await chat.isHidden('#sourceImage') && await chat.isEnabled('#clear'));
     await chat.click('#clear');
+    await chat.click('#confirmClear');
     assert(await chat.isDisabled('#clear'));
     await checkImageBubbles(chat,picture,png);
     const clip={...picture,id:'video',name:'LTX-2.5',imageMode:'video',imageLimit:1};
@@ -3881,6 +3924,13 @@ async function run(){
       window.setState({selected,phase:'ready',generating:false,turns:[{role:'assistant',content:'',imageID:'movie',video:true}]});
     },clip);
     assert.equal(await chat.getAttribute('#message','placeholder'),'输入视频描述');
+    await clearChat.click();
+    await checkClearDialog(chat,'视频');
+    const beforeSwitch=await calls('clear');
+    await chat.evaluate(selected=>window.setState({selected}),picture);
+    assert(await chat.isHidden('#clearDialog'),'切换模型时清空确认应自动关闭');
+    await chat.evaluate(selected=>window.setState({selected}),clip);
+    assert.equal(await calls('clear'),beforeSwitch);
     await chat.fill('#message','');
     await chat.click('#send');
     assert.equal(await chat.textContent('#notice'),'请输入视频描述');

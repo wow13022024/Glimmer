@@ -270,6 +270,8 @@ struct EngineRoute:Sendable {
     var strataQwen=false
 }
 typealias EngineProvider = @MainActor (_ mayWake:Bool) async -> EngineRoute?
+// Only an engine startup failure can be retried. A stale or busy route still returns nil.
+struct EngineStartFailure:Error {}
 
 // Count the host once even if chat, loopback and its own LAN address are all busy.
 struct DeviceActivity:Equatable {
@@ -357,6 +359,15 @@ private final class LANSocket {
 }
 
 private final class Client {
+    // Keep only routing hints that cannot be reconstructed from the validated body.
+    struct Admission {
+        var revision:UUID
+        let hint:String?
+        let owner:((LocalModel)->Bool)?
+        let defaults:[String]
+        var limit:Int?
+        let reasoning:Bool
+    }
     let id=UUID()
     let socket: LANSocket
     let peer:in_addr_t
@@ -371,6 +382,8 @@ private final class Client {
     var mayWake=false
     var shortAnswer=false
     var target:LocalModel?
+    var admission:Admission?
+    var queuedContext:Int?
     var requestedOne=false
     var scheduled=false
     var preparing:Task<Void,Never>?
@@ -466,6 +479,7 @@ private struct ChatHeader {
     let multipartType:String?
     let conversation:UUID?
     var isImage:Bool {ImageOptions.isMedia(route)}
+    var selector:String {route==ImageOptions.video ? "video_model":isImage ? "image_model":"text_model"}
     var generation:Bool {length>0 && route != "/api/show"}
     let length: Int
     let list: Bool
@@ -550,7 +564,7 @@ private struct ChatHeader {
             (template["reasoning_effort"]==nil || template["reasoning_effort"] is NSNull)
     }
 
-    // Only local schema references are needed for a client-side function.
+    // Tool and response schemas can refer only to definitions inside the document.
     private static func validate(_ value: Any, depth: Int = 0) throws {
         guard depth <= 64 else { throw Rejection.bad }
         if let fields = value as? JSON {
@@ -562,6 +576,28 @@ private struct ChatHeader {
         } else if let array = value as? [Any] {
             for v in array { try validate(v, depth:depth+1) }
         }
+    }
+
+    private static func responseFormat(_ raw:Any)throws->JSON {
+        guard let format=raw as? JSON,let type=format["type"] as? String else{throw Rejection.bad}
+        if type=="text" || type=="json_object" {
+            guard format["json_schema"]==nil || format["json_schema"] is NSNull else{throw Rejection.bad}
+            return ["type":type]
+        }
+        guard type=="json_schema",let spec=format["json_schema"] as? JSON,
+              let name=spec["name"] as? String,name.wholeMatch(of:#/[A-Za-z0-9_-]{1,64}/#) != nil,
+              let schema=spec["schema"] as? JSON else{throw Rejection.bad}
+        try validate(schema)
+        var clean:JSON=["name":name,"schema":schema]
+        if let description=spec["description"],!(description is NSNull) {
+            guard description is String else{throw Rejection.bad}
+            clean["description"]=description
+        }
+        if let strict=spec["strict"],!(strict is NSNull) {
+            guard CFGetTypeID(strict as AnyObject)==CFBooleanGetTypeID() else{throw Rejection.bad}
+            clean["strict"]=strict
+        }
+        return ["type":type,"json_schema":clean]
     }
 
     private static func function(_ obj: JSON, call: Bool = false) throws -> JSON {
@@ -597,6 +633,9 @@ private struct ChatHeader {
         }
         if role == "assistant" {
             result["reasoning_content"] = item["reasoning_content"] as? String
+            if let refusal=item["refusal"] as? String,refusal.contains(where:{!$0.isWhitespace}) {
+                result["refusal"]=refusal
+            }
             if let calls = item["tool_calls"] as? [JSON] {
                 guard calls.count <= 256 else { throw Rejection.bad }
                 result["tool_calls"] = try calls.map { try function($0, call:true) }
@@ -622,18 +661,27 @@ private struct ChatHeader {
                 guard part["type"] as? String == "text", let text = part["text"] as? String else { throw Rejection.bad }
                 return text
             }.joined(separator:"\n")
-        } else if result["tool_calls"] != nil { result["content"] = "" }
+        } else if result["tool_calls"] != nil ||
+            (result["refusal"] != nil && (item["content"]==nil || item["content"] is NSNull)) { result["content"] = "" }
         else { throw Rejection.bad }
         return result
     }
 
-    static func payload(_ obj:Object, model: String, legacyID:String?, upstreamModel:String, meter: inout ReplyMeter,vision:Bool=false) throws -> Data {
+    static func sharedChat(_ obj:Object,model:String,legacyID:String?,meter:inout ReplyMeter,one:Bool=false)throws->Object {
         guard let id=obj["model"] as? String,id==model || id==legacyID,let messages = obj["messages"] as? [JSON],
               (1...4096).contains(messages.count),
-              Set(obj.keys).isDisjoint(with: ["images","files","image_url","audio","input_audio","video_url","text_model","image_model","video_model","attachments","web_search_options"])
+              one || obj["text_model"]==nil,
+              Set(obj.keys).isDisjoint(with: ["images","files","image_url","audio","input_audio","video_url","image_model","video_model","attachments","web_search_options"])
         else { throw Rejection.bad }
         // Never hand a remote URL, arbitrary header or model management option to the local engine.
-        var clean: JSON = ["model":upstreamModel, "messages":try messages.map{try message($0,vision:vision)}]
+        var clean: JSON = ["model":model, "messages":try messages.map{try message($0,vision:one)}]
+        if one {
+            clean["text_model"]=obj["text_model"]
+            if LocalRouting.usesReasoning(obj) {clean["think"]=true}
+        }
+        if let format=obj["response_format"],!(format is NSNull) {
+            clean["response_format"]=try responseFormat(format)
+        }
         if let value=obj["modalities"],!(value is NSNull) {
             guard let modes=value as? [String],modes.allSatisfy({$0=="text"}) else{throw Rejection.bad}
         }
@@ -678,17 +726,31 @@ private struct ChatHeader {
             clean["stream_options"] = ["include_usage":true]
         }
         guard LocalRouting.canActivate(clean,route:"/v1/chat/completions") else{throw Rejection.bad}
-        return try JSONSerialization.data(withJSONObject: clean)
+        return clean
+    }
+
+    // Only validated inline images remain as multipart content. Recheck the
+    // actual destination after queuing without decoding the attachments twice.
+    static func encodeSharedChat(_ clean:Object,upstreamModel:String,vision:Bool=false)throws->Data {
+        if !vision,let messages=clean["messages"] as? [Object],messages.contains(where:{$0["content"] is [Any]}) {
+            throw Rejection.bad
+        }
+        var wire=clean
+        wire["model"]=upstreamModel
+        wire["text_model"]=nil
+        wire["think"]=nil
+        return try JSONSerialization.data(withJSONObject:wire)
     }
 }
 
 enum Rejection: Int, Error {
-    case bad = 400, unauthorized = 401, route = 404, large = 413, busy = 429, backend = 502, unavailable = 503
+    case bad = 400, unauthorized = 401, route = 404, continuation = 409, large = 413, busy = 429, backend = 502, unavailable = 503
     var message: String {
         switch self {
         case .busy: return "排队已满，请稍后再试。"
         case .bad: return "请检查模型、请求参数和输入内容。"
         case .route: return "不支持该接口。"
+        case .continuation: return "原模型无法继续 请指定模型或重新发送完整对话"
         case .unauthorized: return "请提供有效的访问密钥。"
         case .large: return "请求过大，请缩短对话或减小图片。"
         case .backend: return "本机模型未完成请求。"
@@ -701,6 +763,40 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     let host: LANHost
     private var baseURL=""
     private var local:LocalAPI?
+    // Keep only fingerprints on this listener, never prompts or reusable token lists.
+    private enum Reference:Equatable {
+        case response(SHA256.Digest),tokens(SHA256.Digest)
+        init?(_ value:Any,route:String) {
+            if route=="/v1/responses",let key=ReplyMeter.responseKey(value) {
+                self = .response(key)
+            }else if route=="/api/generate",let key=ReplyMeter.tokenKey(value) {
+                self = .tokens(key)
+            }else{return nil}
+        }
+    }
+    private struct Owner:Equatable {
+        let id:String,port:Int?,version:String
+        init(_ model:LocalModel) {id=model.id;port=model.servicePort;version=model.routingKey}
+        func matches(_ model:LocalModel)->Bool {id==model.id && port==model.servicePort && version==model.routingKey}
+    }
+    // Message references must not evict the response or Ollama continuation history.
+    private struct Owners {
+        private var entries=[(key:Reference,owner:Owner?)]()
+        func resolve(_ key:Reference,matching prior:Owner?)throws->Owner {
+            guard let owner=entries.first(where:{$0.key==key})?.owner,prior==nil || owner==prior
+            else{throw Rejection.continuation}
+            return owner
+        }
+        mutating func remember(_ key:Reference,owner:Owner) {
+            var value:Owner?=owner
+            if let index=entries.firstIndex(where:{$0.key==key}),entries.remove(at:index).owner != owner {
+                value=nil // Different engines issued the same ID.
+            }
+            if entries.count==256 {entries.removeFirst()}
+            entries.append((key,value))
+        }
+    }
+    private var references=Owners(),itemOwners=Owners()
     // Never use the loopback authorization path for a network request.
     private var sharedRouting:LocalRouting?
     let model: String
@@ -830,6 +926,12 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
     func updateRouting(_ routing:LocalRouting,unified:Bool) {
         queue.sync {
             // Requests in this queue already have their own target and mode.
+            if routing.isReady,!routing.current.isImage,let limit=routing.contextLimit(routing.current),limit>0 {
+                // Remember a small window for pending clients even after switching to a spare.
+                for client in waiting+active.values where client.admission != nil && client.target?.id==routing.current.id {
+                    client.queuedContext=limit
+                }
+            }
             if local==nil {sharedRouting=routing;return}
             local=LocalAPI(name:routing.current.name,ollama:LocalRouting.ollama(routing.current),unified:unified,routing:routing)
         }
@@ -1021,7 +1123,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                 guard let obj=try JSONSerialization.jsonObject(with:c.input) as? Object else{throw Rejection.bad}
                 c.shortAnswer=header.preferDirectAnswer(obj,shared:true)
                 c.meter.chatChoices=1
-                c.body = try ChatHeader.payload(obj, model:model, legacyID:legacyID, upstreamModel:initial.model, meter:&c.meter)
+                let chat=try ChatHeader.sharedChat(obj,model:model,legacyID:legacyID,meter:&c.meter)
+                c.body=try ChatHeader.encodeSharedChat(chat,upstreamModel:initial.model)
                 c.mayWake=true
             }
             if c.mayWake {c.countsAsDevice=true;updateDevices()}
@@ -1044,16 +1147,52 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             guard let value=try JSONSerialization.jsonObject(with:c.input) as? Object else{throw Rejection.bad}
             object=value
         }
+        c.shortAnswer=header.preferDirectAnswer(object,shared:local==nil)
         if let routing=local?.routing ?? sharedRouting {
             if local==nil {
                 guard object["model"] as? String==LANAccess.alias else{throw Rejection.bad}
+                if !header.isImage {
+                    object=try ChatHeader.sharedChat(object,model:model,legacyID:nil,meter:&c.meter,one:true)
+                }
             }
             let requested=object["model"] ?? (header.route=="/api/show" ? object["name"]:nil)
             guard requested==nil || requested is String else{throw Rejection.bad}
             if header.isImage,header.route != ImageOptions.video,requested as? String==LANAccess.alias,let size=object["size"] as? String {
                 object["size"]=ImageOptions.oneSize(size)
             }
-            let target=header.length==0 ? routing.current : try routing.target(requested as? String,route:header.route,body:object)
+            let automatic=requested as? String==LANAccess.alias && header.generation &&
+                object["text_model"]==nil && object["image_model"]==nil && object["video_model"]==nil
+            let interactive=automatic && header.conversation.flatMap{scheduler?.conversationReply($0)} != nil
+            let target:LocalModel
+            if header.length==0 {target=routing.current}
+            else if interactive {
+                // A conversation owns the current model's draft and output directory.
+                guard routing.images[routing.current.id]?.supports(object,route:header.route)==true else{throw Rejection.route}
+                target=routing.current
+            }else {
+                let ref=header.route=="/v1/responses" ? object["previous_response_id"]:header.route=="/api/generate" ? object["context"]:nil
+                var owner:Owner?
+                if automatic,let ref,!(ref is NSNull),!(header.route=="/api/generate" && (ref as? [Any])?.isEmpty==true) {
+                    guard let key=Reference(ref,route:header.route) else{throw Rejection.bad}
+                    owner=try references.resolve(key,matching:nil)
+                }
+                if automatic,header.route=="/v1/responses",let input=object["input"] as? [Any] {
+                    for case let part as Object in input where part["type"] as? String=="item_reference" {
+                        guard let key=ReplyMeter.responseKey(part["id"]) else{throw Rejection.bad}
+                        owner=try itemOwners.resolve(.response(key),matching:owner)
+                    }
+                }
+                do {
+                    target=try routing.target(requested as? String,route:header.route,body:object,owner:owner?.matches)
+                }catch Rejection.route where owner != nil {throw Rejection.continuation}
+                if requested as? String==LANAccess.alias,header.generation {
+                    let hint=object[header.selector] as? String
+                    let defaults=header.isImage ? ["size","steps","strength","seconds"].filter{object[$0]==nil}:[]
+                    c.admission=Client.Admission(revision:routing.revision,hint:hint,owner:owner?.matches,defaults:defaults,
+                        limit:header.isImage ? nil:routing.contextLimit(target),
+                        reasoning:local==nil && !header.isImage && object["think"] as? Bool==true)
+                }
+            }
             object["text_model"]=nil
             let ollama=LocalRouting.ollama(target)
             guard !header.route.hasPrefix("/api/") || ollama,
@@ -1067,18 +1206,16 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             options=routing.images[target.id]
             engineID=target.name
             c.target=target
-            c.record={ [record=routing.record] count in record(count,target)}
         }
         guard header.length>0 else{return}
         guard let api else{throw Rejection.route}
-        c.shortAnswer=header.preferDirectAnswer(object,shared:local==nil)
         c.meter.chatChoices=header.route=="/v1/chat/completions" ? (object["n"] as? Int ?? 1):nil
         if let options {
             guard header.length<=16*1_048_576 || options.referenceLimit>1 else{throw Rejection.large}
             c.body=try options.payload(object,route:header.route,publicID:api.publicID,engineID:engineID,local:local != nil)
             c.mayWake=true
         }else if local==nil {
-            c.body=try ChatHeader.payload(object,model:model,legacyID:nil,upstreamModel:engineID,meter:&c.meter,
+            c.body=try ChatHeader.encodeSharedChat(object,upstreamModel:engineID,
                 vision:c.target?.capabilityLabels.contains("视觉")==true)
             c.mayWake=true
         }else {
@@ -1114,40 +1251,131 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             c.scheduled=true
             // Waiting on a video must not use up a text request's shorter deadline.
             c.deadline = min(c.waitLimit,.now() + EngineTimeout.video + 10)
-            let id=c.id
             // A fixed LAN share has no routing target. Match the selected public
             // name across listeners, but never merge a mode change or media job.
             let textModel:String?
             if c.isImage {textModel=nil}
             else if c.requestedOne {textModel=c.target?.id}
             else {textModel="single:"+(c.target?.name ?? local?.name ?? model)}
-            scheduler.enter(id,textModel:textModel,on:queue) { [weak self] in
-                guard let self,let client=self.active[id] else{return}
-                self.prepare(client)
-            }
+            reserve(c.id,textModel:textModel,scheduler:scheduler)
         }else {prepare(c)}
     }
 
-    private func prepare(_ c:Client) {
+    private func reserve(_ id:UUID,textModel:String?,scheduler:EngineScheduler) {
+        scheduler.enter(id,textModel:textModel,on:queue) { [weak self] in
+            guard let self,let client=self.active[id] else{return}
+            self.prepare(client)
+        }
+    }
+
+    // Validate against the current catalog before changing engines. Only stateless,
+    // automatic requests may move to another model or retry a failed launch.
+    private func recheck(_ c:Client,retry:Bool,loaded:Bool)throws {
+        guard c.mayWake,let admission=c.admission,let original=c.target,let header=c.header,
+              var routing=local?.routing ?? sharedRouting else{
+            if retry {throw Rejection.unavailable}
+            return
+        }
+        let automatic=admission.hint==nil && admission.owner==nil
+        let queued:LocalModel?
+        if loaded {
+            // A successful load or wake can reveal a smaller window than the catalog advertised.
+            guard !c.isImage,admission.hint==nil,routing.isReady,routing.current.id==original.id,
+                  let limit=routing.contextLimit(routing.current),limit>0,limit<(admission.limit ?? Int.max) else{return}
+            queued=routing.current
+        }else if retry {
+            guard automatic else{throw Rejection.unavailable}
+            c.admission=nil
+            queued=nil
+        }else {
+            guard admission.revision != routing.revision else{return}
+            queued=try routing.queuedModel(original,route:header.route)
+            if let limit=c.queuedContext,!routing.isReady || routing.current.id != original.id {
+                let resolve=routing.contextLimit
+                routing.contextLimit={model in
+                    let capacity=resolve(model)
+                    return model.id==original.id ? min(limit,capacity ?? limit):capacity
+                }
+            }
+        }
+        // A switch alone need not decode the same batch of reference images twice.
+        if automatic,c.isImage,queued==original {return}
+        guard let data=c.body,var body=try JSONSerialization.jsonObject(with:data) as? Object else{throw Rejection.bad}
+        for key in admission.defaults {body[key]=nil}
+        body["model"]=LANAccess.alias
+        body[header.selector]=admission.hint
+        if admission.reasoning {body["think"]=true}
+        let target=try routing.target(LANAccess.alias,route:header.route,body:body,excluding:retry ? original.id:nil,
+                                      owner:admission.owner,queued:queued)
+        if target.id != original.id {
+            guard automatic else{throw Rejection.route}
+            c.queuedContext=nil
+            if loaded {c.admission=nil} // The capacity change consumes the single spare launch.
+        }else if loaded {return}
+        c.admission?.revision=routing.revision
+        if !c.isImage {c.admission?.limit=routing.contextLimit(target)}
+        body[header.selector]=nil
+        if c.isImage {
+            guard let options=routing.images[target.id] else{throw Rejection.route}
+            guard header.length<=16*1_048_576 || options.referenceLimit>1 else{throw Rejection.large}
+            c.body=try options.payload(body,route:header.route,publicID:LANAccess.alias,engineID:target.name,local:local != nil)
+        }else if local==nil {
+            c.body=try ChatHeader.encodeSharedChat(body,upstreamModel:target.name,vision:target.capabilityLabels.contains("视觉"))
+        }else if target.name != original.name {
+            body["model"]=target.name
+            c.body=try JSONSerialization.data(withJSONObject:body)
+        }
+        c.target=target
+    }
+
+    private func prepare(_ c:Client,retry:Bool=false,loaded:EngineRoute?=nil) {
         guard c.waitLimit > .now() else{expireQueued(c);return}
         guard !stalePreload(c) else{reject(c,.bad);return}
+        let prior=c.target?.id
+        do {try recheck(c,retry:retry,loaded:loaded != nil)}
+        catch {
+            let reason=retry ? .unavailable:c.admission?.owner != nil ? .continuation:(error as? Rejection ?? .bad)
+            reject(c,reason)
+            return
+        }
+        if prior != c.target?.id,c.scheduled,let scheduler {
+            let textModel=c.isImage ? nil:c.target?.id
+            if !scheduler.retarget(c.id,textModel:textModel) {
+                // A warm peer still owns the old engine. Wait instead of failing the new target.
+                scheduler.leave(c.id)
+                if c.waitLimit == .distantFuture {c.waitLimit = .now()+scheduler.queueLifetime}
+                reserve(c.id,textModel:textModel,scheduler:scheduler)
+                return
+            }
+        }else if let loaded,prior==c.target?.id {forward(c,to:loaded);return}
         c.waitLimit = .distantFuture
         c.renewDeadline()
-        let provider:EngineProvider?
+        let provider:(@MainActor (Bool) async throws -> EngineRoute?)?
         if let routing=local?.routing ?? sharedRouting,let target=c.target {
             let one=c.requestedOne
-            provider={mayWake in await routing.prepare(target.id,mayWake,one)}
+            provider={mayWake in try await routing.prepare(target,mayWake,one)}
         }else {provider=engine}
         guard let provider else {forward(c,to:initial);return}
         let mayWake=c.mayWake,id=c.id
         c.preparing=Task { @MainActor [weak self] in
             guard !Task.isCancelled else{return}
-            let destination=await provider(mayWake)
+            let destination:EngineRoute?
+            do {destination=try await provider(mayWake)}
+            catch is EngineStartFailure {
+                guard !Task.isCancelled,let self else{return}
+                self.queue.async {
+                    guard let client=self.active[id] else{return}
+                    self.prepare(client,retry:true)
+                }
+                return
+            }catch {destination=nil}
             guard !Task.isCancelled,let self else{return}
             self.queue.async {
                 // The client may have disconnected or lost authorization while the engine woke.
                 guard let client=self.active[id] else{return}
-                self.forward(client,to:destination)
+                if let destination,client.admission != nil,!client.isImage {
+                    self.prepare(client,loaded:destination)
+                }else {self.forward(client,to:destination)}
             }
         }
     }
@@ -1168,6 +1396,14 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             sendJSON(c,200,data)
             return
         }
+        if let routing=local?.routing ?? sharedRouting,let original=c.target {
+            // Loading can fill in the precision or size. Pin usage and continuations to
+            // the same revision, without looking up a different source by name.
+            let current=routing.current
+            let target=current.matchesSource(of:original) && current.usageID==original.usageID ? current:original
+            c.target=target
+            c.record={ [record=routing.record] count in record(count,target)}
+        }
         let direct=c.shortAnswer && destination.strataQwen
         if direct || destination.model != (c.target?.name ?? initial.model),let data=c.body {
             guard var payload=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else{reject(c,.bad);return}
@@ -1186,6 +1422,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         request.httpMethod = c.body==nil ? "GET":"POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         c.meter.shared=local==nil
+        c.meter.acceptsContext=route=="/api/generate"
         let one=c.requestedOne || (local==nil && model==LANAccess.alias)
         if destination.privateID || c.target?.backend == .mistralrs || (one && !c.isImage && c.header!.generation) {
             c.privateBackend=true
@@ -1242,7 +1479,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     private func flush(_ c: Client) {
         guard clients[c.socket.fd] === c else { return }
-        if c.output.count > (c.isImage ? c.responseLimit+16_384:4_194_304) { drop(c); return }
+        let textLimit=c.meter.acceptsContext && c.meter.continuation != nil ? ReplyMeter.generateLimit+16_384:4_194_304
+        if c.output.count > (c.isImage ? c.responseLimit+16_384:textLimit) { drop(c); return }
         while !c.output.isEmpty {
             let n = c.output.withUnsafeBytes { send(c.socket.fd, $0.baseAddress, $0.count, 0) }
             if n < 0 && errno == EINTR { continue }
@@ -1273,6 +1511,16 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+    private func record(_ count:UsageCount,for c:Client) {
+        c.countable=false
+        if let target=c.target,let route=c.header?.route,c.meter.continuation != nil || !c.meter.outputItems.isEmpty {
+            let owner=Owner(target)
+            if let key=c.meter.continuation {references.remember(route=="/api/generate" ? .tokens(key):.response(key),owner:owner)}
+            for key in c.meter.outputItems {itemOwners.remember(.response(key),owner:owner)}
+        }
+        (c.record ?? onUsage)(count)
+    }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -1323,10 +1571,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         c.output.append(output)
         if c.meter.holdingJSON || (!c.sentResponse && !c.meter.streaming && output.isEmpty && !c.meter.streamEnded) {return}
         // Clients may disconnect at [DONE] before URLSession sees HTTP EOF.
-        if c.countable,let count=c.meter.terminalUsage {
-            c.countable=false
-            (c.record ?? onUsage)(count)
-        }
+        if c.countable,let count=c.meter.terminalUsage {record(count,for:c)}
         // A protocol terminator releases the engine even if the HTTP socket stays open.
         if c.meter.streamEnded {c.finished=true}
         flush(c)
@@ -1353,7 +1598,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         let result=c.meter.finish()
         if c.meter.emptyLimit {begin(c,422,"application/json")}
         c.output.append(result.tail)
-        if c.countable,let count=result.usage { (c.record ?? onUsage)(count) }
+        if c.countable,let count=result.usage {record(count,for:c)}
         c.finished = true
         flush(c)
     }

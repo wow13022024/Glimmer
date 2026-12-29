@@ -282,13 +282,13 @@ import ServiceManagement
         precondition(library.selectionIndex(in:[a,live],aliases:[:],selected:b)==1)
         precondition(library.selectionIndex(in:[a,managed],aliases:[b.id:managed.id],selected:nil)==1)
         precondition(library.selectionIndex(in:[],aliases:[:],selected:b)==nil)
-        prefs.set(8,forKey:"modelCatalogVersion")
+        prefs.set(11,forKey:"modelCatalogVersion")
         let upgrading=ModelLibrary(prefs)
         precondition(upgrading.restore()?.selected==b && !upgrading.hasCatalog)
         var refreshed=b
         refreshed.notes=["NVFP4"]
         upgrading.save([a,refreshed])
-        precondition(!upgrading.hasCatalog && prefs.integer(forKey:"modelCatalogVersion")==8)
+        precondition(!upgrading.hasCatalog && prefs.integer(forKey:"modelCatalogVersion")==11)
         let retry=ModelLibrary(prefs)
         precondition(retry.restore()?.selected==refreshed && !retry.hasCatalog)
         retry.save([a,refreshed],fullScan:true)
@@ -302,10 +302,14 @@ import ServiceManagement
         let engine=LocalModel(backend:.compatible,name:"mlx_lm.server",servicePort:14211)
         library.remember(engine)
         precondition(fallbackLibrary.restore()==nil,"不能从旧选择恢复引擎占位项")
+        var embedding=b
+        embedding.modelName="Qwen3 Embedding 4B"
+        library.remember(embedding)
+        precondition(fallbackLibrary.restore()==nil,"不能从旧选择恢复向量模型")
         var stale=a
         stale.modelName="llama.cpp"
         let alias=LocalModel(backend:.compatible,name:"PolyStrata",servicePort:14212,modelName:"Qwen4 35B-A3B")
-        library.save([engine,stale,alias])
+        library.save([engine,stale,embedding,alias])
         let repairedCatalog=library.restore(preferred:engine.id)
         precondition(repairedCatalog?.models==[a,alias] && repairedCatalog?.selected==a)
         library.remember(nil)

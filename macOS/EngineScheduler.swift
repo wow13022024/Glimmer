@@ -62,6 +62,15 @@ final class EngineScheduler {
         }
     }
 
+    // Retain this request's place, but never admit a peer for the failed model.
+    func retarget(_ id:UUID,textModel:String?)->Bool {
+        lock.withLock {
+            guard running.count==1,running[id] != nil,readyText==nil else{return false}
+            running[id]?.textModel=textModel
+            return true
+        }
+    }
+
     // The listeners already have a one-second watchdog. Share only the active
     // stream's idle deadline, without locking for each token or retaining clients.
     func watchdog(_ id:UUID,deadline:DispatchTime,waitLimit:DispatchTime)->DispatchTime {

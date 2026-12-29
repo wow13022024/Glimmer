@@ -385,7 +385,12 @@ else:
     assert '--offline' in args and arg('--max-context')=='8192' and arg('--idle-release')=='off'
     if '--model-dir' in args:
         assert Path(arg('--model-dir')).exists() and Path(arg('--draft-model'),'model.safetensors').is_file()
-        assert ('--language-only' in args)==arg('--model-dir').endswith('.gguf')
+        target=Path(arg('--model-dir'))
+        sidecar=target.with_name('mmproj-BF16.gguf')
+        vision=target.suffix=='.gguf' and sidecar.is_file()
+        assert ('--language-only' in args)==(target.suffix=='.gguf' and not vision)
+        assert ('--mmproj' in args)==vision
+        if vision: assert Path(arg('--mmproj')).samefile(sidecar)
     else:
         assert name=='sample/prepared:Q4' and '--draft-model' not in args
     alias=name
@@ -430,7 +435,15 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
             try write(folder.appendingPathComponent("model.safetensors"),weight)
         }
         func field(_ n:Int,_ count:Int=8)->String {String(UnicodeScalar(n)!)+String(repeating:"\0",count:count-1)}
-        let gguf="GGUF"+field(3,4)+field(1)+field(1)+field(20)+"general.architecture"+field(8,4)+field(5)+"qwen4"+String(repeating:"\0",count:64)
+        func ggufFile(_ arch:String,_ text:[String:String],dimension:Int=64)->String {
+            func str(_ s:String)->String {field(s.utf8.count)+s}
+            var bytes="GGUF"+field(3,4)+field(1)+field(text.count+2)
+            bytes+=str(arch=="clip" ? "clip.vision.projection_dim":arch+".embedding_length")+field(4,4)+field(dimension,4)
+            bytes+=str("general.architecture")+field(8,4)+str(arch)
+            for (k,v) in text {bytes+=str(k)+field(8,4)+str(v)}
+            return bytes+str("weight")+field(1,4)+field(1)+field(0,4)+field(0)+String(repeating:"\0",count:64)
+        }
+        let gguf=ggufFile("qwen4exp",["tokenizer.chat_template":"tools tool_calls enable_thinking"])
         try write(library.appendingPathComponent("Qwen4-35B-A3B-Q4.gguf"),gguf)
         let fake=target.appendingPathComponent("basalt")
         try write(fake,server,executable:true)
@@ -448,6 +461,30 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
         try write(draftWeight,weight)
         let manual=Catalog.files([target.path],defaults:false,environment:app.portEnvironment,userHome:home,useIndex:false)
         try check(manual.contains{$0.backend == .splash && $0.splashDraft==draft.path},"manual target missed cached matching draft")
+        let mm=library.appendingPathComponent("mmproj-BF16.gguf")
+        let projector=ggufFile("clip",["clip.vision.projector_type":"qwen3vl_merger"])
+        func pairedGGUF()->LocalModel? {files().first{$0.splashDraft != nil && $0.modelFormat=="GGUF"}}
+        let plain=pairedGGUF()!
+        try check(plain.ggufProjector==nil && plain.capabilities==["文本","工具","思考"],"text fallback dropped template capabilities")
+        for bad in [gguf,ggufFile("clip",["clip.projector_type":"inkling2v"]),
+                    ggufFile("clip",["clip.projector_type":"qwen3vl_merger"],dimension:32),String(projector.dropLast(70))] {
+            try write(mm,bad)
+            try check(pairedGGUF()==plain,"invalid projector")
+        }
+        try write(mm,projector)
+        let second=library.appendingPathComponent("mmproj-F16.gguf")
+        try write(second,projector)
+        try check(pairedGGUF()==plain,"ambiguous projector")
+        try fm.removeItem(at:second)
+        let vision=pairedGGUF()!
+        let draftPath=vision.splashDraft.map{URL(fileURLWithPath:$0).resolvingSymlinksInPath().path}
+        try check(vision.ggufProjector==mm.resolvingSymlinksInPath().path && draftPath==draft.resolvingSymlinksInPath().path &&
+                  vision.capabilities==["文本","视觉","工具","思考"],"vision and draft pairing")
+        try check(plain.refreshingDisplay(from:vision)==plain,"live refresh credited a projector that has not loaded")
+        try fm.removeItem(at:mm)
+        let textOnly=try AppleCLI.resolve(vision,app.portEnvironment,home).0
+        try check(textOnly.ggufProjector==nil && textOnly.capabilities==plain.capabilities,"launch trusted stale projector")
+        try write(mm,projector)
         let root=data.appendingPathComponent("models")
         let dir=root.appendingPathComponent(".resolved/sample")
         let link=root.appendingPathComponent("sample/prepared:Q4")
@@ -457,12 +494,16 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
             try write(dir.appendingPathComponent(part),value)
             components[part]=["bytes":value.utf8.count]
         }
-        let meta:Object=["version":1,"model":"sample/prepared:Q4","target_format":"gguf","files":components]
+        let template="tools tool_calls enable_thinking"
+        try write(dir.appendingPathComponent("tokenizer/chat_template.jinja"),template)
+        components["tokenizer/chat_template.jinja"]=["bytes":template.utf8.count]
+        let meta:Object=["version":1,"model":"sample/prepared:Q4","target_format":"gguf","files":components,"vision_format":"none"]
         try JSONSerialization.data(withJSONObject:meta).write(to:dir.appendingPathComponent("model.json"))
         try fm.createDirectory(at:link.deletingLastPathComponent(),withIntermediateDirectories:true)
         try fm.createSymbolicLink(at:link,withDestinationURL:dir)
         app.models=files()
         try check(app.models.count==4,"missing MLX, GGUF or installed Splash entry")
+        try check(app.models.first{$0.name=="sample/prepared:Q4"}?.capabilities==["文本","工具","思考"],"lost prepared model template")
         let basalt=app.models.first{$0.backend == .basalt}!
         let splash=app.models.first{$0.splashDraft != nil}!
         app.select(basalt)

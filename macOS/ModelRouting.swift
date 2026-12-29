@@ -54,9 +54,20 @@ func localAgentInfo(baseURL:String,models:[Object],routed:Bool)->Object {
     return info
 }
 
+extension LocalModel {
+    func preferredContext(_ preferences:UserDefaults)->Double {
+        let options=contexts
+        let saved=preferences.object(forKey:contextKey) as? Double ?? preferences.double(forKey:"ctx."+id)
+        let prior=name=="qwen4:35b-a3b-dflash2-nvfp4" ? preferences.double(forKey:"context") : 0
+        let preferred=saved>0 ? saved:prior
+        return options.contains(preferred) ? preferred:options[options.count-1]
+    }
+}
+
 // Only public model names cross the wire. Keep the exact catalog identity with
 // each accepted request so a later picker change cannot retarget its usage.
 struct LocalRouting {
+    let revision=UUID()
     let current:LocalModel
     let choices:[LocalModel]
     let nativeChoices:[LocalModel]
@@ -66,14 +77,30 @@ struct LocalRouting {
     private let ambiguousNative:Set<String>
     private let recent:[String]
     var images=[String:ImageOptions]()
-    let prepare:@MainActor (String,Bool,Bool) async -> EngineRoute?
+    let isReady:Bool
+    private let lowMemory:()->Bool
+    private let speed:(LocalModel)->Double?
+    var contextLimit:(LocalModel)->Int?
+    let prepare:@MainActor (LocalModel,Bool,Bool) async throws -> EngineRoute?
     let record:(UsageCount,LocalModel)->Void
 
     private static func modality(_ item:LocalModel)->String {item.isVideo ? "video":item.isImage ? "image":"text"}
     init(current:LocalModel,models:[LocalModel],preferences:UserDefaults,
-         prepare:@escaping @MainActor (String,Bool,Bool) async -> EngineRoute?,
+         isReady:Bool=false,actualContext:Int?=nil,lowMemory:@escaping ()->Bool={false},
+         speed:@escaping (LocalModel)->Double?={_ in nil},
+         prepare:@escaping @MainActor (LocalModel,Bool,Bool) async throws -> EngineRoute?,
          record:@escaping (UsageCount,LocalModel)->Void) {
         self.current=current
+        self.isReady=isReady
+        self.lowMemory=lowMemory
+        self.speed=speed
+        self.contextLimit={ model in
+            if model.id==current.id,let actualContext,actualContext>0 {return actualContext}
+            if model.backend == .mlx || model.backend == .compatible || model.backend == .basalt {
+                return model.serviceContext ?? model.maxContext
+            }
+            return Int(model.preferredContext(preferences)*1024)
+        }
         self.prepare=prepare
         self.record=record
         recent=preferences.stringArray(forKey:"recentEngines") ?? []
@@ -245,16 +272,21 @@ struct LocalRouting {
     private static func chatHistoryInput(_ value:Any?,native:Bool)->Bool {
         guard let messages=value as? [Object],!messages.isEmpty else{return false}
         var calls=Set<String>(),unresolved=Set<String>()
+        // Native Ollama may omit IDs. Each call in this tool batch permits one named result.
+        var nativeCalls=[String:Int]()
         for (index,message) in messages.enumerated() {
             guard let role=message["role"] as? String,nonempty(role) else{return false}
+            if native,role != "tool" {nativeCalls.removeAll()}
             if role=="assistant",nonempty((message["function_call"] as? Object)?["name"]) {continue}
             let value=message["content"]
             let content=messageInput(message,hasNext:index+1<messages.count,native:native)
             if role=="assistant",let tools=message["tool_calls"] as? [Object],!tools.isEmpty {
                 for tool in tools {
-                    let named=nonempty((tool["function"] as? Object)?["name"]) || nonempty((tool["custom"] as? Object)?["name"])
+                    let name=(tool["function"] as? Object)?["name"] as? String
+                    let named=nonempty(name) || nonempty((tool["custom"] as? Object)?["name"])
                     guard let id=tool["id"] as? String,nonempty(id) else {
                         if !named {return false}
+                        if native,tool["id"]==nil || tool["id"] is NSNull,let name,nonempty(name) {nativeCalls[name,default:0]+=1}
                         continue
                     }
                     calls.insert(id)
@@ -267,6 +299,15 @@ struct LocalRouting {
                 unresolved.remove(id)
                 if value is String {continue} // A matched result may be empty.
             }
+            if native,role=="tool",message["tool_call_id"]==nil || message["tool_call_id"] is NSNull,
+               let name=message["tool_name"] as? String,let count=nativeCalls[name],count>0 {
+                nativeCalls[name]=count-1
+                let images=message["images"]
+                if value is String,images==nil || images is NSNull || (images as? [Any])?.isEmpty==true {continue}
+            }
+            // A refusal can replace assistant text in history, never the new request.
+            if !native,role=="assistant",index+1<messages.count,nonempty(message["refusal"]),
+               value==nil || value is NSNull || value is String,message["images"]==nil || message["images"] is NSNull {continue}
             if !content {return false}
         }
         return unresolved.isEmpty
@@ -336,7 +377,7 @@ struct LocalRouting {
         }
     }
 
-    private static func usesReasoning(_ body:Object)->Bool {
+    static func usesReasoning(_ body:Object)->Bool {
         let reasoning=body["reasoning"] as? Object,template=body["chat_template_kwargs"] as? Object
         let effort=firstValue(body["reasoning_effort"],reasoning?["effort"],body["think"],
                               body["enable_thinking"],template?["enable_thinking"],template?["reasoning_effort"])
@@ -353,7 +394,123 @@ struct LocalRouting {
         return budget>0
     }
 
-    func target(_ id:String?,route:String,body:Object)throws->LocalModel {
+    // Estimate only the text budget. Inline media is not text and a completion
+    // batch needs room for its longest prompt, not the sum of all prompts.
+    private static func contextDemand(_ body:Object,route:String)->(needed:Int,continuation:Bool) {
+        func bytes(_ value:Any?)->Int {(value as? String)?.utf8.count ?? 0}
+        func text(_ value:Any?)->Int {
+            guard let parts=value as? [Object] else{return bytes(value)}
+            return parts.reduce(0){$0+bytes($1["text"])+bytes($1["refusal"])}
+        }
+        func schema(_ value:Any?)->Int {
+            guard let value,value is [Any] || value is Object else{return 0}
+            return (try? JSONSerialization.data(withJSONObject:value,options:.withoutEscapingSlashes))?.count ?? 0
+        }
+        let native=route.hasPrefix("/api/")
+        var input=bytes(body["system"])+bytes(body["instructions"])+schema(body["tools"])+schema(body["functions"])
+        input+=schema(body["response_format"])+schema((body["text"] as? Object)?["format"])
+        // Count an inline Ollama schema, not its plain "json" flag.
+        if native {input+=schema(body["format"])}
+        if route=="/api/generate" {input+=bytes(body["template"])}
+        var continuation=route=="/v1/responses" && nonempty(body["previous_response_id"])
+        if route=="/api/generate" || route=="/v1/completions" {
+            var longest=bytes(body["prompt"])
+            if let batch=body["prompt"] as? [Any] {
+                if batch.first is NSNumber {longest=batch.count*3}
+                else {
+                    for prompt in batch {
+                        longest=max(longest,((prompt as? [Any])?.count ?? 0)*3,bytes(prompt))
+                    }
+                }
+            }
+            input+=longest+bytes(body["suffix"])
+            if route=="/api/generate",let tokens=body["context"] as? [Any],!tokens.isEmpty {
+                input+=tokens.count*3
+                continuation=true
+            }
+        }else {
+            if route=="/v1/responses",let prompt=body["prompt"] as? Object,nonempty(prompt["id"]),
+               let variables=prompt["variables"] as? Object {
+                for v in variables.values {input+=text(v)+bytes((v as? Object)?["text"])}
+            }
+            let messages=body[route=="/v1/responses" ? "input":"messages"]
+            input+=bytes(messages)
+            for m in messages as? [Object] ?? [] {
+                input+=12+text(m["content"])+text(m["output"])+bytes(m["text"])+bytes(m["arguments"])
+                input+=text(m["input"])+bytes(m["refusal"])+schema(m["tool_calls"])+schema(m["function_call"])
+                if m["role"] as? String=="assistant" {
+                    input+=bytes(m["reasoning_content"])+bytes(m["thinking"])+text(m["reasoning"])
+                }
+                if route=="/v1/responses",m["type"] as? String=="reasoning" {input+=text(m["summary"])}
+                if ["assistant","tool","function"].contains(m["role"] as? String ?? "") || toolOutput(m["type"] as? String) {continuation=true}
+            }
+        }
+        let options=native ? body["options"] as? Object:nil
+        let output=native ? options?["num_predict"]:firstValue(body["max_completion_tokens"],body["max_output_tokens"],body["max_tokens"])
+        let requested=Catalog.tokenLimit([options?["num_ctx"]]) ?? 0
+        return (max(requested,(input+2)/3+(Catalog.tokenLimit([output]) ?? 0)),continuation)
+    }
+
+    private func preferred(_ matches:[LocalModel])throws->LocalModel {
+        guard let first=matches.first else{throw Rejection.route}
+        if first.id==current.id {return first}
+        for key in recent {
+            if let item=matches.first(where:{$0.id==key}) {return item}
+        }
+        return first
+    }
+
+    private func adaptiveChoice(_ models:[LocalModel],demand:(needed:Int,continuation:Bool)?,low:Bool,reason:Bool,excluding failedID:String?)throws->LocalModel {
+        var candidates=models
+        if let demand {
+            var fit=[LocalModel](),possible=[LocalModel]()
+            for model in models {
+                if let limit=contextLimit(model),limit>0 {
+                    guard limit>=demand.needed else{continue}
+                    fit.append(model)
+                }
+                possible.append(model)
+            }
+            if !fit.isEmpty && demand.needed>8192 {candidates=fit}
+            else if !possible.isEmpty {candidates=possible}
+            else {
+                guard failedID==nil else{throw Rejection.route}
+                return try preferred(models)
+            }
+        }
+        if reason {
+            let capable=candidates.filter{$0.capabilityLabels.contains("思考")}
+            if !capable.isEmpty {candidates=capable}
+        }
+        if let failedID {candidates.removeAll{$0.id==failedID}}
+        let first=try preferred(candidates)
+        if candidates.count<2 || demand?.continuation==true {return first}
+        if low {
+            // On-disk weights are a relative hint, never a RAM requirement.
+            let light=candidates.reduce(first){$1.size>0 && $1.size<$0.size ? $1:$0}
+            return Double(light.size)<=Double(first.size)*0.75 ? light:first
+        }
+        if isReady && first.id==current.id {return first}
+        guard let baseline=speed(first),baseline>0 else{return first}
+        var best=first,rate=baseline
+        for model in candidates where model.id != first.id {
+            if let value=speed(model),value>rate {best=model;rate=value}
+        }
+        return rate>=baseline*1.3 ? best:first
+    }
+
+    func queuedModel(_ item:LocalModel,route:String)throws->LocalModel {
+        let candidates=route.hasPrefix("/api/") ? nativeChoices:named(item.name)
+        guard let fresh=candidates.first(where:{$0.id==item.id}),
+              fresh.matchesSource(of:item),fresh.usageID==item.usageID else{throw Rejection.unavailable}
+        return fresh
+    }
+
+    func target(_ id:String?,route:String,body:Object,excluding failedID:String?=nil,owner:((LocalModel)->Bool)?=nil,
+                queued:LocalModel?=nil)throws->LocalModel {
+        if failedID != nil && (id != LANAccess.alias || body["text_model"] != nil || body["image_model"] != nil || body["video_model"] != nil) {
+            throw Rejection.route
+        }
         let image=ImageOptions.isMedia(route),video=route==ImageOptions.video
         guard body[video ? "image_model":"video_model"]==nil else{throw Rejection.bad}
         if let requested=body["text_model"] {
@@ -386,12 +543,31 @@ struct LocalRouting {
             }
             let inputs=image ? Set<String>():Self.chatInputs(body,route:route)
             let tools = !image && Self.usesTools(body),reason = !image && Self.usesReasoning(body)
-            // Prefer the current model without walking the catalog for every request.
-            if accepts(current) {
-                if inputs.isEmpty && !tools && !reason {return current}
-                let caps=current.capabilityLabels
+            let adaptive=id==LANAccess.alias && (image || Self.canActivate(body,route:route))
+            if !adaptive,failedID != nil {throw Rejection.route}
+            let demand=adaptive && !image ? Self.contextDemand(body,route:route):nil
+            // Native references and token IDs are meaningful only to the original engine.
+            if owner != nil || (route=="/v1/responses" && Self.nonempty(body["previous_response_id"])) ||
+                (route=="/api/generate" && (body["context"] as? [Any])?.isEmpty==false) {
+                guard failedID==nil else{throw Rejection.route}
+                let choices=candidates.filter(accepts)
+                let original=try preferred(owner.map{choices.filter($0)} ?? choices)
+                let caps=original.capabilityLabels
+                guard inputs.isSubset(of:caps) || Self.inputLabels.isDisjoint(with:caps) else{throw Rejection.route}
+                if let demand,let limit=contextLimit(original),limit>0,demand.needed>limit {throw Rejection.route}
+                return original
+            }
+            let low=adaptive && lowMemory()
+            // Keep the admitted target while it still fits, even if another request just switched engines.
+            let preferredItem=queued ?? current
+            if failedID==nil,accepts(preferredItem) {
+                let caps=preferredItem.capabilityLabels
                 if inputs.isSubset(of:caps) && (!tools || caps.contains("工具")) &&
-                    (!reason || caps.contains("思考")) {return current}
+                    (!reason || caps.contains("思考")) {
+                    if !adaptive {return preferredItem}
+                    let fits=demand.map{$0.needed <= (contextLimit(preferredItem) ?? 8192)} ?? true
+                    if fits && (queued != nil || demand?.continuation==true || (isReady && !low)) {return preferredItem}
+                }
             }
             var matches=candidates.filter(accepts)
             if !inputs.isEmpty {
@@ -403,16 +579,14 @@ struct LocalRouting {
                 let capable=matches.filter{$0.capabilityLabels.contains("工具")}
                 if !capable.isEmpty {matches=capable}
             }
+            if adaptive {
+                return try adaptiveChoice(matches,demand:demand,low:low,reason:reason,excluding:failedID)
+            }
             if reason {
                 let capable=matches.filter{$0.capabilityLabels.contains("思考")}
                 if !capable.isEmpty {matches=capable}
             }
-            if matches.first?.id==current.id {return current}
-            for key in recent {
-                if let item=matches.first(where:{$0.id==key}) {return item}
-            }
-            guard let first=matches.first else{throw Rejection.route}
-            return first
+            return try preferred(matches)
         }
         guard let id else{return current}
         guard !id.isEmpty else{throw Rejection.route}

@@ -41,6 +41,88 @@ function preferred(state,choices) {
     }
     return choices[0];
 }
+
+// A routing estimate only. Count the longest prompt in a batch and never
+// charge inline media bytes as text or change the engine's token budget.
+function contextDemand(route,body) {
+    const bytes=v=>typeof v==='string' ? Buffer.byteLength(v):0;
+    const text=v=>Array.isArray(v) ? v.reduce((n,p)=>n+bytes(p?.text)+bytes(p?.refusal),0):bytes(v);
+    const schema=v=>v && typeof v==='object' ? bytes(JSON.stringify(v)):0;
+    const native=route.startsWith('/api/');
+    let input=bytes(body.system)+bytes(body.instructions)+schema(body.tools)+schema(body.functions)+
+        schema(body.response_format)+schema(body.text?.format);
+    // Native Ollama uses format for an inline schema. A plain "json" flag costs no prompt text.
+    if (native) input+=schema(body.format);
+    if (route==='/api/generate') input+=bytes(body.template);
+    let continuation=route==='/v1/responses' && nonempty(body.previous_response_id);
+    if (route==='/api/generate' || route==='/v1/completions') {
+        let longest=bytes(body.prompt);
+        if (Array.isArray(body.prompt)) {
+            if (typeof body.prompt[0]==='number') longest=body.prompt.length*3;
+            else for (const p of body.prompt) longest=Math.max(longest,Array.isArray(p)? p.length*3:bytes(p));
+        }
+        input+=longest+bytes(body.suffix);
+        if (route==='/api/generate' && Array.isArray(body.context) && body.context.length) {
+            input+=body.context.length*3;
+            continuation=true;
+        }
+    } else {
+        const vars=route==='/v1/responses' && nonempty(body.prompt?.id) && body.prompt.variables;
+        if (vars && typeof vars==='object' && !Array.isArray(vars)) {
+            for (const v of Object.values(vars)) input+=text(v)+bytes(v?.text);
+        }
+        const messages=route==='/v1/responses' ? body.input:body.messages;
+        input+=bytes(messages);
+        if (Array.isArray(messages)) for (const m of messages) {
+            input+=12+text(m?.content)+text(m?.output)+text(m?.input)+bytes(m?.text)+bytes(m?.arguments)+bytes(m?.refusal)+
+                schema(m?.tool_calls)+schema(m?.function_call);
+            if (m?.role==='assistant') input+=bytes(m.reasoning_content)+bytes(m.thinking)+text(m.reasoning);
+            if (route==='/v1/responses' && m?.type==='reasoning') input+=text(m.summary);
+            if (['assistant','tool','function'].includes(m?.role) || toolOutput(m?.type)) continuation=true;
+        }
+    }
+    const output=native ? body.options?.num_predict:body.max_completion_tokens??body.max_output_tokens??body.max_tokens;
+    const floor=native && validLimit(body.options?.num_ctx) ? body.options.num_ctx:0;
+    return {needed:Math.max(floor,Math.ceil(input/3)+(validLimit(output)?output:0)),continuation};
+}
+
+function adaptiveChoice(state,choices,demand,low,excludedID,reason) {
+    if (demand) {
+        const fit=[],possible=[];
+        for (const m of choices) {
+            const capacity=state.contextLimit?.(m) ?? m.maxContext;
+            if (validLimit(capacity)) {
+                if (capacity<demand.needed) continue;
+                fit.push(m);
+            }
+            possible.push(m);
+        }
+        // A missing limit is not proof of a mismatch. Prefer known capacity
+        // for long requests, without displacing a live service on short ones.
+        if (fit.length && demand.needed>8192) choices=fit;
+        else if (possible.length) choices=possible;
+        else return excludedID===undefined ? preferred(state,choices):undefined;
+    }
+    if (reason && choices.some(thinking)) choices=choices.filter(thinking);
+    if (excludedID!==undefined) choices=choices.filter(m=>m.id!==excludedID);
+    const first=preferred(state,choices);
+    if (choices.length<2 || demand?.continuation) return first;
+    if (low) {
+        // On-disk weights are a relative hint, never a RAM requirement.
+        const light=choices.reduce((a,m)=>m.size>0 && m.size<a.size ? m:a,first);
+        return light.size<=first.size*0.75 ? light:first;
+    }
+    if ((first===state.selected && state.ready) || !state.speed) return first;
+    const baseline=state.speed(first);
+    if (!(baseline>0)) return first;
+    let best=first,rate=baseline;
+    for (const m of choices) {
+        if (m===first) continue;
+        const speed=state.speed(m);
+        if (speed>rate) {best=m;rate=speed;}
+    }
+    return rate>=baseline*1.3 ? best:first;
+}
 // Older catalogs may store capability aliases instead of the picker's labels.
 const supports=(m,label)=>!images.enabled(m) && Array.isArray(m.capabilities) &&
     m.capabilities.some(value=>value===label || typeof value==='string' && capabilityLabel(value)===label);
@@ -149,15 +231,20 @@ function messageInput(m,hasNext,native=false) {
 function chatHistoryInput(messages,native) {
     if (!Array.isArray(messages) || !messages.length) return false;
     const calls=new Set(),unresolved=new Set();
+    // Native Ollama may omit IDs. Each call in this tool batch permits one named result.
+    const nativeCalls=new Map();
     for (const [index,m] of messages.entries()) {
         if (!nonempty(m?.role)) return false;
+        if (native && m.role!=='tool') nativeCalls.clear();
         if (m.role==='assistant' && nonempty(m.function_call?.name)) continue;
         const content=messageInput(m,index+1<messages.length,native);
         if (m.role==='assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
             for (const tool of m.tool_calls) {
-                const named=nonempty(tool?.function?.name) || nonempty(tool?.custom?.name);
+                const name=tool?.function?.name;
+                const named=nonempty(name) || nonempty(tool?.custom?.name);
                 if (!nonempty(tool?.id)) {
                     if (!named) return false;
+                    if (native && tool.id==null && nonempty(name)) nativeCalls.set(name,(nativeCalls.get(name) || 0)+1);
                     continue;
                 }
                 calls.add(tool.id);
@@ -170,6 +257,13 @@ function chatHistoryInput(messages,native) {
             unresolved.delete(m.tool_call_id);
             if (typeof m.content==='string') continue; // A matched result may be empty.
         }
+        if (native && m.role==='tool' && m.tool_call_id==null && nativeCalls.get(m.tool_name)) {
+            nativeCalls.set(m.tool_name,nativeCalls.get(m.tool_name)-1);
+            if (typeof m.content==='string' && (m.images==null || Array.isArray(m.images) && !m.images.length)) continue;
+        }
+        // A refusal can replace assistant text in history, never the new request.
+        if (!native && m.role==='assistant' && index+1<messages.length && nonempty(m.refusal) &&
+            (m.content==null || typeof m.content==='string') && m.images==null) continue;
         if (!content) return false;
     }
     return unresolved.size===0;
@@ -270,12 +364,19 @@ function namedImage(models,id) {
     // A distinct display alias must not bypass a duplicate public model ID.
     if (target && !models.some(m=>m!==target && m.name===target.name)) return target;
 }
-function localTarget(state,route,body) {
+function matchesSource(fresh,item) {
+    return fresh.backend===item.backend && fresh.name===item.name && fresh.path===item.path &&
+        fresh.servicePort===item.servicePort && fresh.owner===item.owner && fresh.apiEngine===item.apiEngine &&
+        fresh.digest===item.digest && fresh.manifest?.digest===item.manifest?.digest && fresh.manifest?.file===item.manifest?.file &&
+        fresh.imageMode===item.imageMode && fresh.imagePipeline===item.imagePipeline && (item.size===0 || fresh.size===item.size);
+}
+function localTarget(state,route,body,excludedID,owner,queued) {
     const {selected,one,instance,ready}=state;
     const native=route.startsWith('/api/'),image=images.routes.includes(route);
     const video=route===images.videoRoute;
     const compatible=m=>(!native || ollama(m)) && image===images.enabled(m) && video===images.video(m);
     const id=Object.hasOwn(body,'model') ? body.model:body.name;
+    if (excludedID!==undefined && (body.model!==alias || ['text_model','image_model','video_model'].some(k=>Object.hasOwn(body,k)))) return;
     // OpenCode converts aspect ratios to multiples of 16. Align
     // One requests without expanding the supported range.
     if (image && !video && body.model===alias && typeof body.size==='string') {
@@ -322,9 +423,31 @@ function localTarget(state,route,body) {
         };
         const inputs=image ? []:chatInputs(route,body),tools=!image && usesTools(body),reason=!image && usesReasoning(body);
         const supportsInputs=m=>inputs.every(label=>supports(m,label));
-        // The current selection already resolves duplicate names and has first priority.
-        if (selected && accepts(selected) && supportsInputs(selected) &&
-            (!tools || toolModel(selected)) && (!reason || thinking(selected))) return selected;
+        const adaptive=id===alias && route!=='/api/show' && (image || mayWake(route,body));
+        if (!adaptive && excludedID!==undefined) return;
+        const demand=adaptive && !image ? contextDemand(route,body):null;
+        // Native references and token IDs are meaningful only to the original engine.
+        if (owner || route==='/v1/responses' && nonempty(body.previous_response_id) ||
+            route==='/api/generate' && Array.isArray(body.context) && body.context.length) {
+            if (excludedID!==undefined) return;
+            const choices=localChoices(state,native).filter(accepts);
+            const original=owner ? choices.find(owner):preferred(state,choices);
+            if (!original || !supportsInputs(original) && !unreportedInputs(original)) return;
+            const limit=state.contextLimit?.(original) ?? original.maxContext;
+            if (validLimit(limit) && demand?.needed>limit) return;
+            return original;
+        }
+        const low=adaptive && state.lowMemory?.();
+        // Keep an admitted target if it still fits, even after another stream switched models.
+        if (queued && !localChoices(state,native).includes(queued)) return;
+        const preferredItem=queued ?? (excludedID===undefined ? selected:undefined);
+        if (preferredItem && accepts(preferredItem) && supportsInputs(preferredItem) &&
+            (!tools || toolModel(preferredItem)) && (!reason || thinking(preferredItem))) {
+            if (!adaptive) return preferredItem;
+            const limit=state.contextLimit?.(preferredItem) ?? preferredItem.maxContext;
+            const fits=!demand || demand.needed<=(validLimit(limit) ? limit:8192);
+            if (fits && (queued || demand?.continuation || (ready && !low))) return preferredItem;
+        }
         let candidates=localChoices(state,native).filter(accepts);
         if (inputs.length) {
             const known=candidates.filter(supportsInputs);
@@ -333,6 +456,7 @@ function localTarget(state,route,body) {
         }
         // Keep input and tool constraints ahead of an optional reasoning preference.
         if (tools && candidates.some(toolModel)) candidates=candidates.filter(toolModel);
+        if (adaptive) return adaptiveChoice(state,candidates,demand,low,excludedID,reason);
         if (reason && candidates.some(thinking)) candidates=candidates.filter(thinking);
         return preferred(state,candidates);
     }
@@ -357,4 +481,4 @@ function localTarget(state,route,body) {
     if (alternate) return localChoices(state,native).find(m=>ollama(m) && m.name===alternate);
 }
 
-module.exports={alias,ollama,vision,modelInfo,localCatalog,localTarget,mayWake,Invalid,requireValid};
+module.exports={alias,ollama,vision,modelInfo,localCatalog,localTarget,matchesSource,mayWake,usesReasoning,Invalid,requireValid};

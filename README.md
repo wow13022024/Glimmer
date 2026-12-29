@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.7/Glimmer-v1.1.7-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.7/Glimmer-v1.1.7-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.7">v1.1.7 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.8/Glimmer-v1.1.8-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.8/Glimmer-v1.1.8-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.8">v1.1.8 发布说明</a>
 </p>
 
 <p align="center">
@@ -24,10 +24,10 @@
 
 ## 主要功能
 
-- **模型管理**　自动查找本机模型和可用引擎。按图标区分对话、图片和视频模型，按名称、量化格式或能力筛选。
+- **模型管理**　自动查找本机模型和可用引擎。按名称、量化格式或能力筛选，给兼容的 GGUF 模型自动匹配视觉投影文件。
 - **本地创作**　用对话模型写分镜，用图片模型生成或编辑画面，再把图片作为首帧生成短视频。
-- **Glimmer One**　客户端用同一个模型 ID 发起请求，Glimmer 根据任务自动切换到合适的模型。
-- **局域网共享**　可以只共享指定模型，也可以让已授权的设备通过 Glimmer One 调用不同模型。
+- **Glimmer One**　用同一个模型 ID 处理对话、图片和视频请求。Glimmer 会结合任务、上下文长度和可用内存选择模型。
+- **局域网共享**　用访问密钥共享单个模型或 Glimmer One，支持让客户端指定 JSON 输出格式。
 - **用量统计**　按模型查看用量和生成速度，分别统计本机与局域网设备的调用。
 - **智能休眠**　让空闲的模型释放内存，收到新请求时自动唤醒。
 
@@ -49,7 +49,7 @@
 
 移动模型或安装新引擎后，点击模型名右侧的刷新按钮即可更新列表和技术标签。运行中也能刷新，当前对话和共享连接会保留。模型放在其他位置时，可以直接添加目录。
 
-Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio、Strata 等管理的模型。能否运行取决于模型文件、可用内存和引擎兼容性。
+Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio、Strata 等管理的模型。要通过对话 API 读图，请将配套的 `mmproj` 文件放在兼容的 GGUF 模型旁，刷新列表后重新启动模型。
 
 [扫描范围](使用说明.md#扫描模型) · [引擎与平台支持](使用说明.md#新增引擎的接入方式) · [接管已运行的模型](使用说明.md#接管已运行的模型) · [手动接入本机服务](使用说明.md#接入其他本机引擎)
 
@@ -58,7 +58,7 @@ Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio�
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.7)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.7/SHA256SUMS.txt)。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.8)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.8/SHA256SUMS.txt)。
 
 1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
@@ -66,11 +66,11 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ## 功能截图
 
-以下截图来自 Glimmer 1.1.7 的 macOS 界面，使用演示数据。
+以下截图来自 Glimmer 1.1.8 的 macOS 界面，使用演示数据。
 
 ### 选择模型与设置参数
 
-通过引擎和量化标签区分[同名模型](docs/screenshots/picker-variants.png)，处理长文档时可在「模型参数」中将上下文调至 64 K。
+通过引擎和量化标签区分[同名模型](docs/screenshots/picker-variants.png)，再按文档长度选择上下文，例如将支持长文本的 Qwen4 调至 64 K。
 
 <p align="center">
   <img src="docs/screenshots/picker.png" width="45%" alt="按图标和能力标签选择对话、图片或视频模型">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="对话模型的参数设置，当前上下文为 64 K">
@@ -97,11 +97,11 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
   <img src="docs/screenshots/chat.png" width="40%" alt="使用 Qwen4 在本地对话中修改短片的开场白">&emsp;<img src="docs/screenshots/video-chat.png" width="40%" alt="使用 LTX-2.5，把光环图片作为首帧并描述运动方式">
 </p>
 
-本次运行期间，每个模型都会保留自己的对话和草稿，切换回来即可继续。**清空对话或退出软件前，请另存需要的图片和视频。** [对话与文件保留规则](使用说明.md#对话和草稿会保留多久)
+本次运行期间，每个模型都会保留自己的对话和草稿，切换回来即可继续。确认同名模型的权重已更换后，Glimmer 会将新旧对话分开保存。**[清空对话](docs/screenshots/chat-clear.png)或退出软件前，请另存需要的图片和视频。** [对话与文件保留规则](使用说明.md#对话和草稿会保留多久)
 
 ## Glimmer One
 
-在 OpenCode 等客户端里，选择 `Glimmer One` 就能用同一个模型 ID 完成对话、生成图片和制作短视频。Glimmer 会根据请求切换模型。想固定使用某个模型，也可以把它的原始 ID 和 `Glimmer One` 放在同一组，共用本机 API 地址。
+在 OpenCode 等客户端中，`Glimmer One` 可以作为固定的模型 ID。支持图片和视频接口的客户端还能先让对话模型写分镜，再调用图片接口生成首帧，用视频接口制作短片。带上完整对话继续改稿时，Glimmer 会优先切回最近用过的兼容对话模型。
 
 1. 在「功能 → 设置」中开启 **Glimmer One**。
 2. 从「功能 → 网络共享」复制「本机 API」或「网络 API」。**本机使用无需开启共享，也无需访问密钥。**
@@ -111,26 +111,28 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
   <img src="docs/screenshots/mac-settings.png" width="45%" alt="在设置中开启 Glimmer One">&emsp;<img src="docs/screenshots/unified.png" width="45%" alt="从网络共享复制本机或网络 API 地址和 Glimmer One 模型 ID">
 </p>
 
-**本机接入**　只要 Glimmer 在后台运行，客户端就能通过请求启动或唤醒模型。生成图片和视频需要客户端支持相应的接口。[配置 OpenCode 等客户端](使用说明.md#agent-连接检查)
+**自动选模**　Glimmer 会先筛选能完成任务的模型，优先沿用已就绪的模型。需要加载时，还会参考内存压力和历史速度。如果自动选择的模型启动失败，符合条件的请求可改用一个兼容模型。指定模型或引用历史回复时不会改派，已经发给引擎的生成请求也不会重复发送。
+
+**本机接入**　Glimmer 在后台运行时，客户端发来请求就能唤醒模型。想固定使用某个模型，可以把它的原始 ID 和 `Glimmer One` 放在同一组，共用本机 API 地址。[配置 OpenCode 等客户端](使用说明.md#agent-连接检查)
 
 <details>
 <summary>各类任务的 API 地址与选模参数</summary>
 
 | 任务 | 在 Base URL 后追加 | 模型选择 |
 | :--- | :--- | :--- |
-| 对话、读图与工具调用 | `/chat/completions` | 优先匹配输入类型，再考虑工具与思考能力，可用 `text_model` 指定 |
+| 对话、读图与工具调用 | `/chat/completions` | 按输入类型、上下文和所需能力选择，可用 `text_model` 指定 |
 | 生成图片 | `/images/generations` | 自动选择文生图模型，可用 `image_model` 指定 |
-| 编辑图片 | `/images/edits` | 根据编辑能力和参考图数量筛选 |
+| 编辑图片 | `/images/edits` | 根据编辑能力和参考图数量筛选，可用 `image_model` 指定 |
 | 生成短视频 | `/videos/generations` | 自动选择视频模型，可用 `video_model` 指定 |
 
-通过 `GET /v1/models` 查询可用模型及其能力。同一 ID 对应多类模型时，可从 `variants` 读取各自的名称、特性和选模参数。
+通过本机 `GET /v1/models` 查询可用模型及其能力。局域网只列出获准共享的模型 ID。同一 ID 对应多类模型时，可从 `variants` 读取各自的名称、特性和选模参数。
 
 </details>
 
 **局域网共享**　打开「启用共享」后，其他设备可通过「网络 API」和访问密钥连接。如需[只共享一个模型](docs/screenshots/share.png)，请关闭 Glimmer One，改用该模型的原始 ID。两种模式的网络地址和密钥相互独立。
 
 > [!IMPORTANT]
-> 共享默认关闭，使用明文 HTTP，请只在可信局域网内开启。持有 One 密钥的设备可以请求主机加载未单独共享的模型。替换同名 Ollama 模型前，请先关闭共享并清空当前对话。
+> 共享默认关闭，使用明文 HTTP，请只在可信局域网内开启。持有 One 密钥的设备可以请求主机加载未单独共享的模型。更换同名模型前请先关闭共享，刷新并核对模型后再开启。
 
 [配置 OpenCode 生图](使用说明.md#在-opencode-中生成图片) · [Agent 连接检查](使用说明.md#agent-连接检查) · [图像 API](使用说明.md#图像-api) · [视频 API](使用说明.md#视频-api) · [端口同步](使用说明.md#端口与-opencode-同步) · [局域网权限](使用说明.md#局域网设备)
 
@@ -159,7 +161,7 @@ Glimmer 支持开机自启、自动加载上次选择的模型和自动检查更
 在「功能」中管理网络共享和查看用量。「关于软件」提供版本信息、项目地址、意见反馈和「请我喝茶」入口。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.7，包含项目地址、意见反馈和请我喝茶">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.8，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发

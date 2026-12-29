@@ -180,8 +180,17 @@ import SQLite3
         precondition(remaining.count==1 && remaining.first?.id==distinct.id)
         let ambiguous=Catalog.merge([file],["models":[first,service(15102,fingerprint)]],nil)
         precondition(ambiguous.count==3 && Set(ambiguous.map(\.usageID)).count==3)
-        let studios=Catalog.merge([],nil,["models":[15101,15102].map{["key":"same","type":"llm","servicePort":$0] as Object}])
+        let twoPorts:Object=["models":[15101,15102].map{["key":"same","type":"llm","servicePort":$0] as Object}]
+        let studios=Catalog.merge([],nil,twoPorts)
         precondition(studios.count==2 && Set(studios.map(\.id)).count==2)
+        let original=LocalModel(backend:.studio,name:"same",servicePort:15102)
+        var split=[original]
+        for _ in 0..<2 {
+            split=Catalog.merge([],nil,twoPorts,previous:split)
+            split=try JSONDecoder().decode([LocalModel].self,from:JSONEncoder().encode(split))
+            precondition(split.count==2 && Set(split.map(\.usageID)).count==2)
+            precondition(split.first(where:{$0.servicePort==15102})?.usageID==original.usageID)
+        }
         let cloud:Object=["name":"cloud:cloud","servicePort":13000]
         let byModel:Object=["model":file.name,"servicePort":15101,"size":file.size,"digest":fingerprint,
                             "remote_host":NSNull(),"capabilities":["COMPLETION"]]
@@ -204,6 +213,9 @@ import SQLite3
         let duplicates=endpoints(apiModels)
         precondition(duplicates.allSatisfy{$0.separateService==true} && Set(duplicates.map(\.usageID)).count==2)
         precondition(endpoints([apiModels[0]],previous:duplicates)[0].id==duplicates.first{$0.servicePort==15101}?.id)
+        let pinned=endpoints(apiModels,previous:[moved])
+        precondition(pinned.first(where:{$0.servicePort==15102})?.usageID==moved.usageID)
+        precondition(Set(pinned.map(\.usageID)).count==2 && endpoints(apiModels,previous:pinned)==pinned)
         let manual=Catalog.merge([],nil,nil,["models":apiModels])
         precondition(manual[0].id != manual[1].id && manual.allSatisfy{$0.apiEngine==nil})
         let slug="qwen4-35b-a3b-ud-q4_k_xl"
@@ -506,7 +518,39 @@ import SQLite3
         precondition(manual.preferences.array(forKey:"apiPorts") as? [Int]==[ports[0]])
         print("OpenCode upstream restoration and stale native API port replacement OK")
     }
+    @MainActor static func checkServiceChats() {
+        let m=Model()
+        func studio(_ size:Int,_ port:Int=18511,_ digest:String?=nil)->LocalModel {
+            var row:Object=["key":"Orbit-7B","type":"llm","servicePort":port,"size_bytes":size,
+                            "quantization":["name":size==1500 ? "Q4_K_M":"Q8_0"]]
+            if let digest {row["digest"]=digest}
+            return Catalog.serviceModels(.studio,["models":[row]])[0]
+        }
+        let q4=studio(1500),q8=studio(2700)
+        precondition(q4.id==q8.id && q4.conversationID != q8.conversationID)
+        m.apply(q4)
+        m.draft="private"
+        m.turns=[["role":"user","content":"first"]]
+        m.apply(q8)
+        precondition(m.turns.isEmpty && m.draft.isEmpty)
+        m.draft="new"
+        m.apply(studio(1500,18512))
+        precondition(m.turns.isEmpty && m.draft.isEmpty)
+        m.apply(q4)
+        precondition(m.draft=="private" && m.turns.first?["content"]=="first")
+        let a=studio(1500,18511,String(repeating:"a",count:64))
+        m.apply(a)
+        precondition(m.draft=="private" && m.turns.first?["content"]=="first")
+        m.apply(studio(1500,18511,String(repeating:"b",count:64)))
+        precondition(m.turns.isEmpty && m.draft.isEmpty)
+        m.apply(q8)
+        precondition(m.draft=="new")
+        m.apply(a)
+        precondition(m.draft=="private")
+        print("LM Studio replacement, independent ports, verified digest and drafts OK")
+    }
     @MainActor static func main()async throws {
+        checkServiceChats()
         let retry=Model()
         retry.showNotice("未找到 llama.cpp， 请检查 MLX-LM 环境。")
         precondition(retry.notice?.text=="未找到 llama.cpp 请检查 MLX-LM 环境")
@@ -747,6 +791,63 @@ import SQLite3
         try fm.removeItem(at:unrelated)
         m.scan();try await wait{!m.scanning}
         precondition(!m.models.contains{$0.name=="added-later" || $0.name=="auto-test"})
+        // First evidence can arrive after stop, or while looking at another model.
+        let provisional=Model()
+        provisional.portHome=signals.appendingPathComponent(".conversation-home")
+        provisional.portEnvironment=["GLIMMER_API_PORTS":String(api.servicePort!)]
+        func rescan()async throws {
+            provisional.scan(observeRunning:false)
+            try await wait{!provisional.scanning}
+        }
+        let sparse=signals.appendingPathComponent("api-sparse")
+        let verified=signals.appendingPathComponent("api-verified")
+        let replaced=signals.appendingPathComponent("api-replaced")
+        try Data().write(to:sparse)
+        try await rescan()
+        provisional.apply(provisional.models.first{$0.id==api.id}!)
+        provisional.draft="offline"
+        provisional.turns=[["role":"user","content":"earlier"]]
+        try fm.removeItem(at:sparse)
+        try await rescan()
+        precondition(provisional.draft=="offline" && provisional.selected?.size==1000000)
+        provisional.apply(initial)
+        try Data().write(to:verified)
+        try await rescan()
+        try Data().write(to:sparse)
+        try await rescan()
+        provisional.apply(provisional.models.first{$0.id==api.id})
+        precondition(provisional.draft=="offline" && provisional.turns.first?["content"]=="earlier")
+        try fm.removeItem(at:sparse)
+        try Data().write(to:replaced)
+        try await rescan()
+        precondition(provisional.draft.isEmpty && provisional.turns.isEmpty)
+        try fm.removeItem(at:replaced)
+        try await rescan()
+        precondition(provisional.draft=="offline" && provisional.turns.first?["content"]=="earlier")
+        try fm.removeItem(at:verified)
+        print("Offline service refresh retains provisional drafts across sparse and unselected scans OK")
+        let studioInstance=signals.appendingPathComponent("studio-instance")
+        let studioReplaced=signals.appendingPathComponent("studio-replaced")
+        let studioOther=signals.appendingPathComponent("studio-other")
+        try Data().write(to:studioInstance)
+        provisional.portEnvironment=["LM_STUDIO_PORT":String(studioPort)]
+        try await rescan()
+        provisional.apply(provisional.models.first{$0.backend == .studio && $0.servicePort==studioPort}!)
+        provisional.start()
+        try await wait{provisional.phase == .ready}
+        precondition(provisional.borrowed && provisional.actualContext==4096)
+        provisional.draft="first"
+        try Data().write(to:studioOther)
+        try Data().write(to:studioReplaced)
+        try await rescan()
+        precondition(provisional.selected?.size==1500 && provisional.draft=="first")
+        try fm.removeItem(at:studioOther)
+        try await rescan()
+        precondition(provisional.selected?.size==2700 && provisional.actualContext==2048 && provisional.draft.isEmpty)
+        provisional.stop()
+        try await wait{provisional.phase == .off}
+        for marker in [studioReplaced,studioInstance] {try fm.removeItem(at:marker)}
+        print("Live Studio replacement follows the connected instance only OK")
         // Interrupt an in-flight /api/show, then make sure its completion cannot undo launch.
         for name in ["refresh","refresh-continue"] {try fm.removeItem(at:signals.appendingPathComponent(name))}
         m.apply(initial)
@@ -758,6 +859,37 @@ import SQLite3
         try await wait{m.phase == .ready}
         precondition(m.selected?.id==api.id)
         precondition(m.borrowed && m.port != api.servicePort && m.usage.rows.isEmpty && m.actualContext==8192)
+        precondition(m.selected?.capabilities==["文本","视觉","工具"])
+        let runningEndpoint=m.endpoint
+        m.draft="old API draft"
+        m.turns=[["role":"user","content":"old API prompt"]]
+        precondition(m.selected?.manifestDigest==nil)
+        try Data().write(to:signals.appendingPathComponent("api-verified"))
+        for marker in ["api-limits","api-sparse"] {
+            let flag=signals.appendingPathComponent(marker)
+            try Data().write(to:flag)
+            m.scan();try await wait{!m.scanning}
+            try fm.removeItem(at:flag)
+            precondition(m.borrowed && m.phase == .ready && m.endpoint==runningEndpoint && m.selected?.id==api.id)
+            precondition(m.selected?.capabilities==["文本"] && m.context==4 && m.selected?.maxContext==4096)
+            precondition(m.selected?.serviceContext==4096 && m.actualContext==4096)
+            precondition(m.draft=="old API draft" && m.turns.first?["content"]=="old API prompt")
+            precondition(ModelLibrary(m.preferences).restore()?.models.first{$0.id==api.id}==m.selected)
+        }
+        let priorKey=m.selected!.routingKey
+        precondition(m.selected?.manifestDigest==String(repeating:"a",count:64))
+        try Data().write(to:signals.appendingPathComponent("api-replaced"))
+        m.scan();try await wait{!m.scanning}
+        precondition(m.selected?.routingKey != priorKey && m.selected?.usageID==api.usageID)
+        precondition(m.selected?.manifestDigest==String(repeating:"b",count:64) && m.selected?.capabilities==["文本","工具"])
+        precondition(m.actualContext==16384 && m.context==16 && m.endpoint==runningEndpoint && m.borrowed)
+        precondition(m.draft.isEmpty && m.turns.isEmpty)
+        try fm.removeItem(at:signals.appendingPathComponent("api-replaced"))
+        m.scan();try await wait{!m.scanning}
+        precondition(m.draft=="old API draft" && m.turns.first?["content"]=="old API prompt")
+        try Data().write(to:signals.appendingPathComponent("api-replaced"))
+        m.scan();try await wait{!m.scanning}
+        precondition(m.draft.isEmpty && m.turns.isEmpty)
         let stale=m.models.first{$0.backend == .ollama && $0.name=="local:b" && $0.path==file.path}!
         try Data("{}".utf8).write(to:URL(fileURLWithPath:stale.manifestPath!))
         precondition(stale.verifiedRepository()==nil)
@@ -768,7 +900,7 @@ import SQLite3
         try await wait{!m.usage.rows.isEmpty}
         precondition(m.usage.rows.first?.values==UsageCount(calls:1,reported:1,input:12,output:2))
         m.stop();try await wait{m.phase == .off}
-        let old=m.models.first{$0.backend == .external && $0.name=="qwen4:fixture"}!
+        var old=m.models.first{$0.backend == .external && $0.name=="qwen4:fixture"}!
         let lm=m.models.first{$0.backend == .studio && $0.name=="lm/fixture"}!
         let tiny=m.models.first{$0.backend == .gguf && $0.name=="Tiny"}!
         precondition(old.servicePort==ollamaPort && lm.servicePort==studioPort)
@@ -820,6 +952,41 @@ import SQLite3
         }
         m.draft="bad";m.send();m.draft="new";try await wait{!m.generating}
         precondition(m.error=="服务繁忙，请稍后重试。" && m.draft=="new" && m.turns.isEmpty)
+        m.clearChat();m.error=""
+        try Data().write(to:signals.appendingPathComponent("ollama-versioned"))
+        m.scan();try await wait{!m.scanning}
+        precondition(m.selected?.manifestDigest==String(repeating:"a",count:64))
+        old=m.selected!
+        m.draft="revision";m.send()
+        try await wait{m.turns.last?["content"]=="old"}
+        m.draft="old Ollama draft"
+        let installed=signals.appendingPathComponent("ollama-replaced")
+        let resident=signals.appendingPathComponent("ollama-resident")
+        try Data().write(to:installed)
+        m.scan();try await wait{!m.scanning}
+        precondition(m.selected?.conversationID==old.conversationID && m.draft=="old Ollama draft")
+        try Data().write(to:resident)
+        m.scan();try await wait{!m.scanning}
+        precondition(m.selected?.id==old.id && m.selected?.conversationID != old.conversationID)
+        precondition(m.selected?.capabilities==["文本"] && m.selected?.badges.contains("Q4_K_M")==true)
+        precondition(m.context==8 && m.actualContext==2048 && m.borrowed && m.turns.isEmpty && m.draft.isEmpty)
+        m.draft="new Ollama draft"
+        try Data().write(to:signals.appendingPathComponent("revision-continue"))
+        try await wait{!m.generating}
+        precondition(m.draft=="new Ollama draft" && m.turns.isEmpty)
+        m.stop();try await wait{m.phase == .off}
+        try fm.removeItem(at:resident)
+        m.start()
+        for _ in 0..<200 where m.phase != .off {try await Task.sleep(for:.milliseconds(10))}
+        precondition(m.phase == .off && m.error.contains("驻留模型") && !m.loadedHere)
+        try Data().write(to:resident)
+        m.start();try await wait{m.phase == .ready}
+        try fm.removeItem(at:installed)
+        try fm.removeItem(at:resident)
+        m.scan();try await wait{!m.scanning}
+        precondition(m.draft=="old Ollama draft" && m.turns.last?["content"]=="old answer")
+        precondition(m.selected?.conversationID==old.conversationID && m.actualContext==4096)
+        m.clearChat()
         let full=(0..<100).map{["role":$0%2==0 ? "user":"assistant","content":String($0)]}
         m.turns=full
         m.draft="cancel";m.send();m.reply?.cancel();try await wait{!m.generating}
@@ -872,7 +1039,8 @@ import SQLite3
         try await wait{m.usage.rows.contains{$0.modelID==lm.usageID && $0.values.calls==3}}
         let persisted=UsageBook(m.preferences)
         let reports=[old,lm,old].map{UsageReport(persisted.rows,period:2,selected:$0,models:m.models)}
-        precondition(reports[0].total==UsageCount(calls:2,reported:2,input:60,output:40,cache:140,timedTokens:40,seconds:1))
+        // The completed pre-swap reply reported no tokens. It is still one local call.
+        precondition(reports[0].total==UsageCount(calls:3,reported:2,input:60,output:40,cache:140,timedTokens:40,seconds:1))
         precondition(reports[1].total==UsageCount(calls:3,reported:2,input:20,output:10))
         precondition(reports[0].local.speed==40 && reports[1].local.speed==nil && reports[2].total==reports[0].total)
         for (prompt,answer) in [("ndjson","onetwo"),("pretty","ok")] {
@@ -882,6 +1050,20 @@ import SQLite3
         let afterJSON=UsageReport(m.usage.rows,period:2,selected:lm,models:m.models).total
         precondition(afterJSON.calls==5 && afterJSON.reported==4 && afterJSON.input==28 && afterJSON.output==13)
         print("Mislabeled NDJSON with trailing usage and pretty-printed JSON OK")
+        let samples=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/reply-events.json"))) as! [String:[Object]]
+        var recorded=0
+        for (index,sample) in samples["chatReplies"]!.enumerated() {
+            let answer=sample["answer"] as! String,prior=m.turns
+            m.draft="reply-\(index)";m.send();try await wait{!m.generating}
+            if answer.isEmpty {
+                precondition(m.error=="未收到文本回复，请重试。" && m.turns==prior)
+            }else{
+                precondition(m.error.isEmpty && m.turns.last?["content"]==answer)
+                recorded+=1
+            }
+            let row=UsageReport(m.usage.rows,period:2,selected:lm,models:m.models).total
+            precondition(row.calls==afterJSON.calls+recorded && row.input==afterJSON.input+5*recorded && row.output==afterJSON.output+2*recorded)
+        }
         let fixed=Date(timeIntervalSince1970:1767441600)
         let rows=[UsageRow(day:UsageRow.day(fixed),model:"a",source:"chat",values:UsageCount(calls:1)),
                   UsageRow(day:"2026-01-01",model:"a",source:"lan",values:UsageCount(calls:2)),
@@ -890,6 +1072,16 @@ import SQLite3
         let a=LocalModel(backend:.ollama,name:"a")
         precondition([0,1,2].map{UsageReport(rows,period:$0,selected:a,models:[a],now:fixed).total.calls}==[1,3,7])
         print("Token split, cache, speed, incomplete responses, persistence and periods OK")
+        m.error="" // Do not carry the last expected empty-reply error into unrelated scan waits.
+        // The mock Ollama port also answers LM Studio discovery. The original endpoint is cached.
+        m.portEnvironment["LM_STUDIO_PORT"]=String(ollamaPort)
+        for _ in 0..<2 {
+            m.scan();try await wait{!m.scanning}
+            let rows=m.models.filter{$0.backend == .studio && $0.name==lm.name}
+            precondition(rows.count==2 && Set(rows.compactMap(\.servicePort))==Set([studioPort,ollamaPort]))
+            precondition(m.selected?.usageID==lm.usageID && m.selected?.servicePort==studioPort && m.endpoint==studioAddress)
+            precondition(Set(rows.map(\.usageID)).count==2 && ModelLibrary(m.preferences).restore()?.models==m.models)
+        }
         m.select(tiny);try await wait{m.selected==tiny && m.phase == .ready}
         precondition(m.port != ollamaPort)
         _=try await client("/v1/completions",["model":tiny.name,"prompt":"hello","max_tokens":1,"stream":false])
