@@ -89,7 +89,7 @@ import Foundation
         try save(original,cfg.merging(["model_name":variant]){_,v in v})
         let changed=files().first
         try check(changed?.name==variant && changed?.id != item.id && changed?.title==item.title && changed?.notes==item.notes &&
-                  changed?.badges==["Strata","UD-Q4_K_XL","去审查"],"variant identity or badges")
+                  changed?.badges==["Strata","UD-Q4_K_XL","ABLITERATED"],"variant identity or badges")
         try save(original,cfg.merging(["model_name":"qwen4-35b-a3b-q4_k_m_instruct"]){_,v in v})
         let instruct=files().first
         try check(instruct?.title=="Qwen4 35B-A3B-Instruct" && instruct?.badges==["Strata","Q4_K_M"],"variant swallowed by quantization")

@@ -2,7 +2,7 @@ import Foundation
 
 // Keep the persisted catalog independent of per-model preferences and UI state.
 final class ModelLibrary {
-    static let version=9
+    static let version=10
     private let defaults:UserDefaults
     private(set) var hasCatalog=false
     private var upgrading=false

@@ -277,8 +277,7 @@ enum Catalog {
             labels.append(pair[1])
         }
         for flag in flags.sorted() where flag.range(of:#"^[a-z][a-z0-9_-]{0,31}$"#,options:.regularExpression) != nil {
-            if !ModelRules.containers.contains(flag.uppercased()),!ModelRules.variantWords.contains(flag),
-               LocalModel.quantization(flag,exact:true)==nil {labels.append(flag)}
+            if !ModelRules.technical(flag) {labels.append(flag)}
         }
         return labels.isEmpty ? nil:labels
     }
@@ -957,7 +956,8 @@ enum Catalog {
         }
         return byteCount(item["size"])>0 || byteCount(item["size_bytes"])>0
     }
-    static func serviceModels(_ kind:Backend,_ listing:Object?,previous:[LocalModel]=[],engines:[Int:APIEngine]=[:])->[LocalModel] {
+    static func serviceModels(_ kind:Backend,_ listing:Object?,previous:[LocalModel]=[],engines:[Int:APIEngine]=[:],
+                              scannedDigests:Set<String>=[]) -> [LocalModel] {
         let key=kind == .studio ? "key":kind == .compatible ? "id":"name"
         let prior=Dictionary(grouping:previous.filter{$0.backend==kind},by:\.name)
         var seen=Set<String>(), found=[LocalModel]()
@@ -1019,7 +1019,7 @@ enum Catalog {
                 model.apiEngine=engines[port]
                 let owner=item["owned_by"] as? String ?? ""
                 // Manually pinned endpoints stay bound to their port. An owner hint is for display only.
-                let supported:[APIEngine]=[.polyStrata,.projectMaya,.inferSSD,.basaltAda,.mistralrs]
+                let supported:[APIEngine]=[.polyStrata,.projectMaya,.inferSSD,.basaltAda,.mistralrs,.splash]
                 if model.apiEngine==nil,owner.utf8.count<=64 {
                     let key=LocalModel.searchKey(owner)
                     model.engineLabel=key=="mistralrs" ? .mistralrs:supported.first{LocalModel.searchKey($0.rawValue)==key}
@@ -1045,10 +1045,15 @@ enum Catalog {
                let cached=prior[name]?.first(where:{$0.servicePort==port && $0.size==bytes && $0.manifestDigest==digest}) {
                 if model.maxContext==nil {model.maxContext=cached.maxContext}
                 if model.capabilities==nil {model.capabilities=cached.capabilities}
-                if model.notes.isEmpty {model.notes=cached.notes}
-                if model.detectedTags==nil {model.detectedTags=cached.detectedTags}
-                if model.layerPrecisions==nil {model.layerPrecisions=cached.layerPrecisions}
-                if model.modelFormat==nil {model.modelFormat=cached.modelFormat}
+                // Prefer this scan's manifest and engine declarations to inferred tags from a previous scan.
+                if !scannedDigests.contains(digest),model.modelFormat==nil || model.modelFormat==cached.modelFormat {
+                    if model.layerPrecisions==nil {
+                        if model.notes.isEmpty {model.notes=cached.notes}
+                        if model.notes==cached.notes {model.layerPrecisions=cached.layerPrecisions}
+                    }
+                    if model.detectedTags==nil {model.detectedTags=cached.detectedTags}
+                    if model.modelFormat==nil {model.modelFormat=cached.modelFormat}
+                }
             }
             found.append(model)
         }
@@ -1133,7 +1138,8 @@ enum Catalog {
     }
 
     static func merge(_ disk:[LocalModel],_ ollama:Object?,_ studio:Object?,_ compatible:Object?=nil,previous:[LocalModel]=[],engines:[Int:APIEngine]=[:])->[LocalModel] {
-        var models=disk+serviceModels(.external,ollama,previous:previous)+serviceModels(.studio,studio,previous:previous)
+        let digests=Set(disk.compactMap(\.manifestDigest))
+        var models=disk+serviceModels(.external,ollama,previous:previous,scannedDigests:digests)+serviceModels(.studio,studio,previous:previous)
         // A native endpoint that lists only cloud/embedding models must not reappear
         // through its less descriptive OpenAI-compatible listing.
         let nativePorts=Set([ollama,studio].flatMap{$0?["models"] as? [Object] ?? []}.compactMap{$0["servicePort"] as? Int})
@@ -1408,10 +1414,17 @@ enum AppleCLI {
             size+=bytes
         }
         let vision=["gguf","safetensors"].contains(record["vision_format"] as? String ?? "")
-        let limit=Catalog.contextLimit(dict(dir.appendingPathComponent("config.json")))
+        let config=dict(dir.appendingPathComponent("config.json"))
+        let limit=Catalog.contextLimit(config)
         let notes=name.lowercased().contains("muse-glimmer") ? []:["DFlash2"]
-        return LocalModel(backend:.splash,name:name,path:link.path,notes:notes,size:size,maxContext:limit.map{min($0,1048576)},
+        var model=LocalModel(backend:.splash,name:name,path:link.path,notes:notes,size:size,maxContext:limit.map{min($0,1048576)},
                           capabilities:vision ? ["文本","视觉"]:["文本"],modelFormat:format=="gguf" ? "GGUF":"MLX")
+        // Only the validated target describes the model. The draft may have its own precision.
+        if format=="mlx-affine",let config {
+            model.detectTags(config)
+            if let label=ModelRules.quantizationLabel(config) {model.notes.insert(label,at:0)}
+        }
+        return model
     }
 
     static func resolve(_ model:LocalModel,_ env:[String:String],_ user:URL)throws->(LocalModel,URL) {

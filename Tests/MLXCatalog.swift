@@ -18,6 +18,29 @@ func checkMLXCatalog() throws {
     serviceInfo.removeValue(forKey:"capabilities")
     let unchanged=Catalog.serviceModels(.external,["models":[serviceInfo]],previous:previous)
     precondition(unchanged.first?.capabilities==["文本","工具","思考"])
+    var stale=previous[0]
+    stale.notes=["Q4_K_M"]
+    stale.detectedTags=["abliterated"]
+    stale.layerPrecisions=["Q4_K_M","Q6_K"]
+    stale.maxContext=32768
+    var detail=stale
+    detail.readMetadata(["capabilities":["completion"]],refreshingService:true)
+    precondition(detail.badges==stale.badges)
+    detail.readMetadata(["quantization":["mode":"nvfp4","bits":4] as Object,"tags":[] as [String]],refreshingService:true)
+    detail.maxContext=131072
+    let repaired=stale.refreshingDisplay(from:detail)
+    precondition(repaired.notes==["NVFP4"] && repaired.layerPrecisions==nil && !repaired.badges.contains("ABLITERATED"))
+    precondition(repaired.maxContext==stale.maxContext && repaired.usageID==stale.usageID && repaired.capabilities==stale.capabilities)
+    detail.manifestDigest="different"
+    precondition(stale.refreshingDisplay(from:detail)==stale)
+    let diskCopy=LocalModel(backend:.ollama,name:stale.name,path:"/test",notes:["MXFP8"],size:42,
+                            manifestDigest:"digest",modelFormat:"MLX",layerPrecisions:["MXFP8","NVFP4"])
+    let rediscovered=Catalog.merge([diskCopy],["models":[serviceInfo]],nil,previous:[stale])
+    precondition(rediscovered.count==1 && rediscovered[0].usageID==diskCopy.usageID && rediscovered[0].notes==diskCopy.notes)
+    precondition(rediscovered[0].layerPrecisions==diskCopy.layerPrecisions && rediscovered[0].detectedTags==nil)
+    let sparse=serviceInfo.merging(["details":["quantization_level":"MXFP8"]]){_,new in new}
+    let partial=Catalog.serviceModels(.external,["models":[sparse]],previous:rediscovered)[0]
+    precondition(partial.modelFormat=="MLX" && partial.layerPrecisions==diskCopy.layerPrecisions)
     for disabled:Object in [["tools":false],["reasoning":["enabled":false]]] {
         serviceInfo["capabilities"]=disabled
         let refreshed=Catalog.serviceModels(.external,["models":[serviceInfo]],previous:previous)
@@ -70,19 +93,42 @@ func checkMLXCatalog() throws {
     let quantized=LocalModel(backend:.mlx,name:"qwen4-35b-a3b-mlx-4bit",notes:["4bit"])
     let service=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4")
     precondition(quantized.title=="Qwen4 35B-A3B" && quantized.title==service.title)
-    precondition(quantized.badges==["MLX","4bit"] && service.badges==["MLX","NVFP4","DFlash2"])
+    precondition(quantized.badges==["MLX","4bit"] && service.badges==["Ollama","MLX","NVFP4","DFlash2"])
     precondition(quantized.usageID != service.usageID && quantized.name=="qwen4-35b-a3b-mlx-4bit")
     var mixedExport=service
     mixedExport.modelFormat="MLX"
     let info=fixtures["variants"]!.first{$0[0] as? String==service.name}![1] as! Object
     mixedExport.readMetadata(info)
-    precondition(mixedExport.badges==["MLX","NVFP4","DFlash2","MXFP8"])
-    precondition(mixedExport.displayTitle(Array(mixedExport.badges.prefix(3)))=="Qwen4 35B-A3B")
+    precondition(mixedExport.badges==["Ollama","MLX","NVFP4","MXFP8","DFlash2"])
+    precondition(mixedExport.title=="Qwen4 35B-A3B")
     precondition(mixedExport.name==service.name && mixedExport.usageID==service.usageID)
     let mixedRows=[ModelListItem(mixedExport)]
     for query in ["4bit","8bit","MXFP8","NVFP4"] {
         precondition(ModelListItem.results(mixedRows,query:query,selectedID:nil).count==1,query)
     }
+    let splashName="Qwen4-35B-A3B-MLX-NVFP4-Abliterated65"
+    let oldSplash=LocalModel(backend:.splash,name:splashName,notes:["MXFP8","DFlash2"],modelFormat:"MLX")
+    let restoredSplash=try JSONDecoder().decode(LocalModel.self,from:JSONEncoder().encode(oldSplash))
+    var mlx=LocalModel(backend:.mlx,name:splashName)
+    mlx.readMetadata(["quantization":["mode":"mxfp8","bits":8,"model.language_model.layers.0.mlp.down_proj":["mode":"nvfp4"]]])
+    let fresh=AppleCLI.variant(mlx,.splash,"draft")
+    precondition(fresh.id==oldSplash.id && fresh.usageID==oldSplash.usageID && fresh.layerPrecisions==["MXFP8","NVFP4"])
+    precondition(fresh.badges==restoredSplash.badges && fresh.title==mixedExport.title)
+    let pair=[mixedExport,fresh].map(ModelListItem.init)
+    precondition(pair.map(\.features)==["OLLAMA · MLX · NVFP4 · MXFP8 · DFLASH2","SPLASH · MLX · NVFP4 · MXFP8 · ABLITERATED · DFLASH2"])
+    precondition(pair[0].id != pair[1].id && fresh.usageID != mixedExport.usageID)
+    for term in ["splash","去审查","消融","Abliterated","Abliterated65",splashName] {
+        precondition(ModelListItem.results(pair,query:term,selectedID:nil).map(\.id)==[fresh.id],term)
+    }
+    var staleTag=LocalModel(backend:.compatible,name:"Orbit-7B",detectedTags:["Abliterated65"])
+    precondition(staleTag.badges==["本机 API","ABLITERATED"])
+    let onlyID=LocalModel(backend:.compatible,name:staleTag.name)
+    precondition(staleTag.refreshingDisplay(from:onlyID)==staleTag)
+    staleTag.readMetadata(["capabilities":["uncensored":false]])
+    precondition(staleTag.badges==["本机 API"])
+    let pinned=Catalog.serviceModels(.compatible,["models":[["id":splashName,"owned_by":"splash","servicePort":9090]]]).first!
+    precondition(pinned.apiEngine==nil && pinned.id=="本机 API|9090|"+splashName && pinned.title==fresh.title)
+    precondition(pinned.techniques==["SPLASH","本机 API","127.0.0.1:9090","MLX","NVFP4","ABLITERATED"])
     var card=service
     card.capabilities=["思考","text","TOOLS","视觉","图像","工具","视频","audio","reasoning","custom"]
     precondition(card.techniques==["OLLAMA","MLX","NVFP4","DFLASH2"])
@@ -107,26 +153,26 @@ func checkMLXCatalog() throws {
     let slug="qwen4-35b-a3b-abliterated-ud-q4-k-xl"
     let strata=LocalModel(backend:.strata,name:slug,capabilities:["文本","视觉"])
     let restored=try JSONDecoder().decode(LocalModel.self,from:JSONEncoder().encode(strata))
-    precondition(restored.badges==["Strata","UD-Q4_K_XL","去审查"] && restored.title=="Qwen4 35B-A3B")
+    precondition(restored.badges==["Strata","UD-Q4_K_XL","ABLITERATED"] && restored.title=="Qwen4 35B-A3B")
     precondition(restored.displayTitle(["STRATA","UD-Q4_K_XL"])=="Qwen4 35B-A3B-Abliterated")
     precondition(restored.name==slug && restored.id==strata.id && restored.capabilityLabels==["文本","视觉"])
     let variants=[quantized,restored].map(ModelListItem.init)
-    precondition(variants[1].features=="STRATA · UD-Q4_K_XL · 去审查")
+    precondition(variants[1].features=="STRATA · UD-Q4_K_XL · ABLITERATED")
     for query in [slug,"abliterated","去审查","UD-Q4_K_XL","UD-4BIT","ud 4bit"] {
         precondition(ModelListItem.results(variants,query:query,selectedID:nil).map(\.id)==[strata.id])
     }
     precondition(ModelListItem.results(variants,query:"4bit",selectedID:nil).map(\.id)==[quantized.id,strata.id])
     precondition(ModelListItem.results(variants,query:restored.title,selectedID:strata.id).map(\.id)==[strata.id,quantized.id])
     let apiVariant=LocalModel(backend:.compatible,name:"alias",notes:["GSQ-RCO-IQ2-CH"],modelName:"hy4.1-flash_Uncensored")
-    precondition(apiVariant.badges==["本机 API","GSQ-RCO-IQ2_CH","去审查"] && apiVariant.title=="HY4.1-Flash")
+    precondition(apiVariant.badges==["本机 API","GSQ-RCO-IQ2_CH","ABLITERATED"] && apiVariant.title=="HY4.1-Flash")
     var declared=LocalModel(backend:.compatible,name:"Orbit-7B-Q4-K-M-DFlash2")
     declared.readMetadata(["capabilities":["text","uncensored","abliterated","tools","vision"]])
     let apiRow=ModelListItem(declared)
-    precondition(apiRow.features=="本机 API · Q4_K_M · 去审查 · DFLASH2" && apiRow.inputs=="文本 · 视觉 · 工具")
+    precondition(apiRow.features=="本机 API · Q4_K_M · ABLITERATED · DFLASH2" && apiRow.inputs=="文本 · 视觉 · 工具")
     precondition(LocalModel(backend:.mlx,name:"abliterated/test-notuncensored").badges==["MLX"])
-    precondition(!LocalModel(backend:.image,name:"flux-abliterated").badges.contains("去审查"))
-    for (suffix,labels) in [("(Abliterated) [UD-Q4_K_XL]",["UD-Q4_K_XL","去审查"]),
-                            ("（去审查）【UD-Q4-K-XL】",["UD-Q4_K_XL","去审查"]),
+    precondition(!LocalModel(backend:.image,name:"flux-abliterated").badges.contains("ABLITERATED"))
+    for (suffix,labels) in [("(Abliterated) [UD-Q4_K_XL]",["UD-Q4_K_XL","ABLITERATED"]),
+                            ("（去审查）【UD-Q4-K-XL】",["UD-Q4_K_XL","ABLITERATED"]),
                             ("(MLX) [NVFP4] 【DFlash2】",["MLX","NVFP4","DFlash2"]),
                             ("UD-4BIT",["UD-4BIT"]),("UD-4-bit",["UD-4BIT"]),("UD_4BIT",["UD-4BIT"])] {
         let item=LocalModel(backend:.compatible,name:"Orbit-7B "+suffix)

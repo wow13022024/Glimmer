@@ -238,7 +238,7 @@ test('Strata 首次扫描、启动与旧缓存重开使用相同的量化和特�
         assert.equal(selected.id,id);
         assert.equal(selected.name,slug);
         assert.equal(selected.path,trunk);
-        assert.deepEqual(selected.badges,['Strata','UD-Q4_K_XL','去审查']);
+        assert.deepEqual(selected.badges,['Strata','UD-Q4_K_XL','ABLITERATED']);
         assert.deepEqual(selected.capabilities,['文本']);
     };
     check(await app.invoke('select',id));

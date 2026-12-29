@@ -68,7 +68,7 @@ button { display: inline-flex; align-items: center; justify-content: center; gap
 /* Dim unavailable actions, not brief locks that only prevent duplicate input. */
 button:disabled:is(#clear,#send,#editImage,#dismissUpdate),
 #composer:not([aria-busy="true"]) :is(#attach,#addImage):disabled,
-body:not([data-phase="off"]) :is(.refresh,.folder button):disabled { color: rgb(237 237 237 / 49%); }
+body:not([data-phase="off"]) :is(.refresh:not([aria-busy="true"]),.folder button):disabled { color: rgb(237 237 237 / 49%); }
 button:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
 input, textarea { width: 100%; min-width: 0; outline: none; }
 input::placeholder, textarea::placeholder { color: #aaa8a8; }

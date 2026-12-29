@@ -45,6 +45,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     private(set) var readySince:ContinuousClock.Instant?
     @Published var phase = Phase.off {
         didSet {
+            if oldValue == .ready && phase != .ready {cancelScan()}
             // A direct switch passes through .off while the old engine hands over.
             if phase == .off && pending==nil {readySince=nil}
             if phase == .ready && oldValue != .ready {readySince=borrowed ? nil:(readySince ?? .now)}
@@ -393,6 +394,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     func disableRouting() {
         routingEnabled=false
         cancelLaunchTask()
+        cancelScan()
         checking?.cancel();checking=nil
         localAPI.stop()
         listeningPort=nil
@@ -826,6 +828,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     }
     private var scanID=UUID()
     private var scanTask:Task<Void,Never>?
+    var canRefreshModels:Bool {
+        phase == .ready ? !waking && pending==nil : phase == .off && !generating
+    }
+    private func cancelScan(){
+        guard scanning else{return}
+        scanTask?.cancel();scanTask=nil
+        scanID=UUID();scanning=false
+    }
     private lazy var library=ModelLibrary(preferences)
     var hasCatalog:Bool {library.hasCatalog}
     static let catalogVersion=ModelLibrary.version
@@ -1301,7 +1311,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         return true
     }
     // Keep filesystem work, client configuration and catalog merging off the UI thread.
-    nonisolated private func discover(_ paths:[String],folder:String?,previous:[LocalModel],appendOnly:Bool)async
+    nonisolated private func discover(_ paths:[String],folder:String?,previous:[LocalModel],appendOnly:Bool,excluding:Set<Int>)async
         -> (models:[LocalModel],entries:[OpenCodeEndpoint],hasFiles:Bool,missingStrata:Bool,aliases:[String:String],running:[ServiceCatalog.RunningAPI],prepared:ModelLibrary.Snapshot?)? {
         let (base,env,user,preferred,saved,remembered)=await MainActor.run {
             (self.base,portEnvironment,portHome,mlxEnvironment,preferences.array(forKey:"apiPorts") as? [Int] ?? [],apiRoutes)
@@ -1317,6 +1327,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             // An automatically discovered API port can now belong to another program.
             let cached=kind == .compatible ? saved:previous.filter{$0.backend==kind}.compactMap(\.servicePort)
             return LocalPorts.candidates(kind,env:env,entries:entries,found:found.byKind,cached:cached,routes:routes)
+                .filter{!excluding.contains($0)}
         }
         let ollamaPorts=ports(.external),studioPorts=ports(.studio),apiPorts=ports(.compatible)
         async let lists=probes.scan(ollamaPorts,studioPorts,apiPorts,engines:found.engines,entries:entries)
@@ -1380,17 +1391,23 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             updated.firstIndex{$0.name=="qwen4:35b-a3b-dflash2-nvfp4"} ?? updated.indices.first
     }
     func scan(folder:String?=nil,observeRunning:Bool=true){
-        let appendOnly=phase == .ready
-        guard selectable,!scanning,!appendOnly || folder != nil else{return}
+        guard !scanning,folder==nil ? canRefreshModels:selectable else{return}
+        let live=phase == .ready,appendOnly=live && folder != nil
+        // Do not rediscover the public relay or a private worker as a second model.
+        var excluded=Set<Int>()
+        if live {
+            excluded.insert(port)
+            if process != nil {excluded.insert(upstream)}
+        }
         cancelLaunchTask()
         scanning=true
         let ticket=UUID()
         scanID=ticket
-        let paths=folders,previous=models,initial=selected?.id
+        let paths=folders,previous=models,initial=selected?.id,session=sessionID
         scanTask=Task{
             defer {if scanID==ticket {scanning=false;scanTask=nil}}
-            guard let result=await discover(paths,folder:folder,previous:previous,appendOnly:appendOnly),
-                  scanID==ticket,paths==folders else{return}
+            guard let result=await discover(paths,folder:folder,previous:previous,appendOnly:appendOnly,excluding:excluded),
+                  scanID==ticket,paths==folders,sessionID==session else{return}
             if appendOnly {
                 // Keep the live model and its service identity, even if the folder also contains its weights.
                 guard phase == .ready,selected?.id==initial else{return}
@@ -1405,11 +1422,33 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 return
             }
             var updated=result.models
+            if live {
+                guard phase == .ready,let current=selected,current.id==initial else{return}
+                if let i=updated.firstIndex(where:{$0.id==current.id}) {
+                    let fresh=await serviceDetails(updated[i],refresh:true)
+                    guard scanID==ticket,sessionID==session,phase == .ready,selected==current,paths==folders else{return}
+                    updated[i]=current.refreshingDisplay(from:fresh)
+                    if updated[i] != current {
+                        selected=updated[i]
+                        library.remember(updated[i])
+                    }
+                }else {
+                    // Discovery can link a disk model to its service, or miss a temporarily
+                    // unavailable file. Keep the running identity until the session ends.
+                    updated.removeAll{$0.id==result.aliases[current.id] || $0.diskUsageID==current.usageID || current.diskUsageID==$0.usageID}
+                    let position=models.firstIndex{$0.id==current.id} ?? 0
+                    updated.insert(current,at:min(position,updated.count))
+                }
+                let changedList=models != updated
+                if changedList {models=updated}
+                if changedList || !hasCatalog {library.save(models,prepared:result.prepared,fullScan:true)}
+                return
+            }
             var chosen=selectionIndex(in:updated,aliases:result.aliases)
             // A click during /api/show may select a disk entry now represented by a service.
             while folder==nil,let index=chosen {
                 let before=selected?.id
-                updated[index]=await serviceDetails(updated[index])
+                updated[index]=await serviceDetails(updated[index],refresh:true)
                 guard scanID==ticket else{return}
                 if selected?.id==before {break}
                 chosen=selectionIndex(in:updated,aliases:result.aliases)
@@ -1485,11 +1524,11 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         preferences.set(folders,forKey:"folders")
         return true
     }
-    private func serviceDetails(_ model:LocalModel)async->LocalModel {
-        guard model.backend == .external,model.maxContext==nil || model.capabilities==nil,
+    private func serviceDetails(_ model:LocalModel,refresh:Bool=false)async->LocalModel {
+        guard model.backend == .external,refresh || model.maxContext==nil || model.capabilities==nil,
               let show=try? await json("/api/show",["model":model.name],at:"http://127.0.0.1:\(servicePort(model))",timeout:1.5) else{return model}
         var result=model
-        result.readMetadata(show)
+        result.readMetadata(show,refreshingService:refresh)
         result.maxContext=Catalog.contextLimit(show["model_info"] as? Object) ?? model.maxContext
         return result
     }
@@ -1557,6 +1596,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 return true
             }
             guard !servingRequest() else{return}
+            cancelScan()
             checking=Task {
                 // A cancelled preflight may already have a replacement.
                 defer {if !Task.isCancelled {checking=nil}}
@@ -1666,8 +1706,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         guard phase == .off,!generating,let model=selected else{return}
         cancelLaunchTask()
         if !autoConnecting && existing==nil && !onDemand {rememberConnection(model)}
-        scanTask?.cancel();scanTask=nil
-        scanID=UUID();scanning=false;choosingContext=false
+        cancelScan()
+        choosingContext=false
         if existing==nil {browsing=false}
         sessionID=UUID()
         phase = .starting;error=""
@@ -1957,6 +1997,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                     !(share==nil ? currentShare.server:localAPI).blocksSwitch(one:one==true && mode)
             }
             guard canSwitch(),let target=switching ? models.first(where:{$0.id==id}):selected else{return nil}
+            if state == .ready {cancelScan()}
             let headers=switchHeaders(target)
             if switching || state == .off || sleeping {
                 // Resolve before changing the public ID or releasing the old engine.
@@ -2038,6 +2079,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
 
     private func beginWake()->Task<Bool,Never> {
         if let wakeTask {return wakeTask}
+        cancelScan()
         waking=true
         changed?()
         let task=Task { ()->Bool in

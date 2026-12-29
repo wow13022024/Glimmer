@@ -5,10 +5,10 @@ struct RefreshIcon:View {
     @ObservedObject var m:Model
     @ObservedObject var progress:Model.ScanProgress
     var body:some View {
-        RefreshButton(title:m.phase == .off ? "刷新本机模型":"停止模型后可刷新全部目录",
-                      busy:{m.scanning || m.phase != .off},dimWhenDisabled:m.displayPhase != .off || m.generating) {m.scan()}
+        RefreshButton(title:"刷新本机模型",busy:{m.scanning || !m.canRefreshModels},
+                      dimWhenDisabled:!m.canRefreshModels) {m.scan()}
             .font(.system(size:16,weight:.medium)).foregroundStyle(accent)
-            .disabled(m.phase != .off || m.generating || progress.active)
+            .disabled(!m.canRefreshModels || progress.active)
     }
 }
 

@@ -634,7 +634,7 @@ function fitPanelNames(labels=document.querySelectorAll('#items .details .title,
 function fitBadges() {
   const row = $('badges');
   if (!row.dataset.content) return;
-  const labels = modelDisplay.homeLabels(JSON.parse(row.dataset.content));
+  const labels = modelDisplay.featureLabels(JSON.parse(row.dataset.content));
   const chips = labels.slice(0,3).map(full=>{
     const caption=modelDisplay.compactBadge(full);
     const chip=node('span','',caption);
@@ -652,9 +652,8 @@ function fitBadges() {
       if (chip.getBoundingClientRect().right > limit) chip.remove();
     }
   }
-  // Strip only the original tags represented by the visible chips.
-  const visible=labels.filter((_,i)=>chips[i]?.isConnected);
-  const name=state.selected ? modelDisplay.displayTitle(state.selected,visible):'选择本机模型';
+  // The title stays the same when a technical label overflows into the picker.
+  const name=state.selected ? modelDisplay.displayTitle(state.selected):'选择本机模型';
   setAttr($('model'),'aria-label',name);
   setText($('model'),fitName($('model'),name));
 }
@@ -697,9 +696,10 @@ function update(next) {
     $('badges').dataset.content = JSON.stringify(badges);
     fitBadges();
   }
+  const canRefresh=off || (ready && !state.waking);
   for (const button of document.querySelectorAll('.refresh')) {
-    setAttr(button,'title',off ? '刷新本机模型':'停止模型后可刷新全部目录');
-    button.toggleAttribute('disabled',!off || generating || !!state.scanning);
+    setAttr(button,'title',canRefresh ? '刷新本机模型':'模型状态切换中 请稍后刷新');
+    button.toggleAttribute('disabled',!canRefresh || !!state.scanning);
     button.toggleAttribute('data-searching',!!state.scanning && !selected);
     setAttr(button,'aria-busy',String(!!state.scanning));
   }
@@ -1990,7 +1990,8 @@ function trackScrollEntries(grid,list=grid.firstElementChild,prepare) {
   };
 }
 function spinRefresh(button) {
-  button.querySelector('svg').animate([{transform:'rotate(0turn)'},{transform:'rotate(1turn)'}],{duration:480,easing:'ease-in-out'});
+  const icon=button.querySelector('svg');
+  if (!icon.getAnimations().length) icon.animate([{transform:'rotate(0turn)'},{transform:'rotate(1turn)'}],{duration:480,easing:'ease-in-out'});
 }
 for (const button of document.querySelectorAll('.refresh')) {
   button.onclick = () => {

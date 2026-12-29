@@ -123,7 +123,7 @@ import Foundation
             let features=info["features"] as! [String]
             precondition(info["name"] as? String==model.title && info["output"] as? String=="text")
             precondition(info["selector"] as? String=="text_model" && features.contains("UD-Q4_K_XL"))
-            precondition(features.contains("去审查") == (model.id==variant.id))
+            precondition(features.contains("ABLITERATED") == (model.id==variant.id))
             let target=try versions.target(one,route:chat,body:["text_model":model.name])
             precondition(target.id==model.id && target.usageID==model.usageID)
         }

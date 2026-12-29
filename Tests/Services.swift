@@ -88,7 +88,7 @@ import SQLite3
         let merged=Catalog.merge(disk,api,["models":[lm,lm]])
         precondition(merged.filter{$0.name=="local:a"}.map{$0.backend} == [.external])
         precondition(merged.first{$0.name=="local:a"}?.usageID==disk.first{$0.name=="local:a"}?.usageID)
-        precondition(merged.first{$0.name=="local:a"}?.badges==["MLX"])
+        precondition(merged.first{$0.name=="local:a"}?.badges==["Ollama 服务","MLX"])
         precondition(merged.first{$0.name=="local:a"}?.contexts==[8,16,32,64,128,256,512,1024])
         precondition(Catalog.contextLimit(["max_position_embeddings":true])==nil)
         precondition(Catalog.contextLimit(["max_position_embeddings":Int.max])==nil)

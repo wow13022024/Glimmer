@@ -428,7 +428,10 @@ struct ImageStore:Sendable {
         try cleanWork(workerRunning:workerRunning)
         for url in [directory,legacyDirectory] {
             do {try fm.removeItem(at:url)}
-            catch let error as CocoaError where error.code == .fileNoSuchFile {}
+            catch {
+                let failure=error as NSError
+                guard failure.domain==NSCocoaErrorDomain && failure.code==NSFileNoSuchFileError else{throw error}
+            }
         }
     }
 }

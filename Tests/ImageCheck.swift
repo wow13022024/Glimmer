@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import ImageIO
 
 // No user models, keychain, preferences or external listeners. Optionally exercise a
@@ -319,8 +320,6 @@ import ImageIO
             try fm.createDirectory(at:added,withIntermediateDirectories:true)
             try fm.linkItem(at:URL(fileURLWithPath:model.path),to:added.appendingPathComponent("another.safetensors"))
             try fm.linkItem(at:URL(fileURLWithPath:model.path),to:root.appendingPathComponent("outside.safetensors"))
-            m.scan()
-            precondition(!m.scanning)
             m.folders=[added.path]
             precondition(!m.manageFolder(added.path) && m.folders==[added.path])
             m.generating=true
@@ -336,7 +335,32 @@ import ImageIO
                 precondition(m.endpoint==endpoint && m.access?.url==share && m.imageSize=="512x512" && m.imageSteps==2)
                 precondition(report().total.calls==1 && m.turns.count==2)
             }
-            print("Live folder discovery adds only new local models and preserves the active session")
+            let started=m.readySince
+            m.folders.append(folder.path)
+            var old=model
+            old.modelName="obsolete"
+            m.selected=old
+            m.models[0]=old
+            var changes=[String?]()
+            let observer=m.$selected.dropFirst().sink {changes.append($0?.title)}
+            defer {observer.cancel()}
+            for busy in [false,true] {
+                m.generating=busy
+                let before=m.models
+                m.scan()
+                m.scan()
+                precondition(m.scanning && m.models==before && m.selected==before.first{$0.id==model.id})
+                try await wait("live refresh"){!m.scanning}
+                precondition(m.models.contains{$0.path.hasSuffix("/another.safetensors")})
+                precondition(m.models.filter{$0.id==model.id}==[model] && m.selected==model)
+                precondition(m.phase == .ready && m.process===engine && m.readySince==started && m.generating==busy)
+                precondition(m.endpoint==endpoint && m.access?.url==share && m.imageSize=="512x512" && m.imageSteps==2)
+                precondition(report().total.calls==1 && m.turns.count==2)
+                precondition(changes==[model.title],"Never clear or republish an unchanged selection")
+                precondition(ModelLibrary(prefs).restore()?.selected==model)
+            }
+            m.generating=false
+            print("Live folder and full refresh preserve the active session and update stale labels once")
         }
         print("Image input/output:",first.input,first.output,"speed:",first.speed ?? 0)
         m.imageInputs=[png]
@@ -402,7 +426,9 @@ import ImageIO
         let interrupted=store.workRoot.appendingPathComponent("glimmer-image-\(m.process!.processIdentifier)-unfinished")
         try fm.createDirectory(at:interrupted,withIntermediateDirectories:true)
         try png.write(to:interrupted.appendingPathComponent("out.png"))
+        if !actual {m.scan();precondition(m.scanning)}
         m.stop()
+        precondition(!m.scanning)
         try await wait("stop"){m.phase == .off && m.process==nil}
         precondition(!fm.fileExists(atPath:interrupted.path))
         m.apply(nil)

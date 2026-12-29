@@ -4,7 +4,7 @@
 // across a refresh, even if another process reused the same port.
 const path=require('node:path');
 const {createHash}=require('node:crypto');
-const {OL,LIVE,LM,API,ST,apiLabels,capabilityFlag,readMetadata,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,rules}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,API,ST,apiLabels,capabilityFlag,readMetadata,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,exactQuant,rules}=require('./model-metadata.cjs');
 const {ggufTitle,nonChatName}=require('./gguf.cjs');
 const {request}=require('./engine-host.cjs');
 const {ReplyUsage}=require('./usage.cjs');
@@ -80,7 +80,8 @@ function apiID(item) {
     const source=item.apiEngine ? [item.apiEngine,item.owner,item.scoped?item.servicePort:''].join(':'):item.servicePort;
     return [API,source,item.name].join('|');
 }
-function combine(files, api, studio, compatible, previous=[]) {
+const hasPrecision=m=>m.quant || m.ggufQuant || m.layerPrecisions?.length || m.detectedTags?.some(exactQuant);
+function combine(files, api, studio, compatible, previous=[], recheck) {
     const models = new Map(files.map(m=>[m.id, m]));
     // Compatibility listings can omit the native endpoint's remote and embedding flags.
     const nativePorts=new Set([...(api?.models || []),...(studio?.models || [])].map(m=>m.servicePort));
@@ -140,6 +141,19 @@ function combine(files, api, studio, compatible, previous=[]) {
         if (!m) continue;
         if (!m.maxContext && validLimit(cached.maxContext)) m.maxContext=cached.maxContext;
         if (!m.capabilities.length) m.capabilities=cached.capabilities;
+        // A new declaration supersedes the old layer map, even when the digest stayed the same.
+        if (hasPrecision(m) || (m.format && m.format!==cached.format)) {
+            if (m.quant && m.quant===cached.quant && (!m.format || m.format===cached.format)) {
+                // /api/tags may repeat the precision but omit the MLX runner and draft.
+                m.format ||= cached.format;
+                m.detectedTags ??= cached.detectedTags;
+                if (cached.layerPrecisions?.includes(m.quant)) m.layerPrecisions ??= cached.layerPrecisions;
+            }
+            readMetadata(m);
+            continue;
+        }
+        // Only the selected row needs /api/show. Retain a clean starting point for that probe.
+        if (hasPrecision(cached) || cached.detectedTags?.length || cached.dflash) recheck?.set(m,{...m});
         m.detectedTags ??= cached.detectedTags;
         m.layerPrecisions ??= cached.layerPrecisions;
         m.format ||= cached.format;
@@ -235,4 +249,4 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
     return {models:[...byName.values()],fallback,native,denied,ambiguous};
 }
 
-module.exports={profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus};
+module.exports={profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus,hasPrecision};

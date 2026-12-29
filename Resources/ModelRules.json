@@ -73,7 +73,7 @@
     "文本", "视觉", "音频", "视频", "工具", "思考"
   ],
   "variantBadges": [
-    ["去审查", "abliterated", "uncensored", "去审查"],
+    ["ABLITERATED", "abliterated", "abliteration", "ablated", "uncensored", "去审查", "消融"],
     ["QAT", "qat"],
     ["IMATRIX", "imatrix"],
     ["MTP", "mtp"],
@@ -81,6 +81,7 @@
     ["DFLASH", "dflash"],
     ["DFlash2", "dflash2", "dflash-2", "dflash_2"]
   ],
+  "ablationPattern": "(?:abliterated|abliteration|ablated|uncensored|去审查|消融)[-_ ]?(?:100|[0-9]{1,2})[%％]?(?![-_ ]?bits?(?:$|[-_.: +]))",
   "precisionAliases": {
     "FLOAT16": "FP16", "FLOAT32": "FP32", "BFLOAT16": "BF16",
     "2BITS": "2BIT", "3BITS": "3BIT", "4BITS": "4BIT", "5BITS": "5BIT",

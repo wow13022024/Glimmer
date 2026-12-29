@@ -88,7 +88,7 @@ test('同次扫描只读取一次 Ollama 共享权重头，保留各标签的身
     assert.equal(new Set(aliases.map(m=>m.id)).size,9);
     for (const m of aliases) {
         assert.equal(m.maxContext,8192);
-        assert.deepEqual(m.badges,['Ollama','GGUF','Q4_K_M','去审查']);
+        assert.deepEqual(m.badges,['Ollama','GGUF','Q4_K_M','ABLITERATED']);
         assert.equal(m.capabilities.includes('视觉'),m.name!=='test:latest');
     }
     assert.equal(reads,1);

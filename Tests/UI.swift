@@ -43,20 +43,50 @@ func checkScrollEntry() {
     let m=Model()
     let folder=m.portHome.path // isolated, empty test home
     m.folders=[folder]
+    // Compare pixels, not TIFF metadata. Repeated SwiftUI renders can round
+    // anti-aliased edges differently by up to two levels per 8-bit channel.
+    func pixels<V:View>(_ view:V)->Data {
+        let renderer=ImageRenderer(content:view)
+        renderer.scale=2
+        let image=renderer.cgImage!
+        let context=CGContext(data:nil,width:image.width,height:image.height,bitsPerComponent:8,
+            bytesPerRow:image.width*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.draw(image,in:CGRect(x:0,y:0,width:image.width,height:image.height))
+        return Data(bytes:context.data!,count:context.bytesPerRow*image.height)
+    }
+    func same(_ a:Data,_ b:Data)->Bool {
+        a==b || (a.count==b.count && zip(a,b).allSatisfy{abs(Int($0)-Int($1))<=2})
+    }
     func footer()->Data {
         let picker=ModelBrowser(m:m,progress:m.scanProgress)
             .frame(width:390,height:336).frame(height:44,alignment:.bottom).clipped()
             .environment(\.colorScheme,.dark)
-        let renderer=ImageRenderer(content:picker)
-        renderer.scale=2
-        return renderer.nsImage!.tiffRepresentation!
+        return pixels(picker)
     }
     // Sample synchronously so even an instant scan cannot finish between frames.
     let idle=footer()
     m.scan(folder:folder)
     precondition(m.scanning && !m.manageFolder(folder))
-    precondition(footer()==idle,"扫描期间目录按钮和硬件信息不应闪动")
-    m.folders=[] // discard the pending result
+    precondition(same(footer(),idle),"扫描期间目录按钮和硬件信息不应闪动")
+    m.disableRouting()
+    let item=LocalModel(backend:.splash,name:"Qwen4-35B-A3B-MLX-NVFP4-Abliterated65",notes:["DFlash2"],modelFormat:"MLX")
+    m.models=[item]
+    m.selected=item
+    m.phase = .ready
+    func header()->Data {
+        let content=ModelHeader(m:m,selected:m.selected,selectable:m.selectable)
+            .frame(width:308).environment(\.colorScheme,.dark)
+        return pixels(content)
+    }
+    for busy in [false,true] {
+        m.generating=busy
+        let title=header(),bar=footer()
+        m.scan()
+        precondition(m.scanning && same(header(),title) && same(footer(),bar),"运行中刷新不应改变名称、标签或按钮外观")
+        m.disableRouting()
+        precondition(!m.scanning && same(header(),title) && same(footer(),bar))
+    }
+    m.phase = .off
 }
 
 @MainActor func checkFeatureOverflow() {
@@ -953,12 +983,12 @@ extension Delegate {
             let strata=LocalModel(backend:.strata,name:"qwen4-35b-a3b-abliterated-ud-q4-k-xl")
             let fullTags=strata.badges.map{$0.uppercased()}
             for scale in [CGFloat(1),2] {
-                // At 210 pt the three captions fit only if the quantization is measured in short form.
-                let tags=ModelBadges(labels:fullTags,width:210,scale:scale)
-                precondition(tags.captions==["STRATA","UD-4BIT","去审查"] && tags.visibleLabels==fullTags)
+                // Measure the compact quantization alongside the full ABLITERATED label.
+                let tags=ModelBadges(labels:fullTags,width:255,scale:scale)
+                precondition(tags.captions==["STRATA","UD-4BIT","ABLITERATED"] && tags.visibleLabels==fullTags)
                 precondition(strata.displayTitle(tags.visibleLabels)=="Qwen4 35B-A3B")
                 let narrow=ModelBadges(labels:fullTags,width:190,scale:scale)
-                precondition(strata.displayTitle(narrow.visibleLabels)=="Qwen4 35B-A3B-Abliterated")
+                precondition(narrow.visibleLabels.count<fullTags.count && strata.displayTitle(narrow.labels)==strata.title)
             }
             let initialSharing=m.shareEnabled
             // Direct window dispatch bypasses the missed third click in the app event queue.

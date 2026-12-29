@@ -6,6 +6,9 @@ const {existsSync}=require('node:fs');
 const rules=require(existsSync(path.join(__dirname,'ModelRules.json')) ? './ModelRules.json':'../Resources/ModelRules.json');
 const {markerWords,markerGroups,groupMarkers,variantParts,quantizationPattern}=require('./model-display.js');
 const quantization=new RegExp(quantizationPattern(rules),'i');
+const quantizations=new RegExp(quantization,'gi');
+const ablation=new RegExp('^'+rules.ablationPattern+'$','i');
+const variantWord=word=>ablation.test(word) ? 'abliterated':word;
 const variants=(rules.variantBadges || []).map(([label,...words])=>[label,words.map(w=>w.toLowerCase())]);
 const OL = 'Ollama', LIVE = 'Ollama 服务', LM = 'LM Studio', GG = 'GGUF', API = '本机 API';
 const ST='Strata';
@@ -39,18 +42,31 @@ function quantLabel(value) {
         .replace(/(I?Q[1-8])(X{1,3}[SML]|NL|CH)$/,'$1_$2')
         .replace(/^UD_/,'UD-').replace(/^GSQ_RCO_/,'GSQ-RCO-');
 }
-function nameQuant(name) {
-    const leaf=path.win32.basename(name).replace(markerGroups,(all,group)=>{
+function quantizationLeaf(name) {
+    return path.win32.basename(name).replace(markerGroups,(all,group)=>{
         return groupMarkers(group,isTechnical).length ? all:' ';
     });
-    const tag=leaf.match(quantization)?.[0];
+}
+function nameQuant(name) {
+    const tag=quantizationLeaf(name).match(quantization)?.[0];
     return tag && quantLabel(tag);
+}
+function nameQuants(name) {
+    const result=[];
+    for (const tag of quantizationLeaf(name).match(quantizations) || []) {
+        const label=quantLabel(tag);
+        if (result.includes(label)) continue;
+        const index=result.findIndex(other=>combinedPrecision(other,label));
+        if (index===-1) result.push(label);
+        else result[index]=combinedPrecision(result[index],label);
+    }
+    return result;
 }
 
 const container=v=>typeof v==='string' && /^(?:gguf|mlx|safetensors|onnx)$/i.test(v) ? v.toUpperCase():null;
 const exactQuant=v=>typeof v==='string' && v.match(quantization)?.[0]===v ? quantLabel(v):null;
 const variantWords=new Set(variants.flatMap(([,words])=>words));
-const isTechnical=word=>variantWords.has(word.toLowerCase()) || container(word) || exactQuant(word);
+const isTechnical=word=>variantWords.has(variantWord(word.toLowerCase())) || container(word) || exactQuant(word);
 // Display metadata only. A precision name never enables a runtime or changes the engine ID.
 function configuredQuant(info) {
     const value=info.quantization ?? info.quantization_config ?? info.text_config?.quantization ?? info.text_config?.quantization_config;
@@ -96,6 +112,8 @@ function quantSpec(q) {
 // Combine a method and an independent precision only if they form a recognized label.
 function combinedPrecision(a,b) {
     if (!a || !b) return;
+    if (a==='W4A16_'+b) return a;
+    if (b==='W4A16_'+a) return b;
     if (/^(?:AWQ|GPTQ|BNB|EXL2|HQQ)$/.test(b)) [a,b]=[b,a];
     if (/^(?:AWQ|GPTQ|BNB|EXL2|HQQ)$/.test(a)) return exactQuant(a+'_'+b);
     if (/^[2-8]bit$/.test(b)) [a,b]=[b,a];
@@ -135,27 +153,32 @@ const capabilityFlag=value=>typeof value==='boolean' ? value:value?.enabled;
 function layerPrecisions(info) {
     // A default MLX mode may coexist with a complete per-layer quantization_config.
     for (const q of [info.quantization,info.quantization_config,info.text_config?.quantization,info.text_config?.quantization_config]) {
-        const result=mixedLayers(q?.quantization ?? q);
+        const result=mixedLayers(q?.quantization ?? q,true);
         if (result) return result;
     }
     return mixedLayers(info);
 }
-function mixedLayers(settings) {
-    if (settings?.quant_algo!=='MIXED_PRECISION') return;
-    const layers=settings.quantized_layers;
+function mixedLayers(settings,allowInline=false) {
+    // MLX stores per-layer mode overrides alongside the default mode.
+    const inline=settings?.quant_algo!=='MIXED_PRECISION';
+    const layers=inline ? allowInline && settings:settings.quantized_layers;
     if (!layers || typeof layers!=='object' || Array.isArray(layers)) return;
     const formats=new Set();
     let count=0;
     for (const key in layers) {
         if (++count>65536) return;
         if (key.length>256 || !/^(?:(?:model\.)?(?:language_model\.)?layers|transformer\.(?:h|blocks))\.[0-9]+\./.test(key)) continue;
-        const raw=layers[key]?.quant_algo;
+        const raw=inline ? layers[key]?.mode:layers[key]?.quant_algo;
         if (typeof raw!=='string' || raw.length>32) continue;
-        formats.add(raw==='W4A16_NVFP4' ? 'NVFP4':raw);
+        const format=raw.toUpperCase();
+        formats.add(format==='W4A16_NVFP4' ? 'NVFP4':format);
         if (formats.size>16) return;
     }
     const known=new Set([...formats].map(exactQuant).filter(Boolean));
-    if (known.size) return [...known].sort();
+    if (!known.size) return;
+    const mode=inline && settings.mode?.length<=32 && exactQuant(settings.mode);
+    if (mode) known.add(mode);
+    if (known.size<=16) return [...known].sort();
 }
 
 // Only exact technical tokens can enter the catalog. Tags are presentation hints, never launch options.
@@ -163,10 +186,10 @@ function detectTags(m,info) {
     const levels=layerPrecisions(info);
     if (levels) m.layerPrecisions=levels;
     const meta=info.model_info;
-    const tags=new Set(m.detectedTags), disabled=new Set();
+    const tags=new Set(m.detectedTags?.map(variantWord)), disabled=new Set();
     const add=value=>{
         if (typeof value!=='string' || value.length>32) return;
-        const word=value.trim().toLowerCase();
+        const word=variantWord(value.trim().toLowerCase());
         if (isTechnical(word)) tags.add(word);
     };
     for (const list of [info.tags,info['general.tags'],meta?.['general.tags'],info.capabilities]) {
@@ -175,7 +198,7 @@ function detectTags(m,info) {
     if (info.capabilities && typeof info.capabilities==='object' && !Array.isArray(info.capabilities)) {
         for (const [key,value] of Object.entries(info.capabilities)) {
             if (capabilityFlag(value)===true) add(key);
-            if (capabilityFlag(value)===false) disabled.add(key.trim().toLowerCase());
+            if (capabilityFlag(value)===false) disabled.add(variantWord(key.trim().toLowerCase()));
         }
     }
     const draft=info.draft;
@@ -252,10 +275,11 @@ function features(info,chatService=false) {
     for (const [flag,label] of rules.capabilities) {
         if (flags.delete(flag) && !disabled.has(label)) labels.add(label);
     }
-    for (const flag of [...flags].sort()) if (/^[a-z][a-z0-9_-]{0,31}$/.test(flag) && !container(flag) && !exactQuant(flag) && !variantWords.has(flag)) labels.add(flag);
+    for (const flag of [...flags].sort()) if (/^[a-z][a-z0-9_-]{0,31}$/.test(flag) && !container(flag) && !exactQuant(flag) && !variantWords.has(variantWord(flag))) labels.add(flag);
     return [...labels];
 }
 const engineLabels=new Map(['polystrata','projectmaya','inferssd','basalt-ada'].map(id=>[id.replace('-',''),apiLabels.get(id)]));
+engineLabels.set('splash','Splash'); // Display only. A server's owner never changes its routing or launch plan.
 function readMetadata(m, info={}) {
     // Old caches may contain a runner label instead of the model's own title.
     if (isEngineName(m.modelName)) delete m.modelName;
@@ -273,10 +297,10 @@ function readMetadata(m, info={}) {
     if (quant || typeof m.quant==='string') m.quant=quantLabel(quant || m.quant);
     else if (m.quant!=null) delete m.quant;
     if (Object.keys(info).length) detectTags(m,info);
-    const labels=new Set([m.backend]);
+    const engine=m.backend===API && String(m.apiEngine || m.owner || '').toLowerCase().replace(/[-_: ]/g,'');
+    const label=engineLabels.get(engine);
+    const labels=new Set(label==='Splash' ? [label,m.backend]:[m.backend]);
     if (m.backend===API) {
-        const key=String(m.apiEngine || m.owner || '').toLowerCase().replace(/[-_: ]/g,'');
-        const label=engineLabels.get(key);
         if (validModelTitle(info.display_name) && (label || isEngineName(m.name))) m.modelName=info.display_name;
         if (apiLabels.has(m.apiEngine)) labels.add(apiLabels.get(m.apiEngine));
         else if (label) labels.add(label); // Keep manual endpoint identity pinned to its port.
@@ -301,28 +325,35 @@ function readMetadata(m, info={}) {
     if (other) for (const word of markerWords(other,isTechnical)) markers.add(word);
     if (m.backend!==GG && markers.has('mlx')) labels.add('MLX');
     for (const token of ['gguf','safetensors','onnx']) if (markers.has(token)) labels.add(token.toUpperCase());
-    const named=nameQuant(leaf) || (other ? nameQuant(other):undefined);
+    let names=nameQuants(leaf);
+    if (!names.length && other) names=nameQuants(other);
+    const named=names[0];
     if (!m.quant && !m.ggufQuant) {
         const configured=configuredQuant(info);
         if (configured) m.quant=configured;
     }
     const fallback=hinted.size===1 ? hinted.values().next().value:hinted.size===2 ? combinedPrecision(...hinted):undefined;
     const precision=precisionLabel(m.quant,named || m.ggufQuant || fallback);
-    const layers=m.layerPrecisions || [];
+    let layers=m.layerPrecisions || [];
+    // Older MLX entries can retain the default mode but omit the language layer overrides.
+    if (!layers.length && labels.has('MLX') && m.quant==='MXFP8' &&
+        (names.includes('NVFP4') || names.includes('W4A16_NVFP4'))) layers=['NVFP4','MXFP8'];
+    if (!layers.length && !m.quant && names.length>1) layers=names;
     // Prefer the named format when confirmed by the language layers. A detailed
     // W4A16_NVFP4 label already includes NVFP4, so don't add it a second time.
     const detailed=layers.includes('NVFP4') && [named,precision].includes('W4A16_NVFP4');
     const match=layers.find(q=>q===named || /^[2-8]bit$/.test(named) && combinedPrecision(named,q)===q);
     const primary=detailed ? 'W4A16_NVFP4':match || (layers.includes('NVFP4') ? 'NVFP4':precision);
     if (primary) labels.add(primary);
+    for (const label of layers) if (!detailed || label!=='NVFP4') labels.add(label);
     const dflash=m.dflash || markers.has('dflash2');
     if (!m.imageMode && m.backend!=='Diffusers' && m.backend!=='SD.cpp') {
         // Variants may also be declared in the file name, header or service capabilities.
         for (const value of m.capabilities || []) if (typeof value==='string') markers.add(value.toLowerCase());
+        for (const word of markers) if (ablation.test(word)) markers.add('abliterated');
         for (const [label,words] of variants) if (words.some(word=>markers.has(word))) labels.add(label);
     }
     if (dflash) labels.add('DFlash2');
-    for (const label of layers) if (!detailed || label!=='NVFP4') labels.add(label);
     m.badges=[...labels];
     return m;
 }

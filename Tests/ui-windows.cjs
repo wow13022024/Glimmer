@@ -2296,32 +2296,37 @@ async function run(){
     assert.equal(await page.locator('#usageRows .usageName').last().textContent(),'Qwen4 35B-A3B');
     await page.keyboard.press('Escape');
     const variantModel=require('../Windows/model-metadata.cjs').entry('Strata','qwen4-35b-a3b-abliterated-ud-q4-k-xl');
+    const variantFeatures='STRATA · UD-Q4_K_XL · ABLITERATED';
     variantModel.capabilities=['文本'];
     await page.evaluate(selected=>window.setState({selected,models:[selected]}),variantModel);
     assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B');
-    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['STRATA','UD-4BIT','去审查']);
+    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['STRATA','UD-4BIT','ABLITERATED']);
+    assert(await page.locator('#badges').evaluate(el=>el.scrollWidth<=el.clientWidth));
     assert.equal(await page.locator('#badges > span').nth(1).getAttribute('aria-label'),'UD-Q4_K_XL');
     await view('strata-variant');
     await page.click('#model');
     assert.equal(await page.textContent('.entry.current .title'),'Qwen4 35B-A3B');
-    assert.equal(await page.textContent('.entry.current .features'),'STRATA · UD-Q4_K_XL · 去审查');
+    assert.equal(await page.textContent('.entry.current .features'),variantFeatures);
+    assert(await page.locator('.entry.current .features').evaluate(el=>el.scrollHeight<=el.clientHeight));
     await view('strata-variant-picker');
     await page.fill('#search','UD-5BIT');
     assert.equal(await page.locator('.entry.current').count(),0);
     await page.fill('#search','ud 4bit');
-    assert.equal(await page.textContent('.entry.current .features'),'STRATA · UD-Q4_K_XL · 去审查');
+    assert.equal(await page.textContent('.entry.current .features'),variantFeatures);
     const sameNames=require('./model-search.json').names.slice(1,3).map(name=>({
       ...require('../Windows/model-metadata.cjs').entry('GGUF',name),capabilities:['文本','视觉']
     }));
     await page.evaluate(models=>window.setState({models}),[...sameNames,variantModel]);
     await page.fill('#search','Qwen4');
     assert.deepEqual(await page.locator('.entry .features').allTextContents(),
-      ['STRATA · UD-Q4_K_XL · 去审查','GGUF · Q4_K_M','GGUF · IQ4_NL']);
+      [variantFeatures,'GGUF · Q4_K_M','GGUF · IQ4_NL']);
     await view('quant-choices');
     await page.fill('#search','Q4 视觉');
     assert.deepEqual(await page.locator('.entry .features').allTextContents(),['GGUF · Q4_K_M']);
-    await page.fill('#search','去审查 4BIT');
-    assert.deepEqual(await page.locator('.entry .features').allTextContents(),['STRATA · UD-Q4_K_XL · 去审查']);
+    for (const query of ['去审查 4BIT','ABLITERATED 4BIT']) {
+      await page.fill('#search',query);
+      assert.deepEqual(await page.locator('.entry .features').allTextContents(),[variantFeatures]);
+    }
     await page.fill('#search','');
     await page.keyboard.press('Escape');
     await page.evaluate(()=>window.setState({selected:{backend:'GGUF',id:'file',name:'weights-Q4_K_M',
@@ -2339,11 +2344,11 @@ async function run(){
       assert(await page.locator('#model').evaluate(el=>el.scrollWidth<=el.clientWidth && getComputedStyle(el).fontSize==='21px'),name);
       assert.equal(await page.getAttribute('#model','title'),null);
     }
-    await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','MLX','NVFP4','DFlash2','MXFP8']});
+    await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','MLX','NVFP4','MXFP8','DFlash2']});
     assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B');
-    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['MLX','NVFP4','DFLASH2','···']);
+    assert.deepEqual(await page.locator('#badges > span').allTextContents(),['OLLAMA','MLX','NVFP4','···']);
     await page.evaluate(selected=>window.setState({selected}),{...normalModel,badges:['Ollama','GGUF','NVFP4','DFlash2']});
-    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B-DFlash2');
+    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B');
     const full='Qwen3.5-Coder-Distill-Mixed-Long-Instruct-2507';
     const checkShort=async (selector,name,size)=>{
       const {label,text,fit,font}=await page.locator(selector).evaluate(el=>({label:el.getAttribute('aria-label'),
@@ -2379,9 +2384,9 @@ async function run(){
       return xs.length>0 && centered(xs,w) && centered(ys,h);
     },dots.toString('base64')),'省略提示的三个点应落在色块正中');
     await view('overflow');
-    await page.evaluate(selected=>window.setState({selected}),{...variantModel,badges:['Strata','UD-Q4_K_XL','MoE','去审查']});
+    await page.evaluate(selected=>window.setState({selected}),{...variantModel,badges:['Strata','UD-Q4_K_XL','MoE','ABLITERATED']});
     assert.deepEqual(await page.locator('#badges > *').allTextContents(),['STRATA','UD-4BIT','MOE','···']);
-    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B-Abliterated');
+    assert.equal(await page.getAttribute('#model','aria-label'),'Qwen4 35B-A3B');
     await showBadges(['GGUF','W'.repeat(45),'DFlash2']);
     assert.deepEqual(await page.locator('#badges > *').allTextContents(),['GGUF','DFLASH2','···']);
     assert(await page.locator('#badges').evaluate(el=>el.scrollWidth<=el.clientWidth));
@@ -2476,6 +2481,34 @@ async function run(){
     await page.click('main .refresh');
     const spin=await refreshMotion('main .refresh');
     assert.deepEqual(spin,[[480,'ease-in-out',['rotate(0turn)','rotate(1turn)']]]);
+    const finishAction=()=>page.locator('#toggle').evaluate(async el=>{
+      getComputedStyle(el).backgroundImage;
+      await Promise.all(el.getAnimations().map(a=>a.finished));
+    });
+    const checkLiveRefresh=async selector=>{
+      assert(await page.isEnabled(selector));
+      assert.equal(await page.getAttribute(selector,'title'),'刷新本机模型');
+      await finishAction();
+      const paint=()=>controlPaint(page,'.refresh,#model,#badges span,#phase,#contextControl,#copy,#toggle,#items .entry,#footer button,#infoText');
+      const before=await paint();
+      const watcher=await page.evaluateHandle(()=>{
+        const changed=new Set();
+        const observer=new MutationObserver(records=>records.forEach(r=>changed.add(r.target.parentElement?.id || r.target.id)));
+        for (const el of document.querySelectorAll('#model,#badges,#phase,#toggle span,#items'))
+          observer.observe(el,{subtree:true,childList:true,characterData:true});
+        return {observer,changed};
+      });
+      await page.click(selector);
+      assert.deepEqual(await refreshMotion(selector),spin);
+      assert(await page.locator('.refresh').evaluateAll(buttons=>buttons.every(b=>b.disabled && b.getAttribute('aria-busy')==='true')));
+      assert.deepEqual(await paint(),before,'刷新中保留标签、模型列表和按钮外观');
+      await page.waitForFunction(()=>!document.querySelector('.refresh:disabled'));
+      assert.deepEqual(await paint(),before,'刷新结束后布局不变');
+      assert.deepEqual(await watcher.evaluate(({observer,changed})=>{observer.disconnect();return [...changed];}),[],
+        '同一模型刷新不应重建标题、标签或列表节点');
+      await watcher.dispose();
+      assert.equal(await page.textContent('#phase'),'运行中');
+    };
     assert.equal(await page.textContent('#model'),'Qwen4 35B-A3B');
     assert(await sameControl(page.locator('#toggle'),before));
     await page.mouse.move(4,210);
@@ -2993,7 +3026,8 @@ async function run(){
     assert(await page.locator('#list').evaluate(el=>el.scrollHeight===el.clientHeight && el.querySelectorAll('.entry').length===3));
     const footer=await page.locator('#footer').boundingBox();
     await page.evaluate(()=>window.setState({phase:'ready',hardware:'AMD Ryzen Threadripper PRO 9995WX',memoryGB:128}));
-    assert(await page.isEnabled('#add') && await page.isDisabled('#footer .refresh'));
+    await checkLiveRefresh('#footer .refresh');
+    assert(await page.isEnabled('#add'));
     await page.click('#add');
     assert(await page.isVisible('#manage'));
     const checkFolderIcon=async (id,name,icon)=>{
@@ -3236,10 +3270,6 @@ async function run(){
       const {backgroundImage,backgroundColor}=getComputedStyle(el);
       return {backgroundImage,backgroundColor,icon:getComputedStyle(el.querySelector('.stop')).filter};
     });
-    const finishAction=()=>page.locator('#toggle').evaluate(async el=>{
-      getComputedStyle(el).backgroundImage;
-      await Promise.all(el.getAnimations().map(a=>a.finished));
-    });
     assert.match(await page.locator('#toggle').evaluate(el=>getComputedStyle(el).transitionProperty),/--action-center/);
     await finishAction();
     const stopStyle=await actionStyle();
@@ -3253,18 +3283,23 @@ async function run(){
     await page.evaluate(readySince=>window.setState({readySince}),since);
     for (const phase of ['stopping','starting','loading','ready']) {
       await page.evaluate(s=>window.setState(s),{phase,readySince:since});
+      assert.equal(await page.locator('.refresh:disabled').count(),phase==='ready'?0:2);
       assert(await page.isVisible('#runtime'));
       assert.match(await page.textContent('#runtime'),/^00:01:/);
       assert.equal(await page.evaluate(contentHeight),initialHeight);
     }
     for (const [sleeping,waking,label] of [[true,false,'休眠中'],[true,true,'正在唤醒'],[false,false,'运行中']]) {
       await page.evaluate(s=>window.setState(s),{sleeping,waking});
+      assert.equal(await page.locator('.refresh:disabled').count(),waking?2:0);
       assert.equal(await page.textContent('#phase'),label);
       assert.equal(await page.textContent('#toggle span'),'停止模型');
       assert(await page.isEnabled('#chatToggle') && await page.isEnabled('#toggle'));
       assert.equal(await page.isHidden('#runtime'),sleeping);
       assert.equal(await page.evaluate(contentHeight),initialHeight);
     }
+    await page.evaluate(()=>window.setState({generating:true}));
+    await checkLiveRefresh('main .refresh');
+    await page.evaluate(()=>window.setState({generating:false}));
     await openShare();
     assert.equal(await page.getAttribute('#shareToggle','aria-checked'),'true');
     assert.equal(await page.textContent('#shareURL'),'http://192.168.111.233:65535/v1');

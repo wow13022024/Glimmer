@@ -41,6 +41,7 @@ function createModelDisplay(rules) {
   const spellings=new Map(rules.spellings.map(word=>[word.toLowerCase(),word]));
   const prefixes=rules.prefixes.map(([pattern,value])=>[new RegExp(pattern,'i'),value]);
   const variants=new Map((rules.variantBadges || []).map(([label,...words])=>[label.toUpperCase(),words]));
+  const ablation=new RegExp('^'+rules.ablationPattern+'$','i');
   const aliases=new Map();
   for (const [word,label] of Object.entries(rules.precisionAliases || {})) {
       aliases.set(label,[...(aliases.get(label) || []),word]);
@@ -82,8 +83,10 @@ function createModelDisplay(rules) {
           const short=compactBadge(label);
           return short!==label && short.endsWith('BIT') ? [label,short]:variants.get(label.toUpperCase()) || [label];
       });
-      const tags=words.concat(labels.flatMap(precisionAliases)).map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/([2-8])bit(?=$|_)/i,'$1-bit')
-          .split(/[-_ ]+/).filter(Boolean).map(RegExp.escape).join('[-_ ]?')).filter(Boolean).join('|');
+      const tokens=words.concat(labels.flatMap(precisionAliases)).map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/([2-8])bit(?=$|_)/i,'$1-bit')
+          .split(/[-_ ]+/).filter(Boolean).map(RegExp.escape).join('[-_ ]?')).filter(Boolean);
+      if (words.includes('abliterated') && rules.ablationPattern) tokens.unshift(rules.ablationPattern);
+      const tags=tokens.join('|');
       if (!tags) return;
       const patterns={plain:new RegExp('(?:^|[-_.: +])(?:'+tags+')(?=$|[-_: +]|[.](?![0-9]))','gi'),
           full:new RegExp('^(?:'+tags+')$','i')};
@@ -139,11 +142,6 @@ function createModelDisplay(rules) {
   function featureLabels(labels) {
     return [...new Set(labels.map(label=>label.trim().toUpperCase()).filter(label=>label && !/^\d+(?:[.,]\d+)?\s*[KMGT]I?B$/.test(label)))];
   }
-  function homeLabels(badges) {
-    const labels=featureLabels(badges);
-    // The picker keeps the backend. On the home card MLX already identifies the runner.
-    return ['OLLAMA','OLLAMA 服务'].includes(labels[0]) && labels.includes('MLX') ? labels.slice(1):labels;
-  }
   const quantization=new RegExp('^'+quantizationPattern(rules)+'$','i');
   function compactBadge(label) {
     if (!/^(?:UD[-_]|GSQ[-_]RCO[-_])?[IT]?Q[1-8]/.test(label) || !quantization.test(label)) return label;
@@ -152,8 +150,9 @@ function createModelDisplay(rules) {
   }
   function modelDetails(m) {
     const tech=[m.backend];
+    if (m.backend==='本机 API' && m.badges[0]==='Splash') tech.unshift('Splash');
     if (m.servicePort && (m.backend==='本机 API' || m.scoped)) tech.push('127.0.0.1:'+m.servicePort);
-    const supported=new Set((m.capabilities || []).map(capabilityLabel));
+    const supported=new Set((m.capabilities || []).filter(value=>!ablation.test(value)).map(capabilityLabel));
     for (const label of m.badges) {
       for (const word of variants.get(label.toUpperCase()) || []) supported.delete(word.toUpperCase());
     }
@@ -222,6 +221,6 @@ function createModelDisplay(rules) {
     });
     return entries.filter(row=>terms.every(matches=>matches(row)));
   }
-  return {update,search,displayTitle,featureLabels,homeLabels,compactBadge,capabilityLabel,videoSizes:rules.videoSizes};
+  return {update,search,displayTitle,featureLabels,compactBadge,capabilityLabel,videoSizes:rules.videoSizes};
 }
 if (typeof module!=='undefined') module.exports={createModelDisplay,markerWords,markerGroups,groupMarkers,variantParts,quantizationPattern,imageSizeChoices};

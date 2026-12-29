@@ -22,10 +22,10 @@ const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
 const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
-const catalogVersion=7;
+const catalogVersion=8;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
-const {profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels}=require('./service-catalog.cjs');
+const {profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
 const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
 const fileEngines=new Set(['InferSSD','Basalt-Ada','mistral.rs']);
@@ -264,6 +264,14 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
         await add(file);
     }
     return [...entries.values()];
+}
+
+const technicalFields=['detectedTags','layerPrecisions','format','quant','ggufQuant','dflash'];
+function replaceTechnical(target,source) {
+    for (const field of technicalFields) {
+        if (source[field]==null) delete target[field];
+        else target[field]=source[field];
+    }
 }
 
 function conversationId(item) {
@@ -728,12 +736,16 @@ class Backend {
         this.preferences.invalidate();
         this.viewState?.invalidate();
     }
-    async serviceDetails(item) {
-        if (item?.backend!==LIVE || (item.maxContext && item.capabilities.length)) return;
+    async serviceDetails(item,fresh) {
+        if (item?.backend!==LIVE || (!fresh && item.maxContext && item.capabilities.length)) return;
         const show=await request(this.servicePort(item),'/api/show',{model:item.name},{timeout:1500}).catch(()=>null);
-        if (show) {
+        if (show && !ReplyUsage.hasError(show)) {
             this.invalidateCatalog();
-            readMetadata(item,show);
+            if (fresh && hasPrecision(readMetadata(fresh,show))) {
+                replaceTechnical(item,fresh);
+                item.capabilities=fresh.capabilities;
+                item.badges=fresh.badges;
+            } else readMetadata(item,show);
             item.maxContext=contextLimit(show.model_info) ?? item.maxContext;
         }
     }
@@ -789,14 +801,21 @@ class Backend {
         // automatic launch target until the user chooses or starts it.
         if (!request && item && (persist || !s.autoConnect)) this.remember(item,persist);
     }
+    cancelRunningScan() {
+        if (!this.s.scanning || this.s.phase!=='ready') return;
+        ++this.revision;
+        this.pendingScan=null;
+        this.push({scanning:false});
+    }
     async scan(folder,remove=false,apiPort) {
         const full=!folder && !apiPort;
         while (this.pendingScan) {
             if (full && this.pendingScan.full) return this.pendingScan.result;
             await this.pendingScan.result;
         }
-        const adding=folder && !remove && !apiPort && this.s.phase==='ready' && !this.s.generating;
-        if (this.closed || (this.s.phase!=='off' && !adding)) return;
+        const adding=folder && !remove && !apiPort && !this.s.generating;
+        const running=this.s.phase==='ready' && (full || adding) && !this.s.waking && !this.track?.parking;
+        if (this.closed || this.preflight || this.activating || (this.s.phase!=='off' && !running)) return;
         const pending=this.pendingScan={full,result:this.scanCatalog(folder,remove,apiPort).then(async changed=>{
             if (changed) await this.listenWhileIdle();
             return changed;
@@ -806,6 +825,7 @@ class Backend {
     }
     async scanCatalog(folder,remove,apiPort) {
         const running=this.s.phase==='ready';
+        const recheck=new Map();
         const ticket=++this.revision;
         const active=()=>ticket===this.revision;
         this.push({scanning:true,error:''});
@@ -874,11 +894,11 @@ class Backend {
                         this.services('compatible',[...cached,...list,...lm.fallback,...ol.fallback],entries,undefined,undefined,...ol.native,...lm.native))
                 ]);
                 if (!active()) return;
-                models=combine(files,ollama,studioModels,apis,this.s.models);
+                models=combine(files,ollama,studioModels,apis,this.s.models,recheck);
                 const aliases=await this.fileAliases(models,apis.models,await found,entries);
                 if (!active()) return;
                 const replacement=aliases.get(this.lastId);
-                if (replacement) {
+                if (replacement && !running) {
                     if (this.connectOnInit===this.lastId) this.connectOnInit=replacement.id;
                     this.lastId=replacement.id;
                     this.lastName=replacement.name;
@@ -905,12 +925,37 @@ class Backend {
             });
             if (missingStrata && !models.some(m=>m.backend===ST || m.apiEngine==='strata'))
                 notice='请检查 Strata 运行环境和模型配套文件';
-            if (running) {
+            if (running && folder) {
                 const known=new Set(this.s.models.map(m=>m.id));
                 this.s.models=this.s.models.concat(models.filter(m=>!known.has(m.id)));
                 this.s.folders=folders;
                 if (notice) this.s.error=notice;
                 this.save();
+                return true;
+            }
+            if (running) {
+                // Active requests and sharing hold this object. Update only display metadata of
+                // the same source, and keep the loaded row even when its listing disappears.
+                const item=this.s.selected;
+                const same=m=>m.id===item.id || (m.backend===item.backend && m.name===item.name && m.owner===item.owner &&
+                    item.servicePort && m.servicePort===item.servicePort);
+                const fresh=models.find(same);
+                if (fresh && fresh.servicePort===item.servicePort && fresh.size===item.size &&
+                    fresh.owner===item.owner && fresh.digest===item.digest && fresh.manifest?.digest===item.manifest?.digest) {
+                    if (recheck.has(fresh)) await this.serviceDetails(fresh,recheck.get(fresh));
+                    if (!active()) return;
+                    if (fresh.path || fresh.format || hasPrecision(fresh) || fresh.detectedTags) replaceTechnical(item,fresh);
+                    if (fresh.modelName) item.modelName=fresh.modelName;
+                    else if (fresh.path) delete item.modelName;
+                    if (fresh.capabilities.length) item.capabilities=fresh.capabilities;
+                }
+                readMetadata(item);
+                const index=fresh ? models.indexOf(fresh):this.s.models.indexOf(item);
+                models=models.filter(m=>!same(m) && m.id!==item.usageID && m.usageID!==item.id);
+                models.splice(index,0,item);
+                this.s.models=models;
+                if (notice) this.s.error=notice;
+                this.save(true);
                 return true;
             }
             // A scan can merge a disk entry into a live Ollama service, or split it back out.
@@ -937,7 +982,7 @@ class Backend {
                     this.contexts.set(replaced.id,this.contexts.get(last.id));
                 next=models.find(m=>m.id===this.lastId) || replaced || linked || models.find(m=>m.name===this.lastName) ||
                     models.find(m=>m.name==='qwen4:35b-a3b-dflash2-nvfp4') || models[0];
-                if (!folder) await this.serviceDetails(next);
+                if (!folder) await this.serviceDetails(next,recheck.get(next));
                 if (!active()) return;
             } while (prior!==this.s.selected);
             this.s.folders=folders;
@@ -1534,7 +1579,8 @@ class Backend {
             if (this.activating.item!==item || this.activating.one!==one) busy();
             await this.activating.join(signal);
         } else if (!available() || change) {
-            if (this.s.scanning || this.preflight || this.s.phase==='stopping') busy();
+            if ((this.s.scanning && this.s.phase!=='ready') || this.preflight || this.s.phase==='stopping') busy();
+            this.cancelRunningScan();
             const request=this.activating=new Activation(item,one);
             // Queued LAN clients do not hold an engine slot. OneQueue serializes engine changes.
             request.remote=remote;
@@ -1618,7 +1664,7 @@ class Backend {
     }
     sleep(track) {
         if (!this.canSleep(track)) return;
-        if (this.preflight || this.updateBusy()) return this.armIdle(track,true);
+        if (this.s.scanning || this.preflight || this.updateBusy()) return this.armIdle(track,true);
         cancelIdle(track);
         const readySince=this.s.readySince;
         track.parking=this.unload(track).then(released=>{
@@ -1635,6 +1681,7 @@ class Backend {
         signal.throwIfAborted();
         if (!this.s.sleeping) return;
         if (track.wakeClients) return track.wakeClients.join(signal);
+        this.cancelRunningScan();
         const clients=track.wakeClients=new Activation(track.item,track.one);
         const first=clients.join(signal);
         // Shutdown waits for the engine itself, even if every caller has disconnected.
@@ -1689,6 +1736,7 @@ class Backend {
         }
         this.s.error='';
         clearTimeout(track.watch);
+        this.cancelRunningScan();
         this.push({phase:'stopping'});
         try {
             await this.stopControlled(track);
@@ -1704,6 +1752,7 @@ class Backend {
     stop(next=null,failed=false) {
         const track=this.track;
         if (!track) return;
+        this.cancelRunningScan();
         clearTimeout(track.watch);
         // A separate stop during unloading cancels the queued switch.
         track.next=next;
@@ -1799,6 +1848,7 @@ class Backend {
                 }
             };
             checkRequests();
+            this.cancelRunningScan();
             const probe=this.preflight=new AbortController();
             const current=()=>!this.closed && !probe.signal.aborted && !this.s.generating &&
                 this.s.phase===phase && this.track===prior && this.s.selected===selected &&
@@ -2055,7 +2105,7 @@ class Backend {
                     this.push();
                     break;
                 }
-                case 'scan':await this.scan();await this.observeRunning();break;
+                case 'scan':if (await this.scan()) await this.observeRunning();break;
                 case 'addService':{
                     const added=!this.s.scanning && portsAPI.valid(arg) && await this.scan(null,false,arg);
                     return {...this.snapshot(),addedService:!!added};

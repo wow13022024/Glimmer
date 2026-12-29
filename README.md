@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.5/Glimmer-v1.1.5-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.5/Glimmer-v1.1.5-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.5">v1.1.5 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.6/Glimmer-v1.1.6-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.6/Glimmer-v1.1.6-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.6">v1.1.6 发布说明</a>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## 主要功能
 
-- **模型管理**　自动查找本机模型和可用引擎，按名称、格式或能力筛选，直接启动、切换和停止模型。
+- **模型管理**　自动查找本机模型和可用引擎，按名称、量化格式或能力筛选。运行中也能刷新列表，查看新加入的模型。
 - **本地创作**　用对话模型写分镜，用图片模型生成或编辑画面，再把图片作为首帧生成短视频。
 - **Glimmer One**　客户端用同一个模型 ID 发起请求，Glimmer 根据任务自动切换到合适的模型。
 - **局域网共享**　可以只共享指定模型，也可以让已授权的设备通过 Glimmer One 调用不同模型。
@@ -47,7 +47,7 @@
 <details>
 <summary>升级后找不到新模型，或模型放在其他目录</summary>
 
-移动模型或安装新引擎后，请停止当前模型并刷新列表。模型放在其他位置时，可以直接添加目录。
+移动模型或安装新引擎后，点击模型名右侧的刷新按钮即可更新列表和技术标签。模型放在其他位置时，可以直接添加目录。
 
 Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio、Strata 等管理的模型。能否运行取决于模型文件、可用内存和引擎兼容性。
 
@@ -58,7 +58,7 @@ Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio�
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.5)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.5/SHA256SUMS.txt)。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.6)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.6/SHA256SUMS.txt)。
 
 1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
@@ -66,14 +66,14 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ## 功能截图
 
-以下截图来自 Glimmer 1.1.5 的 macOS 界面，使用演示数据。
+以下截图来自 Glimmer 1.1.6 的 macOS 界面，使用演示数据。
 
 ### 选择模型与上下文
 
-选择模型后，可按任务调整上下文长度，例如用 64 K 处理长文档。
+同名模型可按引擎和量化标签区分，处理长文档时可将上下文设为 64 K。
 
 <p align="center">
-  <img src="docs/screenshots/picker.png" width="45%" alt="选择模型，查看 Qwen4、Qwen-Image 和 LTX-2.5 的技术标签、支持的任务与电脑配置">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="对话模型的上下文选项，当前选中 64 K">
+  <img src="docs/screenshots/picker.png" width="45%" alt="根据 Ollama 和 Strata 标签区分两款同名的 Qwen4，列表下方是 Qwen-Image">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="对话模型的上下文选项，当前选中 64 K">
 </p>
 
 ### 图片与视频参数
@@ -159,7 +159,7 @@ Glimmer 支持开机自启、自动加载上次选择的模型和自动检查更
 在「功能」中管理网络共享和查看用量。「关于软件」提供版本信息、项目地址、意见反馈和「请我喝茶」入口。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.5，包含项目地址、意见反馈和请我喝茶">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.6，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发

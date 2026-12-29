@@ -12,7 +12,7 @@ extension Model {
 }
 
 // The model title and fitting badges do not change with each streamed token.
-private struct ModelHeader:View,Equatable {
+struct ModelHeader:View,Equatable {
     @Environment(\.displayScale) private var displayScale
     let m:Model
     let selected:LocalModel?
@@ -24,18 +24,20 @@ private struct ModelHeader:View,Equatable {
 
     var body:some View {
         GeometryReader { proxy in
-            let badges=ModelBadges(labels:selected?.badges.map{$0.uppercased()} ?? ["点击刷新查找本机模型"],width:proxy.size.width,scale:displayScale)
+            let labels=selected?.badges ?? ["点击刷新查找本机模型"]
+            let title=selected?.displayTitle(labels) ?? "选择本机模型"
+            let badges=ModelBadges(labels:labels.map{$0.uppercased()},width:proxy.size.width,scale:displayScale)
             VStack(alignment:.leading,spacing:13) {
                 HStack {
                     Button{m.browsing=true}label:{
-                        ModelName(selected?.displayTitle(badges.visibleLabels) ?? "选择本机模型")
+                        ModelName(title)
                             .centeredText(.modelTitle)
                             .foregroundStyle(Color.primary)
                             .lineLimit(1).truncationMode(.middle)
                             .frame(maxWidth:.infinity,alignment:.leading)
                             .contentShape(Rectangle())
                     }.buttonStyle(QuietButton(dimWhenDisabled:false)).disabled(!selectable)
-                    .accessibilityLabel(selected?.title ?? "选择本机模型").accessibilityHint("打开本机模型列表")
+                    .accessibilityLabel(title).accessibilityHint("打开本机模型列表")
                     RefreshIcon(m:m,progress:m.scanProgress)
                 }.frame(height:26)
                 badges

@@ -75,7 +75,7 @@ func checkModelLocations() throws {
     precondition(manual(emptyEngine).isEmpty)
     try write(probe,ggufFixture(title:"Qwen4 35B Uncensored",format:15))
     let variant=Catalog.inspectedGGUF(.init(backend:.gguf,name:"qwen4-35b-a3b-abliterated",path:probe.path))!
-    precondition(variant.title=="Qwen4 35B-A3B" && variant.badges==["GGUF","Q4_K_M","去审查"])
+    precondition(variant.title=="Qwen4 35B-A3B" && variant.badges==["GGUF","Q4_K_M","ABLITERATED"])
     try write(probe,ggufFixture(contexts:[("vision",64)]))
     precondition(Catalog.inspectedGGUF(lateArch)?.maxContext==nil)
     let studio=base.appendingPathComponent("custom path/organization/llama")
@@ -168,7 +168,7 @@ func checkModelLocations() throws {
     let aliases=manual(ollama)
     precondition(aliases.count==9 && Set(aliases.map(\.id)).count==9)
     precondition(aliases.allSatisfy{$0.maxContext==96})
-    precondition(aliases.allSatisfy{$0.badges==["Ollama","GGUF","Q4_K_M","去审查"]})
+    precondition(aliases.allSatisfy{$0.badges==["Ollama","GGUF","Q4_K_M","ABLITERATED"]})
     precondition(aliases.allSatisfy{($0.capabilities?.contains("视觉")==true)==($0.name != "test:latest")})
     try write(weight,String(repeating:"X",count:shared.utf8.count))
     precondition(cached.verifiedRepository()==nil && !scan().contains{$0.backend == .ollama})

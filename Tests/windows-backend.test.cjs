@@ -1017,7 +1017,7 @@ test('同名文件独立计量，旧记录仅在同名唯一时合并，切回�
     checkUsagePrivacy(app.usage,'local.gguf');
 });
 
-test('运行中只增量扫描新目录，不更换正在服务的模型和端口，也不刷新或移除',async t=>{
+test('运行中允许添加目录和完整刷新，不更换正在服务的模型和端口或移除目录',async t=>{
     const calls=[];
     const {b,home}=await fixture(t,(url,data,json,res)=>{
         calls.push(url);
@@ -1035,18 +1035,126 @@ test('运行中只增量扫描新目录，不更换正在服务的模型和端�
     file(dir,'added.gguf',gguf());
     await b.invoke('addFolder',dir);
     await b.invoke('addFolder',dir);
+    assert.equal(calls.length,count);
+    file(home,'Downloads/new.gguf',gguf());
     await b.invoke('scan');
     const result=await b.invoke('removeFolder',dir);
-    assert.equal(result.models.length,2);
+    assert.equal(result.models.length,3);
     assert(result.models.some(m=>m.name==='added'));
+    assert(result.models.some(m=>m.name==='new'));
     assert.deepEqual(result.folders,[dir]);
-    assert.equal(calls.length,count);
+    assert.deepEqual(calls.slice(count),['/api/tags']);
     assert.equal(b.track,track);
     assert.equal(b.s.selected,selected);
     assert.equal(result.endpoint,endpoint);
     assert.equal(result.actualContext,actualContext);
     assert.equal(result.phase,'ready');
     assert.equal(result.scanning,false);
+});
+
+test('运行中刷新同摘要的简略服务，修正旧标签和精度并落盘，不打断生成和当前会话',async t=>{
+    const item={name:'Orbit-7B-Abliterated65',size:42,digest:'e'.repeat(64)};
+    let metadata={details:{quantization_level:'Q4_K_M'},tags:['mtp']};
+    const calls=[];
+    const {b}=await fixture(t,(url,body,json)=>{
+        calls.push([url,body?.model]);
+        if (url==='/api/tags' || url==='/api/ps') return json({models:[item,{name:'z',size:44}]});
+        if (url==='/api/show') return json({capabilities:['completion'],model_info:{context_length:16384},...metadata});
+        json({});
+    });
+    await b.invoke('initialize');
+    await b.invoke('start');
+    const track=b.track,selected=b.s.selected,local=b.local;
+    assert.equal(b.s.phase,'ready');
+    assert.deepEqual(selected.badges,['Ollama 服务','Q4_K_M','ABLITERATED','MTP']);
+    const turns=[{role:'assistant',content:'生成中'}];
+    Object.assign(b.s,{turns,generating:true,readySince:1234});
+    const {endpoint,conversationId,actualContext}=b.s;
+    calls.length=0;
+    metadata={runner:'mlx',quantization:{mode:'mxfp8','layers.0.mlp':{mode:'nvfp4'}}};
+    const result=await b.invoke('scan');
+    assert.deepEqual(calls,[['/api/tags',undefined],['/api/show',item.name]]);
+    assert.equal(result.phase,'ready');
+    assert.equal(result.readySince,1234);
+    assert.equal(result.endpoint,endpoint);
+    assert.equal(result.conversationId,conversationId);
+    assert.equal(result.actualContext,actualContext);
+    assert.equal(b.s.turns,turns);
+    assert.equal(b.local,local);
+    assert.equal(b.track,track);
+    assert.equal(b.s.selected,selected);
+    assert.equal(b.s.models.find(m=>m.id===selected.id),selected);
+    assert.deepEqual(selected.badges,['Ollama 服务','MLX','NVFP4','MXFP8','ABLITERATED']);
+    const saved=()=>new (require('../Windows/preferences.cjs').Preferences)(b.path).read();
+    assert.deepEqual(saved().catalog.find(m=>m.id===selected.id).badges,selected.badges);
+    b.s.generating=false;
+    item.details={quantization_level:'MXFP8'};
+    await b.invoke('scan');
+    assert.deepEqual(selected.badges,['Ollama 服务','MLX','NVFP4','MXFP8','ABLITERATED']);
+    item.details={quantization_level:'Q5_K_M',format:'gguf'};
+    calls.length=0;
+    await b.invoke('scan');
+    assert.deepEqual(calls,[['/api/tags',undefined]]);
+    assert.deepEqual(selected.badges,['Ollama 服务','GGUF','Q5_K_M','ABLITERATED']);
+    assert.deepEqual(saved().catalog.find(m=>m.id===selected.id).badges,selected.badges);
+    await b.invoke('stop');
+    delete item.details;
+    metadata={quantization:{mode:'int8'}};
+    const idle=await b.invoke('scan');
+    assert.deepEqual(idle.selected.badges,['Ollama 服务','INT8','ABLITERATED']);
+    assert.deepEqual(saved().catalog.find(m=>m.id===selected.id).badges,idle.selected.badges);
+});
+
+test('清单缺少已加载模型时只保留一个当前项，切换始终优先于迟到的刷新', {timeout:5000},async t=>{
+    const start={name:'a',size:42},next={name:'b',size:45};
+    const held=Promise.withResolvers();
+    let listing=[start],block=false;
+    const {b}=await fixture(t,(url,_,json)=>{
+        if (url==='/api/tags' && block) {block=false;return held.resolve(json);}
+        if (url==='/api/show') return json({capabilities:['completion']});
+        json({models:listing});
+    });
+    await b.invoke('scan');
+    await b.invoke('start');
+    const selected=b.s.selected;
+    listing=[next];
+    for (let i=0;i<2;i++) {
+        assert.deepEqual((await b.invoke('scan')).models.map(m=>m.name),['a','b']);
+        assert.equal(b.s.selected,selected);
+    }
+    block=true;
+    const refresh=b.invoke('scan');
+    const release=await held.promise;
+    const switched=await b.invoke('select',b.s.models[1].id);
+    release({models:[start]});
+    await refresh;
+    assert.equal(switched.phase,'ready',switched.error);
+    assert.equal(b.s.selected.name,'b');
+    assert.equal(b.s.selected,b.track.item);
+    assert.equal(b.s.models[1],b.s.selected);
+    assert.equal(b.s.scanning,false);
+});
+
+test('运行时扫描可以被停止打断，晚到的清单不得覆盖后续刷新', {timeout:5000},async t=>{
+    const held=Promise.withResolvers();
+    const item={name:'local',size:42,capabilities:['completion'],max_context_length:8192};
+    let block=false;
+    const {b}=await fixture(t,(url,_,json)=>{
+        if (url==='/api/tags' && block) {block=false;return held.resolve(json);}
+        if (url==='/api/show') return json({capabilities:['completion']});
+        json({models:[item]});
+    });
+    await b.invoke('scan');
+    await b.invoke('start');
+    block=true;
+    const refresh=b.invoke('scan');
+    const release=await held.promise;
+    assert.equal((await b.invoke('stop')).scanning,false);
+    const current=await b.invoke('scan');
+    release({models:[{name:'stale',size:1}]});
+    await refresh;
+    assert.deepEqual(b.s.models,current.models);
+    assert.equal(b.s.phase,'off');
 });
 
 test('窗口状态按目录版本复用，设置切换不遍历模型，元数据变化后快照隔离',async t=>{
