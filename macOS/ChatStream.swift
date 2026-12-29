@@ -83,20 +83,36 @@ struct ChatStream {
             var complete=false, limit=false
             var measured=ReplyUsage()
             var lines=Lines(stream)
-            while let line=try await lines.next() {
+            var first=true,eventName=""
+            while var line=try await lines.next() {
                 try Task.checkCancellation()
-                if line.isEmpty || line.hasPrefix(":") || line.hasPrefix("event:") || line.hasPrefix("id:") || line.hasPrefix("retry:") {continue}
-                let event=line.hasPrefix("data:")
+                if first {
+                    first=false
+                    if line.first=="\u{feff}" {line.removeFirst()}
+                }
+                if line.isEmpty {eventName="";continue}
+                if line=="event" || line.hasPrefix("event:") {
+                    eventName=line.dropFirst(6).trimmingCharacters(in:.whitespaces)
+                    continue
+                }
+                if line.hasPrefix(":") || line.hasPrefix("id:") || line.hasPrefix("retry:") {continue}
+                let event=line=="data" || line.hasPrefix("data:")
                 var raw=line
                 if event {
                     raw=String(line.dropFirst(5))
                     while let field=try await lines.next(),!field.isEmpty {
                         try Task.checkCancellation()
-                        guard field.hasPrefix("data:") else{continue}
+                        if field=="event" || field.hasPrefix("event:") {
+                            eventName=field.dropFirst(6).trimmingCharacters(in:.whitespaces)
+                            continue
+                        }
+                        guard field=="data" || field.hasPrefix("data:") else{continue}
                         guard raw.utf8.count+field.utf8.count<16*1024*1024 else{throw Issue(Self.interrupted)}
                         raw.append("\n")
                         raw.append(contentsOf:field.dropFirst(5))
                     }
+                    if ReplyUsage.failureEvent(eventName) {throw Issue(Self.interrupted)}
+                    eventName=""
                     raw=raw.trimmingCharacters(in:.whitespacesAndNewlines)
                 }
                 if raw=="[DONE]" {complete=true;break}

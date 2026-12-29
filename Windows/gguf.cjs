@@ -4,7 +4,7 @@ const fsp=require('node:fs/promises');
 const path=require('node:path');
 const strata=require('./strata.cjs');
 const {localPath}=require('./discovery.cjs');
-const {GG,OL,readMetadata,detectTags,rules:{ggufTypes},entry,cleanName,isEngineName,key,validLimit}=require('./model-metadata.cjs');
+const {GG,OL,readMetadata,detectTags,rules:{ggufTypes},entry,cleanName,isEngineName,isNonChatName,key,validLimit}=require('./model-metadata.cjs');
 
 // Only inspect a bounded GGUF header. Skip strings and arrays, including tokenizer data.
 async function ggufHeader(file,limit=1024*1024,metadataOnly=false) {
@@ -166,11 +166,10 @@ async function inspectOllamaWeight(file,stat,item,headers) {
 }
 
 const ggufTitle=file=>path.win32.basename(file).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,'');
-const nonChatName=/^(?:text[-_]embedding|nomic[-_]embed[-_]text|bge[-_](?:m3|reranker|large|small|base)|qwen3[-_](?:embedding|reranker)|jina[-_](?:embeddings|reranker)|all[-_]minilm|mxbai[-_]embed)(?:$|[-_.: ])/i;
 const auxiliary=/mmproj|dflash2-draft|(?:^|[-_. ])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$/i;
 async function inspectGGUF(file,active=()=>true) {
     const name=path.basename(file);
-    if (!cleanName(name.slice(0,-5)) || nonChatName.test(name) || auxiliary.test(name) || strata.prepared.test(file)) return;
+    if (!cleanName(name.slice(0,-5)) || isNonChatName(name) || auxiliary.test(name) || strata.prepared.test(file)) return;
     const split=name.match(/-(\d{5})-of-(\d{5})\.gguf$/i);
     const count=split ? Number(split[2]):1;
     if (!count || count>512 || (split && split[1]!=='00001')) return;
@@ -181,7 +180,7 @@ async function inspectGGUF(file,active=()=>true) {
         if (!active()) return;
         const part=n===1 ? file:file.replace(/-00001-of-(?=\d{5}\.gguf$)/i,'-'+String(n).padStart(5,'0')+'-of-');
         const real=await fsp.realpath(part);
-        if (!localPath(real) || strata.prepared.test(real) || nonChatName.test(path.basename(real)) ||
+        if (!localPath(real) || strata.prepared.test(real) || isNonChatName(real) ||
             auxiliary.test(path.basename(real)) || shards.has(key(real))) return;
         shards.add(key(real));
         const stat=await fsp.stat(real);
@@ -193,4 +192,4 @@ async function inspectGGUF(file,active=()=>true) {
     return readMetadata(model);
 }
 
-module.exports={ggufHeader,readGGUF,inspectGGUF,inspectOllamaWeight,ggufTitle,nonChatName,auxiliary};
+module.exports={ggufHeader,readGGUF,inspectGGUF,inspectOllamaWeight,ggufTitle,auxiliary};

@@ -22,10 +22,10 @@ const {LANShare,openLocal,RequestError,NoticeError,generationIdleMs,videoIdleMs,
 const {UsageBook,ReplyUsage}=require('./usage.cjs');
 const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
-const catalogVersion=8;
+const catalogVersion=9;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
-const {profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
+const {selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
 const idleOptions=[5,15,30,60];
 const llamaAPI=engine=>engine==='llama.cpp' || engine==='llamafile';
 const fileEngines=new Set(['InferSSD','Basalt-Ada','mistral.rs']);
@@ -233,7 +233,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
             const config=blob(manifest.config);
             const info=config ? await readObject(config):null;
             if ((config && !info) || /^mlx$/i.test(info?.runner) || info?.remote_host || info?.remote_model ||
-                !ollamaCompletion(info)) continue;
+                !ollamaCompletion(info,true,name)) continue;
             // /api/tags includes the configuration blob in the total size.
             const bytes = manifest.layers.reduce((s,l)=>s+(Number(l?.size)||0), Number(manifest.config?.size)||0);
             const m = entry(OL, name, repo, bytes);
@@ -741,7 +741,9 @@ class Backend {
         const show=await request(this.servicePort(item),'/api/show',{model:item.name},{timeout:1500}).catch(()=>null);
         if (show && !ReplyUsage.hasError(show)) {
             this.invalidateCatalog();
-            if (fresh && hasPrecision(readMetadata(fresh,show))) {
+            // Repeated precision is a partial update. Keep omitted tags and mixed layers.
+            if (fresh && hasPrecision(readMetadata(fresh,show)) &&
+                    (!fresh.quant || fresh.quant!==item.quant || fresh.format && fresh.format!==item.format)) {
                 replaceTechnical(item,fresh);
                 item.capabilities=fresh.capabilities;
                 item.badges=fresh.badges;
@@ -974,14 +976,11 @@ class Backend {
             let next,prior;
             do {
                 prior=this.s.selected;
-                const linked=prior && models.find(m=>prior.id===m.usageID || prior.usageID===m.id ||
-                    (prior.servicePort && prior.servicePort===m.servicePort && prior.name===m.name && prior.backend===m.backend));
-                const last=prior || this.s.models.find(m=>m.id===this.lastId);
-                const replaced=last?.backend===GG && models.find(m=>profileEngines.has(m.backend) && key(m.path)===key(last.path));
-                if (replaced && this.contexts.has(last.id) && !this.contexts.has(replaced.id))
-                    this.contexts.set(replaced.id,this.contexts.get(last.id));
-                next=models.find(m=>m.id===this.lastId) || replaced || linked || models.find(m=>m.name===this.lastName) ||
-                    models.find(m=>m.name==='qwen4:35b-a3b-dflash2-nvfp4') || models[0];
+                const choice=selectionAfterScan(models,{selected:prior,models:this.s.models,lastId:this.lastId,lastName:this.lastName});
+                const {last,replacement}=choice;
+                if (replacement && this.contexts.has(last.id) && !this.contexts.has(replacement.id))
+                    this.contexts.set(replacement.id,this.contexts.get(last.id));
+                next=choice.next;
                 if (!folder) await this.serviceDetails(next,recheck.get(next));
                 if (!active()) return;
             } while (prior!==this.s.selected);
@@ -1990,7 +1989,7 @@ class Backend {
         }).then(()=>{
             const counts=usage.result();
             // A reasoning-only response can consume the entire output budget without visible text.
-            if (!chat.signal.aborted && (answer.content || (limit && counts?.output>0)))
+            if (!chat.signal.aborted && (answer.content.trim() || (limit && counts?.output>0)))
                 return this.usage.record(track.item,'chat',counts);
         }).catch(e=>{
             if (chat.signal.aborted) return;

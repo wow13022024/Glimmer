@@ -24,7 +24,6 @@
     <symbol id="i-ok" viewBox="0 0 24 24"><path d="m5 12 5 5L20 6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><path d="m15.5 15.5 5.5 5.5"/><circle cx="10" cy="10" r="7.5"/></symbol>
-    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m11 2.5-7.4 4A1.7 1.7 0 0 0 3 8v8a2 2 0 0 0 1 1.75l7 3.75a2 2 0 0 0 2 0l7-3.75A2 2 0 0 0 21 16V8a1.7 1.7 0 0 0-.6-1.5l-7.4-4a2 2 0 0 0-2 0ZM3.5 7 12 12l8.5-5M12 12v9"/></symbol>
   </svg>
   <div id="titlebar">
     <button id="minimize" aria-label="最小化"><svg><use href="#i-minimize"/></svg></button>
@@ -61,7 +60,7 @@
       <div id="badges"><span>点击刷新查找本机模型</span></div>
       <div class="line"></div>
       <div class="row">
-        <span class="label"><svg><use href="#i-context"/></svg>上下文</span>
+        <span class="label"><svg><use href="#i-context"/></svg>模型参数</span>
         <button id="contextControl" aria-haspopup="dialog" aria-controls="contextPicker" disabled>
           <span id="contextText">—</span>
         </button>
@@ -270,7 +269,7 @@
   </section>
   <section id="contextPicker" role="dialog" aria-labelledby="contextTitle" hidden>
     <div class="row">
-      <h2 id="contextTitle">上下文</h2>
+      <h2 id="contextTitle">模型参数</h2>
       <span id="contextLimit" hidden>最高 <span id="contextLimitValue"></span></span>
       <button id="dismissContext" class="glass" aria-label="返回主界面"><svg><use href="#i-close"/></svg></button>
     </div>

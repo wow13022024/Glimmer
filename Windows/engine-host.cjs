@@ -9,7 +9,7 @@ const portsAPI=require('./ports.cjs');
 const images=require('./images.cjs');
 const {localPath}=require('./discovery.cjs');
 const {GG,OL}=require('./model-metadata.cjs');
-const {NoticeError,multilineJSON,sseData}=require('./lan.cjs');
+const {NoticeError,multilineJSON,sseFields}=require('./lan.cjs');
 const HOST='127.0.0.1';
 const interruptedReply='模型回复中断，请重试。';
 const authError='本机引擎拒绝接入 请选本地模型启动';
@@ -24,22 +24,30 @@ function request(port, route, body, {signal, timeout=240000, stream, upstreamKey
         }, async res=>{
             try {
                 const ok = res.statusCode === 200;
-                let buffer='',document,event='';
+                let buffer='',document,event='',first=true,afterCR=false;
                 function feed(line) {
-                    if (line.startsWith('data:')) {
+                    if (line==='data' || line.startsWith('data:') || line==='event' || line.startsWith('event:')) {
                         event+=line+'\n';
                         if (event.length>images.responseLimit(route)) throw new NoticeError('本机服务返回内容过大。');
                         return false;
                     }
-                    if (event && (line==='' || line==='\r')) {
-                        const data=sseData(event.split(/\r?\n/));
+                    if (event && !line) {
+                        const {data,failed}=sseFields(event.split('\n'));
                         event='';
+                        if (failed) throw new NoticeError(interruptedReply);
                         return stream('data: '+data);
                     }
                     return stream(line);
                 }
                 res.setEncoding('utf8');
-                for await (const part of res) {
+                for await (let part of res) {
+                    if (ok && stream && !document) {
+                        if (first && part.charCodeAt(0)===0xfeff) part=part.slice(1);
+                        first=false;
+                        if (afterCR && part.startsWith('\n')) part=part.slice(1);
+                        afterCR=part.endsWith('\r');
+                        if (part.includes('\r')) part=part.replace(/\r\n?/g,'\n');
+                    }
                     buffer += part;
                     if (buffer.length > images.responseLimit(route)) throw new NoticeError('本机服务返回内容过大。');
                     // Inspect the first complete line only. Engines can label NDJSON as JSON

@@ -960,7 +960,7 @@ import Foundation
         do {
             _=try await ids(local)
             throw Issue("Endpoint survived quit")
-        } catch let error as URLError where [.cannotConnectToHost,.networkConnectionLost].contains(error.code) {}
+        } catch where listenerClosed(error) {}
         print("On-demand text/image switching, One, authenticated cold start and per-model usage OK")
     }
 }

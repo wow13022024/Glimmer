@@ -1,5 +1,12 @@
 import Foundation
 
+// URLSession may surface an NSURLError that doesn't bridge to Swift's URLError.
+func listenerClosed(_ error:Error)->Bool {
+    let failure=error as NSError
+    return failure.domain==NSURLErrorDomain &&
+        [NSURLErrorCannotConnectToHost,NSURLErrorNetworkConnectionLost].contains(failure.code)
+}
+
 // lsof reports the executable's resolved filename. Give disposable GGUFs a
 // private name so a running Glimmer cannot mistake them for external engines.
 func fixtureEngine() throws -> URL {

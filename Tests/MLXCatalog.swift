@@ -15,6 +15,10 @@ func checkMLXCatalog() throws {
     var serviceInfo:Object=["name":"cached","size":Int64(42),"digest":"digest","servicePort":14210,
                             "capabilities":["completion","tools","thinking"]]
     let previous=Catalog.serviceModels(.external,["models":[serviceInfo]])
+    let bareTags:[Object]=[["model":"embeddinggemma:latest","size":42],
+        ["name":"multilingual-e5-large:latest","size":42,"capabilities":[]],
+        ["name":"whisper-small:chat","size":42,"capabilities":["completion"]]]
+    precondition(Catalog.serviceModels(.external,["models":bareTags]).map(\.name)==["whisper-small:chat"])
     serviceInfo.removeValue(forKey:"capabilities")
     let unchanged=Catalog.serviceModels(.external,["models":[serviceInfo]],previous:previous)
     precondition(unchanged.first?.capabilities==["文本","工具","思考"])
@@ -75,6 +79,17 @@ func checkMLXCatalog() throws {
         precondition(item.name==row[0] as! String && item.title==row[2] as! String && item.badges==row[3] as! [String],"\(item.name) -> \(item.title) / \(item.badges)")
     }
     let services=fixtures["services"]!
+    let base:Object=["name":"Orbit-7B","size":42,"digest":"a","servicePort":17889,"details":["quantization_level":"Q4_K_M"]]
+    var tagged=Catalog.serviceModels(.external,["models":[base.merging(["tags":["abliterated","DFlash2"]]){$1}]])[0]
+    tagged.layerPrecisions=["Q4_K_M","Q6_K"]
+    for row in fixtures["serviceTags"]! {
+        let fields=row[0] as! Object,expected=["Ollama 服务","Q4_K_M","Q6_K"]+(row[1] as! [String])
+        let fresh=Catalog.serviceModels(.external,["models":[base.merging(fields){$1}]],previous:[tagged])[0]
+        precondition(fresh.badges==expected && fresh.id==tagged.id,"\(fields) -> \(fresh.badges)")
+        var detail=tagged
+        detail.readMetadata(fields,refreshingService:true)
+        precondition(tagged.refreshingDisplay(from:detail).badges==expected,"\(fields) -> \(detail.badges)")
+    }
     let rows=services.map{($0[1] as! Object).merging(["id":$0[0],"servicePort":14212]){a,_ in a}}
     let listed=Catalog.serviceModels(.compatible,["models":rows])
     let accepted=listed.map(\.name)
@@ -88,7 +103,9 @@ func checkMLXCatalog() throws {
     precondition(aliasModels.map(\.title)==["Qwen4 35B-A3B","Llama-3.2 3B"] && aliasModels.last?.name=="llama.cpp")
     let runtimes:[Object]=[["name":"runner","type":"runtime","size":14],["name":"fake","size":true]]
     precondition(Catalog.serviceModels(.external,["models":runtimes]).isEmpty)
-    let studioRows:[Object]=[["key":"LM Studio","type":"llm"],["key":"MLX","type":"llm","size_bytes":400]]
+    let studioRows:[Object]=[["key":"LM Studio","type":"llm"],["key":"MLX","type":"llm","size_bytes":400],
+        ["key":"vectors","type":"llm","task":"embedding"],["key":"video-worker","type":"llm","output_modalities":["video"]],
+        ["key":"broken","type":"llm","state":["value":" FAILED "]]]
     precondition(Catalog.serviceModels(.studio,["models":studioRows]).map(\.name)==["MLX"])
     let quantized=LocalModel(backend:.mlx,name:"qwen4-35b-a3b-mlx-4bit",notes:["4bit"])
     let service=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4")
@@ -133,6 +150,17 @@ func checkMLXCatalog() throws {
     card.capabilities=["思考","text","TOOLS","视觉","图像","工具","视频","audio","reasoning","custom"]
     precondition(card.techniques==["OLLAMA","MLX","NVFP4","DFLASH2"])
     precondition(card.capabilityLabels==["文本","视觉","音频","视频","工具","思考","CUSTOM"])
+    for (model,icon) in [
+        (card,"square-text"),(pinned,"square-text"),
+        (LocalModel(backend:.image,name:"Editor",capabilities:["图像编辑"]),"image"),
+        (LocalModel(backend:.image,name:"LTX",imagePipeline:"ltx-mlx"),"video"),
+        (LocalModel(backend:.compatible,name:"Local",capabilities:["text","vision","video"]),"square-text"),
+        (LocalModel(backend:.compatible,name:"Local",capabilities:["图生视频"]),"video"),
+        (LocalModel(backend:.compatible,name:"Local",capabilities:["文生图"]),"image"),
+        (LocalModel(backend:.compatible,name:"Local"),"box")
+    ] {
+        precondition(model.outputIcon==icon && ModelListItem(model).icon==icon)
+    }
     let gguf=LocalModel(backend:.gguf,name:"Llama-3.2-3B-Q4_K_M_Instruct")
     precondition(gguf.badges==["GGUF","Q4_K_M"] && gguf.title=="Llama-3.2 3B-Instruct")
     var abbreviated=LocalModel(backend:.gguf,name:"qwen4-35b-a3b-Q4_K_M",modelName:"Qwen4 35B")
@@ -236,6 +264,14 @@ func checkMLXCatalog() throws {
     try Data(#"{"model_type":"dflash","architectures":["DFlash2DraftModel"]}"#.utf8).write(to:engineFolder.appendingPathComponent("config.json"))
     precondition(Catalog.inspectedMLX(engineFolder)==nil)
     try fm.removeItem(at:engineFolder)
+    let vectorFolder=root.appendingPathComponent("embeddinggemma-300m")
+    try fm.copyItem(at:generic,to:vectorFolder)
+    precondition(Catalog.inspectedMLX(vectorFolder)==nil)
+    try Data(#"{"model_type":"gemma3_text","capabilities":["embedding","completion"]}"#.utf8).write(to:vectorFolder.appendingPathComponent("config.json"))
+    precondition(Catalog.inspectedMLX(vectorFolder)?.name=="embeddinggemma-300m")
+    try fm.removeItem(at:vectorFolder)
+    try Data(#"{"model_type":"gemma3_text","_name_or_path":"google/embeddinggemma-300m"}"#.utf8).write(to:generic.appendingPathComponent("config.json"))
+    precondition(Catalog.inspectedMLX(generic)==nil)
     try Data(#"{"model_type":"llama","_name_or_path":"/tmp/private/file2"}"#.utf8).write(to:generic.appendingPathComponent("config.json"))
     precondition(Catalog.inspectedMLX(generic)?.modelName==nil)
     try fm.removeItem(at:generic)
@@ -467,6 +503,9 @@ func checkMLXCatalog() throws {
     try fm.createDirectory(at:folder.appendingPathComponent("blobs"),withIntermediateDirectories:true)
     try put("blobs/sha256-"+digest,"tensor01")
     try put("local-00001-of-00002.gguf","GGUFfirst")
+    let vectorManifest=folder.appendingPathComponent("manifests/registry.ollama.ai/library/embeddinggemma/latest")
+    try fm.createDirectory(at:vectorManifest.deletingLastPathComponent(),withIntermediateDirectories:true)
+    try fm.copyItem(at:manifest,to:vectorManifest)
     precondition(scan().count==1 && scan().first?.manifestDigest==Catalog.manifestDigest(manifest))
     let cached=scan().first!
     precondition(cached.verifiedRepository() != nil)

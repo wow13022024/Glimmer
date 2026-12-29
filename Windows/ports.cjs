@@ -299,29 +299,26 @@ function configs(home,env) {
                     const section=p.settings?'settings':p.options?'options':group==='providers'?'settings':'options';
                     const kind=key==='ollama'?'ollama':key==='lmstudio'?'studio':null;
                     if (p[section]!==undefined && (!p[section] || typeof p[section]!=='object' || Array.isArray(p[section]))) continue;
-                    const specs=Object.entries(p.models || {}),inherited=new Set();
-                    let overrides=false;
-                    function add(options,models,modelKey) {
+                    const inherited=new Set(),endpoints=[];
+                    for (const [id,value] of Object.entries(p.models || {})) {
+                        const name=value?.modelID || value?.id || id;
+                        // A model-level URL takes precedence even when the override is remote.
+                        if (value?.[section]?.baseURL!==undefined) endpoints.push([value[section],[name],id]);
+                        else inherited.add(name);
+                    }
+                    if (inherited.size || !endpoints.length) endpoints.push([p[section],[...inherited]]);
+                    for (const [options,models,modelKey] of endpoints) {
                         const base=options?.baseURL;
                         const match=typeof base==='string' && base.match(/^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})(?:\/(?:v1|api))?\/?$/i);
                         const port=match ? +match[2] : base===undefined && group==='providers' && kind ? (kind==='studio'?1234:11434):0;
-                        const shared=overrides && specs.length>1;
-                        if (!valid(port)) return;
-                        const entry={file,text,group,key,section,port,kind,models,base,modelKey,shared};
+                        const shared=endpoints.length>1;
+                        if (!valid(port)) continue;
+                        const entry={file,text,group,key,section,port,kind,models,base,modelKey,shared,endpointCount:endpoints.length};
                         const value=options?.apiKey;
                         if (compatible(entry) && typeof value==='string' && !/[{}$]/.test(value))
                             Object.defineProperty(entry,clientKey,{value});
                         result.push(entry);
                     }
-                    for (const [id,value] of specs) {
-                        const name=value?.modelID || value?.id || id;
-                        // A model-level URL takes precedence even when the override is remote.
-                        if (value?.[section]?.baseURL!==undefined) {
-                            overrides=true;
-                            add(value[section],[name],id);
-                        } else inherited.add(name);
-                    }
-                    if (inherited.size || !overrides) add(p[section],[...inherited]);
                 }
             }
         } catch {} // Unreadable or unsupported settings never block local inference.
@@ -336,13 +333,16 @@ function ollamaAlternate(name) {
 }
 function oneBinding(entries,alias,catalog) {
     const matches=entries.filter(e=>e.models.includes(alias));
-    if (matches.length!==1) return;
     const [entry]=matches;
-    if (entry.models.length===1) return entry;
+    if (!entry || matches.some(e=>e.key!==entry.key)) return;
+    if (dedicated(entry)) return entry;
     // A shared provider is read-only. Never take over an engine's own port.
-    if (!compatible(entry) || entry.shared || catalog.some(m=>m.servicePort===entry.port)) return;
+    if (!compatible(entry) || catalog.some(m=>m.servicePort===entry.port)) return;
+    // configs() omits non-local or invalid URLs. Require the whole group at one address.
+    const group=entry.shared ? entries.filter(e=>e.key===entry.key):[entry];
+    if (group.length!==entry.endpointCount || group.some(e=>e.base!==entry.base)) return;
     const ids=new Set(catalog.map(m=>m.name));
-    if (entry.models.every(id=>id===alias || ids.has(id))) return entry;
+    if (group.every(e=>e.models.every(id=>id===alias || ids.has(id)))) return entry;
 }
 function binding(entries,item,catalog=[]) {
     if (!item || item.scoped) return;

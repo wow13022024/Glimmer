@@ -218,18 +218,66 @@ function multilineJSON(buffer) {
 
 // Each SSE event may contain several data fields. Join them only within that
 // event; comments and event metadata are not part of its JSON document.
-function sseData(lines) {
-    return lines.filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n').trim();
+function sseFields(lines) {
+    const fields=lines.filter(line=>line==='data' || line.startsWith('data:'));
+    const event=lines.findLast(line=>line==='event' || line.startsWith('event:'))?.slice(6).trim();
+    // An empty data field dispatches an event. A metadata-only block does not.
+    return {event,data:fields.map(line=>line.slice(5)).join('\n').trim(),
+        failed:fields.length>0 && ReplyUsage.failureEvent(event)};
+}
+
+const outputText=value=>typeof value==='string' && value.trim()!=='';
+function toolOutput(call) {
+    const detail=call?.function ?? call?.custom ?? call;
+    return outputText(call?.id) || outputText(call?.call_id) || outputText(detail?.name) ||
+        outputText(detail?.arguments) || outputText(detail?.input);
+}
+// Check for a payload without fetching URLs or decoding a second copy of inline media.
+function mediaPayload(value) {
+    if (typeof value!=='string') return false;
+    const data=value.trim();
+    if (!/^data:/i.test(data)) return data.length>0;
+    const comma=data.indexOf(',');
+    return comma>=0 && comma<data.length-1;
+}
+function mediaOutput(part) {
+    const kind=typeof part.type==='string' && /^(?:output_)?(image|audio|video)(?:_url|_base64)?$/.exec(part.type)?.[1];
+    const audio=kind==='audio' ? part:part.audio;
+    if (mediaPayload(audio?.data) || outputText(audio?.transcript) || outputText(audio?.id)) return true;
+    if (!kind) return false;
+    const link=part[kind+'_url'];
+    return mediaPayload(link?.url ?? link) || mediaPayload(part.url) || mediaPayload(part[kind+'_base64']) ||
+        mediaPayload(part.data) || mediaPayload(part.b64_json) || mediaPayload(part.source?.data) || mediaPayload(part.source?.url);
+}
+// An array of empty blocks or a tool index alone is not a usable answer.
+function outputPart(part,reasoning) {
+    if (!object(part)) return outputText(part);
+    if (!reasoning && ['reasoning','reasoning_text','thinking'].includes(part.type)) return false;
+    return outputText(part.text) || outputText(part.refusal) || mediaOutput(part) || toolOutput(part.function_call) ||
+        Array.isArray(part.tool_calls) && part.tool_calls.some(toolOutput) ||
+        ['function_call','custom_tool_call','tool_call','tool_use'].includes(part.type) && toolOutput(part) ||
+        reasoning && (outputText(part.reasoning_content) || outputText(part.reasoning) || outputText(part.thinking));
+}
+function messageOutput(msg,reasoning) {
+    const content=msg?.content;
+    return outputText(content) || outputPart(msg,reasoning) ||
+        Array.isArray(content) && content.some(part=>outputPart(part,reasoning));
+}
+// Reasoning alone can be metered, but is not a visible answer at the output limit.
+function chatOutput(choice,reasoning=false) {
+    return outputText(choice?.text) || messageOutput(choice?.delta ?? choice?.message,reasoning);
 }
 
 // Buffer at most one bounded SSE event or NDJSON row, never the whole stream.
-async function* meter(source,stream,include,onUsage,native,publicID,chatResponse,responses,shared) {
+async function* meter(source,{stream,include,onUsage,native,publicID,chatResponse,route,shared}) {
+    const responses=route==='/v1/responses',chat=route==='/v1/chat/completions';
     const usage=new ReplyUsage(),protectErrors=shared || !!publicID;
-    let complete=false,failed=false,overflow=false,done=false,sawChoices=false,saving,reply;
+    let complete=false,failed=false,overflow=false,done=false,sawOutput=false,saving,reply;
     let firstEvent=!native;
     // Clients may disconnect at [DONE] before the upstream HTTP stream closes.
     function record() {
-        if (!failed && onUsage) saving=onUsage(usage.result());
+        // An empty HTTP 200, role-only delta or stop marker alone is not a generation.
+        if (!failed && onUsage && (sawOutput || usage.counts)) saving=onUsage(usage.result());
         onUsage=null;
     }
     // Keep the requested One ID and hide managed mistral.rs paths without
@@ -246,40 +294,36 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
             firstEvent=false;
             if (raw.charCodeAt(0)===0xfeff) raw=raw.slice(1);
         }
-        const lines=native ? null:raw.split(/\r?\n/);
-        const data=native ? raw.trim():sseData(lines);
-        const meta=publicID && lines ? lines.filter(s=>/^(?:event|id|retry):[\w.\- ]*$/.test(s)).map(s=>s+'\n').join(''):'';
-        if (!data) return native ? null:publicID ? meta:raw;
-        // Some workers declare the terminal state only in the SSE envelope.
-        const event=lines?.findLast(s=>s.startsWith('event:'))?.slice(6).trim();
-        if (ReplyUsage.failureEvent(event)) {
+        const lines=native ? null:raw.split(/[\r\n]/);
+        const {data,event,failed:errorEvent}=native ? {data:raw.trim()}:sseFields(lines);
+        const meta=publicID && lines ? lines.filter(s=>s==='event' || /^(?:event|id|retry):[\w.\- ]*$/.test(s)).map(s=>s+'\n').join(''):'';
+        if (errorEvent) {
             failed=done=true;
-            return protectErrors ? 'event: '+event+'\ndata: '+backendError+'\n':raw;
+            return protectErrors ? 'event: '+event+'\ndata: '+backendError+'\n\n':raw;
         }
+        if (!data) return native ? null:publicID ? meta+'\n':raw;
         if (!native && data==='[DONE]') {
             done=true;
             // A bare marker is not a generation. Responses has its own terminal events.
-            if (!responses && (sawChoices || usage.counts)) record();
-            return publicID ? meta+'data: [DONE]\n':raw;
+            if (!responses && (sawOutput || usage.counts)) record();
+            return publicID ? meta+'data: [DONE]\n\n':raw;
         }
         let obj;
         try {obj=JSON.parse(data);} catch {
             if (!protectErrors) return raw;
             failed=done=true;
-            return native ? backendError:'data: '+backendError+'\n';
+            return native ? backendError:'data: '+backendError+'\n\n';
         }
         if (!consume(obj,event)) return null;
-        if (shared && failed) return 'data: '+backendError+'\n';
-        if (emptyLimit(obj)) return meta+'data: '+outputLimitError+'\n';
-        return publicID ? (native ? serialize(obj):meta+'data: '+serialize(obj)+'\n'):raw;
+        if (shared && failed) return 'data: '+backendError+'\n\n';
+        if (emptyLimit(obj)) return meta+'data: '+outputLimitError+'\n\n';
+        return publicID ? (native ? serialize(obj):meta+'data: '+serialize(obj)+'\n\n'):raw;
     }
     // A tool call or any earlier visible delta is a usable response even at length.
     function emptyLimit(obj) {
         if (!chatResponse || failed || !Array.isArray(obj?.choices) || !obj.choices.length) return false;
-        const choice=obj.choices[0],msg=choice?.delta ?? choice?.message;
-        if (obj.choices.length!==1 || choice?.index>0 || choice?.text ||
-            (typeof msg?.content==='string' ? msg.content.trim():msg?.content?.length) ||
-            msg?.tool_calls?.length || msg?.function_call || msg?.refusal || msg?.audio) {
+        const choice=obj.choices[0];
+        if (obj.choices.length!==1 || choice?.index>0 || chatOutput(choice)) {
             chatResponse=null;
             return false;
         }
@@ -290,10 +334,17 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
         if (native && (typeof obj.done==='boolean' || ReplyUsage.failed(obj))) stream=true;
         const status=obj.response?.status ?? obj.status;
         if (ReplyUsage.failed(obj) || (obj.done===true && ['load','unload'].includes(obj.done_reason))) failed=true;
-        sawChoices ||= Array.isArray(obj.choices) && obj.choices.length>0;
         const counts=usage.update(obj);
         const incomplete=status==='incomplete' || obj.type==='response.incomplete' || event==='response.incomplete';
         const completed=status==='completed' || obj.type==='response.completed' || event==='response.completed';
+        if (!sawOutput && Array.isArray(obj.choices)) sawOutput=obj.choices.some(choice=>chatOutput(choice,true));
+        if (!sawOutput && responses) {
+            const response=obj.response ?? obj;
+            sawOutput=completed || outputText(response.output_text) || outputText(response.output) ||
+                Array.isArray(response.output) && response.output.some(item=>messageOutput(item,true));
+        }
+        if (!sawOutput && !chat && !responses)
+            sawOutput=obj.done===true || outputText(obj.response) || messageOutput(obj.message,true);
         // Release the engine on a protocol terminator, not finish_reason (usage may follow).
         if (stream && (failed || native && obj.done===true || responses && (completed || incomplete))) done=true;
         if (incomplete) {
@@ -308,17 +359,25 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
         // Responses terminal events can repeat the full output. Count wire bytes
         // once per fragment, including CRLF, even if a UTF-8 character was split.
         const eventLimit=responses ? 1024*1024:256*1024;
-        let event='',size=0,lineHasContent=false;
+        let event='',size=0,lineHasContent=false,pendingCR=false;
+        const breaks=native ? /\n/g:/\r\n?|\n/g;
         source.setEncoding('utf8');
         for await (const chunk of source) {
             let send='';
             for (let start=0;start<chunk.length;) {
-                const lf=chunk.indexOf('\n',start);
-                const part=chunk.slice(start,lf<0 ? chunk.length:lf+1);
+                // A CR at a read boundary may be half a CRLF. If the next byte
+                // is not LF, finish the previous line before consuming it.
+                const loneCR=pendingCR && chunk[start]!=='\n';
+                breaks.lastIndex=start;
+                const match=!loneCR && breaks.test(chunk);
+                const part=loneCR ? '':chunk.slice(start,match ? breaks.lastIndex:chunk.length);
                 start+=part.length;
                 if (!native && !lineHasContent) lineHasContent=/[^\r\n]/.test(part);
-                const end=lf>=0 && (native || !lineHasContent);
-                if (lf>=0) lineHasContent=false;
+                // Two consecutive CRs already form a complete SSE event.
+                pendingCR=!native && start===chunk.length && part.endsWith('\r') && (part!=='\r' || !event.endsWith('\r'));
+                const lineEnd=loneCR || (match && !pendingCR);
+                const end=lineEnd && (native || !lineHasContent);
+                if (lineEnd) lineHasContent=false;
                 size+=Buffer.byteLength(part);
                 if (overflow || size>eventLimit) {
                     if (protectErrors) {
@@ -330,8 +389,8 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
                 } else {
                     event+=part;
                     if (!end) continue;
-                    const value=frame(event.slice(0,-1));
-                    if (value!==null) send+=value+'\n';
+                    const value=frame(native ? event.slice(0,-1):event);
+                    if (value!==null) send+=native ? value+'\n':value;
                 }
                 event='';
                 size=0;
@@ -408,7 +467,7 @@ async function* meter(source,stream,include,onUsage,native,publicID,chatResponse
         else {
             let obj;
             reply=Buffer.concat(parts);
-            try {obj=JSON.parse(reply.toString('utf8'));} catch {
+            try {obj=JSON.parse(new TextDecoder().decode(reply));} catch {
                 yield protectErrors ? backendError:reply;
                 return;
             }
@@ -535,7 +594,8 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicI
     if (!generating || upstream.statusCode!==200) return pipeline(upstream,res,{signal});
     const ollamaJSON=!stream && (route==='/api/chat' || route==='/api/generate') && body.stream!==false;
     const chat=route==='/v1/chat/completions' && !(body.n>1) ? res:null;
-    const measured=source=>meter(source,stream,include,onUsage,native || ollamaJSON,publicID,chat,route==='/v1/responses',!localRoute);
+    const measured=source=>meter(source,{stream,include,onUsage,route,publicID,shared:!localRoute,
+        native:native || ollamaJSON,chatResponse:chat});
     if (stream || ollamaJSON) return pipeline(upstream,measured,res,{signal});
     // pipeline destroys the client before the caller can report a truncated JSON reply as 502.
     for await (const bytes of measured(upstream)) {
@@ -912,4 +972,4 @@ class LANShare {
         }
     }
 }
-module.exports={LANShare,openLocal,network,onSubnet,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,sharePort,multilineJSON,sseData,outputLimitMessage};
+module.exports={LANShare,openLocal,network,onSubnet,RequestError,NoticeError,generationIdleMs,videoIdleMs,alias,sharePort,multilineJSON,sseFields,outputLimitMessage};

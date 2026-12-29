@@ -119,12 +119,45 @@ test('特性词按完整单词匹配，保留发布者、版本及 GGUF 的激�
     }
 });
 
+test('模型图标按输出能力区分图片、视频和对话，缺少类型依据时保留方框',()=>{
+    const {modelIcon}=createModelDisplay(rules);
+    const api=entry('本机 API','Qwen-Image');
+    assert.equal(modelIcon(api),'box');
+    assert.equal(modelIcon({...api,owner:'unknown',capabilities:['embedding']}),'box');
+    for (const owner of ['mistral.rs','ProjectMaya','Splash','basalt-ada']) {
+        assert.equal(modelIcon({...api,owner}),'square-text');
+    }
+    for (const capability of ['文本','视觉','image','chat-vision','video','工具','reasoning','insert']) {
+        assert.equal(modelIcon({...api,capabilities:[capability]}),'square-text');
+    }
+    assert.equal(modelIcon(entry('GGUF','Lab')),'square-text');
+    assert.equal(modelIcon({...api,capabilities:['文生图','图生视频']}),'video');
+    assert.equal(modelIcon({...api,capabilities:['文本','图像编辑']}),'image');
+    for (const imageMode of ['both','strength','edit','video']) {
+        assert.equal(modelIcon({...api,imageMode,capabilities:['视觉','文本']}),imageMode==='video'?'video':'image');
+    }
+});
+
+test('同一模型在刷新后补齐能力或更换输出模式，列表同步替换图标',()=>{
+    const display=createModelDisplay(rules);
+    const api=entry('本机 API','Local');
+    for (const [patch,symbol] of [[{},'box'],[{apiEngine:'vllm'},'square-text'],
+        [{},'box'],[{owner:'Splash'},'square-text'],[{imageMode:'edit'},'image'],[{imageMode:'video'},'video']]) {
+        assert(display.update([{...api,...patch}]));
+        assert.equal(display.modelIcon(display.search('')[0].model),symbol);
+        assert(!display.update([{...api,...patch}]));
+    }
+});
+
 test('模型快照只刷新有变动的搜索条目，保留同名模型和原始 ID',()=>{
     const display=createModelDisplay(rules);
     const a=entry('GGUF','qwen4-35b-a3b-Q4_K_M','a');
     const b=entry('GGUF',a.name,'b');
     assert(display.update([a,b]));
     const [first,second]=display.search('');
+    assert.deepEqual(display.search('',b.id),[second,first]);
+    assert.deepEqual(display.search('qwen4',b.id),[second,first]);
+    assert.deepEqual(display.search(''),[first,second],'置顶仅影响当前视图，不能重排索引');
     assert(!display.update(structuredClone([a,b])));
     assert.strictEqual(display.search('QWEN4 35B A3B')[0],first);
     assert.deepEqual(display.search('q4_k_m').map(r=>r.model.id),[a.id,b.id]);
@@ -134,6 +167,7 @@ test('模型快照只刷新有变动的搜索条目，保留同名模型和原�
     assert.equal(display.search('aurora_next v2.1')[0].title,'Aurora-Next-V2.1 7B');
     assert.equal(display.search('v21').length,0);
     assert.equal(display.search('视觉')[0].model.id,a.id);
+    assert.deepEqual(display.search('视觉',b.id).map(row=>row.model.id),[a.id]);
     assert(display.update([b]));
     assert.strictEqual(display.search('')[0],second);
     assert.equal(display.search('视觉').length,0);
@@ -183,6 +217,21 @@ test('按引擎名搜索，同名服务不会改变本机地址和调用 ID',()=
         assert.equal(matches[0].model.servicePort,30000+i);
         assert.equal(matches[0].model.name,'opaque');
         assert.equal(matches[0].model.apiEngine,undefined);
+    }
+});
+
+test('Ollama 刷新区分标签缺失、明确撤回和单项禁用，保留混合精度',()=>{
+    const {combine}=require('../Windows/service-catalog.cjs');
+    const base={name:'Orbit-7B',size:42,digest:'a'.repeat(64),servicePort:17889,details:{quantization_level:'Q4_K_M'}};
+    const previous=combine([],{models:[{...base,tags:['abliterated','DFlash2']}]});
+    previous[0].layerPrecisions=['Q4_K_M','Q6_K'];
+    for (const [fields,labels] of require('./model-capabilities.json').serviceTags) {
+        const expected=['Ollama 服务','Q4_K_M','Q6_K',...labels];
+        const [fresh]=combine([],{models:[{...base,...fields}]},null,null,previous);
+        assert.deepEqual(fresh.badges,expected,JSON.stringify(fields));
+        const detail=readMetadata({...previous[0]},fields);
+        assert.deepEqual(detail.badges,expected,JSON.stringify(fields));
+        assert.equal(fresh.id,previous[0].id);
     }
 });
 

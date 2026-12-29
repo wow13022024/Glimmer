@@ -486,9 +486,10 @@ enum Catalog {
     static func isRemote(_ info:Object)->Bool {
         ["remote_host","remote_model"].contains{info[$0] != nil && !(info[$0] is NSNull)}
     }
-    static func ollamaCompletion(_ info:Object,listing:Bool=true)->Bool {
-        guard let caps=info["capabilities"] as? [Any] else{return true}
-        return (listing && caps.isEmpty) || caps.contains{($0 as? String)?.lowercased()=="completion"}
+    static func ollamaCompletion(_ info:Object,listing:Bool=true,name:String?=nil)->Bool {
+        let caps=info["capabilities"] as? [Any]
+        if listing,caps?.isEmpty != false {return supportsChat(info,name:name)}
+        return caps?.contains{($0 as? String)?.lowercased()=="completion"} ?? true
     }
     private static func isLocal(_ name:String,_ info:Object)->Bool {
         guard !isRemote(info),!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
@@ -611,9 +612,20 @@ enum Catalog {
     private static func strataPart(_ path:String)->Bool {
         path.lowercased().range(of:#"/(?:prepared/[^/]+/trunk\d+|mtp/mtp-q2_0|qwen4-35b-a3b-ple-q(?:4|8_0)|metal/(compact|balanced|ultra)/\1)\.gguf$"#,options:.regularExpression) != nil
     }
+    private static let nonChatPattern=ModelRules.shared.nonChatNames.flatMap{
+        try? NSRegularExpression(pattern:"^(?:"+$0.joined(separator:"|")+")(?:$|[-_.: @])",options:.caseInsensitive)
+    }
+    // A Hugging Face snapshot ends in a revision hash, not the repository's model name.
+    private static func modelLeaf(_ path:String)->String {
+        let parts=path.split(whereSeparator:{$0=="/" || $0=="\\"})
+        if parts.count>=3,parts[parts.count-2]=="snapshots",parts[parts.count-3].hasPrefix("models--") {
+            return String(parts[parts.count-3]).components(separatedBy:"--").last ?? ""
+        }
+        return String(parts.last ?? "")
+    }
     private static func nonChatName(_ path:String)->Bool {
-        let leaf=path.split(separator:"/").last?.lowercased() ?? ""
-        return leaf.firstMatch(of:#/^(?:text[-_]embedding|nomic[-_]embed[-_]text|bge[-_](?:m3|reranker|large|small|base)|qwen3[-_](?:embedding|reranker)|jina[-_](?:embeddings|reranker)|all[-_]minilm|mxbai[-_]embed)(?:$|[-_.: ])/#) != nil
+        let name=modelLeaf(path).trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:" ",with:"-")
+        return nonChatPattern?.firstMatch(in:name,range:NSRange(name.startIndex...,in:name)) != nil
     }
     private static func auxiliaryGGUF(_ path:String)->Bool {
         strataPart(path) || nonChatName(path) || path.range(of:#"(?i)(?:mmproj|dflash2-draft)[^/]*$|(?:^|[/_. -])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$"#,options:.regularExpression) != nil
@@ -696,6 +708,7 @@ enum Catalog {
                 break
             }
         }
+        guard supportsChat(info,name:model.modelName ?? name) else{return nil}
         model.mlxType=type
         model.mlxClasses=classes
         var meta=info
@@ -769,14 +782,13 @@ enum Catalog {
                     let config=manifest["config"] as? Object
                     let configFile=blob(config)
                     let info=configFile.flatMap(dict) ?? [:]
-                    guard ollamaCompletion(info) else{continue}
                     var prefix=Array(parts.dropLast(2))
                     if ["registry.ollama.ai","registry.ollama.com","ollama.com"].contains(parts[0]){
                         prefix.removeFirst()
                         if prefix==["library"] {prefix=[]}
                     }
                     let tag=(prefix+[parts[parts.count-2]]).joined(separator:"/")+":"+parts.last!
-                    guard isLocal(tag,info),isLocal(tag,manifest) else{continue}
+                    guard isLocal(tag,info),isLocal(tag,manifest),ollamaCompletion(info,name:tag) else{continue}
                     var m=LocalModel(backend:.ollama,name:tag,path:root.path)
                     guard let bytes=manifestSize(manifest,root:root,model:&m,headers:&headers) else{continue}
                     // DFlash models have a separate draft/config.json with a different limit.
@@ -917,10 +929,10 @@ enum Catalog {
         let actual=direct.filter{$0["id"] as? String != "default"}
         return actual.isEmpty ? direct:actual
     }
-    static func supportsChat(_ item:Object)->Bool {
-        func canonical(_ value:String)->String {
-            value.lowercased().replacingOccurrences(of:"_",with:"-")
-        }
+    private static func canonical(_ value:String)->String {
+        value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().replacingOccurrences(of:"_",with:"-")
+    }
+    static func supportsChat(_ item:Object,name:String?=nil)->Bool {
         func excluded(_ value:String)->Bool {
             ModelRules.shared.nonChatTasks?.contains(canonical(value))==true
         }
@@ -930,13 +942,21 @@ enum Catalog {
                      (item["modalities"] as? Object)?["output"],(item["capabilities"] as? Object)?["output"]]
         let output=outputs.compactMap{$0 as? [Any]}.first{!$0.isEmpty}
         if let output,!output.contains(where:{($0 as? String)?.lowercased()=="text"}) {return false}
-        let active=(item["capabilities"] as? [Any])?.compactMap{$0 as? String} ??
-            (item["capabilities"] as? Object)?.compactMap{capabilityFlag($0.value)==true ? $0.key:nil} ?? []
-        // A text prompt or a vision input is not evidence that a media worker can answer chats.
+        func chat(_ value:String)->Bool {ModelRules.shared.chatHints?.contains(canonical(value))==true}
+        var active=(item["capabilities"] as? [Any])?.compactMap{$0 as? String} ?? []
+        var blocked=false
+        for (key,flag) in item["capabilities"] as? Object ?? [:] {
+            guard let enabled=capabilityFlag(flag) else{continue}
+            if enabled {active.append(key)}
+            else if chat(key) {blocked=true}
+        }
+        if blocked {return active.contains(where:chat)}
+        // A runtime alias or generic "llm" type can mask a dedicated embedding or media model.
         if (output==nil && active.contains(where:excluded)) ||
-            (item["id"] as? String).map(nonChatName)==true {
+            (name ?? item["id"] as? String).map(nonChatName)==true ||
+            (item["display_name"] as? String).map(nonChatName)==true {
             let hints=[item["type"],item["task"]].compactMap{$0 as? String}+active
-            return hints.contains{ModelRules.shared.chatHints?.contains(canonical($0))==true}
+            return hints.contains(where:chat)
         }
         return true
     }
@@ -975,12 +995,13 @@ enum Catalog {
             if let object=item["object"],!(object is NSNull),object as? String != "model" {continue}
             if ["type","task"].contains(where:{ key in
                 guard let role=item[key] as? String else{return false}
-                return ModelRules.shared.engineTasks?.contains(role.trimmingCharacters(in:.whitespacesAndNewlines).lowercased())==true
+                return ModelRules.shared.engineTasks?.contains(canonical(role))==true
             }) {continue}
             let port=item["servicePort"] as? Int
             let bytes=byteCount(item[kind == .studio ? "size_bytes":"size"])
             if kind == .studio {
-                guard item["type"] as? String=="llm",bytes>0 || !ModelRules.isEngineName(name) else{continue}
+                guard item["type"] as? String=="llm",bytes>0 || !ModelRules.isEngineName(name),
+                      supportsChat(item,name:name) else{continue}
             }
             let engineAlias=kind == .compatible && ModelRules.isEngineName(name)
             let label=modelLabel(item["display_name"] as? String)
@@ -1000,7 +1021,8 @@ enum Catalog {
                    engines[port]?.strataFamily == true || ["strata","polystrata","projectmaya"].contains(item["owned_by"] as? String ?? "") || ids[port]?.contains(alias)==true {continue}
             }
             if kind == .external {
-                guard bytes>0,ollamaCompletion(item) else{continue}
+                guard bytes>0,ollamaCompletion(item,name:name) else{continue}
+                if let state=status(item),["failed","error"].contains(state) {continue}
             }
             guard seen.insert("\(port ?? 0)|"+name).inserted else{continue}
             var model=LocalModel(backend:kind,name:name,size:bytes,maxContext:contextLimit(item),servicePort:port)
@@ -1008,12 +1030,7 @@ enum Catalog {
                 model.serviceContext=tokenLimit([item["context_length"],(item["meta"] as? Object)?["n_ctx"],item["max_model_len"]])
                 // Model IDs can be full paths or HF snapshot hashes. Keep the exact ID for inference.
                 if name.hasPrefix("/") || name.lowercased().hasSuffix(".gguf") {
-                    let parts=name.split(separator:"/")
-                    var title=String(parts.last ?? "")
-                    if parts.count>=3,parts[parts.count-2]=="snapshots",parts[parts.count-3].hasPrefix("models--") {
-                        title=String(parts[parts.count-3]).components(separatedBy:"--").last ?? title
-                    }
-                    title=title.replacingOccurrences(of:#"(?i)(?:-\d{5}-of-\d{5})?\.gguf$"#,with:"",options:.regularExpression)
+                    let title=modelLeaf(name).replacingOccurrences(of:#"(?i)(?:-\d{5}-of-\d{5})?\.gguf$"#,with:"",options:.regularExpression)
                     if !title.isEmpty {model.modelName=title}
                 }
                 model.apiEngine=engines[port]
@@ -1051,7 +1068,12 @@ enum Catalog {
                         if model.notes.isEmpty {model.notes=cached.notes}
                         if model.notes==cached.notes {model.layerPrecisions=cached.layerPrecisions}
                     }
-                    if model.detectedTags==nil {model.detectedTags=cached.detectedTags}
+                    if let tags=cached.detectedTags,!tags.isEmpty {
+                        let partial=model.detectedTags != nil
+                        model.detectedTags=tags
+                        // Replay only the supplied fields so an explicit false affects just its own feature.
+                        if partial {model.detectTags(item)}
+                    }
                     if model.modelFormat==nil {model.modelFormat=cached.modelFormat}
                 }
             }

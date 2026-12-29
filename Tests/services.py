@@ -57,6 +57,7 @@ class Echo(BaseHTTPRequestHandler):
    assert body['think']=='high' and body['model']=='qwen4:fixture'
    prompt=body['messages'][-1]['content']
    if prompt=='empty':self.answer('{"message":{"thinking":"test"},"done":true}\n')
+   elif prompt=='blank':self.answer(json.dumps({'message':{'content':' \n\t'},'done':True,'eval_count':1})+'\n')
    elif prompt=='bad':self.answer('{"error":{"message":"服务繁忙"}}',503)
    elif prompt=='truncated-json':
     self.answer('{"message":{"content":"partial"},"done":false}\n',mime='application/json')

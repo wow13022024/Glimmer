@@ -5,7 +5,7 @@ const path=require('node:path');
 const os=require('node:os');
 const {execFile}=require('node:child_process');
 const {createHash,randomBytes}=require('node:crypto');
-const {validLimit,contextLimit,features,chatTemplate,rules,nameQuant,configuredQuant,detectTags,isEngineName}=require('./model-metadata.cjs');
+const {validLimit,contextLimit,features,chatTemplate,rules,nameQuant,configuredQuant,detectTags,isEngineName,supportsChat}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 
 const local=file=>localPath(file) && !/(?:^|[\\/])(?:OneDrive(?: - [^\\/]+)?|iCloudDrive|Dropbox|Google Drive|\$Recycle\.Bin)(?:[\\/]|$)/i.test(file);
@@ -315,6 +315,7 @@ async function inspect(file,engines,gguf,active=()=>true,requested) {
                 }
             }
         }
+        if ((configFile || leaf==='openvino_model.xml') && !supportsChat(config,meta.modelName ?? name)) return;
         const maxContext=validLimit(data.maxContext) ? data.maxContext:contextLimit(config) ?? undefined;
         detectTags(meta,config);
         if (!meta.quant) meta.quant=configuredQuant(config) || undefined;

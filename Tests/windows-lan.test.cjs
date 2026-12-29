@@ -1500,6 +1500,66 @@ test('Strata Qwen4 短请求保留输出上限，显式思考、长回复和其�
     assert.equal(calls.at(-1).payload.reasoning_effort,undefined);
 });
 
+test('本机、共享和 One 对完整聊天回复按有效输出或实际用量记账，兼容 UTF-8 BOM',async t=>{
+    const {documents}=require('./reply-events.json');
+    const {b,chat}=await local(t,({messages},res)=>{
+        const {body,bom}=documents[Number(messages[0].content)];
+        res.end((bom ? '\uFEFF':'')+JSON.stringify(body));
+    });
+    await b.invoke('share',true);
+    for (const mode of ['lan','local-a','Glimmer One']) {
+        const source=mode==='lan'?'lan':'local';
+        let {calls,input,output}=(await b.usageReport(false)).periods[2][source];
+        for (const [i,{body,count}] of documents.entries()) {
+            const data={stream:false,messages:[{role:'user',content:String(i)}]};
+            const response=await (mode==='lan'?chat(data):localPost(b.s.endpoint,mode,data));
+            assert.deepEqual(await response.json(),body);
+            calls+=Number(count);
+            input+=body.usage?.prompt_tokens ?? 0;
+            output+=body.usage?.completion_tokens ?? 0;
+            const row=(await b.usageReport(false)).periods[2][source];
+            assert.deepEqual([row.calls,row.input,row.output],[calls,input,output],mode+' document '+i);
+        }
+    }
+});
+
+test('结构化回复按实际内容判断上限，空文本块和工具占位不计量',async t=>{
+    const {structured}=require('./reply-events.json');
+    const {b,chat}=await local(t,({messages,stream},res)=>{
+        const {message,usage}=structured[Number(messages[0].content)];
+        if (!stream) return res.end(JSON.stringify({choices:[{message,finish_reason:'length'}],usage}));
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        for (const part of [{choices:[{delta:message}]},{choices:[{delta:{},finish_reason:'length'}]},{choices:[],usage}])
+            res.write('data: '+JSON.stringify(part)+'\n\n');
+        res.end('data: [DONE]\n\n');
+    });
+    await b.invoke('share',true);
+    let calls=0,output=0;
+    for (const stream of [false,true]) for (const [i,{count,visible,usage}] of structured.entries()) {
+        const data={stream,messages:[{role:'user',content:String(i)}]};
+        const reply=await (stream?chat(data):localPost(b.s.endpoint,'local-a',data));
+        assert.equal(reply.status,!stream && !visible ? 422:200,'case '+i);
+        assert.equal((await reply.text()).includes('empty_output_limit'),!visible,'case '+i);
+        calls+=Number(count);
+        output+=usage?.completion_tokens ?? 0;
+        const total=(await b.usageReport(false)).periods[2].total;
+        assert.deepEqual([total.calls,total.output],[calls,output],'case '+i);
+    }
+});
+
+test('补全与 Responses 不为无状态空壳记账，保留显式终态和有效用量',async t=>{
+    const {textRoutes}=require('./reply-events.json');
+    const {b}=await local(t,(_,res,n)=>res.end(JSON.stringify(textRoutes[n-1].body)));
+    let calls=0;
+    for (const {route,body,count} of textRoutes) {
+        const request=route==='responses'?{input:'hi'}:{prompt:'hi'};
+        const reply=await localPost(b.s.endpoint,'local-a',{...request,stream:false,messages:undefined},'/v1/'+route);
+        assert.deepEqual(await reply.json(),body);
+        calls+=Number(count);
+        assert.equal((await b.usageReport(false)).periods[2].total.calls,calls,JSON.stringify(body));
+    }
+});
+
 test('达到上限无正文时明确报错，工具调用、部分回答和用量保留',async t=>{
     const {b,calls,chat}=await local(t,({stream,messages,model},res)=>{
         const type=messages.at(-1).content;
@@ -1930,6 +1990,60 @@ test('Responses API 普通和流式按实际终态计量，保留截断时返回
             }
             const total=(await b.usageReport(false)).periods[2].local;
             assert.deepEqual([total.calls,total.reported,total.input,total.output,total.cache],[calls,reported,5*reported,2*reported,reported]);
+        }
+    }
+});
+
+test('聊天流结束时只有角色或空白不计量，保留先前有效内容和末帧用量',async t=>{
+    const {chatDeltas}=require('./reply-events.json');
+    const {b,chat}=await local(t,({messages},res)=>{
+        const {delta,usage}=chatDeltas[Number(messages[0].content)];
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        for (const event of [{choices:[{delta}]},{choices:[{delta:{},finish_reason:'stop'}]},{choices:[],usage}])
+            res.write('data: '+JSON.stringify(event)+'\n\n');
+        res.end('data: [DONE]\n\n');
+    });
+    await b.invoke('share',true);
+    let calls=0;
+    const routes=[body=>chat(body),body=>localPost(b.s.endpoint,'local-a',body),
+        body=>localPost(b.s.endpoint,'Glimmer One',body),
+        body=>chat({...body,model:'Glimmer One'},{token:b.shareKey(true)})];
+    for (const send of routes) {
+        for (const [index,{count}] of chatDeltas.entries()) {
+            const response=await send({stream:true,messages:[{role:'user',content:String(index)}]});
+            assert.equal(response.status,200);
+            assert.match(await response.text(),/\[DONE\]/);
+            calls+=Number(count);
+            assert.equal((await b.usageReport(false)).periods[2].total.calls,calls,'delta '+index);
+        }
+    }
+});
+
+test('SSE 支持混合换行与空数据错误事件 仅成功回复计量',{timeout:6000},async t=>{
+    const {streams}=require('./reply-events.json');
+    let input;
+    const {b,chat}=await local(t,(_,res)=>{
+        res.writeHead(200,{'Content-Type':'text/event-stream'});
+        const bytes=Buffer.from(input);
+        for (let i=0;i<bytes.length;i++) res.write(bytes.subarray(i,i+1));
+        // A terminal event must release the request without waiting for HTTP EOF.
+    });
+    await b.invoke('share',true);
+    const calls=[()=>chat({stream:true}),()=>localPost(b.s.endpoint,'local-a',{stream:true}),
+        ()=>localPost(b.s.endpoint,'Glimmer One',{stream:true}),
+        ()=>chat({stream:true,model:'Glimmer One'},{token:b.shareKey(true)})];
+    let expected=0;
+    for (const [index,call] of calls.entries()) {
+        for (const {separator:eol,event,success} of streams) {
+            const prefix='data: {"choices":[{"delta":{"content":"正文"}}],"usage":{"completion_tokens":8}}'+eol+eol;
+            input=prefix+event+'data: [DONE]'+eol+eol;
+            const text=await (await call()).text();
+            assert.match(text,/正文/);
+            assert.equal(text.includes('[DONE]'),success);
+            if (index===1) assert.equal(text,success?input:prefix+event);
+            else assert.equal(text.includes('本机模型服务不可用'),!success);
+            if (success) expected++;
+            assert.equal((await b.usageReport(false)).periods[2].total.calls,expected);
         }
     }
 });

@@ -13,10 +13,10 @@ struct OpenCodeRoute:Codable {
 struct OpenCodeEndpoint {
     let file:URL, text:String, group:String, key:String, section:String
     let port:Int, backend:Backend?, models:[String], base:String?
-    let modelKey:String?, shared:Bool
+    let modelKey:String?, endpointCount:Int
     fileprivate let compatible:Bool
     private let literalKey:String?
-    var dedicated:Bool {!shared && models.count==1}
+    var dedicated:Bool {endpointCount==1 && models.count==1}
     static func valid(_ port:Int)->Bool {(1024...65535).contains(port)}
     static func localPort(_ address:String?) -> Int? {
         guard let address,let url=URLComponents(string:address.contains("://") ? address:"http://"+address),
@@ -48,31 +48,28 @@ struct OpenCodeEndpoint {
                     let section=p["settings"] != nil ? "settings":p["options"] != nil ? "options":group=="providers" ? "settings":"options"
                     if p[section] != nil && !(p[section] is Object) {continue}
                     let kind:Backend?=key=="ollama" ? .external:key=="lmstudio" ? .studio:nil
-                    let specs=p["models"] as? Object ?? [:]
-                    var inherited=Set<String>(),overrides=false
-                    func add(_ settings:Object?,_ ids:[String],modelKey:String?=nil) {
+                    var inherited=Set<String>(),endpoints=[(Object?,[String],String?)]()
+                    for (id,value) in p["models"] as? Object ?? [:] {
+                        let m=value as? Object
+                        let name=m?["modelID"] as? String ?? m?["id"] as? String ?? id
+                        // An explicit model URL shadows the provider even if it is remote.
+                        if let options=m?[section] as? Object,options["baseURL"] != nil {
+                            endpoints.append((options,[name],id))
+                        }else{inherited.insert(name)}
+                    }
+                    if !inherited.isEmpty || endpoints.isEmpty {endpoints.append((p[section] as? Object,Array(inherited),nil))}
+                    for (settings,ids,modelKey) in endpoints {
                         let base=settings?["baseURL"] as? String
                         let port:Int
                         if let base,base.lowercased().hasPrefix("http://"),let value=localPort(base),
                            URLComponents(string:base)?.host != "0.0.0.0" {port=value}
                         else if settings?["baseURL"]==nil,group=="providers",let kind {port=kind == .studio ? 1234:11434}
-                        else {return}
-                        let split=specs.count>1 && overrides
+                        else {continue}
                         let compatible=kind==nil && base != nil && !["/api","/api/"].contains(URLComponents(string:base ?? "")?.path)
                         entries.append(Self(file:file,text:text,group:group,key:key,section:section,port:port,backend:kind,
-                                            models:ids,base:base,modelKey:modelKey,shared:split,
+                                            models:ids,base:base,modelKey:modelKey,endpointCount:endpoints.count,
                                             compatible:compatible,literalKey:compatible ? settings?["apiKey"] as? String:nil))
                     }
-                    for (id,value) in specs {
-                        let m=value as? Object
-                        let name=m?["modelID"] as? String ?? m?["id"] as? String ?? id
-                        // An explicit model URL shadows the provider even if it is remote.
-                        if let options=m?[section] as? Object,options["baseURL"] != nil {
-                            overrides=true
-                            add(options,[name],modelKey:id)
-                        }else{inherited.insert(name)}
-                    }
-                    if !inherited.isEmpty || !overrides {add(p[section] as? Object,Array(inherited))}
                 }
             }
         }
@@ -90,12 +87,15 @@ struct OpenCodeEndpoint {
     }
     static func one(_ entries:[Self],catalog:[LocalModel])->Self? {
         let matches=entries.filter{$0.models.contains(LANAccess.alias)}
-        guard matches.count==1,let entry=matches.first else{return nil}
-        if entry.models.count==1 {return entry}
+        guard let entry=matches.first,matches.allSatisfy({$0.key==entry.key}) else{return nil}
+        if entry.dedicated {return entry}
         // A shared provider is read-only. Never take over an engine's own port.
-        guard entry.compatible,!entry.shared,!catalog.contains(where:{$0.servicePort==entry.port}) else{return nil}
+        guard entry.compatible,!catalog.contains(where:{$0.servicePort==entry.port}) else{return nil}
+        // read() omits non-local or invalid URLs. Require the whole group at one address.
+        let group=entries.filter{$0.key==entry.key}
+        guard group.count==entry.endpointCount,group.allSatisfy({$0.base==entry.base}) else{return nil}
         let publicIDs=Set(catalog.map(\.name))
-        return entry.models.allSatisfy{$0==LANAccess.alias || publicIDs.contains($0)} ? entry:nil
+        return group.allSatisfy{$0.models.allSatisfy{$0==LANAccess.alias || publicIDs.contains($0)}} ? entry:nil
     }
     static func match(_ entries:[Self],_ model:LocalModel,catalog:[LocalModel]=[])->Self? {
         guard model.separateService != true else{return nil}

@@ -1020,7 +1020,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             }else{
                 guard let obj=try JSONSerialization.jsonObject(with:c.input) as? Object else{throw Rejection.bad}
                 c.shortAnswer=header.preferDirectAnswer(obj,shared:true)
-                c.meter.checkChatLimit=true
+                c.meter.chatChoices=1
                 c.body = try ChatHeader.payload(obj, model:model, legacyID:legacyID, upstreamModel:initial.model, meter:&c.meter)
                 c.mayWake=true
             }
@@ -1072,7 +1072,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         guard header.length>0 else{return}
         guard let api else{throw Rejection.route}
         c.shortAnswer=header.preferDirectAnswer(object,shared:local==nil)
-        c.meter.checkChatLimit=header.route=="/v1/chat/completions" && (object["n"] as? Int ?? 1)==1
+        c.meter.chatChoices=header.route=="/v1/chat/completions" ? (object["n"] as? Int ?? 1):nil
         if let options {
             guard header.length<=16*1_048_576 || options.referenceLimit>1 else{throw Rejection.large}
             c.body=try options.payload(object,route:header.route,publicID:api.publicID,engineID:engineID,local:local != nil)
@@ -1289,7 +1289,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         c.meter.streaming=ndjson || response.mimeType == "text/event-stream"
         c.meter.native=ndjson || (!c.meter.streaming && (c.header?.route=="/api/chat" || c.header?.route=="/api/generate"))
         c.countable=status==200 && c.header?.generation==true
-        if !c.countable || ndjson {c.meter.checkChatLimit=false}
+        if !c.countable || ndjson {c.meter.chatChoices=nil}
         // Some OpenAI-compatible engines return SSE with a missing or JSON content type.
         if c.isImage || (requestedStream && !c.meter.streaming && c.countable) {completionHandler(.allow);return}
         begin(c,status,ndjson ? "application/x-ndjson" : c.meter.streaming ? "text/event-stream" : "application/json")

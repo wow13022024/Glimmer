@@ -119,6 +119,29 @@ import ServiceManagement
         let split=try one(provider.replacingOccurrences(of:"\"manual\":",with:#""remote":{"options":{"baseURL":"https://example.org/v1"}},"manual":"#),local)
         let reserved=try one(provider,LocalModel(backend:.compatible,name:"local",servicePort:11744))
         precondition(duplicate==nil && mixed==nil && split==nil && reserved==nil)
+        let single=try one(provider.replacingOccurrences(of:#","manual":{"id":"local"}"#,with:""),local)
+        precondition(single?.port==11744 && single?.dedicated==true)
+        let localURL=#""options":{"baseURL":"http://127.0.0.1:11744/v1"},"#
+        let pinned=provider.replacingOccurrences(of:#""modelID":"#,with:localURL+#""modelID":"#)
+        func pinLocal(_ value:String)->String {value.replacingOccurrences(of:#""id":"#,with:localURL+#""id":"#)}
+        func withImage(_ value:String)->String {
+            value.replacingOccurrences(of:#""manual":"#,with:#""image":{"modelID":"Glimmer One","type":"image"},"manual":"#)
+        }
+        for value in [pinned,pinLocal(provider),pinLocal(pinned),withImage(provider),withImage(pinned)] {
+            let selected=try one(value,local)
+            precondition(selected?.port==11744 && selected?.sync(to:11745)==false)
+            let occupied=try one(value,LocalModel(backend:.compatible,name:"local",servicePort:11744))
+            precondition(occupied==nil)
+        }
+        for option in [#""id":"unknown""#,#""options":{"baseURL":null},"id":"local""#,
+                       #""options":{"baseURL":"http://127.0.0.1:11744/api"},"id":"local""#] {
+            let rejected=try one(pinned.replacingOccurrences(of:#""id":"local""#,with:option),local)
+            precondition(rejected==nil)
+        }
+        // A split provider can still have only one ID on the local endpoint.
+        let inherited=try one(provider.replacingOccurrences(of:#""id":"local""#,with:#""options":{"baseURL":"https://example.org/v1"}"#),local)
+        let overridden=try one(provider.replacingOccurrences(of:#""modelID":"#,with:#""options":{"baseURL":"http://localhost:11746/v1"},"modelID":"#),local)
+        precondition(inherited==nil && overridden==nil)
         try await checkMemoryWarnings(app())
         let first=app()
         precondition(first.autoCheckUpdates && !first.updateBusy && !first.updateNeedsConfirmation)
@@ -251,6 +274,14 @@ import ServiceManagement
         precondition(library.restore()?.models==[a,b])
         library.remember(b)
         precondition(library.restore()?.selected==b)
+        // Scanning can replace a file with a managed profile or a live service.
+        let managed=LocalModel(backend:.strata,name:"managed",path:b.path)
+        let live=LocalModel(backend:.external,name:b.name,diskUsageID:b.usageID,servicePort:14210)
+        precondition(library.selectionIndex(in:[a,b],aliases:[:],selected:b)==1)
+        precondition(library.selectionIndex(in:[a,managed],aliases:[:],selected:b)==1)
+        precondition(library.selectionIndex(in:[a,live],aliases:[:],selected:b)==1)
+        precondition(library.selectionIndex(in:[a,managed],aliases:[b.id:managed.id],selected:nil)==1)
+        precondition(library.selectionIndex(in:[],aliases:[:],selected:b)==nil)
         prefs.set(8,forKey:"modelCatalogVersion")
         let upgrading=ModelLibrary(prefs)
         precondition(upgrading.restore()?.selected==b && !upgrading.hasCatalog)

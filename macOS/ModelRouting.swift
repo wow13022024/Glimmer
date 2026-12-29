@@ -207,9 +207,9 @@ struct LocalRouting {
     }
 
     // A blank text part is common alongside an image, but cannot wake a model by itself.
-    private static func contentInput(_ value:Any?)->Bool {
-        guard let parts=value as? [Object] else{return nonempty(value)}
-        var present=false
+    private static func contentInput(_ value:Any?,allowBlankText:Bool=false)->Bool {
+        guard let parts=value as? [Object] else{return allowBlankText ? value is String:nonempty(value)}
+        var present=allowBlankText && !parts.isEmpty
         for part in parts {
             switch part["type"] as? String {
             case "text","input_text","output_text":
@@ -228,14 +228,53 @@ struct LocalRouting {
         return present
     }
 
+    private static func ollamaInput(_ value:Any?,_ item:Object)->Bool {
+        guard let images=item["images"],!(images is NSNull),(images as? [Any])?.isEmpty != true else{return nonempty(value)}
+        return (value==nil || value is NSNull || value is String) && references(item)
+    }
+
+    // Some clients prepend optional empty instructions. Always validate the last message and media.
+    private static func messageInput(_ message:Object,hasNext:Bool,native:Bool=false)->Bool {
+        let role=message["role"] as? String,images=message["images"],value=message["content"]
+        let optional=hasNext && (role=="system" || role=="developer") &&
+            (images==nil || images is NSNull || (images as? [Any])?.isEmpty==true)
+        if native {return optional ? value is String:ollamaInput(value,message)}
+        return contentInput(value,allowBlankText:optional)
+    }
+
+    private static func chatHistoryInput(_ value:Any?,native:Bool)->Bool {
+        guard let messages=value as? [Object],!messages.isEmpty else{return false}
+        var calls=Set<String>(),unresolved=Set<String>()
+        for (index,message) in messages.enumerated() {
+            guard let role=message["role"] as? String,nonempty(role) else{return false}
+            if role=="assistant",nonempty((message["function_call"] as? Object)?["name"]) {continue}
+            let value=message["content"]
+            let content=messageInput(message,hasNext:index+1<messages.count,native:native)
+            if role=="assistant",let tools=message["tool_calls"] as? [Object],!tools.isEmpty {
+                for tool in tools {
+                    let named=nonempty((tool["function"] as? Object)?["name"]) || nonempty((tool["custom"] as? Object)?["name"])
+                    guard let id=tool["id"] as? String,nonempty(id) else {
+                        if !named {return false}
+                        continue
+                    }
+                    calls.insert(id)
+                    // An ID-only replay is meaningful only when the history contains its result.
+                    if !named && !content {unresolved.insert(id)}
+                }
+                continue
+            }
+            if role=="tool",let id=message["tool_call_id"] as? String,calls.remove(id) != nil {
+                unresolved.remove(id)
+                if value is String {continue} // A matched result may be empty.
+            }
+            if !content {return false}
+        }
+        return unresolved.isEmpty
+    }
+
     static func canActivate(_ body:Object,route:String)->Bool {
         guard nonempty(body["model"]) else{return false}
         if let stream=body["stream"],!(stream is NSNull),CFGetTypeID(stream as CFTypeRef) != CFBooleanGetTypeID() {return false}
-        func ollamaInput(_ value:Any?,_ item:Object)->Bool {
-            guard let images=item["images"],!(images is NSNull),(images as? [Any])?.isEmpty != true else{return nonempty(value)}
-            return (value==nil || value is NSNull || value is String) && references(item)
-        }
-        var calls=Set<String>()
         switch route {
         case "/api/generate":return ollamaInput(body["prompt"],body)
         case "/v1/completions":
@@ -252,7 +291,8 @@ struct LocalRouting {
         case "/v1/responses":
             if nonempty((body["prompt"] as? Object)?["id"]) || nonempty(body["input"]) {return true}
             guard let input=body["input"] as? [Object],!input.isEmpty else{return false}
-            return input.allSatisfy { item in
+            var calls=Set<String>()
+            return input.enumerated().allSatisfy { index,item in
                 let type=item["type"] as? String
                 if toolOutput(type) {
                     guard let id=item["call_id"] as? String,nonempty(id) else{return false}
@@ -264,29 +304,12 @@ struct LocalRouting {
                     if let id=item["call_id"] as? String,nonempty(id) {calls.insert(id)}
                     return nonempty(item["name"])
                 case "item_reference","reasoning":return nonempty(item["id"]) || nonempty(item["encrypted_content"])
-                case "message",nil:return contentInput(item["content"])
+                case "message",nil:return messageInput(item,hasNext:index+1<input.count)
                 default:return contentInput([item])
                 }
             }
         case "/v1/chat/completions","/api/chat":
-            guard let messages=body["messages"] as? [Object],!messages.isEmpty else{return false}
-            return messages.allSatisfy { message in
-                guard let role=message["role"] as? String,nonempty(role) else{return false}
-                if role=="assistant",nonempty((message["function_call"] as? Object)?["name"]) {return true}
-                if role=="assistant",let tools=message["tool_calls"] as? [Object],!tools.isEmpty {
-                    for tool in tools {
-                        if let id=tool["id"] as? String,nonempty(id) {calls.insert(id)}
-                        else if !nonempty((tool["function"] as? Object)?["name"]) && !nonempty((tool["custom"] as? Object)?["name"]) {return false}
-                    }
-                    return true
-                }
-                // An empty result must refer to an earlier tool invocation.
-                if role=="tool",let id=message["tool_call_id"] as? String,calls.remove(id) != nil,
-                   message["content"] is String {return true}
-                let content=message["content"]
-                if route=="/api/chat" {return ollamaInput(content,message)}
-                return contentInput(content)
-            }
+            return chatHistoryInput(body["messages"],native:route=="/api/chat")
         default:return false
         }
     }

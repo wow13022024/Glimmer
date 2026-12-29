@@ -53,6 +53,30 @@ test('One 识别共用本机地址的模型组，跳过重名提供商和混用�
         write({glimmer:{...group,models:{...group.models,extra}}});
         assert.equal(b.clientFor(item),undefined);
     }
+    const {auto,manual}=group.models;
+    write({glimmer:{options,models:{auto}}});
+    assert.equal(b.clientFor(item)?.port,11744);
+    const other={baseURL:'http://localhost:11746/v1'};
+    const pinned={...auto,options},local={...manual,options};
+    const image={...auto,type:'image'};
+    for (const models of [{auto:pinned,manual},{auto,manual:local},{auto:pinned,manual:local},
+        {auto,manual,image},{auto:pinned,manual,image}]) {
+        write({glimmer:{options,models}});
+        const selected=b.clientFor(item);
+        assert.equal(selected?.port,11744);
+        assert.equal(require('../Windows/ports.cjs').sync(selected,11745),false);
+        item.servicePort=11744;
+        assert.equal(b.clientFor(item),undefined);
+        delete item.servicePort;
+    }
+    // A split provider can still have only one ID on the local endpoint.
+    for (const models of [{auto,remote:{options:{baseURL:'https://example.org/v1'}}},
+        {auto:pinned,manual,extra:{options}},{auto:pinned,manual:{...manual,options:{baseURL:null}}},
+        {auto:pinned,manual:{...manual,options:{baseURL:'http://127.0.0.1:11744/api'}}},
+        {auto:{...auto,options:other},manual},{auto,manual:{...manual,options:other}}]) {
+        write({glimmer:{options,models}});
+        assert.equal(b.clientFor(item),undefined);
+    }
     write({glimmer:group});
     item.servicePort=11744;
     assert.equal(b.clientFor(item),undefined);

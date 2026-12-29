@@ -105,7 +105,7 @@ header { gap: 10px; -webkit-app-region: drag; }
 .entry, .folder, #sizes button, #imageSizes button, #imageOptions label, #shareControls, #shareFields, #idleOptions, #usageSummary, .preference, #projectAddress { border-radius: 12px; corner-shape: var(--curve); }
 #appIcon, #appIcon img, #updateDialog img, #aboutContent > img, .turn > img[src="Icon.png"] { border-radius: 16%; corner-shape: var(--curve); }
 .preferenceIcon, .actions button, #composer, #searchRow, .bubble, #usagePeriod { border-radius: 10px; corner-shape: var(--curve); }
-#status, #contextControl, #actual, .cube, #dismiss, #folderBack, #dismissContext, #dismissShare, #dismissUsage, #dismissShortcuts, #showSettings, #dismissSettings, #showAbout, #dismissAbout { border-radius: 7px; corner-shape: var(--curve); }
+#status, #contextControl, #actual, .modelIcon, #dismiss, #folderBack, #dismissContext, #dismissShare, #dismissUsage, #dismissShortcuts, #showSettings, #dismissSettings, #showAbout, #dismissAbout { border-radius: 7px; corner-shape: var(--curve); }
 #badges span, #count, #contextLimit { border-radius: 6px; corner-shape: var(--curve); }
 
 /* Keep the home controls measurable when showing shortcuts. */
@@ -183,26 +183,37 @@ body:has(#contextPicker:not([hidden]))::before { background: #303033; }
   position: relative;
   max-height: 232px; overflow-y: auto; overscroll-behavior: contain;
 }
-/* Clip translated edges before they can enlarge the scrollable range. */
+/* Clip decoration before it can enlarge the scrollable range. */
 .scrollContent, #contextGrid, #items, #messages, #idleOptions { overflow: clip; }
-/* Start flush with the edge, peak after 40% is visible, then settle in the cell.
-   Only the position has an intermediate keyframe: opacity uses one continuous curve. */
-@keyframes scroll-in {
-  from { opacity: .06; transform: translateY(0); }
-  40% { transform: translateY(min(10px, 15%, .15 * var(--entryBottom, 72px))); }
-  to { transform: translateY(0); }
+/* The row stays at its native scroll position. Its noninteractive content
+   follows the same view timeline, so short labels and taller icons move together. */
+@keyframes scroll-in { from { opacity: .06; } }
+@keyframes scroll-out { to { opacity: .06; } }
+@keyframes content-in {
+  40% { transform: translateY(min(4px, .06 * var(--entryBottom, var(--entryHeight, 72px)))); }
 }
-@keyframes scroll-out {
-  from { transform: translateY(0); }
-  60% { transform: translateY(max(-10px, -15%, -.15 * var(--entryTop, 72px))); }
-  to { opacity: .06; transform: translateY(0); }
+@keyframes content-out {
+  60% { transform: translateY(max(-4px, -.06 * var(--entryTop, var(--entryHeight, 72px)))); }
 }
 .scrollEntries > :not(.line, #shortcuts) {
+  view-timeline-name: --entry;
   animation-name: scroll-in, scroll-out;
+  --entryRange: entry 0px entry min(var(--entryBottom, 72px), 100%),
+                exit max(0%, 100% - var(--entryTop, 72px)) exit 100%;
   animation-timing-function: cubic-bezier(.3333,0,.6667,1);
-  animation-timeline: view(block);
-  animation-range: entry 0px entry min(var(--entryBottom, 72px), 100%),
-                  exit max(0%, 100% - var(--entryTop, 72px)) exit 100%;
+  animation-timeline: --entry;
+  animation-range: var(--entryRange);
+}
+#contextGrid.scrollEntries > button > :is(.contextStack, .contextCaption),
+#imageSizes .scrollEntries > button > :not(.check),
+#shortcuts .scrollEntries > button > span,
+.scrollEntries > .preference :is(.preferenceIcon, .preferenceText),
+.scrollEntries > .entry > :is(.modelIcon, .details),
+.scrollEntries > .folder > .path {
+  animation-name: content-in, content-out;
+  animation-timing-function: cubic-bezier(.3333,0,.6667,1);
+  animation-timeline: --entry;
+  animation-range: var(--entryRange);
 }
 #contextGrid {
   display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); grid-auto-rows: 112px; gap: 8px 12px;
@@ -358,6 +369,7 @@ header #dismissShortcuts, header #showSettings { margin-left: 0; }
 #teaContent img { padding: 8px; object-fit: contain; background: white; }
 #settingRows {
   --row-height: 56px;
+  --entryHeight: var(--row-height);
   --row-gap: 10px;
   position: relative;
   min-height: 0; max-height: calc(4 * var(--row-height) + 3 * var(--row-gap)); overflow-y: auto;
@@ -375,7 +387,7 @@ header #dismissShortcuts, header #showSettings { margin-left: 0; }
   flex: none; background: var(--tint);
 }
 .preferenceIcon img { width: 20px; height: 20px; }
-.preferenceIcon img, #add img { filter: invert(85%) sepia(48%) saturate(1151%) hue-rotate(320deg) brightness(103%); }
+.preferenceIcon img, #add img, .current .modelIcon img { filter: invert(85%) sepia(48%) saturate(1151%) hue-rotate(320deg) brightness(103%); }
 .preferenceIcon svg { width: 20px; height: 20px; color: var(--gold); }
 .preference.withDetail { display: flex; padding: 0; gap: 0; }
 .withDetail button:focus-visible { outline-offset: -3px; border-radius: 10px; }
@@ -488,7 +500,7 @@ dialog {
 #picker { gap: 8px; padding-block: 8px 12px; }
 #picker > .row { height: 30px; }
 #pickerActions { display: flex; margin-left: auto; gap: 8px; }
-#items { --model-height: 62px; gap: 7px; padding: 1px; }
+#items { --model-height: 62px; --entryHeight: var(--model-height); gap: 7px; padding: 1px; }
 #items.windowed { position: relative; overflow-anchor: none; }
 #items.windowed .entry { position: absolute; inset-inline: 1px; }
 #list { flex: 1; min-height: 0; overscroll-behavior: contain; }
@@ -497,12 +509,11 @@ dialog {
   text-align: left;
 }
 .entry.connectLocal { min-height: 50px; gap: 8px; color: var(--gold); }
-.cube {
+.modelIcon {
   flex: none; width: 34px; height: 34px; background: #ffffff12;
-  display: grid; place-items: center; color: #c4c4c6;
+  display: grid; place-items: center;
 }
-.current .cube { color: var(--gold); }
-.cube svg { width: 20px; height: 20px; }
+.modelIcon img { width: 20px; height: 20px; filter: invert(77%); }
 .details { display: grid; grid-template-columns: minmax(0,1fr); gap: 1px; min-width: 0; flex: 1; }
 .title { font-size: 14px; font-weight: 600; }
 .sizeValue { font-size: 15px; line-height: 18px; font-weight: 600; }
@@ -527,17 +538,16 @@ dialog {
 @keyframes read-features { to { transform: translateX(calc(-1 * var(--travel))); } }
 .check { background: var(--gold); color: #2a1e10; border-radius: 50%; padding: 2px; width: 18px; height: 18px; }
 .folder {
+  --entryHeight: calc(1lh + 24px);
   display: flex; align-items: center; gap: 10px;
   padding: 11px;
 }
 .folder button { flex: none; color: var(--soft); margin-left: auto; }
-#footer { --icon: 26px; --gap: 10px; gap: var(--gap); }
+#footer { --icon: 26px; gap: 10px; }
 #add, #manage { flex: none; width: var(--icon); height: var(--icon); }
 #add img, #manage img { width: 19px; height: 19px; }
 #manage img { filter: invert(75%); }
 #info { flex: 1; min-width: 0; display: flex; justify-content: center; font-size: 11px; color: var(--soft); }
-/* Mirror the extra folder button only when the hardware text leaves room. */
-#manage:not([hidden]) + #info::after { content: ""; width: calc(var(--icon) + var(--gap)); }
 #infoText, #infoMemory { flex: none; }
 #infoMemory { white-space: pre; }
 #footer .refresh { flex: none; }
@@ -628,9 +638,9 @@ dialog {
   grid-auto-rows: calc((100cqh + 10px) / var(--rows) - 10px);
 }
 #imageOptions:not(:has(label:not([hidden]))) #imageSizes { --rows: 3; }
-#imageOptions.singleSlider #imageSizes .scrollContent { grid-auto-rows: 64px; row-gap: 9px; }
+#imageOptions.singleSlider #imageSizes .scrollContent { --entryHeight: 64px; grid-auto-rows: var(--entryHeight); row-gap: 9px; }
 #imageOptions.video #imageSizes button { grid-template-rows: 24px auto; }
-#imageSizes button span { display: flex; gap: 6px; align-items: center; font-weight: 600; }
+#imageSizes button .ratio { display: flex; gap: 6px; align-items: center; font-weight: 600; }
 #imageSizes button {
   display: grid; grid-template-rows: 30px auto; place-content: center; justify-items: center; gap: 5px;
   position: relative; font-size: 12px; outline-offset: -2px;

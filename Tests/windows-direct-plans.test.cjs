@@ -223,6 +223,8 @@ test('解析 Hugging Face 快照中的 Safetensors，拒绝越界索引、缺片
     const generic=await read(hint);
     assert.equal(generic.modelName,'qwen4-35b-a3b');
     assert.equal((await launch(generic)).arg('--model-id'),'model');
+    write('model/config.json','{"model_type":"qwen4","_name_or_path":"team/qwen4-35b-a3b","task":"rerank"}');
+    assert(!await read(hint));
     write('model/config.json','{"model_type":"qwen4","name_or_path":"/tmp/private/qwen4-35b-a3b"}');
     assert.equal((await read(hint)).modelName,undefined);
     assert.equal(plan.maxContext,40960);
@@ -317,6 +319,12 @@ test('只将完整的 OpenVINO IR 交给本机 OVMS，以内存图启动，不�
     const minimal=await read(file);
     assert.equal(minimal.backend,'OpenVINO');
     assert.equal(minimal.maxContext,undefined);
+    const vectors=path.join(path.dirname(path.dirname(file)),'embeddinggemma-300m');
+    fs.cpSync(path.dirname(file),vectors,{recursive:true});
+    const other=path.join(vectors,'openvino_model.xml');
+    assert(!await read(other));
+    fs.writeFileSync(path.join(vectors,'config.json'),'{"model_type":"gemma3_text","capabilities":["embedding","completion"]}');
+    assert.equal((await read(other)).name,'embeddinggemma-300m');
     for (const raw of ['','invalid','null','[]','{}','{"model_type":"qwen3","architectures":["Qwen3ForSequenceClassification"]}']) {
         write(dir+'config.json',raw);
         assert(!await read(file));

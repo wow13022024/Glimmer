@@ -8,6 +8,8 @@ import Combine
     private static let expandedHeight=mainSize.height+12+chatSize.height
     let mainPanel:NSView
     private(set) var chatPanel:NSView?
+    private let mainGlass=PanelGlass(),chatGlass=PanelGlass()
+    private var glassChanges:AnyCancellable?
     private var chatChanges:AnyCancellable?
     private var backingChanges:AnyCancellable?
     private var screenChanges:AnyCancellable?
@@ -25,6 +27,16 @@ import Combine
         guard isVisible,!isMiniaturized,
               let point=Self.recoveryTopLeft(frame,in:NSScreen.screens.map(\.visibleFrame)) else{return}
         setFrameTopLeftPoint(point)
+    }
+
+    private func updateGlass() {
+        guard #available(macOS 26,*) else{return}
+        // A chat extending below the screen must not change the main panel.
+        let screens=NSScreen.screens.map(\.frame)
+        mainGlass.update(convertToScreen(mainPanel.convert(mainPanel.bounds,to:nil)),screens:screens)
+        if let chatPanel {
+            chatGlass.update(convertToScreen(chatPanel.convert(chatPanel.bounds,to:nil)),screens:screens)
+        }
     }
 
     override func sendEvent(_ event:NSEvent) {
@@ -48,7 +60,7 @@ import Combine
     }
 
     init(model:Model) {
-        mainPanel=Self.panel(Panel(m:model),size:Self.mainSize)
+        mainPanel=Self.panel(Panel(m:model).environment(mainGlass),size:Self.mainSize)
         super.init(contentRect:NSRect(origin:.zero,size:Self.mainSize),
                    styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         isOpaque=false;backgroundColor = .clear;hasShadow=true
@@ -58,12 +70,19 @@ import Combine
         isReleasedWhenClosed=false
         mainPanel.autoresizingMask=[.minYMargin]
         contentView?.addSubview(mainPanel)
+        glassChanges=NotificationCenter.default.publisher(for:NSWindow.didMoveNotification,object:self)
+            .merge(with:NotificationCenter.default.publisher(for:NSWindow.didChangeScreenNotification,object:self))
+            .sink { [weak self] _ in self?.updateGlass() }
+        updateGlass()
         // Never constrain normal dragging, including when the chat extends below the display.
         screenChanges=NotificationCenter.default.publisher(for:NSApplication.didChangeScreenParametersNotification)
             .merge(with:NotificationCenter.default.publisher(for:NSWindow.didDeminiaturizeNotification,object:self),
                    NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification))
             .receive(on:DispatchQueue.main)
-            .sink { [weak self] _ in self?.recoverIfOffscreen() }
+            .sink { [weak self] _ in
+                self?.recoverIfOffscreen()
+                self?.updateGlass()
+            }
         // The frame can remain identical when crossing from a Retina display
         // to a 1x monitor. Refresh both panel edges and their shared shadow.
         backingChanges=NotificationCenter.default.publisher(for:NSWindow.didChangeBackingPropertiesNotification,object:self)
@@ -87,11 +106,12 @@ import Combine
             let height=open ? Self.expandedHeight : Self.mainSize.height
             setFrame(NSRect(x:frame.minX,y:frame.maxY-height,width:frame.width,height:height),display:false)
             if open {
-                let chat=Self.panel(ChatPanel(m:model),size:Self.chatSize)
+                let chat=Self.panel(ChatPanel(m:model).environment(chatGlass),size:Self.chatSize)
                 contentView?.addSubview(chat)
                 chatPanel=chat
             }
             contentView?.layoutSubtreeIfNeeded()
+            updateGlass()
             invalidateShadow()
             displayIfNeeded()
         }

@@ -2,7 +2,7 @@ import Foundation
 
 // Keep the persisted catalog independent of per-model preferences and UI state.
 final class ModelLibrary {
-    static let version=10
+    static let version=11
     private let defaults:UserDefaults
     private(set) var hasCatalog=false
     private var upgrading=false
@@ -60,6 +60,20 @@ final class ModelLibrary {
               let cached=try? JSONDecoder().decode(LocalModel.self,from:data),
               let item=Self.restoredModel(cached) else{return nil}
         return ([item],item)
+    }
+
+    // Preserve identity through a rescan before falling back to a display name.
+    func selectionIndex(in updated:[LocalModel],aliases:[String:String],selected:LocalModel?)->Int? {
+        let last=defaults.string(forKey:"lastModel").map{aliases[$0] ?? $0}
+        if let exact=updated.firstIndex(where:{$0.id==last}) {return exact}
+        if let selected,selected.backend == .gguf,
+           let i=updated.firstIndex(where:{$0.strataFamily && $0.catalogPath==selected.catalogPath}) {return i}
+        let prior=defaults.string(forKey:"lastName")
+        let sameName=updated.indices.filter{updated[$0].name==prior}
+        let linked=sameName.first{updated[$0].usageID==selected?.usageID}
+        let sameService=sameName.first{selected?.servicePort != nil && selected?.backend==updated[$0].backend && selected?.servicePort==updated[$0].servicePort}
+        return linked ?? sameService ?? (sameName.count==1 ? sameName[0]:nil) ??
+            updated.firstIndex{$0.name=="qwen4:35b-a3b-dflash2-nvfp4"} ?? updated.indices.first
     }
 
     func remember(_ model:LocalModel?) {

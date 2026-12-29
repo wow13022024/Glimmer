@@ -22,14 +22,21 @@ function responseCounts(obj) {
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
+    // Explicit details win. Validate a split hit/miss pair only once its input is known.
+    cacheHits(prompt) {
+        if (this.cacheDetail!=null && (prompt==null || this.cacheDetail<=prompt)) return this.cacheDetail;
+        if (prompt!=null && this.cacheHit!=null && this.cacheMiss!=null && this.cacheHit+this.cacheMiss!==prompt) return;
+        return this.cacheHit;
+    }
     // Distinguish a reported zero from a missing cache breakdown.
-    get explicitZeroCache() {return this.cacheDetail===0;}
+    get explicitZeroCache() {return this.cacheHits(this.prompt)===0;}
     get counts() {
         const t=this.breakdown;
         let prompt=this.prompt;
         // An explicit hit/miss pair takes priority over the timing snapshot.
-        if (prompt==null && this.cacheMiss!=null && this.cacheDetail!=null) {
-            const paired=this.cacheMiss+this.cacheDetail;
+        const hits=this.cacheDetail ?? this.cacheHit;
+        if (prompt==null && this.cacheMiss!=null && hits!=null && (this.cacheHit==null || hits===this.cacheHit)) {
+            const paired=this.cacheMiss+hits;
             if (valid(paired) && (this.total==null || (this.output==null ? this.total>=paired:this.total===paired+this.output))) prompt=paired;
         }
         const match=t && (prompt==null || prompt===t.input+t.cache) &&
@@ -37,7 +44,8 @@ class ReplyUsage {
         if (prompt==null && match) prompt=t.input+t.cache;
         const output=this.output ?? (match ? t.output:null);
         if (prompt==null && output==null && this.total==null) return null;
-        const cache=prompt!=null && this.cacheDetail<=prompt ? this.cacheDetail:(match ? t.cache:0);
+        const cached=this.cacheHits(prompt);
+        const cache=prompt!=null && cached<=prompt ? cached:(match ? t.cache:0);
         const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
         if (prompt==null) c.missingInput=1;
         if (output==null) c.missingOutput=1;
@@ -72,36 +80,28 @@ class ReplyUsage {
         const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
         const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
         // Identify cache-only events for stream filtering even when a count is invalid.
-        const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,
-            obj?.prompt_eval_cached_count,usage?.prompt_cache_hit_tokens];
-        const miss=usage?.prompt_cache_miss_tokens;
-        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || details.some(n=>n!==undefined);
+        const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,obj?.prompt_eval_cached_count];
+        const hit=usage?.prompt_cache_hit_tokens,miss=usage?.prompt_cache_miss_tokens;
+        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || hit!==undefined || details.some(n=>n!==undefined);
         if (explicit) {
             // A cache-only frame can precede the first prompt, but not carry across a revision.
             if (this.prompt!=null && prompt!=null && this.prompt!==prompt) {
-                this.cacheDetail=undefined;
-                this.total=undefined;
-            }
-            if (prompt!=null) {
-                if (this.cacheMiss!=null && this.cacheDetail!=null && prompt!==this.cacheMiss+this.cacheDetail)
-                    this.cacheDetail=undefined;
-                this.cacheMiss=undefined;
+                this.cacheDetail=this.cacheHit=this.cacheMiss=this.total=undefined;
             }
             if (this.output!=null && output!=null && this.output!==output) this.total=undefined;
             this.prompt=prompt ?? this.prompt;
             this.output=output ?? this.output;
             if (valid(usage?.total_tokens)) this.total=usage.total_tokens;
-            const hits=details.find(valid);
-            // Pair split cache fields without mixing different revisions of the prompt.
-            if (this.prompt==null) {
-                if (hits!=null && this.cacheDetail!=null && this.cacheDetail!==hits) this.cacheMiss=undefined;
-                if (usage?.prompt_cache_hit_tokens!=null && hits!==usage.prompt_cache_hit_tokens) this.cacheMiss=undefined;
-                else if (valid(miss)) {
-                    if (this.cacheMiss!=null && this.cacheMiss!==miss) this.cacheDetail=undefined;
-                    this.cacheMiss=miss;
-                }
+            const detail=details.find(valid);
+            if (detail!=null && (this.prompt==null || detail<=this.prompt)) this.cacheDetail=detail;
+            if (valid(hit) && (this.prompt==null || hit<=this.prompt)) {
+                if (this.prompt==null && this.cacheHit!=null && this.cacheHit!==hit) this.cacheMiss=undefined;
+                this.cacheHit=hit;
             }
-            if (hits!=null && (this.prompt==null || hits<=this.prompt)) this.cacheDetail=hits;
+            if (valid(miss)) {
+                if (this.prompt==null && this.cacheMiss!=null && this.cacheMiss!==miss) this.cacheHit=undefined;
+                this.cacheMiss=miss;
+            }
         }
         // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
         const {prompt_n:fresh,predicted_n:predicted,cache_n:cache=0}=obj?.timings ?? {};

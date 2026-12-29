@@ -3,39 +3,44 @@ import SwiftUI
 
 func checkScrollEntry() {
     for height:CGFloat in [24,36,56,62,64,72,82,112,114,800] {
-        for clip:CGFloat in [50,202] {
+        for clip:CGFloat in [50,154,202,210,232,254,266] {
             let distance=min(72,height,clip)
-            func at(_ visible:CGFloat,fromTop:Bool,initial:CGFloat=0)->ScrollEntry {
+            func at(_ visible:CGFloat,fromTop:Bool,initial:CGFloat=0,layer:ScrollEntry.Layer = .row)->ScrollEntry {
                 let y=fromTop ? height-visible:visible-clip
                 let viewport=CGRect(x:0,y:y,width:344,height:clip)
-                return ScrollEntry.motion(height:height,viewport:viewport,initialTop:fromTop ? height-initial:initial-clip)
+                return ScrollEntry.motion(layer,height:height,viewport:viewport,initialTop:fromTop ? height-initial:initial-clip)
             }
             for top in [true,false] {
-                let peak=min(10,distance*0.15)
+                let peak=min(4,distance*0.06)
                 var last:CGFloat=0
                 for pixel in 1...Int(distance) {
                     let part=CGFloat(pixel)/distance
                     let result=at(CGFloat(pixel),fromTop:top)
-                    let shift=abs(result.offset)
+                    let content=at(CGFloat(pixel),fromTop:top,layer:.content)
+                    precondition(result.offset==0,"整行位移会改变相邻卡片间距和点击位置")
+                    precondition(content.opacity==1,"内容只随外框渐显一次")
+                    let shift=abs(content.offset)
                     let displayed=CGFloat(pixel)-shift
                     precondition(displayed>last && displayed<=CGFloat(pixel),"刚露出就应贴着边缘且位移不能反向")
-                    precondition(shift<=peak && (top ? result.offset<=0:result.offset>=0))
+                    precondition(shift<=peak && (top ? content.offset<=0:content.offset>=0))
                     precondition(abs(result.opacity-(0.06+0.94*part*part*(3-2*part)))<0.0001)
                     last=displayed
                 }
-                let midpoint=at(distance*0.4,fromTop:top)
-                precondition(abs(abs(midpoint.offset)-peak)<0.0001)
-                for part:CGFloat in [0,1,0.4,0.7,0.1,1,0.4] {
-                    let result=at(distance*part,fromTop:top)
-                    if part==1 {precondition(result == .still)}
-                    if part==0.4 {precondition(result==midpoint)}
+                for layer in [ScrollEntry.Layer.row,.content] {
+                    let partial=distance*0.4
+                    let midpoint=at(partial,fromTop:top,layer:layer)
+                    precondition(abs(abs(midpoint.offset)-(layer == .row ? 0:peak))<0.0001)
+                    for part:CGFloat in [0,1,0.4,0.7,0.1,1,0.4] {
+                        let result=at(distance*part,fromTop:top,layer:layer)
+                        if part==1 {precondition(result == .still)}
+                        if part==0.4 {precondition(result==midpoint)}
+                    }
+                    precondition(at(partial,fromTop:top,initial:partial,layer:layer) == .still,"初始已可见的部分不应突然跳动")
+                    precondition(at(min(height,clip),fromTop:top,layer:layer) == .still)
                 }
-                let partial=distance*0.4
-                precondition(at(partial,fromTop:top,initial:partial) == .still,"初始已可见的部分不应突然跳动")
-                precondition(at(min(height,clip),fromTop:top) == .still)
             }
         }
-        precondition(ScrollEntry.motion(height:height,viewport:nil,initialTop:0) == .still)
+        precondition(ScrollEntry.motion(.row,height:height,viewport:nil,initialTop:0) == .still)
     }
 }
 
@@ -144,6 +149,25 @@ func checkScrollEntry() {
     precondition(LauncherWindow.recoveryTopLeft(NSRect(x:1800,y:20,width:390,height:367),in:[side])==NSPoint(x:-995,y:614))
 }
 
+@MainActor private func checkGlassClipping() {
+    let screen=CGRect(x:0,y:0,width:1920,height:1080)
+    let side=screen.offsetBy(dx:-screen.width,dy:0)
+    let glass=PanelGlass()
+    let panel=CGRect(x:0,y:0,width:390,height:367)
+    for (d,expected) in [(0,0.0),(8,0.5),(16,1.0),(144,1.0),(8,0.5),(0,0.0)] {
+        let distance=CGFloat(d)
+        for origin in [CGPoint(x:-distance,y:100),CGPoint(x:1530+distance,y:100),
+                       CGPoint(x:200,y:-distance),CGPoint(x:200,y:713+distance)] {
+            glass.update(panel.offsetBy(dx:origin.x,dy:origin.y),screens:[screen])
+            precondition(glass.mix==expected,"Glass must retrace the same fade on all four edges")
+        }
+    }
+    glass.update(panel.offsetBy(dx:-180,dy:100),screens:[side,screen])
+    precondition(glass.mix==1,"A panel spanning two displays crosses a sampling boundary")
+    glass.update(panel.offsetBy(dx:-500,dy:100),screens:[screen,side])
+    precondition(glass.mix==0,"Restore native glass on the second display")
+}
+
 // Render just the actual continuous shapes. No screen capture or foreground window.
 private func checkPanelEdges() {
     for scale in [1,2] {
@@ -177,6 +201,7 @@ extension Delegate {
         setbuf(stdout,nil)
         Task { [self] in
             checkPanelRecovery()
+            checkGlassClipping()
             checkPeriodTracking()
             checkPanelEdges()
             checkScrollEntry()
@@ -1277,12 +1302,12 @@ extension Delegate {
                 try? await Task.sleep(for:.milliseconds(40))
                 precondition(grid.contentView.bounds.minY==offset)
             }
-            // 32 pt of the row intersects the viewport, but its lower edge is shifted up by about 10 pt.
-            click(195,top+27)
+            // At offset 80 the first card ends at 32 pt, then the 8 pt gap starts.
+            click(195,top+36)
             try? await Task.sleep(for:.milliseconds(30))
             precondition(m.choosingContext && m.context==1024,"滑入时点击卡片外的留白不应选中")
-            click(195,top+12);await pause()
-            precondition(!m.choosingContext && m.context==16 && w.isMovableByWindowBackground)
+            click(195,top+30);await pause()
+            precondition(!m.choosingContext && m.context==16 && w.isMovableByWindowBackground,"滑入时卡片边缘应保持可点击")
             m.context=1024
             click(309,222);await pause()
             click(195,154);await pause()

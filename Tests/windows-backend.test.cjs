@@ -188,6 +188,7 @@ test('Ollama 只返回 model 时仍能发现并复用已加载模型，刷新保
         if (route==='/api/tags') return json({models:[null,
             {model:name,...(includeName && {name}),size:100,remote_host:null,remote_model:null,capabilities:['COMPLETION']},
             {model:'other:cloud',size:100},{model:'remote',remote_host:'example.invalid',size:100},
+            {model:'embeddinggemma:latest',size:100},{model:'multilingual-e5-large:latest',size:100,capabilities:[]},
             {model:'vectors',size:100,capabilities:['embedding']}]});
         if (route==='/api/ps') return json({models:[{model:name,context_length:4096}]});
         assert.equal(route,'/api/show');
@@ -270,11 +271,13 @@ test('本机目录、分卷、云端过滤、刷新不闪、偏好、无引擎�
     file(folder,'a.gguf',gguf());
     file(folder,'mmproj-vision.gguf',gguf());
     file(folder,'Qwen3-Embedding-8B-Q4_K_M.gguf',gguf());
+    file(folder,'whisper-large-v3-q8_0.gguf',gguf());
     file(folder,'garbage.gguf','text');
     file(folder,'b-00001-of-00002.gguf',gguf());
     file(folder,'b-00002-of-00002.gguf',gguf());
     engineFile(home,'ollama.exe');
     blob(path.join(home,'.ollama/models'),70);
+    file(home,'.ollama/models/manifests/registry.ollama.ai/library/embeddinggemma/latest',JSON.stringify({layers:[layer(70)]}));
     for (const tag of ['latest','cloud','8b-cloud']) {
         file(home,'.ollama/models/manifests/registry.ollama.ai/library/qwen/'+tag,
             JSON.stringify({layers:[layer(70)]}));
@@ -685,8 +688,12 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
             const raw=JSON.stringify({error:{message:'私密内容\n'+('文件路径'.repeat(100))}});
             return ollama ? res.end(raw) : res.writeHead(500).end(raw);
         }
-        const done=prompt==='重试' || prompt==='空';
-        const content=prompt==='空'?'':done?'完整':'半截';
+        if (!ollama && prompt==='错误事件') {
+            res.write('\ufeffdata: {"choices":[{"delta":{"content":"半截"}}]}\r\r');
+            return res.end('event: error\r\ndata:\r\n\r\ndata: [DONE]\r\n\r\n');
+        }
+        const done=['重试','空','空白'].includes(prompt);
+        const content=prompt==='空'?'':prompt==='空白'?' \n\t':done?'完整':'半截';
         if (ollama) {
             res.write(JSON.stringify({message:{content},done}));
         } else {
@@ -713,7 +720,9 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
     for (const item of models) {
         await b.invoke('select',item.id);
         await b.invoke('start');
-        for (const prompt of ['缺结束标记','截断']) {
+        const prompts=['缺结束标记','截断'];
+        if (item.backend==='LM Studio') prompts.push('错误事件');
+        for (const prompt of prompts) {
             const interrupted=await b.invoke('send',prompt);
             assert.equal(interrupted.turns.at(-1).content,'半截');
             assert(!interrupted.chatRolledBack);
@@ -723,10 +732,13 @@ test('对话中断保留正文，兼容无换行的末帧与 SSE 元数据，空
         const completed=await b.invoke('send','重试');
         assert.equal(completed.error,'');
         assert.equal(completed.turns.at(-1).content,'完整');
-        const empty=await b.invoke('send','空');
-        assert.equal(empty.chatRolledBack,true);
-        assert.match(empty.error,/未收到文本回复/);
-        assert.deepEqual(empty.turns,completed.turns);
+        for (const prompt of ['空','空白']) {
+            const empty=await b.invoke('send',prompt);
+            assert.equal(empty.chatRolledBack,true);
+            assert.match(empty.error,/未收到文本回复/);
+            assert.deepEqual(empty.turns,completed.turns);
+            assert.equal((await b.usageReport(false)).periods[2].local.calls,1,item.backend+' '+prompt);
+        }
         const failed=await b.invoke('send','服务异常');
         assert.equal(failed.chatRolledBack,true);
         assert(!b.snapshot().chatRolledBack);
@@ -1067,6 +1079,15 @@ test('运行中刷新同摘要的简略服务，修正旧标签和精度并落�
     const track=b.track,selected=b.s.selected,local=b.local;
     assert.equal(b.s.phase,'ready');
     assert.deepEqual(selected.badges,['Ollama 服务','Q4_K_M','ABLITERATED','MTP']);
+    metadata={details:{quantization_level:'Q4_K_M'}};
+    await b.invoke('scan');
+    assert.deepEqual(selected.badges,['Ollama 服务','Q4_K_M','ABLITERATED','MTP']);
+    item.details={quantization_level:'Q4_K_M'};
+    metadata={tags:[]};
+    await b.invoke('scan');
+    assert.deepEqual(selected.badges,['Ollama 服务','Q4_K_M','ABLITERATED']);
+    assert.equal(b.s.selected,selected);
+    delete item.details;
     const turns=[{role:'assistant',content:'生成中'}];
     Object.assign(b.s,{turns,generating:true,readySince:1234});
     const {endpoint,conversationId,actualContext}=b.s;

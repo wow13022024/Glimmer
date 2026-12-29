@@ -812,8 +812,12 @@ import SQLite3
         let result=try await early.value
         precondition(counted && result.contains("part") && result.contains("end"))
         print("Ollama JSON terminal usage before EOF and truncated single-frame exclusion OK")
-        m.draft="empty";m.send();try await wait{!m.generating}
-        precondition(m.error=="未收到文本回复，请重试。" && m.draft=="empty" && m.turns.isEmpty)
+        let callsBeforeEmpty=UsageReport(m.usage.rows,period:2,selected:old,models:m.models).total.calls
+        for prompt in ["empty","blank"] {
+            m.draft=prompt;m.send();try await wait{!m.generating}
+            precondition(m.error=="未收到文本回复，请重试。" && m.draft==prompt && m.turns.isEmpty)
+            precondition(UsageReport(m.usage.rows,period:2,selected:old,models:m.models).total.calls==callsBeforeEmpty)
+        }
         m.draft="bad";m.send();m.draft="new";try await wait{!m.generating}
         precondition(m.error=="服务繁忙，请稍后重试。" && m.draft=="new" && m.turns.isEmpty)
         let full=(0..<100).map{["role":$0%2==0 ? "user":"assistant","content":String($0)]}

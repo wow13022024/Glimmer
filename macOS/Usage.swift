@@ -62,8 +62,14 @@ struct UsageCount: Codable, Equatable {
 // Strata and llama.cpp can send usage and timings in either order.
 // Keep only numeric snapshots for one request, never add overlapping totals.
 struct ReplyUsage {
-    private var prompt:Int?,generated:Int?,total:Int?,hits:Int?,misses:Int?
-    var explicitZeroCache:Bool {hits==0}
+    private var prompt:Int?,generated:Int?,total:Int?,detail:Int?,hits:Int?,misses:Int?
+    // Explicit details win. Validate a split hit/miss pair only once its input is known.
+    private func cacheHits(_ input:Int?)->Int? {
+        if let detail,detail<=(input ?? Int.max) {return detail}
+        if let input,let hits,let misses,hits+misses != input {return nil}
+        return hits
+    }
+    var explicitZeroCache:Bool {cacheHits(prompt)==0}
     var explicitTotal:Int? {total}
     private var breakdown:UsageCount?
     private var timing:(tokens:Int?,seconds:Double,rate:Double?)?
@@ -72,8 +78,8 @@ struct ReplyUsage {
     private var counts:UsageCount? {
         var input=prompt,output=generated,cache=0
         // An explicit hit/miss pair takes priority over the timing snapshot.
-        if input==nil,let misses,let hits {
-            let paired=misses+hits
+        if input==nil,let misses,let cached=detail ?? hits,hits==nil || hits==cached {
+            let paired=misses+cached
             let fits=total.map { sum in output.map{paired+$0==sum} ?? (paired<=sum) } ?? true
             if paired<=Int32.max,fits {input=paired}
         }
@@ -82,7 +88,7 @@ struct ReplyUsage {
             input=t.input+t.cache; output=t.output; cache=t.cache
         }
         guard input != nil || output != nil || total != nil else{return nil}
-        if let hits,let input,hits<=input {cache=hits}
+        if let input,let cached=cacheHits(input),cached<=input {cache=cached}
         var c=UsageCount(calls:1,reported:1,input:(input ?? 0)-cache,output:output ?? 0,cache:cache)
         if input==nil {c.missingInput=1}
         if output==nil {c.missingOutput=1}
@@ -155,22 +161,18 @@ struct ReplyUsage {
         if input != nil || output != nil || sum != nil || details != nil || alternate != nil || native != nil || direct != nil || miss != nil {
             reported=true
             // A cache-only frame can precede the first prompt, but not carry across a revision.
-            if let input,let prompt,input != prompt {total=nil;hits=nil}
-            if let input,let misses,let hits,input != misses+hits {self.hits=nil}
-            if input != nil {misses=nil}
+            if let input,let prompt,input != prompt {total=nil;detail=nil;hits=nil;misses=nil}
             if let output,let generated,output != generated {total=nil}
             prompt=input ?? prompt; generated=output ?? generated; total=sum ?? total
-            let cached=number(details) ?? number(alternate) ?? number(native) ?? number(direct)
-            // Pair split cache fields without mixing different revisions of the prompt.
-            if prompt==nil {
-                if let cached,let hits,cached != hits {misses=nil}
-                if let direct,number(direct) != cached {misses=nil}
-                else if let miss {
-                    if let misses,misses != miss {hits=nil}
-                    misses=miss
-                }
+            if let cached=number(details) ?? number(alternate) ?? number(native),cached<=(prompt ?? Int.max) {detail=cached}
+            if let hit=number(direct),hit<=(prompt ?? Int.max) {
+                if prompt==nil,let hits,hits != hit {misses=nil}
+                hits=hit
             }
-            if let cached,cached<=(prompt ?? Int.max) {hits=cached}
+            if let miss {
+                if prompt==nil,let misses,misses != miss {hits=nil}
+                misses=miss
+            }
         }
         if let predicted,let fresh=number(times?["prompt_n"]),let cached=number(times?["cache_n"] ?? 0) {
             // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
@@ -230,15 +232,23 @@ struct ReplyMeter {
     private static let backendError=Data(#"{"error":{"message":"本机模型服务不可用"}}"#.utf8)
     static let outputLimitMessage="输出上限不足 请提高上限或关闭思考"
     static let outputLimitError=Data(#"{"error":{"message":"\#(outputLimitMessage)","type":"invalid_request_error","code":"empty_output_limit"}}"#.utf8)
-    var checkChatLimit=false
+    var chatChoices:Int?
+    private var skipLimit=false
+    private var checkChatLimit:Bool {chatChoices==1 && !skipLimit}
     private(set) var emptyLimit=false
     var holdingJSON:Bool {(checkChatLimit || shared) && !streaming && !overflow}
     private var buffer=Data(), overflow=false
     private var measured=ReplyUsage()
-    private var finished=false, failed=false, terminal=false, sawChoices=false
-    private var usage:UsageCount? {finished && !failed ? measured.result ?? UsageCount(calls:1):nil}
+    private var finished=false, failed=false, terminal=false, sawOutput=false
+    private var usage:UsageCount? {
+        guard finished,!failed else{return nil}
+        if let counts=measured.result {return counts}
+        // An empty HTTP 200, role-only delta or stop marker alone is not a generation.
+        return sawOutput ? UsageCount(calls:1):nil
+    }
     var terminalUsage:UsageCount? {terminal ? usage:nil}
     private var lineHasContent=false
+    private var pendingCR=false
     private(set) var streamEnded=false
     // Responses terminal events can repeat the full output. Count UTF-8 wire
     // bytes, including separators, without raising the ordinary delta limit.
@@ -251,7 +261,7 @@ struct ReplyMeter {
             let limit=4*1024*1024
             // Pass large plain replies through before the pending HTTP write reaches its 4 MiB limit.
             if holdingJSON && !protectErrors && buffer.count+data.count>limit/2 {
-                checkChatLimit=false
+                skipLimit=true
                 output=buffer
                 output.append(data)
             }
@@ -284,12 +294,22 @@ struct ReplyMeter {
         }
         var remaining=data[...]
         while !remaining.isEmpty {
-            let end=remaining.firstIndex(of:10).map{$0+1}
+            // A trailing CR can be half a CRLF. If the next byte is not LF,
+            // finish the previous line before consuming it. NDJSON uses LF only.
+            let loneCR=pendingCR && remaining.first != 10
+            let end:Int?
+            if loneCR {end=remaining.startIndex}
+            else if native {end=remaining.firstIndex(of:10).map{$0+1}}
+            else {end=remaining.firstIndex{$0==10 || $0==13}.map{index in
+                remaining[index]==13 && index+1<remaining.endIndex && remaining[index+1]==10 ? index+2:index+1
+            }}
             let part=remaining[..<(end ?? remaining.endIndex)]
-            // NDJSON ends at LF. SSE needs a blank line, possibly split across reads.
             if !native && !lineHasContent {lineHasContent=part.contains{$0 != 13 && $0 != 10}}
-            let complete=end != nil && (native || !lineHasContent)
-            if end != nil {lineHasContent=false}
+            // Two consecutive CRs already form a complete SSE event.
+            pendingCR = !native && end==remaining.endIndex && part.last==13 && (part.count>1 || buffer.last != 13)
+            let lineEnd=end != nil && !pendingCR
+            let complete=lineEnd && (native || !lineHasContent)
+            if lineEnd {lineHasContent=false}
             if overflow || buffer.count+part.count>eventLimit {
                 if protectErrors {
                     failed=true;streamEnded=true
@@ -342,12 +362,17 @@ struct ReplyMeter {
             }
             // Join data fields within one event. Preserve unmodified wire bytes for
             // named clients, and only safe event metadata when relabeling for One.
-            for line in buffer.split(separator:10) {
-                if line.starts(with:"data:".utf8) {
+            var hasData=false
+            for line in buffer.split(whereSeparator:{$0==10 || $0==13}) {
+                if line.starts(with:"data:".utf8) || line.elementsEqual("data".utf8) {
+                    hasData=true
                     if !payload.isEmpty {payload.append(10)}
                     payload.append(line.dropFirst(5))
+                }else if line.elementsEqual("event".utf8) {
+                    event=""
+                    if publicID != nil {metadata.append(contentsOf:"event\n".utf8)}
                 }else if publicID != nil || line.starts(with:"event:".utf8) {
-                    let field=String(decoding:line,as:UTF8.self).trimmingCharacters(in:.newlines)
+                    let field=String(decoding:line,as:UTF8.self)
                     if field.hasPrefix("event:") {event=field.dropFirst(6).trimmingCharacters(in:.whitespaces)}
                     if publicID != nil,field.wholeMatch(of:#/(?:event|id|retry):[A-Za-z0-9_. \-]*/#) != nil {
                         metadata.append(contentsOf:field.utf8)
@@ -355,18 +380,18 @@ struct ReplyMeter {
                     }
                 }
             }
-            let first=payload.first{$0 != 32 && $0 != 9 && $0 != 13 && $0 != 10}
-            if first==nil {return publicID==nil ? buffer:metadata+Data([10])}
-            // Some workers declare the terminal state only in the SSE envelope.
-            if ReplyUsage.failureEvent(event) {
+            // Empty data still dispatches a failure. Metadata alone does not.
+            if hasData && ReplyUsage.failureEvent(event) {
                 failed=true;streamEnded=true
                 guard protectErrors else{return buffer}
                 return Data("event: \(event)\ndata: ".utf8)+Self.backendError+Data([10,10])
             }
+            let first=payload.first{$0 != 32 && $0 != 9 && $0 != 13 && $0 != 10}
+            if first==nil {return publicID==nil ? buffer:metadata+Data([10])}
             if first==91,String(decoding:payload,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)=="[DONE]" {
                 streamEnded=true;terminal=true
                 // A marker alone is not a generation. Responses has its own terminal events.
-                if !responses {finished = finished || sawChoices || measured.result != nil}
+                if !responses {finished = finished || sawOutput || measured.result != nil}
                 return publicID==nil ? buffer:metadata+Data("data: [DONE]\n\n".utf8)
             }
         }
@@ -389,22 +414,73 @@ struct ReplyMeter {
         return metadata
     }
 
+    private static func outputText(_ value:Any?)->Bool {
+        (value as? String)?.contains(where:{!$0.isWhitespace})==true
+    }
+    private static func toolOutput(_ value:Any?)->Bool {
+        guard let call=value as? Object else{return false}
+        let detail=(call["function"] as? Object) ?? (call["custom"] as? Object) ?? call
+        return outputText(call["id"]) || outputText(call["call_id"]) || outputText(detail["name"]) ||
+            outputText(detail["arguments"]) || outputText(detail["input"])
+    }
+    // Check for a payload without fetching URLs or decoding a second copy of inline media.
+    private static func mediaPayload(_ value:Any?)->Bool {
+        guard let value=value as? String else{return false}
+        let data=value.drop(while:{$0.isWhitespace})
+        guard data.prefix(5).lowercased()=="data:" else{return !data.isEmpty}
+        guard let comma=data.firstIndex(of:",") else{return false}
+        return data[comma...].dropFirst().contains{!$0.isWhitespace}
+    }
+    private static func mediaOutput(_ part:Object,_ type:String)->Bool {
+        let kind=type.wholeMatch(of:#/(?:output_)?(image|audio|video)(?:_url|_base64)?/#).map{String($0.1)}
+        let audio=kind=="audio" ? part:part["audio"] as? Object
+        if mediaPayload(audio?["data"]) || outputText(audio?["transcript"]) || outputText(audio?["id"]) {return true}
+        guard let kind else{return false}
+        let link=part[kind+"_url"],source=part["source"] as? Object
+        return mediaPayload((link as? Object)?["url"] ?? link) || mediaPayload(part["url"]) ||
+            mediaPayload(part[kind+"_base64"]) || mediaPayload(part["data"]) || mediaPayload(part["b64_json"]) ||
+            mediaPayload(source?["data"]) || mediaPayload(source?["url"])
+    }
+    // An array of empty blocks or a tool index alone is not a usable answer.
+    private static func outputPart(_ value:Any?,reasoning:Bool)->Bool {
+        guard let part=value as? Object else{return outputText(value)}
+        let kind=part["type"] as? String ?? ""
+        if !reasoning,["reasoning","reasoning_text","thinking"].contains(kind) {return false}
+        if outputText(part["text"]) || outputText(part["refusal"]) || mediaOutput(part,kind) || toolOutput(part["function_call"]) ||
+            (part["tool_calls"] as? [Any])?.contains(where:toolOutput)==true {return true}
+        if ["function_call","custom_tool_call","tool_call","tool_use"].contains(kind),toolOutput(part) {return true}
+        return reasoning && (outputText(part["reasoning_content"]) || outputText(part["reasoning"]) || outputText(part["thinking"]))
+    }
+    private static func messageOutput(_ value:Any?,reasoning:Bool)->Bool {
+        let content=(value as? Object)?["content"]
+        return outputText(content) || outputPart(value,reasoning:reasoning) ||
+            (content as? [Any])?.contains{outputPart($0,reasoning:reasoning)}==true
+    }
+    // Reasoning alone can be metered, but is not a visible answer at the output limit.
+    private static func chatOutput(_ choice:Object,reasoning:Bool=false)->Bool {
+        let msg=(choice["delta"] as? Object) ?? (choice["message"] as? Object)
+        return outputText(choice["text"]) || messageOutput(msg,reasoning:reasoning)
+    }
+
     private mutating func consume(_ obj:[String:Any],event:String="",now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
         let response=obj["response"] as? [String:Any] ?? obj
         let status=response["status"] as? String ?? ""
         let type=obj["type"] as? String ?? ""
         if ReplyUsage.failed(obj) {failed=true}
         let choices=obj["choices"] as? [[String:Any]]
-        if choices?.isEmpty==false {sawChoices=true}
+        let completed=status=="completed" || type=="response.completed" || event=="response.completed"
+        if !sawOutput,let choices {sawOutput=choices.contains{Self.chatOutput($0,reasoning:true)}}
+        if !sawOutput,responses {
+            sawOutput=completed || Self.outputText(response["output_text"]) || Self.outputText(response["output"]) ||
+                (response["output"] as? [Any])?.contains{Self.messageOutput($0,reasoning:true)}==true
+        }
+        if !sawOutput,chatChoices==nil,!responses {
+            sawOutput=obj["done"] as? Bool==true || Self.outputText(obj["response"]) || Self.messageOutput(obj["message"],reasoning:true)
+        }
         if checkChatLimit,let choices,let choice=choices.first {
             // A tool call, refusal or earlier visible delta can be the entire result.
-            let msg=(choice["delta"] ?? choice["message"]) as? Object
-            let content=msg?["content"]
-            let text=(content as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-            if choices.count != 1 || (choice["index"] as? Int ?? 0)>0 || !(choice["text"] as? String ?? "").isEmpty ||
-                !text.isEmpty || (content as? [Any])?.isEmpty==false || (msg?["tool_calls"] as? [Any])?.isEmpty==false ||
-                msg?["function_call"] is Object || msg?["audio"] is Object || !(msg?["refusal"] as? String ?? "").isEmpty {
-                checkChatLimit=false
+            if choices.count != 1 || (choice["index"] as? Int ?? 0)>0 || Self.chatOutput(choice) {
+                skipLimit=true
             }else if !failed,choice["finish_reason"] as? String=="length" {emptyLimit=true}
         }
         let hasCounts=measured.update(obj,now:now)
@@ -420,7 +496,7 @@ struct ReplyMeter {
             }
         }else if !streaming {
             finished=status != "queued" && status != "in_progress"
-        }else if status=="completed" || type=="response.completed" || event=="response.completed" {
+        }else if completed {
             terminal=true;finished=true
         }else if !responses,choices?.first?["finish_reason"] is String {finished=true}
         // Chat usage may follow finish_reason. Only the actual protocol terminator ends delivery.

@@ -79,17 +79,19 @@ private struct ModelRow:View {
     var body:some View {
         Button(action:choose) {
             HStack(spacing:12){
-                Image(systemName:"cube").font(.system(size:17,weight:.medium))
-                    .foregroundStyle(current ? accent : .secondary)
-                    .frame(width:34,height:34).background(.white.opacity(0.055),in:HaloShape.compact)
-                VStack(alignment:.leading,spacing:1){
-                    ModelName(item.title).centeredText(.pickerOption)
-                    ModelFeatureLine(value:item.features,hoverSince:hoverSince)
-                    ModelFeatureLine(value:item.inputs,hoverSince:nil)
-                }.lineLimit(1)
+                HStack(spacing:12){
+                    lucideIcon(item.icon,size:20)
+                        .foregroundStyle(current ? accent : .secondary)
+                        .frame(width:34,height:34).background(.white.opacity(0.055),in:HaloShape.compact)
+                    VStack(alignment:.leading,spacing:1){
+                        ModelName(item.title).centeredText(.pickerOption)
+                        ModelFeatureLine(value:item.features,hoverSince:hoverSince)
+                        ModelFeatureLine(value:item.inputs,hoverSince:nil)
+                    }.lineLimit(1)
+                }.frame(height:62).scrollEntryContent()
                 Spacer(minLength:2)
                 if current {Image(systemName:"checkmark.circle.fill").font(.system(size:17)).foregroundStyle(accent)}
-            }.padding(.horizontal,12).frame(height:62)
+            }.padding(.horizontal,12)
             .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15) : nil)
             .contentShape(Rectangle())
         }.buttonStyle(QuietButton())
@@ -127,10 +129,6 @@ struct ModelBrowser:View {
     private var footer:some View {
         let stopped=m.phase == .off
         let showManager = !folders && !m.folders.isEmpty
-        let hardware = HStack(spacing:0) {
-            ModelName(Self.processor)
-            spacedText(Self.memory).fixedSize()
-        }
         return HStack(spacing:10) {
             Button {
                 if m.manageFolder() {folders=false;clearSearch()}
@@ -154,10 +152,9 @@ struct ModelBrowser:View {
                 }.buttonStyle(QuietButton()).foregroundStyle(.secondary)
                     .accessibilityLabel("管理目录").help("管理目录")
             }
-            // Balance the extra 26 pt button and 10 pt gap only when the full label fits.
-            ViewThatFits(in:.horizontal) {
-                hardware.fixedSize().padding(.trailing,showManager ? 36:0)
-                hardware
+            HStack(spacing:0) {
+                ModelName(Self.processor)
+                spacedText(Self.memory).fixedSize()
             }
             .centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary)
             .frame(maxWidth:.infinity).layoutPriority(-1)
@@ -195,14 +192,16 @@ struct ModelBrowser:View {
                     VStack(spacing:8){
                         ForEach(m.folders,id:\.self){p in
                             HStack{
-                                Image(systemName:"folder").foregroundStyle(accent)
-                                spacedText(p).centeredBody().lineLimit(1).truncationMode(.middle).help(p)
+                                HStack {
+                                    Image(systemName:"folder").foregroundStyle(accent)
+                                    spacedText(p).centeredBody().lineLimit(1).truncationMode(.middle).help(p)
+                                }.padding(.vertical,12).scrollEntryContent()
                                 Spacer()
                                 Button{m.manageFolder(p);if m.folders.isEmpty{folders=false;filtering=true}}label:{
                                     Image(systemName:"minus.circle")
                                 }.buttonStyle(QuietButton(dimWhenDisabled:m.phase != .off))
                                     .disabled(m.phase != .off || m.scanning).help("从列表移除")
-                            }.padding(12).haloSurface(HaloShape.row).scrollEntry()
+                            }.padding(.horizontal,12).haloSurface(HaloShape.row).scrollEntry()
                         }
                     }.scrollEntries()
                 }

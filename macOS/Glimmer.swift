@@ -1378,18 +1378,6 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         let prepared=appendOnly || visible==previous ? nil:ModelLibrary.Snapshot(visible)
         return (visible,entries,!files.isEmpty,inventory.missingStrata,aliases,running,prepared)
     }
-    private func selectionIndex(in updated:[LocalModel],aliases:[String:String])->Int? {
-        let last=preferences.string(forKey:"lastModel").map{aliases[$0] ?? $0}
-        if let exact=updated.firstIndex(where:{$0.id==last}) {return exact}
-        if let selected,selected.backend == .gguf,
-           let i=updated.firstIndex(where:{$0.strataFamily && $0.catalogPath==selected.catalogPath}) {return i}
-        let prior=preferences.string(forKey:"lastName")
-        let sameName=updated.indices.filter{updated[$0].name==prior}
-        let linked=sameName.first{updated[$0].usageID==selected?.usageID}
-        let sameService=sameName.first{selected?.servicePort != nil && selected?.backend==updated[$0].backend && selected?.servicePort==updated[$0].servicePort}
-        return linked ?? sameService ?? (sameName.count==1 ? sameName[0]:nil) ??
-            updated.firstIndex{$0.name=="qwen4:35b-a3b-dflash2-nvfp4"} ?? updated.indices.first
-    }
     func scan(folder:String?=nil,observeRunning:Bool=true){
         guard !scanning,folder==nil ? canRefreshModels:selectable else{return}
         let live=phase == .ready,appendOnly=live && folder != nil
@@ -1444,14 +1432,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 if changedList || !hasCatalog {library.save(models,prepared:result.prepared,fullScan:true)}
                 return
             }
-            var chosen=selectionIndex(in:updated,aliases:result.aliases)
+            var chosen=library.selectionIndex(in:updated,aliases:result.aliases,selected:selected)
             // A click during /api/show may select a disk entry now represented by a service.
             while folder==nil,let index=chosen {
                 let before=selected?.id
                 updated[index]=await serviceDetails(updated[index],refresh:true)
                 guard scanID==ticket else{return}
                 if selected?.id==before {break}
-                chosen=selectionIndex(in:updated,aliases:result.aliases)
+                chosen=library.selectionIndex(in:updated,aliases:result.aliases,selected:selected)
             }
             guard phase == .off,paths==folders else{return}
             if let saved=preferences.string(forKey:"autoConnectModel"),let replacement=result.aliases[saved],

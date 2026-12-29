@@ -76,7 +76,24 @@ func checkSplitCacheHits() {
     for frames in [[hit,miss,stale,output],[stale,output,miss,hit],[output,hit,miss,stale]] {
         precondition(result(frames)==expected)
     }
-    precondition(result([hit,miss,["usage":["prompt_tokens":15,"completion_tokens":8]]])?.cache==0)
+    // A cache pair must match the same prompt regardless of event boundaries.
+    let pairFields=["prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2]
+    let pair:Object=["usage":pairFields]
+    for prompt in [12,15] {
+        let fields=["prompt_tokens":prompt,"completion_tokens":8]
+        let input:Object=["usage":fields]
+        let want=prompt==12 ? expected:UsageCount.response(input)
+        let sequences:[[Object]]=[
+            [hit,miss,input],[miss,hit,input],[hit,input,miss],[miss,input,hit],
+            [input,hit,miss],[input,miss,hit],[input,pair],[pair,input],[["usage":fields.merging(pairFields){_,new in new}]],
+            [["usage":fields,"response":pair]],[["usage":pairFields,"response":input]]
+        ]
+        for frames in sequences {precondition(result(frames)==want)}
+        for frames in [[input,detail(0),pair],[pair,detail(0),input],[detail(0),input,hit,miss]] {
+            precondition(result(frames)==UsageCount.response(input))
+        }
+    }
+    precondition(result([counts,pair,["usage":["prompt_tokens":15]],hit])==UsageCount(calls:1,reported:1,input:5,output:8,cache:10))
     for frames in [[hit,miss],[miss,hit,hit],[["usage":["prompt_cache_hit_tokens":10,"prompt_cache_miss_tokens":2]]]] {
         let input=UsageCount(calls:1,reported:1,input:2,cache:10,missingOutput:1)
         precondition(result(frames)==input)
@@ -317,6 +334,80 @@ func checkReplyEvents() throws {
     let cases=try JSONSerialization.jsonObject(with:bytes) as! [String:[Object]]
     for item in cases["success"]! {precondition(!ReplyUsage.failed(item))}
     for item in cases["failure"]! {precondition(ReplyUsage.failed(item))}
+    for item in cases["documents"]! {
+        let body=item["body"] as! Object
+        let json=try JSONSerialization.data(withJSONObject:body)
+        let input=item["bom"] as? Bool==true ? ReplyMeter.utf8BOM+json:json
+        for mode in ["local","shared","one"] {
+            var meter=ReplyMeter()
+            meter.chatChoices=1
+            meter.shared=mode=="shared"
+            if mode=="one" {meter.publicID="Glimmer One"}
+            var wire=Data()
+            for byte in input {wire.append(meter.receive(Data([byte])))}
+            let result=meter.finish()
+            let output=try JSONSerialization.jsonObject(with:wire+result.tail) as! NSDictionary
+            precondition(output.isEqual(to:body))
+            precondition((result.usage != nil)==(item["count"] as! Bool),"\(mode) \(body)")
+            if let usage=body["usage"] as? Object,let tokens=usage["prompt_tokens"] as? Int {
+                precondition(result.usage?.input==tokens && result.usage?.output==usage["completion_tokens"] as? Int)
+            }
+        }
+    }
+    for item in cases["structured"]! {
+        let message=item["message"] as! Object,counts=item["usage"] as? Object
+        let usage=counts ?? [:]
+        let visible=item["visible"] as! Bool
+        for stream in [false,true] {
+            var meter=ReplyMeter(streaming:stream,publicID:"Glimmer One",shared:true)
+            meter.chatChoices=1
+            let frames:[Object]=stream ? [["choices":[["delta":message]]],["choices":[["delta":Object(),"finish_reason":"length"]]],["choices":[],"usage":usage]] :
+                [["choices":[["message":message,"finish_reason":"length"]],"usage":usage]]
+            let payload=try frames.map{String(decoding:try JSONSerialization.data(withJSONObject:$0),as:UTF8.self)}
+            let input=stream ? payload.map{"data: "+$0+"\n\n"}.joined()+"data: [DONE]\n\n":payload[0]
+            let wire=meter.receive(Data(input.utf8))
+            let result=meter.finish()
+            precondition(String(decoding:wire+result.tail,as:UTF8.self).contains("empty_output_limit") != visible,"\(item)")
+            precondition((result.usage != nil)==(item["count"] as! Bool),"\(item)")
+            if let output=counts?["completion_tokens"] as? Int {precondition(result.usage?.output==output)}
+        }
+    }
+    for item in cases["textRoutes"]! {
+        var meter=ReplyMeter(responses:item["route"] as? String=="responses")
+        let data=try JSONSerialization.data(withJSONObject:item["body"]!)
+        let wire=meter.receive(data)
+        let result=meter.finish()
+        precondition(wire+result.tail==data && (result.usage != nil)==(item["count"] as! Bool),"\(item)")
+    }
+    for item in cases["chatDeltas"]! {
+        let events:[Object]=[["choices":[["delta":item["delta"]!]]],
+            ["choices":[["delta":Object(),"finish_reason":"stop"]]],["choices":[],"usage":item["usage"] ?? NSNull()]]
+        let frames=try events.map { "data: "+String(decoding:try JSONSerialization.data(withJSONObject:$0),as:UTF8.self)+"\n\n" }
+        for one in [false,true] {
+            var meter=ReplyMeter(streaming:true)
+            meter.chatChoices=1
+            if one {meter.publicID="Glimmer One"}
+            _=meter.receive(Data((frames.joined()+"data: [DONE]\n\n").utf8))
+            precondition((meter.terminalUsage != nil)==(item["count"] as! Bool),"\(item)")
+        }
+    }
+    for item in cases["streams"]! {
+        let eol=item["separator"] as! String,event=item["event"] as! String,success=item["success"] as! Bool
+        let prefix="data: {\"choices\":[{\"delta\":{\"content\":\"正文\"}}],\"usage\":{\"completion_tokens\":8}}"+eol+eol
+        let input=prefix+event+"data: [DONE]"+eol+eol
+        for mode in ["local","shared","one","shared-one"] {
+            var meter=ReplyMeter(streaming:true)
+            meter.shared=mode.hasPrefix("shared")
+            if mode.hasSuffix("one") {meter.publicID="Glimmer One"}
+            var wire=Data()
+            for byte in input.utf8 {wire.append(meter.receive(Data([byte])))}
+            let output=String(decoding:wire,as:UTF8.self)
+            precondition(meter.streamEnded && output.contains("正文") && output.contains("[DONE]")==success)
+            if mode=="local" {precondition(output==(success ? input:prefix+event))}
+            else {precondition(output.contains("本机模型服务不可用") != success)}
+            precondition(meter.finish().usage?.total==(success ? 8:nil))
+        }
+    }
     for item in cases["events"]! {
         let responses=item["responses"] as! Bool,success=item["success"] as! Bool
         let prefix=responses ? "event: response.completed\r\ndata: {\"response\":{":"data: {"
@@ -396,7 +487,7 @@ for outer in ["{}", #"{"total_tokens":20}"#, #"{"completion_tokens":true}"#] {
 for stream in [false,true] {
     for one in [false,true] {
         var meter=ReplyMeter(streaming:stream)
-        meter.checkChatLimit=true
+        meter.chatChoices=1
         if one {meter.publicID="Glimmer One"}
         let json=#"{"choices":[{"message":{"content":"","reasoning_content":"hidden"},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":8}}"#
         let wire=stream ? "data: "+json+"\n\ndata: [DONE]\n\n":json
@@ -410,7 +501,7 @@ for stream in [false,true] {
 }
 do {
     var meter=ReplyMeter()
-    meter.checkChatLimit=true
+    meter.chatChoices=1
     let prefix=Data(repeating:32,count:2*1024*1024)
     let tail=Data(#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#.utf8)
     precondition(meter.receive(prefix).isEmpty)

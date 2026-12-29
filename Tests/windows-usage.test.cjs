@@ -80,7 +80,20 @@ test('流式缓存明细可单独到达，命中只从对应的输入快照扣�
     const stale={timings:{prompt_n:16,cache_n:4,predicted_n:8}},output={usage:{completion_tokens:8}};
     for (const frames of [[hit,miss,stale,output],[stale,output,miss,hit],[output,hit,miss,stale]])
         assert.deepEqual(result(frames),expected);
-    assert.equal(result([hit,miss,{usage:{prompt_tokens:15,completion_tokens:8}}]).cache,0);
+    // A cache pair must match the same prompt regardless of event boundaries.
+    const pair={usage:{...hit.usage,...miss.usage}};
+    for (const prompt of [12,15]) {
+        const input={usage:{prompt_tokens:prompt,completion_tokens:8}};
+        const want=prompt===12 ? expected:responseCounts(input);
+        for (const frames of [[hit,miss,input],[miss,hit,input],[hit,input,miss],[miss,input,hit],
+            [input,hit,miss],[input,miss,hit],[input,pair],[pair,input],[{usage:{...input.usage,...pair.usage}}],
+            [{...input,response:pair}],[{...pair,response:input}]])
+            assert.deepEqual(result(frames),want);
+        for (const frames of [[input,detail(0),pair],[pair,detail(0),input],[detail(0),input,hit,miss]])
+            assert.deepEqual(result(frames),responseCounts(input));
+    }
+    const revised={usage:{prompt_tokens:15,completion_tokens:8,prompt_cache_hit_tokens:10}};
+    assert.deepEqual(result([counts,pair,{usage:{prompt_tokens:15}},hit]),responseCounts(revised));
     for (const frames of [[hit,miss],[miss,hit,hit],[{usage:{...miss.usage,...hit.usage}}]]) {
         assert.deepEqual(result(frames),responseCounts({usage:{prompt_tokens:12,prompt_cache_hit_tokens:10}}));
         const input=result([...frames,{usage:{total_tokens:20}}]);

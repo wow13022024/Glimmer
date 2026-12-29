@@ -263,7 +263,7 @@ struct Panel:View {
                 ModelHeader(m:m,selected:m.selected,selectable:m.selectable).equatable()
                 Divider()
                 HStack {
-                    Label {Text("上下文").centeredBody()} icon:{Image(systemName:"text.alignleft")}.foregroundStyle(.secondary)
+                    Label {Text("模型参数").centeredBody()} icon:{Image(systemName:"text.alignleft")}.foregroundStyle(.secondary)
                     Spacer()
                     if m.selected?.isImage == true {
                         Button {m.choosingContext=true} label:{
@@ -273,8 +273,8 @@ struct Panel:View {
                                 .contentShape(Rectangle())
                         }.buttonStyle(QuietButton(dimWhenDisabled:false))
                             .disabled(!m.selectable)
-                            .accessibilityLabel(m.selected?.isVideo==true ? "选择尺寸和时长":m.selected?.isH3Image==true ? "选择尺寸":"选择尺寸和步数")
-                            .accessibilityValue(m.selected?.isVideo==true ? "\(m.imageSize) \(m.videoSeconds) 秒":m.imageSize)
+                            .accessibilityLabel("选择模型参数")
+                            .accessibilityValue(m.selected?.isVideo==true ? "尺寸 \(m.imageSize)，时长 \(m.videoSeconds) 秒":"尺寸 \(m.imageSize)")
                     } else if m.actualContext == nil && (m.selected?.backend == .mlx || m.selected?.backend == .basalt || m.selected?.backend == .compatible || m.controlledService != nil) {
                         Group {
                             if let max=m.selected?.maxContext {contextValue(Double(max)/1024,prefix:"引擎管理 · 最高 ")}

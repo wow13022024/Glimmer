@@ -226,7 +226,7 @@ struct SettingsPanel: View {
             .coordinateSpace(name:"settingColumn")
             #endif
             .padding(.trailing,12)
-        }.frame(height:rowHeight).contentShape(Rectangle())
+        }.frame(height:rowHeight).scrollEntryContent().contentShape(Rectangle())
     }
 
     private var resetRow:some View {

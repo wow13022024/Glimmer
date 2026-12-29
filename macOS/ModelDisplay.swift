@@ -7,6 +7,7 @@ struct ModelRules:Decodable {
     let capabilities:[[String]]
     let capabilityOrder:[String]
     let nonChatTasks:Set<String>?
+    let nonChatNames:[String]?
     let chatHints:Set<String>?
     let engineIdentifiers:Set<String>?
     let engineTasks:Set<String>?
@@ -30,7 +31,7 @@ struct ModelRules:Decodable {
         guard let data=try? Data(contentsOf:file),let rules=try? JSONDecoder().decode(Self.self,from:data),
               rules.prefixes.allSatisfy({$0.count==2}),rules.capabilities.allSatisfy({$0.count==2}) else{
             // A damaged resource must not prevent startup or recognition by the original model ID.
-            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,chatHints:nil,engineIdentifiers:nil,engineTasks:nil,
+            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,nonChatNames:nil,chatHints:nil,engineIdentifiers:nil,engineTasks:nil,
                         variantBadges:nil,ablationPattern:nil,precisionAliases:nil,weightWidth:nil,quantization:[],ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
         }
         return rules
@@ -59,19 +60,36 @@ struct ModelRules:Decodable {
     }
     // Shared display metadata. Runtime eligibility is validated independently by each engine.
     static func quantizationLabel(_ config:Object)->String? {
-        let text=config["text_config"] as? Object
-        let value=config["quantization"] ?? config["quantization_config"] ?? text?["quantization"] ?? text?["quantization_config"]
-        let primary=quantSpec(value)
-        guard config["quantization"] != nil,let details=config["quantization_config"],
-              primary==nil || primary?.wholeMatch(of:#/[2-8]bit/#) != nil else{return primary}
-        let refined=LocalModel.precisionLabel(primary?.uppercased(),quantSpec(details))
-        return refined==primary?.uppercased() ? primary:refined
+        for case let scope? in [config,config["text_config"] as? Object] {
+            let primary=quantSpec(scope["quantization"])
+            let detail=quantSpec(scope["quantization_config"])
+            if let label=LocalModel.precisionLabel(primary?.uppercased(),detail) {
+                return label==primary?.uppercased() ? primary:label
+            }
+        }
+        return nil
+    }
+    // Only explicit precision fields may carry custom labels. file_type often describes a container.
+    static func metadataPrecision(_ info:Object,allowConfig:Bool)->String? {
+        func field(_ value:Any?)->String? { (value as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) }
+        let details=info["details"] as? Object,quant=info["quantization"] as? Object
+        let levels=[details?["quantization_level"],info["quantization_level"],quant?["name"]]
+        let explicit=levels.compactMap(field).first {
+            !$0.isEmpty && $0.utf16.count<=24 && $0.lowercased() != "unknown" &&
+            $0.rangeOfCharacter(from:.controlCharacters)==nil && !containers.contains($0.uppercased())
+        }
+        let file=field(info["file_type"]).flatMap { $0.utf16.count<=24 ? LocalModel.quantization($0,exact:true):nil }
+        let variant=field(info["selected_variant"])?.firstMatch(of:#/@([A-Za-z0-9_.-]{1,24})$/#).flatMap{LocalModel.quantization(String($0.1),exact:true)}
+        let label=explicit.map{LocalModel.quantization($0,exact:true) ?? $0.uppercased()}
+        guard let declared=LocalModel.precisionLabel(label,file ?? variant) else{return allowConfig ? quantizationLabel(info):nil}
+        return LocalModel.precisionLabel(declared,quantizationLabel(info))
     }
     private static func quantSpec(_ value:Any?)->String? {
         if let name=value as? String {return LocalModel.quantization(name,exact:true)}
         guard let q=value as? Object else{return nil}
-        let settings=(q["quantization"] as? Object) ?? q
-        let mode=((settings["quant_algo"] ?? q["mode"] ?? q["quant_method"]) as? String)?.lowercased() ?? ""
+        let algorithm=(q["quantization"] as? Object)?["quant_algo"] ?? q["quant_algo"]
+        let source=algorithm ?? q["mode"] ?? q["quant_method"] ?? q["name"]
+        let mode=(source as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() ?? ""
         if let format=(q["format"] as? String)?.lowercased(),["nvfp4-pack-quantized","mxfp4-pack-quantized"].contains(format) {
             return String(format.prefix(5)).uppercased()
         }
@@ -479,24 +497,29 @@ extension LocalModel {
     mutating func detectTags(_ info:Object) {
         if let levels=ModelRules.layerPrecisions(info) {layerPrecisions=levels}
         let meta=info["model_info"] as? Object
-        var tags=Set((detectedTags ?? []).map(ModelRules.normalizeVariant)),disabled=Set<String>()
+        let lists:[Any?]=[info["tags"],info["general.tags"],meta?["general.tags"]]
+        // A service can explicitly retract its tags. Omitted fields are partial updates.
+        let replace=backend == .external && lists.contains{$0 is [Any]}
+        var tags=Set((replace ? []:detectedTags ?? []).map(ModelRules.normalizeVariant)),disabled=Set<String>()
         func add(_ value:Any?) {
             guard let raw=value as? String,raw.utf8.count<=32 else{return}
             let word=ModelRules.normalizeVariant(raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased())
             if ModelRules.technical(word) {tags.insert(word)}
         }
-        let lists:[Any?]=[info["tags"],info["general.tags"],meta?["general.tags"],info["capabilities"]]
-        for case let list as [Any] in lists {for value in list.prefix(64) {add(value)}}
+        for case let list as [Any] in lists+[info["capabilities"]] {for value in list.prefix(64) {add(value)}}
         for (key,value) in info["capabilities"] as? Object ?? [:] {
             guard let enabled=Catalog.capabilityFlag(value) else{continue}
             if enabled {add(key)} else {disabled.insert(ModelRules.normalizeVariant(key.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()))}
         }
-        if let draft=info["draft"] as? Object,Catalog.capabilityFlag(draft) != false,
+        if Catalog.capabilityFlag(info["draft"])==false {disabled.insert("dflash2")}
+        else if let draft=info["draft"] as? Object,
            draft["architecture"] as? String=="DFlash2DraftModel" || (draft["architectures"] as? [String])?.contains("DFlash2DraftModel")==true {
             tags.insert("dflash2")
         }
-        if let spec=info["speculative_config"] as? Object,Catalog.capabilityFlag(spec) != false,
-           let method=spec["method"] as? String,["dflash","dflash2","eagle3","mtp"].contains(method.lowercased()) {add(method)}
+        if let spec=info["speculative_config"] as? Object,let method=(spec["method"] as? String)?.lowercased(),
+           method.wholeMatch(of:#/dflash(?:[-_]?2)?|mtp|eagle[-_]?3/#) != nil {
+            if Catalog.capabilityFlag(spec)==false {disabled.insert(method)} else {add(method)}
+        }
         if let runner=(info["runner"] ?? (info["details"] as? Object)?["runner"]) as? String,runner.lowercased()=="mlx" {tags.insert("mlx")}
         if let number=(meta?["general.file_type"] ?? info["general.file_type"]) as? NSNumber,
            CFGetTypeID(number) != CFBooleanGetTypeID(),let index=Int(exactly:number),ModelRules.shared.ggufTypes.indices.contains(index),
@@ -506,7 +529,7 @@ extension LocalModel {
         }
         for (_,words) in ModelRules.variants where !disabled.isDisjoint(with:words) {tags.subtract(words)}
         tags.subtract(disabled)
-        if !tags.isEmpty || !disabled.isEmpty {detectedTags=tags.sorted()}
+        if replace || !tags.isEmpty || !disabled.isEmpty {detectedTags=tags.sorted()}
     }
     // Only read the denoiser's explicit quantization, never a text encoder or VAE's precision.
     mutating func detectImagePrecision(_ config:Object) {
@@ -520,28 +543,20 @@ extension LocalModel {
         let knownChat=backend == .compatible || backend == .external || backend == .studio || capabilities?.isEmpty==false
         if let values=Catalog.features(info,chatService:knownChat) {capabilities=values}
         let details=info["details"] as? Object
-        let quant=info["quantization"] as? Object
         if backend == .ollama || backend == .external {
             if ((info["runner"] ?? details?["runner"]) as? String)?.lowercased()=="mlx" {modelFormat="MLX"}
         }
         let formats:[Any?]=[info["format"],info["model_format"],details?["format"],info["file_type"]]
         if modelFormat != "MLX",let format=formats.compactMap({($0 as? String)?.uppercased()}).first(where:ModelRules.containers.contains) {modelFormat=format}
-        let variant=(info["selected_variant"] as? String)?.firstMatch(of:#/@([A-Za-z0-9_.-]{1,24})$/#).flatMap{Self.quantization(String($0.1),exact:true)}
-        let levels:[Any?]=[details?["quantization_level"],info["quantization_level"],info["file_type"],quant?["name"],variant]
         // A partial /api/show must not erase a verified manifest or a mixed layer map.
         let replace=refreshingService && manifestPath==nil
         let previous=notes
-        if let value=levels.compactMap({$0 as? String}).first(where:{!$0.isEmpty && $0.lowercased() != "unknown" && $0.count<=24 && !ModelRules.containers.contains($0.uppercased())}) {
-            notes=[value.uppercased()]+notes.filter{$0=="DFlash2"}
-        }else if replace || notes.allSatisfy({$0=="DFlash2"}),let level=ModelRules.quantizationLabel(info) {
+        if let level=ModelRules.metadataPrecision(info,allowConfig:replace || notes.allSatisfy({$0=="DFlash2"})) {
             notes=[level]+notes.filter{$0=="DFlash2"}
         }
         if replace {
             let changedPrecision=notes != previous && !previous.isEmpty && !notes.contains {layerPrecisions?.contains($0)==true}
-            if changedPrecision {layerPrecisions=nil}
-            if changedPrecision || info["tags"] is [Any] || info["general.tags"] is [Any] || (info["model_info"] as? Object)?["general.tags"] is [Any] {
-                detectedTags=nil
-            }
+            if changedPrecision {layerPrecisions=nil;detectedTags=nil}
         }
         detectTags(info)
     }
@@ -563,6 +578,19 @@ extension LocalModel {
         var labels=order.filter{values.contains($0)}
         for value in values where !labels.contains(value) {labels.append(value)}
         return labels
+    }
+    // A chat model can accept images and video without generating either.
+    var outputIcon:String {outputIcon(for:capabilityLabels)}
+    func outputIcon(for labels:[String])->String {
+        if isVideo {return "video"}
+        if isImage {return "image"}
+        if labels.contains("文生视频") || labels.contains("图生视频") {return "video"}
+        if labels.contains("文生图") || labels.contains("图生图") || labels.contains("图像编辑") {return "image"}
+        if backend != .compatible || apiEngine != nil || engineLabel != nil ||
+            labels.contains("补全") || labels.contains(where:ModelRules.shared.capabilityOrder.contains) {
+            return "square-text"
+        }
+        return "box"
     }
     // Free-form service annotations may include private paths or credentials.
     private static let agentLabels:Set<String> = {
@@ -587,6 +615,7 @@ struct ModelListItem:Identifiable {
     let model:LocalModel
     let id:String
     let title:String
+    let icon:String
     let features:String
     let inputs:String
     private let keys:[String]
@@ -599,6 +628,7 @@ struct ModelListItem:Identifiable {
         let labels=model.badges
         title=model.displayTitle(labels)
         let techniques=model.techniques(for:labels),capabilities=model.capabilityLabels
+        icon=model.outputIcon(for:capabilities)
         features=techniques.joined(separator:" · ")
         inputs=capabilities.isEmpty ? "能力未标明":capabilities.joined(separator:" · ")
         let names=[title,model.name,model.modelName ?? ""]

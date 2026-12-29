@@ -4,8 +4,8 @@
 // across a refresh, even if another process reused the same port.
 const path=require('node:path');
 const {createHash}=require('node:crypto');
-const {OL,LIVE,LM,API,ST,apiLabels,capabilityFlag,readMetadata,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,exactQuant,rules}=require('./model-metadata.cjs');
-const {ggufTitle,nonChatName}=require('./gguf.cjs');
+const {OL,LIVE,LM,API,ST,GG,key,apiLabels,engineRole,supportsChat,modelLeaf,readMetadata,detectTags,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,exactQuant}=require('./model-metadata.cjs');
+const {ggufTitle}=require('./gguf.cjs');
 const {request}=require('./engine-host.cjs');
 const {ReplyUsage}=require('./usage.cjs');
 const strata=require('./strata.cjs');
@@ -13,9 +13,18 @@ const forks=require('./forks.cjs');
 const profileEngines=new Map([[ST,strata],['PolyStrata',forks],['ProjectMaya',forks]]);
 const profileAPI=kind=>profileEngines.has(apiLabels.get(kind));
 const modelOrder = new Intl.Collator('zh-CN',{numeric:true});
-const nonChatTasks=new Set(rules.nonChatTasks),chatHints=new Set(rules.chatHints);
-const canonical=value=>typeof value==='string' ? value.toLowerCase().replaceAll('_','-'):'';
-const excluded=value=>nonChatTasks.has(canonical(value));
+
+// Resolve catalog identity without changing selection, context or engine state.
+function selectionAfterScan(models,{selected,models:previous,lastId,lastName}) {
+    const last=selected || previous.find(m=>m.id===lastId);
+    const replacement=last?.backend===GG ?
+        models.find(m=>profileEngines.has(m.backend) && key(m.path)===key(last.path)):undefined;
+    const linked=m=>selected.id===m.usageID || selected.usageID===m.id ||
+        (selected.servicePort && selected.servicePort===m.servicePort && selected.name===m.name && selected.backend===m.backend);
+    const next=models.find(m=>m.id===lastId) || replacement || (selected && models.find(linked)) ||
+        models.find(m=>m.name===lastName) || models.find(m=>m.name==='qwen4:35b-a3b-dflash2-nvfp4') || models[0];
+    return {next,last,replacement};
+}
 function serviceStatus(item) {
     const field=item?.status ?? item?.state;
     if (field==null) return '';
@@ -35,34 +44,20 @@ function digestOf(item) {
     return typeof item.digest==='string' ? item.digest.toLowerCase().replace(/^sha256:/,''):undefined;
 }
 
-function ollamaCompletion(info,listing=true) {
+function ollamaCompletion(info,listing=true,name=info?.name) {
     const caps=info?.capabilities;
-    return !Array.isArray(caps) || (listing && !caps.length) || caps.some(c=>typeof c==='string' && c.toLowerCase()==='completion');
+    if (listing && (!Array.isArray(caps) || !caps.length)) return supportsChat(info,name);
+    return !Array.isArray(caps) || caps.some(c=>typeof c==='string' && c.toLowerCase()==='completion');
 }
-const engineTasks=new Set(rules.engineTasks);
-const engineRole=value=>typeof value==='string' && engineTasks.has(value.trim().toLowerCase());
-const modelRecord=m=>m && (m.object==null || m.object==='model') && !engineRole(m.type) && !engineRole(m.task) && m.owned_by!=='glimmer';
+const modelRecord=m=>m && (m.object==null || m.object==='model') && !engineRole(m.type) && !engineRole(m.task) &&
+    m.owned_by!=='glimmer' && !['failed','error'].includes(serviceStatus(m));
 const weightSize=n=>Number.isSafeInteger(n) && n>0;
 const localOllama=m=>modelRecord(m) && cleanName(m.name) && !m.remote_host && !m.remote_model && weightSize(m.size) && ollamaCompletion(m);
 const localStudio=m=>modelRecord(m) && m.type==='llm' && cleanName(m.key) && !m.remote_host && !m.remote_model &&
-    (weightSize(m.size_bytes) || !isEngineName(m.key));
+    (weightSize(m.size_bytes) || !isEngineName(m.key)) && supportsChat(m,m.key);
 function localChat(item) {
-    const output=[item?.architecture?.output_modalities,item?.output_modalities,item?.modalities?.output,item?.capabilities?.output]
-        .find(v=>Array.isArray(v) && v.length);
-    if (output && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
-    if (excluded(item?.type) || excluded(item?.task) ||
-        ['failed','error'].includes(serviceStatus(item))) return false;
     if ((profileAPI(item?.apiEngine) || profileAPI(item?.owned_by)) && item.alias_of) return false;
-    const caps=item?.capabilities;
-    const active=Array.isArray(caps) ? caps:caps && typeof caps==='object' ?
-        Object.keys(caps).filter(k=>capabilityFlag(caps[k])===true):[];
-    // A text prompt or a vision input is not evidence that a media worker can answer chats.
-    if ((!output && active.some(excluded)) ||
-        (typeof item?.id==='string' && nonChatName.test(path.win32.basename(item.id)))) {
-        const hints=[item.type,item.task,...active];
-        if (!hints.some(v=>chatHints.has(canonical(v)))) return false;
-    }
-    return modelRecord(item) && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model;
+    return modelRecord(item) && cleanName(item.id) && item.id.length<=512 && !item.remote_host && !item.remote_model && supportsChat(item);
 }
 // A managed worker may echo its own name in a handshake. Advertising a model requires more evidence.
 function catalogChat(item) {
@@ -99,12 +94,21 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
             m.id=scopedID;
         }
     }
+    const declarations=new Map();
     for (const item of ollama) {
         const m = entry(LIVE, item.name, '', item.size);
         setService(m,item,olByName.get(m.name).length>1);
         m.digest=digestOf(item);
         m.maxContext=contextLimit(item);
+        if (m.digest) declarations.set(m,item);
         models.set(m.id,readMetadata(m,item));
+    }
+    function inheritTags(m,cached) {
+        if (m.manifest || !cached.detectedTags?.length && !cached.dflash) return;
+        const partial=m.detectedTags!=null;
+        m.detectedTags=cached.dflash ? [...(cached.detectedTags || []),'dflash2']:cached.detectedTags;
+        // Replay only the supplied fields so an explicit false affects just its own feature.
+        if (partial) detectTags(m,declarations.get(m));
     }
     // Also match a manually added folder against already discovered local services.
     const disk=Map.groupBy(files.filter(m=>m.backend===OL),m=>m.name);
@@ -145,8 +149,9 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
         if (hasPrecision(m) || (m.format && m.format!==cached.format)) {
             if (m.quant && m.quant===cached.quant && (!m.format || m.format===cached.format)) {
                 // /api/tags may repeat the precision but omit the MLX runner and draft.
+                if (!m.manifest && !m.detectedTags && cached.detectedTags?.length) recheck?.set(m,{...m});
                 m.format ||= cached.format;
-                m.detectedTags ??= cached.detectedTags;
+                inheritTags(m,cached);
                 if (cached.layerPrecisions?.includes(m.quant)) m.layerPrecisions ??= cached.layerPrecisions;
             }
             readMetadata(m);
@@ -154,12 +159,11 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
         }
         // Only the selected row needs /api/show. Retain a clean starting point for that probe.
         if (hasPrecision(cached) || cached.detectedTags?.length || cached.dflash) recheck?.set(m,{...m});
-        m.detectedTags ??= cached.detectedTags;
+        inheritTags(m,cached);
         m.layerPrecisions ??= cached.layerPrecisions;
         m.format ||= cached.format;
         if (!m.quant && cached.quant) m.quant=cached.quant;
         if (!m.ggufQuant && cached.ggufQuant) m.ggufQuant=cached.ggufQuant;
-        if (m.dflash==null && cached.dflash===true) m.dflash=true;
         readMetadata(m);
     }
     for (const item of lm) {
@@ -178,9 +182,7 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
             installed.get(apiLabels.get(item.apiEngine)+'|'+item.id)?.length===1) continue;
         const m=entry(API,item.id);
         if (path.win32.isAbsolute(item.id) || /\.gguf$/i.test(item.id)) {
-            const parts=item.id.split(/[\\/]+/).filter(Boolean);
-            const snapshot=parts.at(-2)==='snapshots' && parts.at(-3)?.startsWith('models--');
-            m.modelName=(snapshot && parts.at(-3).split('--').at(-1)) || ggufTitle(item.id) || undefined;
+            m.modelName=ggufTitle(modelLeaf(item.id)) || undefined;
         }
         m.servicePort=item.servicePort;
         m.owner=apiOwner(item);
@@ -249,4 +251,4 @@ async function listServices(kind,ports,signal,singlePort,engineFor,keyFor) {
     return {models:[...byName.values()],fallback,native,denied,ambiguous};
 }
 
-module.exports={profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus,hasPrecision};
+module.exports={selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,combine,listServices,mistralModels,serviceStatus,hasPrecision};

@@ -54,6 +54,22 @@ function createModelDisplay(rules) {
     return capabilityAliases.get(key.replaceAll('-','_')) || key;
   }
   const searchKey=value=>value.toLowerCase().replace(/[-_: ]/g,'');
+  const chatCapabilities=new Set([...capabilityOrder,'补全']);
+  const chatOwners=new Set(['polystrata','projectmaya','inferssd','basaltada','mistralrs','splash']);
+  function modelIcon(m) {
+    if (!m) return 'box';
+    if (m.imageMode) return m.imageMode==='video' ? 'video':'image';
+    // Older catalogs may only have capability labels. Vision/video inputs do not imply generation.
+    const caps=m.capabilities || [];
+    if (caps.includes('文生视频') || caps.includes('图生视频')) return 'video';
+    if (caps.includes('文生图') || caps.includes('图生图') || caps.includes('图像编辑') ||
+        m.backend==='Diffusers' || m.backend==='SD.cpp') return 'image';
+    // Backend and apiEngine are checked against the catalog allowlists before rendering.
+    if ((m.backend && m.backend!=='本机 API') || m.apiEngine ||
+        (typeof m.owner==='string' && chatOwners.has(searchKey(m.owner).replaceAll('.',''))) ||
+        caps.some(value=>chatCapabilities.has(capabilityLabel(value)))) return 'square-text';
+    return 'box';
+  }
   const weightWidth=rules.weightWidth && new RegExp(rules.weightWidth,'i');
   // Do not treat activation precision, IQ/TQ format names or BPW as a weight-width alias.
   function precisionAliases(label) {
@@ -160,7 +176,7 @@ function createModelDisplay(rules) {
     return [featureLabels([...tech,...m.badges]).join(' · '),[...labels,...supported].join(' · ') || '能力未标明'];
   }
   // Electron copies objects on each state update. Compare only fields used by the picker.
-  const fields=['id','name','modelName','path','backend','format','servicePort','scoped'];
+  const fields=['id','name','modelName','path','backend','format','servicePort','scoped','imageMode','apiEngine','owner'];
   const equalArray=(a,b)=>a===b || (Array.isArray(a) && a.length===b?.length && a.every((v,i)=>v===b[i]));
   function same(a,b) {
     return a===b || (fields.every(f=>a[f]===b[f]) &&
@@ -198,10 +214,10 @@ function createModelDisplay(rules) {
     if (changed) entries=next;
     return changed;
   }
-  function search(query) {
+  function search(query,selectedID) {
     const q=query.normalize('NFKC').trim().toLowerCase().replace(/\b([1-8])\s+bit\b/g,'$1bit');
-    if (!q) return entries.slice();
-    const terms=q.split(/[\s·]+/).filter(Boolean).map(word=>{
+
+    const terms=!q ? []:q.split(/[\s·]+/).filter(Boolean).map(word=>{
       const key=searchKey(word),alias=capabilityAliases.get(word.toUpperCase().replaceAll('-','_'));
       for (const [label,words] of variants) {
         if (words.includes(word)) {
@@ -219,8 +235,11 @@ function createModelDisplay(rules) {
       return row=>(key && row.keys.some(value=>value.includes(key))) ||
         row.text.includes(word) || (alias && row.inputs.includes(alias));
     });
-    return entries.filter(row=>terms.every(matches=>matches(row)));
+    const matches=terms.length ? entries.filter(row=>terms.every(test=>test(row))):entries.slice();
+    const selected=selectedID && matches.findIndex(row=>row.model.id===selectedID);
+    if (selected>0) matches.unshift(matches.splice(selected,1)[0]);
+    return matches;
   }
-  return {update,search,displayTitle,featureLabels,compactBadge,capabilityLabel,videoSizes:rules.videoSizes};
+  return {update,search,displayTitle,featureLabels,compactBadge,capabilityLabel,modelIcon,videoSizes:rules.videoSizes};
 }
 if (typeof module!=='undefined') module.exports={createModelDisplay,markerWords,markerGroups,groupMarkers,variantParts,quantizationPattern,imageSizeChoices};

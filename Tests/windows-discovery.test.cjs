@@ -6,6 +6,20 @@ const path=require('node:path');
 const os=require('node:os');
 const {locations,indexed}=require('../Windows/discovery.cjs');
 
+test('扫描后按原始 ID、文件接管关系或服务关联恢复选择，空目录不产生选择',()=>{
+    const {selectionAfterScan}=require('../Windows/service-catalog.cjs');
+    const a={id:'a',name:'same',backend:'GGUF',path:'a/same.gguf'};
+    const b={...a,id:'b',path:'b/same.gguf'};
+    const managed={...b,id:'managed',backend:'Strata'};
+    const current={selected:b,lastId:b.id,lastName:b.name,models:[a,b]};
+    assert.equal(selectionAfterScan([a,b],current).next,b);
+    assert.equal(selectionAfterScan([a,managed],current).next,managed);
+    assert.equal(selectionAfterScan([a,managed],{...current,selected:null}).replacement,managed);
+    const live={id:'live',backend:'Ollama 服务',name:'same',usageID:b.id};
+    assert.equal(selectionAfterScan([a,live],current).next,live);
+    assert.equal(selectionAfterScan([],current).next,undefined);
+});
+
 function fixture(t) {
     const home=fs.mkdtempSync(path.join(os.tmpdir(),'Glimmer 搜索 '));
     t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
@@ -109,6 +123,8 @@ test('引擎名不是模型，真实模型保留服务 ID，已验证的本地�
     assert.equal(models.find(m=>m.name==='qwen4').modelName,undefined);
     assert.deepEqual(combine([],{models:[{name:'Ollama',size:400},{name:'worker',size:400,type:'engine'}]},
         {models:[{key:'LM Studio',type:'llm'},{key:'MLX',type:'llm',size_bytes:400},
+            {key:'vectors',type:'llm',task:'embedding'},{key:'video-worker',type:'llm',output_modalities:['video']},
+            {key:'broken',type:'llm',state:{value:' FAILED '}},
             {key:'runtime',type:'llm',task:'runtime'}]}).map(m=>m.name).sort(),['MLX','Ollama']);
 });
 

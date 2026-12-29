@@ -21,13 +21,14 @@ test('空内容块不能唤醒或切换服务；仅有图片的 Ollama 请求可
         throw new Error('test ends at activation');
     },onActivity:()=>{}});
     t.after(close);
-    async function post(route,model,message) {
+    async function post(route,model,message,history=[]) {
         const res=await fetch('http://127.0.0.1:'+close.port+route,{method:'POST',headers:{'content-type':'application/json'},
-            body:JSON.stringify({model,messages:[{role:'user',...message}]})});
+            body:JSON.stringify({model,messages:[...history,{role:'user',...message}]})});
         await res.text();
         return res.status;
     }
     assert.equal(await post('/v1/chat/completions',alias,{content:[null]}),400);
+    assert.equal(await post('/v1/chat/completions',alias,{role:'assistant',tool_calls:[{id:'missing'}]}),400);
     assert.equal(await post('/api/chat',alias,{content:'describe',images:['AQ==',null]}),400);
     assert.equal(await post('/v1/chat/completions',alias,{content:[{type:'image_url',image_url:{url:'data:image/png;base64,'}}]}),400);
     state.ready=true;
@@ -39,4 +40,7 @@ test('空内容块不能唤醒或切换服务；仅有图片的 Ollama 请求可
     state.ready=false;
     await post('/api/chat',alias,{content:'',images:['AQ==']});
     assert.deepEqual(calls,['a','b']);
+    await post('/v1/chat/completions',alias,{content:[{type:'image_url',image_url:{url:'data:image/png;base64,AQ=='}}]},
+        [{role:'system',content:''},{role:'developer',content:' '}]);
+    assert.deepEqual(calls,['a','b','b'],'A blank instruction in history must not block switching to vision');
 });

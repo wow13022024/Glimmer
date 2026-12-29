@@ -135,7 +135,7 @@ import Network
             do {
                 _=try await listing(url,key)
                 throw Issue("Inactive listener still answering")
-            } catch let error as URLError where [.cannotConnectToHost,.networkConnectionLost].contains(error.code) {}
+            } catch where listenerClosed(error) {}
         }
         model.start()
         try await wait("initial"){model.phase == .ready && model.access != nil}

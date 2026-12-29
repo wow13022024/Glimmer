@@ -69,16 +69,30 @@ const variantWords=new Set(variants.flatMap(([,words])=>words));
 const isTechnical=word=>variantWords.has(variantWord(word.toLowerCase())) || container(word) || exactQuant(word);
 // Display metadata only. A precision name never enables a runtime or changes the engine ID.
 function configuredQuant(info) {
-    const value=info.quantization ?? info.quantization_config ?? info.text_config?.quantization ?? info.text_config?.quantization_config;
-    const primary=quantSpec(value);
-    if (value!==info.quantization || !info.quantization_config || primary && !/^[2-8]bit$/.test(primary)) return primary;
-    return precisionLabel(primary,quantSpec(info.quantization_config));
+    for (const scope of [info,info.text_config]) {
+        if (!scope) continue;
+        const label=precisionLabel(quantSpec(scope.quantization),quantSpec(scope.quantization_config));
+        if (label) return label;
+    }
+    return null;
+}
+// Only explicit precision fields may carry custom labels. file_type often describes a container.
+function metadataPrecision(info,allowConfig) {
+    const field=v=>typeof v==='string' ? v.trim():'';
+    const explicit=[info.details?.quantization_level,info.quantization_level,info.quantization?.name]
+        .map(field).find(v=>v && v.length<=24 && !/^unknown$/i.test(v) && !/[\p{Cc}\p{Cf}]/u.test(v) && !container(v));
+    const file=field(info.file_type);
+    const variant=field(info.selected_variant).match(/@([a-z0-9_.-]{1,24})$/i)?.[1];
+    const hint=(file.length<=24 && exactQuant(file)) || exactQuant(variant);
+    const declared=precisionLabel(explicit && quantLabel(explicit),hint);
+    if (!declared) return allowConfig ? configuredQuant(info):null;
+    return precisionLabel(declared,configuredQuant(info));
 }
 function quantSpec(q) {
     if (typeof q==='string') return exactQuant(q);
     if (!q || typeof q!=='object') return null;
-    const source=q.quantization?.quant_algo ?? q.quant_algo ?? q.mode ?? q.quant_method;
-    const method=typeof source==='string' ? source.toLowerCase():'';
+    const source=q.quantization?.quant_algo ?? q.quant_algo ?? q.mode ?? q.quant_method ?? q.name;
+    const method=typeof source==='string' ? source.trim().toLowerCase():'';
     if (typeof q.format==='string' && /^(?:nv|mx)fp4-pack-quantized$/i.test(q.format)) return q.format.slice(0,5).toUpperCase();
     if (method==='compressed-tensors' && q.config_groups && !Array.isArray(q.config_groups)) {
         // Multiple layer groups must agree. Do not guess a missing activation precision.
@@ -148,6 +162,40 @@ function contextLimit(info) {
 
 // Some providers wrap a capability in {enabled: ...}. Never coerce 0, 1 or strings.
 const capabilityFlag=value=>typeof value==='boolean' ? value:value?.enabled;
+const nonChatPattern=new RegExp('^(?:'+rules.nonChatNames.join('|')+')(?:$|[-_.: @])','i');
+// A Hugging Face snapshot ends in a revision hash, not the repository's model name.
+function modelLeaf(value) {
+    const parts=value.split(/[\\/]+/).filter(Boolean);
+    if (parts.at(-2)==='snapshots' && parts.at(-3)?.startsWith('models--')) return parts.at(-3).split('--').at(-1);
+    return parts.at(-1) || '';
+}
+const isNonChatName=value=>typeof value==='string' && nonChatPattern.test(modelLeaf(value).trim().replaceAll(' ','-'));
+const nonChatTasks=new Set(rules.nonChatTasks),chatHints=new Set(rules.chatHints),engineTasks=new Set(rules.engineTasks);
+const taskKey=value=>typeof value==='string' ? value.trim().toLowerCase().replaceAll('_','-'):'';
+const engineRole=value=>engineTasks.has(taskKey(value));
+const excluded=value=>nonChatTasks.has(taskKey(value));
+function supportsChat(item,name=item?.id) {
+    if (excluded(item?.type) || excluded(item?.task)) return false;
+    const output=[item?.architecture?.output_modalities,item?.output_modalities,item?.modalities?.output,item?.capabilities?.output]
+        .find(v=>Array.isArray(v) && v.length);
+    if (output && !output.some(o=>typeof o==='string' && o.toLowerCase()==='text')) return false;
+    const caps=item?.capabilities;
+    const active=Array.isArray(caps) ? caps:[];
+    let blocked=false;
+    if (caps && typeof caps==='object' && !Array.isArray(caps)) {
+        for (const [key,flag] of Object.entries(caps)) {
+            const enabled=capabilityFlag(flag);
+            if (enabled===true) active.push(key);
+            if (enabled===false && chatHints.has(taskKey(key))) blocked=true;
+        }
+    }
+    if (blocked) return active.some(v=>chatHints.has(taskKey(v)));
+    // A runtime alias or generic "llm" type can mask a dedicated embedding or media model.
+    if ((!output && active.some(excluded)) || isNonChatName(name) || isNonChatName(item?.display_name)) {
+        return [item?.type,item?.task,...active].some(v=>chatHints.has(taskKey(v)));
+    }
+    return true;
+}
 
 // The language layers can differ from vision, draft weights and KV cache precision.
 function layerPrecisions(info) {
@@ -186,13 +234,16 @@ function detectTags(m,info) {
     const levels=layerPrecisions(info);
     if (levels) m.layerPrecisions=levels;
     const meta=info.model_info;
-    const tags=new Set(m.detectedTags?.map(variantWord)), disabled=new Set();
+    const lists=[info.tags,info['general.tags'],meta?.['general.tags']];
+    // A service can explicitly retract its tags. Omitted fields are partial updates.
+    const replace=m.backend===LIVE && lists.some(Array.isArray);
+    const tags=new Set(replace ? []:m.detectedTags?.map(variantWord)), disabled=new Set();
     const add=value=>{
         if (typeof value!=='string' || value.length>32) return;
         const word=variantWord(value.trim().toLowerCase());
         if (isTechnical(word)) tags.add(word);
     };
-    for (const list of [info.tags,info['general.tags'],meta?.['general.tags'],info.capabilities]) {
+    for (const list of [...lists,info.capabilities]) {
         if (Array.isArray(list)) list.slice(0,64).forEach(add);
     }
     if (info.capabilities && typeof info.capabilities==='object' && !Array.isArray(info.capabilities)) {
@@ -202,10 +253,14 @@ function detectTags(m,info) {
         }
     }
     const draft=info.draft;
-    if (draft && draft.enabled!==false && (draft.architecture==='DFlash2DraftModel' ||
+    if (capabilityFlag(draft)===false) disabled.add('dflash2');
+    else if (draft && (draft.architecture==='DFlash2DraftModel' ||
         Array.isArray(draft.architectures) && draft.architectures.includes('DFlash2DraftModel'))) tags.add('dflash2');
     const spec=info.speculative_config;
-    if (spec?.enabled!==false && typeof spec?.method==='string' && /^(?:dflash2?|mtp|eagle3)$/i.test(spec.method)) add(spec.method);
+    if (typeof spec?.method==='string' && /^(?:dflash(?:[-_]?2)?|mtp|eagle[-_]?3)$/i.test(spec.method)) {
+        if (spec.enabled===false) disabled.add(spec.method.toLowerCase());
+        else add(spec.method);
+    }
     const runner=info.runner ?? info.details?.runner;
     if (container(runner)==='MLX') tags.add('mlx');
     const type=meta?.['general.file_type'] ?? info['general.file_type'];
@@ -215,7 +270,7 @@ function detectTags(m,info) {
     }
     for (const [,words] of variants) if (words.some(word=>disabled.has(word))) for (const word of words) tags.delete(word);
     for (const word of disabled) tags.delete(word);
-    if (tags.size || disabled.size) m.detectedTags=[...tags].sort();
+    if (replace || tags.size || disabled.size) m.detectedTags=[...tags].sort();
 }
 
 // Inspect only the default and tool templates. Never execute user-supplied Jinja.
@@ -290,13 +345,13 @@ function readMetadata(m, info={}) {
     const knownChat=m.backend===API || m.backend===LIVE || m.backend===LM || m.capabilities?.length>0;
     const caps=features(info,knownChat);
     if (caps.length) m.capabilities=caps;
-    const variant=typeof info.selected_variant==='string' && info.selected_variant.match(/@([a-z0-9_.-]{1,24})$/i)?.[1];
-    const quant=[info.details?.quantization_level,info.quantization_level,info.file_type,info.quantization?.name,
-        variant && variant.match(quantization)?.[0]===variant ? variant:null]
-        .find(value=>typeof value==='string' && value && value.length<=24 && !/^unknown$/i.test(value) && !container(value));
-    if (quant || typeof m.quant==='string') m.quant=quantLabel(quant || m.quant);
+    if (typeof m.quant==='string') m.quant=quantLabel(m.quant);
     else if (m.quant!=null) delete m.quant;
-    if (Object.keys(info).length) detectTags(m,info);
+    if (Object.keys(info).length) {
+        const quant=metadataPrecision(info,!m.quant && !m.ggufQuant);
+        if (quant) m.quant=quant;
+        detectTags(m,info);
+    }
     const engine=m.backend===API && String(m.apiEngine || m.owner || '').toLowerCase().replace(/[-_: ]/g,'');
     const label=engineLabels.get(engine);
     const labels=new Set(label==='Splash' ? [label,m.backend]:[m.backend]);
@@ -328,10 +383,6 @@ function readMetadata(m, info={}) {
     let names=nameQuants(leaf);
     if (!names.length && other) names=nameQuants(other);
     const named=names[0];
-    if (!m.quant && !m.ggufQuant) {
-        const configured=configuredQuant(info);
-        if (configured) m.quant=configured;
-    }
     const fallback=hinted.size===1 ? hinted.values().next().value:hinted.size===2 ? combinedPrecision(...hinted):undefined;
     const precision=precisionLabel(m.quant,named || m.ggufQuant || fallback);
     let layers=m.layerPrecisions || [];
@@ -364,4 +415,4 @@ function entry(backend, name, file = '', size = 0) {
     return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
 }
 
-module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,chatTemplate,capabilityFlag,readMetadata,rules,entry,entryID,cleanName,isEngineName,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};
+module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,chatTemplate,capabilityFlag,readMetadata,rules,entry,entryID,cleanName,isEngineName,modelLeaf,isNonChatName,engineRole,supportsChat,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};

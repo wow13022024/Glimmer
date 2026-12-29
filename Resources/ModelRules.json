@@ -16,7 +16,17 @@
     "text-to-speech", "text-to-image", "image-generation", "image-edit", "image-editing", "transcription",
     "text-to-video", "image-to-video", "video-generation", "image-to-image"
   ],
-  "chatHints": ["llm", "text", "chat", "completion", "chat-completion", "chat-completions", "text-generation"],
+  "nonChatNames": [
+    "text[-_]embeddings?", "embeddinggemma", "nomic[-_]embed[-_]text",
+    "bge[-_](?:m3|reranker|large|small|base)", "mxbai[-_](?:embed|rerank)",
+    "qwen3(?:[-_]vl)?[-_](?:embedding|reranker)", "jina[-_](?:embeddings|reranker)",
+    "(?:multilingual[-_])?e5[-_](?:small|base|large|mistral)",
+    "gte[-_](?:small|base|large|multilingual|qwen2|modernbert)",
+    "all[-_](?:minilm|mpnet[-_]base)", "ms[-_]marco[-_]minilm",
+    "(?:(?:faster|distil)[-_])?whisper[-_](?:tiny|base|small|medium|large|turbo|1)",
+    "qwen3[-_]asr"
+  ],
+  "chatHints": ["text", "chat", "completion", "chat-completion", "chat-completions", "text-generation"],
   "videoSizes": [
     "1024x576", "576x1024", "576x576",
     "768x576", "576x768", "704x448",

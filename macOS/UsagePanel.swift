@@ -283,7 +283,7 @@ struct UsagePanel:View {
                     row("网络",report.lan,icon:"globe",pictures:pictures).scrollEntry()
                     Divider().padding(.vertical,5)
                     if let selected {
-                        row(selected.title,report.total,icon:"box",modelName:selected.name,pictures:pictures).scrollEntry()
+                        row(selected.title,report.total,icon:selected.outputIcon,modelName:selected.name,pictures:pictures).scrollEntry()
                     }else{
                         Text("未选择模型").foregroundStyle(.secondary).frame(height:28).scrollEntry()
                     }

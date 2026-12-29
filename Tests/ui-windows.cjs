@@ -172,7 +172,7 @@ function preload(rules){
     }
   };
 }
-// Recover the original layout rectangle independently of the animated translation.
+// Measure the painted boxes directly. Only the inner caption and artwork may slide.
 async function entries(top,area) {
   return area.evaluate(async(el,top)=>{
     if (top!==null) el.scrollTop=top;
@@ -180,24 +180,44 @@ async function entries(top,area) {
     await new Promise(requestAnimationFrame);
     const list=el.querySelector(':scope > :is(#items,#contextGrid,#messages,.scrollContent)') || el;
     const viewport=el.getBoundingClientRect();
+    const gap=parseFloat(getComputedStyle(list).rowGap);
+    const dyOf=child=>new DOMMatrix(getComputedStyle(child).transform==='none' ? undefined:getComputedStyle(child).transform).m42;
+    let previous;
     const animated=[];
     for (const [index,row] of Array.from(list.children).entries()) {
       if (row.classList.contains('line')) continue;
       const rect=row.getBoundingClientRect(), style=getComputedStyle(row);
-      const dy=style.transform==='none' ? 0:new DOMMatrix(style.transform).m42;
-      const start=Math.max(rect.top-dy,viewport.top),end=Math.min(rect.bottom-dy,viewport.bottom);
+      const start=Math.max(rect.top,viewport.top),end=Math.min(rect.bottom,viewport.bottom);
       if (end<=start+.001) continue;
+      if (style.transform!=='none' || style.translate!=='none')
+        throw Error(el.id+' 滚动不应移动行框或点击区域');
+      if (previous && Number.isFinite(gap) && Math.abs(rect.top-previous.top)>.01 &&
+          Math.abs(rect.top-previous.bottom-gap)>.02)
+        throw Error(el.id+' row '+index+' 实际间距 '+(rect.top-previous.bottom)+' 预期 '+gap);
+      previous=rect;
       const distance=Math.min(72,rect.height,viewport.height);
-      const direction=rect.top-dy<viewport.top ? -1:1;
+      const direction=rect.top<viewport.top ? -1:1;
       const initial=Number.parseFloat(style.getPropertyValue(direction<0 ? '--entryTop':'--entryBottom'));
       const travel=Math.min(distance,initial || 72);
       const t=top===null ? 1 : Math.min(1,(end-start)/travel);
       const progress=t*t*(3-2*t);
       const opacity=Number(style.opacity);
       const slide=t<.4 ? t/.4:(1-t)/.6;
-      const expectedY=direction*Math.min(10,travel*.15)*slide*slide*(3-2*slide);
-      if (Math.abs(opacity-(.06+.94*progress))>.004 || Math.abs(dy-expectedY)>.06)
-        throw Error(el.id+' row '+index+' at '+el.scrollTop+', visible '+(end-start)+', opacity '+opacity+', dy '+dy+' expected '+expectedY);
+      const expectedY=direction*Math.min(4,travel*.06)*slide*slide*(3-2*slide);
+      if (Math.abs(opacity-(.06+.94*progress))>.004)
+        throw Error(el.id+' row '+index+' at '+el.scrollTop+', visible '+(end-start)+', opacity '+opacity);
+      const parts=row.querySelectorAll(':scope > :is(.contextStack,.contextCaption,.modelIcon,.details,.path,.ratio,.resolution,i),.preferenceIcon,.preferenceText,#shortcuts button > span');
+      const dy=parts.length ? dyOf(parts[0]):0;
+      for (const child of parts) {
+        const y=dyOf(child),content=child.getBoundingClientRect();
+        if (Math.abs(y-expectedY)>.06 || Math.abs(y-dy)>.01)
+          throw Error(el.id+' row '+index+' at '+el.scrollTop+' '+child.className+' dy '+y+' expected '+expectedY);
+        if (content.top<rect.top-.01 || content.bottom>rect.bottom+.01)
+          throw Error(el.id+' 内容滑入时不应超出行框');
+      }
+      for (const control of row.querySelectorAll('.check,.switchTrack,button,.bubble')) {
+        if (dyOf(control)!==0) throw Error(el.id+' 选中标记、开关、按钮和对话气泡应随行框原位滚动');
+      }
       if (opacity<.9999) {
         const lo=Math.max(rect.top,viewport.top),hi=Math.min(rect.bottom,viewport.bottom);
         if (hi-lo<=0 || (lo>viewport.top+.01 && hi<viewport.bottom-.01))
@@ -1270,6 +1290,15 @@ async function checkUsageUpdates(browser,url){
   await page.evaluate(()=>{window.firstRow=document.querySelector('#usageRows .usageRow');});
   await page.clock.fastForward(3000);
   assert.equal(await page.evaluate(()=>window.firstRow.isConnected),true);
+  assert.deepEqual(await page.evaluate(async()=>{
+    const {selected}=await window.glimmer.invoke('state');
+    const api={...selected,backend:'本机 API',badges:['本机 API'],capabilities:[]};
+    return [api,{...api,capabilities:['视觉']},selected].map(model=>{
+      window.setState({selected:model});
+      return document.querySelector('#usageRows .usageRow:last-child img').getAttribute('src');
+    });
+  }),['Lucide/box.svg','Lucide/square-text.svg','Lucide/square-text.svg']);
+  assert.equal(await sum(),'1.00','补齐模型能力不清空现有用量');
   await totals(2);
   await page.clock.fastForward(2999);
   assert.equal(await sum(),'1.00');
@@ -1919,6 +1948,30 @@ async function checkScaleChange(page){
     await session.detach();
   }
 }
+// Exercise both normal and windowed lists. Refreshing another row must not
+// scroll a partly visible keyboard selection into view, even one frame later.
+async function checkPickerRefreshFocus(list) {
+  for (const [index,top] of [[0,18],[0,45],[3,28]]) {
+    const check=await list.evaluate(async(el,[index,top])=>{
+      const frame=()=>new Promise(requestAnimationFrame);
+      el.scrollTop=top;
+      await frame();
+      const row=el.querySelectorAll('.entry')[index];
+      row.focus({preventScroll:true});
+      const visible=Math.min(row.offsetTop+row.offsetHeight,top+el.clientHeight)-Math.max(row.offsetTop,top);
+      const partial=visible>0 && visible<row.offsetHeight;
+      const {models}=await window.glimmer.invoke('state');
+      const changed=models.map((m,i)=>i===5 ? {...m,badges:[...m.badges,'TEST']}:m);
+      window.setState({models:changed});
+      const during=el.scrollTop;
+      await frame();
+      window.setState({models});
+      await frame();
+      return [partial,during,el.scrollTop,document.activeElement.modelId===row.modelId];
+    },[index,top]);
+    assert.deepEqual(check,[true,top,top,true],'刷新保留半露出的焦点卡片及上下边缘的滚动位置');
+  }
+}
 async function checkLargeCatalog(page){
   const saved=await page.evaluate(()=>window.glimmer.invoke('state'));
   await page.evaluate(({models:[selected,last]})=>{
@@ -1936,6 +1989,8 @@ async function checkLargeCatalog(page){
   assert(await rows.count()<=16,'大目录只创建可见区域、缓冲区和焦点卡片');
   await page.keyboard.press('ArrowDown');
   assert.equal(await focused(),'q');
+  await checkPickerRefreshFocus(list);
+  await list.locator('.entry').first().focus();
   assert.deepEqual(await list.evaluate(el=>{
     el.scrollTop=69*500;
     el.onscroll();
@@ -2521,7 +2576,9 @@ async function run(){
     await stablePress('#contextControl');
     await page.click('#contextControl');
     await view('context');
-    assert.equal(await page.textContent('#contextTitle'),'上下文');
+    assert.equal(await page.textContent('.row:has(#contextControl) .label'),'模型参数');
+    assert.equal(await page.textContent('#contextTitle'),'模型参数');
+    assert.match(await page.getAttribute('#contextControl','aria-label'),/^选择模型参数，上下文 /);
     const sizes=page.locator('#sizes button');
     assert.deepEqual(await sizes.allTextContents(),['8K最小档位','16K轻量档位','32K标准档位','64K扩展档位']);
     const cells=await sizes.evaluateAll(rows=>rows.map(el=>{
@@ -2640,10 +2697,8 @@ async function run(){
         const y=viewport.top+card.offsetTop-el.scrollTop;
         if(y>=viewport.bottom || y+card.offsetHeight<=viewport.top)return [];
         const rect=card.getBoundingClientRect();
-        const style=getComputedStyle(card);
-        const dy=style.transform==='none' ? 0:new DOMMatrix(style.transform).m42;
-        if(Math.abs(rect.top-dy-y)>.01)throw Error('上下文卡片应与滚动位置同步');
-        const edge=dy<0 ? rect.bottom-4 : rect.top+4;
+        if(Math.abs(rect.top-y)>.01)throw Error('上下文卡片应与滚动位置同步');
+        const edge=rect.top<viewport.top ? rect.bottom-4 : rect.top+4;
         if(edge>viewport.top && edge<viewport.bottom && document.elementFromPoint(rect.x+rect.width/2,edge)?.closest('button')!==card)
           throw Error('滚动时上下文卡片的点击位置偏移');
         return [Math.round(100*Number(getComputedStyle(card).opacity))];
@@ -2828,7 +2883,7 @@ async function run(){
     assert.deepEqual(await usageRows.locator('.usageName img').evaluateAll(async images=>Promise.all(images.map(async img=>{
       await img.decode();
       return img.getAttribute('src');
-    }))),['Lucide/monitor.svg','Lucide/globe.svg','Lucide/box.svg']);
+    }))),['Lucide/monitor.svg','Lucide/globe.svg','Lucide/square-text.svg']);
     assert.deepEqual(await usageRows.locator('.usageName').allTextContents(),['本机','网络','Qwen4 35B-A3B']);
     assert(await usageRows.locator('.usageName').last().evaluate(el=>el.scrollWidth<=el.clientWidth));
     await checkTracking('#model,#usageRows .usageName,#shareModel');
@@ -2937,7 +2992,7 @@ async function run(){
     assert.equal(await page.getAttribute('#search','placeholder'),null);
     await checkTracking('#pickerTitle,#search,.entry .details .title,.entry .description');
     await checkEditor('#search');
-    await checkCorners({12:'.entry',7:'.cube'});
+    await checkCorners({12:'.entry',7:'.modelIcon'});
     assert.deepEqual(await page.locator('.entry.current .details > span').allTextContents(),
       ['Qwen4 35B-A3B','OLLAMA · NVFP4 · DFLASH2','文本 · 视觉 · 工具 · 思考']);
     assert.deepEqual(await page.locator('.entry .capabilities').allTextContents(),['文本 · 视觉 · 工具 · 思考','能力未标明','能力未标明']);
@@ -2951,6 +3006,15 @@ async function run(){
     assert(await page.locator('.entry').evaluateAll(rows=>rows.every(el=>el.getBoundingClientRect().height===62)));
     await view('picker');
     const footerPaint=()=>controlPaint(page,'#add,#add img,#infoText,#infoMemory,#footer .refresh');
+    const checkHardwareCenter=async()=>{
+      const [left,right]=await page.locator('#footer').evaluate(el=>{
+        const bounds=selector=>el.querySelector(selector).getBoundingClientRect();
+        const button=el.querySelector('#manage').hidden ? '#add':'#manage';
+        return [bounds('#infoText').left-bounds(button).right,bounds('.refresh').left-bounds('#infoMemory').right];
+      });
+      assert(left>0 && Math.abs(left-right)<0.1,`硬件信息应在可见按钮之间居中，左右间距 ${left} / ${right}`);
+    };
+    await checkHardwareCenter();
     const idleFooter=await footerPaint();
     await page.click('#footer .refresh');
     assert(await page.isDisabled('#add'));
@@ -3026,6 +3090,7 @@ async function run(){
     assert(await page.locator('#list').evaluate(el=>el.scrollHeight===el.clientHeight && el.querySelectorAll('.entry').length===3));
     const footer=await page.locator('#footer').boundingBox();
     await page.evaluate(()=>window.setState({phase:'ready',hardware:'AMD Ryzen Threadripper PRO 9995WX',memoryGB:128}));
+    await checkHardwareCenter();
     await checkLiveRefresh('#footer .refresh');
     assert(await page.isEnabled('#add'));
     await page.click('#add');
@@ -3045,6 +3110,7 @@ async function run(){
     const processor=page.locator('#infoText');
     const shortCPU=await processor.textContent();
     assert.match(shortCPU,/^AMD[^…]*…[^…]*9995WX$/);
+    await checkHardwareCenter();
     assert(await processor.evaluate(el=>el.scrollWidth<=el.clientWidth && getComputedStyle(el).fontSize==='11px'));
     assert(await page.locator('#infoMemory').evaluate(el=>el.scrollWidth===el.clientWidth && el.clientWidth>0));
     assert.deepEqual(await page.locator('#footer').boundingBox(),footer);
@@ -3053,6 +3119,7 @@ async function run(){
     await page.click('#manage');
     assert(await page.isDisabled('.folder button') && await page.isVisible('#infoMemory'));
     assert.equal(await processor.textContent(),'AMD Ryzen Threadripper PRO 9995WX');
+    await checkHardwareCenter();
     assert.equal(await page.getAttribute('.folder','title'),'C:\\Models');
     assert(await page.isHidden('#manage') && await page.isVisible('#add'));
     await checkFolderIcon('#folderBack','返回列表','arrow-left');
@@ -3068,6 +3135,7 @@ async function run(){
     await page.evaluate(()=>window.setState({hardware:'LongProcessorModelWithoutAnyDelimiters1234567890'}));
     assert.match(await processor.textContent(),/^Long[^…]*…[^…]*7890$/);
     assert.equal(await page.textContent('#infoMemory'),' · 128 GB');
+    await checkHardwareCenter();
     await page.evaluate(()=>window.setState({phase:'off',hardware:'AMD Ryzen 7 9700X',memoryGB:32,folders:[]}));
     assert.equal(await page.textContent('#info'),'AMD Ryzen 7 9700X · 32 GB');
     await page.fill('#search','Distill-Mixed');
@@ -3133,6 +3201,7 @@ async function run(){
       window.setState({models:models.map((item,i)=>i===5 ? {...item,name:'updated'}:item)});
       return [el.scrollTop,document.activeElement.modelId];
     }),[200,models[0].id],'刷新保留键盘焦点，不把手动滚动的列表拉回顶部');
+    await checkPickerRefreshFocus(list);
     await page.focus('#search');
     assert.deepEqual(await list.evaluate(el=>{
       el.scrollTop=130;
@@ -3170,7 +3239,8 @@ async function run(){
     await page.evaluate(()=>window.notify('browse'));
     const beforeFolder=await footerPaint();
     await page.click('#add');
-    assert.deepEqual(await footerPaint(),beforeFolder,'出现管理目录时，居中硬件信息不能跳动');
+    assert(await page.isVisible('#manage'));
+    await checkHardwareCenter();
     const managedFooter=await controlPaint(page,'#footer button,#footer img,#infoText,#infoMemory');
     await page.evaluate(()=>window.setState({scanning:true}));
     assert(await page.isDisabled('#add') && await page.isEnabled('#manage'));
@@ -3835,6 +3905,24 @@ async function run(){
     assert.equal(await chat.getAttribute('#previewVideo','src'),null);
     await chat.close();
     const previous=await page.evaluate(async()=>window.glimmer.invoke('state'));
+    const unknown={id:'api',name:'Local',backend:'本机 API',badges:['本机 API']};
+    await page.evaluate(models=>window.setState({models}),[previous.selected,picture,clip,unknown]);
+    await page.click('#model');
+    const pickerIcons=page.locator('.entry .modelIcon img');
+    assert.deepEqual(await pickerIcons.evaluateAll(images=>Promise.all(images.map(async img=>{
+      await img.decode();
+      return [img.getAttribute('src'),img.width,img.height,!img.alt && !img.draggable];
+    }))),['square-text','image','video','box'].map(symbol=>['Lucide/'+symbol+'.svg',20,20,true]));
+    assert.equal(await pickerIcons.first().evaluate(el=>getComputedStyle(el).filter===getComputedStyle(document.querySelector('#add img')).filter),true);
+    assert.notEqual(await pickerIcons.first().evaluate(el=>getComputedStyle(el).filter),await pickerIcons.nth(1).evaluate(el=>getComputedStyle(el).filter));
+    await page.evaluate(async()=>{
+      const {models}=await window.glimmer.invoke('state');
+      models[1].imageMode='video';
+      window.setState({models});
+    });
+    assert.equal(await pickerIcons.nth(1).getAttribute('src'),'Lucide/video.svg');
+    await page.keyboard.press('Escape');
+    await page.evaluate(models=>window.setState({models}),previous.models);
     await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:4},phase:'ready'}),clip);
     await page.hover('#contextControl');
     await page.mouse.down();
@@ -3843,7 +3931,8 @@ async function run(){
     assert(await page.isHidden('#contextPicker'),'按下尺寸按钮后切换模型，松开不应打开新模型的设置');
     assert.equal(await page.textContent('#contextText'),'1024 × 1024');
     await page.click('#contextControl');
-    assert.equal(await page.textContent('#contextTitle'),'上下文');
+    assert.equal(await page.textContent('#contextTitle'),'模型参数');
+    assert.equal(await page.getAttribute('#contextControl','aria-label'),'选择模型参数，尺寸 1024 × 1024');
     const imageGrid=page.locator('#imageSizes');
     assert.equal(await imageGrid.locator('button').count(),9);
     assert.equal(await imageGrid.evaluate(el=>el.clientHeight),154);
@@ -3903,6 +3992,8 @@ async function run(){
     const videoOptions=async videoSizes=>{
       await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:3}}),{...clip,videoSizes});
       await page.click('#contextControl');
+      assert.equal(await page.textContent('#contextTitle'),'模型参数');
+      assert.equal(await page.getAttribute('#contextControl','aria-label'),'选择模型参数，尺寸 704 × 448，时长 3 秒');
       assert.equal(await imageGrid.locator('button').count(),videoSizes.length);
       assert.equal(await imageGrid.evaluate(el=>el.clientHeight),210);
       assert.equal((await imageGrid.locator('button').first().boundingBox()).height,64);
@@ -3912,7 +4003,7 @@ async function run(){
     assert.deepEqual(await optionHeights(),[44]);
     assert(await imageGrid.evaluate(el=>el.scrollHeight===el.clientHeight));
     const durationSlider=await page.locator('#videoSeconds').boundingBox();
-    assert.equal(await imageGrid.locator('button[aria-pressed="true"] span').textContent(),'11:7');
+    assert.equal(await imageGrid.locator('button[aria-pressed="true"] .ratio').textContent(),'11:7');
     assert.equal(await page.textContent('#videoSeconds + output'),'3 秒');
     await page.locator('#videoSeconds').press('End');
     await page.click('#imageSizes button:last-child');
@@ -3922,12 +4013,12 @@ async function run(){
     await page.keyboard.press('Escape');
     await videoOptions(['1024x576','576x1024','576x576','704x448','448x704','768x512',
       '512x768','768x576','576x768','640x512','512x640','512x320']);
-    assert.deepEqual(await imageGrid.locator('button:nth-child(-n+3) span').allTextContents(),['16:9','9:16','1:1']);
+    assert.deepEqual(await imageGrid.locator('button:nth-child(-n+3) .ratio').allTextContents(),['16:9','9:16','1:1']);
     assert(await imageGrid.getByRole('button',{name:'16 比 9，1024 × 576'}).isVisible());
     assert(await imageGrid.evaluate(el=>el.scrollHeight>el.clientHeight &&
       el.querySelector('button:nth-child(9)').getBoundingClientRect().bottom===el.getBoundingClientRect().bottom &&
       Array.from(el.querySelectorAll('button')).every(button=>{
-        const [w,h]=button.querySelector('span').textContent.split(':').map(Number);
+        const [w,h]=button.querySelector('.ratio').textContent.split(':').map(Number);
         const rect=button.querySelector('i').getBoundingClientRect();
         return Math.abs(rect.width/rect.height-w/h)<.01;
       })));
@@ -3951,7 +4042,7 @@ async function run(){
     assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
     await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'704x448',seconds:3}}),clip);
     assert.equal(await imageGrid.locator('button').count(),modelRules.videoSizes.length);
-    assert.equal(await imageGrid.locator('button[aria-pressed="true"] span').textContent(),'11:7');
+    assert.equal(await imageGrid.locator('button[aria-pressed="true"] .ratio').textContent(),'11:7');
     await view('video-options-default');
     // A replacement checkpoint can have the same catalog ID but different controls.
     await page.evaluate(selected=>window.setState({selected,imageSettings:{size:'512x512',steps:20,strength:0.5}}),
@@ -3971,6 +4062,7 @@ async function run(){
     await usageImages({});
     await page.waitForFunction(()=>document.querySelector('#tokenUnit').textContent==='Video' && document.querySelector('#tokenSum').textContent==='3');
     assert.equal(await page.textContent('#usageSpeed+span'),'Video / s');
+    assert.equal(await usageRows.locator('.usageName img').last().getAttribute('src'),'Lucide/video.svg');
     assert.deepEqual(await page.locator('#usageRows .usageRow span:last-child').allTextContents(),['3 部','0 部','3 部']);
     await view('video-usage');
     await page.keyboard.press('Escape');
@@ -3980,6 +4072,7 @@ async function run(){
     assert.equal(await page.textContent('#tokenSum'),'3');
     assert.equal(await page.textContent('#usageSpeed'),'0.20');
     assert.equal(await page.textContent('#usageSpeed+span'),'Picture / s');
+    assert.equal(await usageRows.locator('.usageName img').last().getAttribute('src'),'Lucide/image.svg');
     assert.equal((await page.textContent('#usageDial')).trim(),'');
     assert.deepEqual(await page.locator('#usageRows .usageRow span:last-child').allTextContents(),['3 张','0 张','3 张']);
     await noUsageTips();

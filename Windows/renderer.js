@@ -106,6 +106,13 @@ function node(name, css, text) {
   if (text !== undefined) el.textContent = text;
   return el;
 }
+function lucide(symbol) {
+  const image=node('img','');
+  image.alt='';
+  image.draggable=false;
+  image.src='Lucide/'+symbol+'.svg';
+  return image;
+}
 function icon(id, css) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('aria-hidden', 'true');
@@ -710,8 +717,9 @@ function update(next) {
   $('contextControl').classList.toggle('imageSize',imageModel());
   if (changed || mediaChanged || !allowContext) cancelContextPress();
   $('contextControl').toggleAttribute('disabled',!allowContext || !selected);
-  setAttr($('contextControl'),'aria-label',videoModel() ? '选择尺寸和时长，当前 '+contextText+'，'+state.imageSettings.seconds+' 秒':
-    selected ? '选择上下文，当前 '+contextText:'尚未选择模型');
+  const parameterValue=(imageModel() ? '尺寸 ':'上下文 ')+contextText+
+    (videoModel() ? '，时长 '+state.imageSettings.seconds+' 秒':'');
+  setAttr($('contextControl'),'aria-label',selected ? '选择模型参数，'+parameterValue:'尚未选择模型');
   if (!$('contextPicker').hidden) {
     if (!allowContext || changed) closeContext();
     else if (mediaChanged || old.selected?.maxContext !== selected?.maxContext || old.context !== context ||
@@ -734,9 +742,9 @@ function update(next) {
   $('chatToggle').toggleAttribute('disabled',!canChat() && !chatOpen);
   const usageChanged=changed || mediaChanged || old.selected?.usageID!==selected?.usageID || old.selected?.modelName!==selected?.modelName;
   if (usageChanged) invalidateUsage();
-  if (usageVisible() && (usageChanged || old.scanning && !state.scanning)) {
-    if (usageChanged) renderUsage();
-    loadUsage();
+  if (usageVisible()) {
+    if (usageChanged || modelDisplay.modelIcon(old.selected)!==modelDisplay.modelIcon(selected)) renderUsage();
+    if (usageChanged || old.scanning && !state.scanning) loadUsage();
   }
   // A named model may change while the previous model's copy buttons are still visible.
   if (changed && !state.unifiedAccess) displayedShareMode=undefined;
@@ -749,7 +757,8 @@ function update(next) {
     const foldersChanged=JSON.stringify(state.folders)!==JSON.stringify(old.folders);
     const phaseChanged=phase!==old.phase && (folders || localServicePort(pickerQuery));
     if (!selectable()) closePicker();
-    else if (changed || listChanged || phaseChanged || (folders && foldersChanged)) renderPicker(true);
+    else if (changed || listChanged || phaseChanged || (folders && foldersChanged))
+      renderPicker({refresh:true,selectionChanged:changed});
     else {
       if (foldersChanged || old.hardware!==state.hardware || old.memoryGB!==state.memoryGB) renderPickerFooter();
       if (old.scanning!==state.scanning) {
@@ -854,13 +863,15 @@ function clearModelWindow() {
   modelWindow?.dispose();
   modelWindow=undefined;
 }
-function renderPicker(refresh=false) {
+function renderPicker({refresh=false,selectionChanged=false}={}) {
   // Background updates must not commit an unfinished IME composition or reset the viewport.
   const top=refresh ? $('list').scrollTop:0;
   if (!refresh) pickerQuery=$('search').value;
   const focused=document.activeElement,focusedModel=focused?.modelId;
-  // A keyboard selection may have scrolled out of view before the scan completed.
-  const offscreen=focusedModel && (focused.offsetTop+focused.offsetHeight<=top || focused.offsetTop>=top+$('list').clientHeight);
+  // Follow a newly selected row to the top only if it was visible. Restoring
+  // keyboard focus after a metadata refresh must not reveal a clipped row.
+  const followSelection=selectionChanged && focusedModel && focusedModel===state.selected?.id &&
+    focused.offsetTop+focused.offsetHeight>top && focused.offsetTop<top+$('list').clientHeight;
   clearModelWindow();
   const lastRemoved=folders && !state.folders.length;
   if (lastRemoved) folders=false;
@@ -922,9 +933,7 @@ function renderPicker(refresh=false) {
       $('items').replaceChildren(row);
       return;
     }
-    const items = modelDisplay.search(q);
-    const index = items.findIndex(row => row.model.id === state.selected?.id);
-    if (index > 0) items.unshift(items.splice(index,1)[0]);
+    const items = modelDisplay.search(q,state.selected?.id);
     const empty = state.models.length ? '没有匹配的模型' : '未发现可启动的本机模型';
     if (items.length>64) modelWindow=windowModels(items,top,focusedModel);
     else $('items').replaceChildren(...(items.length ? items.map(modelRow) : [node('div','empty',empty)]));
@@ -935,7 +944,7 @@ function renderPicker(refresh=false) {
   }
   if (focusedModel) {
     const row=[...$('items').children].find(item=>item.modelId===focusedModel);
-    (row || $('search')).focus({preventScroll:!!offscreen});
+    (row || $('search')).focus({preventScroll:!followSelection});
     modelWindow?.paint();
   } else if (lastRemoved) $('search').focus({preventScroll:true});
   // A catalog refresh replaces rows, not the user's current scroll position.
@@ -965,8 +974,8 @@ function modelRow({model:m,title:name,features,inputs}) {
   const row = node('button',current ? 'entry current' : 'entry');
   row.modelId=m.id;
   row.setAttribute('aria-pressed',String(current));
-  const box = node('span','cube');
-  box.append(icon('cube'));
+  const box = node('span','modelIcon');
+  box.append(lucide(modelDisplay.modelIcon(m)));
   const detail = node('span','details');
   const title=node('span','title',name);
   title.setAttribute('aria-label',title.textContent);
@@ -1339,7 +1348,7 @@ function renderShare() {
 }
 let usagePeriod=0, usageData, usageTicket=0, usageTimer, usagePainted, usageWarning='';
 const usageVisible=()=>!document.hidden && !$('usagePanel').hidden;
-const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.modelName,state.selected?.badges,usagePeriod,
+const usageKey=()=>JSON.stringify([state.selected?.id,state.selected?.modelName,state.selected?.badges,modelDisplay.modelIcon(state.selected),usagePeriod,
   usageData?.periods[usagePeriod],usageData?.failed,usageData?.unavailable]);
 const number=new Intl.NumberFormat('zh-CN');
 const precision={minimumFractionDigits:2,maximumFractionDigits:2};
@@ -1438,10 +1447,7 @@ function renderUsage() {
     const el=node('div','usageRow');
     el.classList.toggle('inactive',!count.calls);
     const label=node('span','usageName');
-    const image = node('img','');
-    image.alt = '';
-    image.src = 'Lucide/'+symbol+'.svg';
-    label.append(image,document.createTextNode(title));
+    label.append(lucide(symbol),document.createTextNode(title));
     const n=count.calls;
     const calls=node('span','',n<1e8 ? display(n).padStart(2,'0'):(n>=1e15 ? scientific:compactCalls).format(n));
     calls.setAttribute('aria-label',display(n)+' 次调用');
@@ -1461,7 +1467,7 @@ function renderUsage() {
   list.append(node('div','line'));
   if (state.selected) {
     const name=modelDisplay.displayTitle(state.selected);
-    const entry=row('box',name,total);
+    const entry=row(modelDisplay.modelIcon(state.selected),name,total);
     entry.firstChild.setAttribute('aria-label',name);
     entry.firstChild.setAttribute('aria-description',state.selected.modelName || state.selected.name);
   }
@@ -1863,14 +1869,15 @@ function openImageOptions() {
   const sizes=video ? state.selected.videoSizes ?? modelDisplay.videoSizes:imageSizeChoices;
   const list=$('imageSizes').firstElementChild;
   list.replaceChildren(...sizes.map(size=>{
-    const button=node('button','glass',size.replace('x',' × '));
+    const button=node('button','glass');
+    button.append(node('span','resolution',size.replace('x',' × ')));
     const [width,height]=size.split('x').map(Number);
     const scale=video ? Math.min(28/width,24/height):30/Math.max(width,height);
     const shape=document.createElement('i');
     shape.style.width=width*scale+'px';
     shape.style.height=height*scale+'px';
     if (video) {
-      const ratio=node('span','',aspectRatio(width,height));
+      const ratio=node('span','ratio',aspectRatio(width,height));
       button.setAttribute('aria-label',ratio.textContent.replace(':',' 比 ')+'，'+button.textContent);
       ratio.prepend(shape);
       button.prepend(ratio);
@@ -1944,7 +1951,7 @@ function openContext() {
   positionContextGrid($('sizes'));
 }
 function focusSize(target) {
-  // Scroll to the actual grid cell even when the button is halfway through its entrance.
+  // Keep keyboard focus on the grid cell regardless of its content animation.
   const grid=target.offsetParent;
   target.focus({preventScroll:true});
   const top=target.offsetTop;

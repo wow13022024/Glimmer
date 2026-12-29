@@ -121,9 +121,9 @@ function chatInputs(route,body) {
 }
 
 // A blank text part is common alongside an image, but cannot wake a model by itself.
-function contentInput(value) {
-    if (!Array.isArray(value)) return nonempty(value);
-    let present=false;
+function contentInput(value,allowBlankText=false) {
+    if (!Array.isArray(value)) return allowBlankText ? typeof value==='string':nonempty(value);
+    let present=allowBlankText && value.length>0;
     for (const part of value) {
         if (['text','input_text','output_text'].includes(part?.type)) {
             if (typeof part.text!=='string') return false;
@@ -137,20 +137,55 @@ function contentInput(value) {
     }
     return present;
 }
+const ollamaInput=(value,images)=>images==null || Array.isArray(images) && !images.length ?
+    nonempty(value):(value==null || typeof value==='string') && references(images);
+// Some clients prepend optional empty instructions. Always validate the last message and media.
+function messageInput(m,hasNext,native=false) {
+    const optional=hasNext && (m?.role==='system' || m?.role==='developer') &&
+        (m.images==null || Array.isArray(m.images) && !m.images.length);
+    if (native) return optional ? typeof m.content==='string':ollamaInput(m.content,m.images);
+    return contentInput(m?.content,optional);
+}
+function chatHistoryInput(messages,native) {
+    if (!Array.isArray(messages) || !messages.length) return false;
+    const calls=new Set(),unresolved=new Set();
+    for (const [index,m] of messages.entries()) {
+        if (!nonempty(m?.role)) return false;
+        if (m.role==='assistant' && nonempty(m.function_call?.name)) continue;
+        const content=messageInput(m,index+1<messages.length,native);
+        if (m.role==='assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+            for (const tool of m.tool_calls) {
+                const named=nonempty(tool?.function?.name) || nonempty(tool?.custom?.name);
+                if (!nonempty(tool?.id)) {
+                    if (!named) return false;
+                    continue;
+                }
+                calls.add(tool.id);
+                // Some agents omit the tool name in replayed history. A bare ID alone cannot wake a model.
+                if (!named && !content) unresolved.add(tool.id);
+            }
+            continue;
+        }
+        if (m.role==='tool' && calls.delete(m.tool_call_id)) {
+            unresolved.delete(m.tool_call_id);
+            if (typeof m.content==='string') continue; // A matched result may be empty.
+        }
+        if (!content) return false;
+    }
+    return unresolved.size===0;
+}
 function mayWake(route,body) {
     if (!nonempty(body.model) || body.stream!=null && typeof body.stream!=='boolean') return false;
-    const ollamaInput=(value,images)=>images==null || Array.isArray(images) && !images.length ?
-        nonempty(value):(value==null || typeof value==='string') && references(images);
     if (route==='/api/generate') return ollamaInput(body.prompt,body.images);
     if (route==='/v1/completions') {
         const tokens=v=>Array.isArray(v) && v.length>0 && v.every(x=>Number.isSafeInteger(x) && x>=0);
         const p=body.prompt;
         return nonempty(p) || Array.isArray(p) && p.length>0 && (p.every(nonempty) || tokens(p) || p.every(tokens));
     }
-    const calls=new Set();
     if (route==='/v1/responses') {
+        const calls=new Set();
         if (nonempty(body.prompt?.id) || nonempty(body.input)) return true;
-        return Array.isArray(body.input) && body.input.length>0 && body.input.every(item=>{
+        return Array.isArray(body.input) && body.input.length>0 && body.input.every((item,index)=>{
             const type=item?.type;
             if (toolOutput(type)) {
                 const matched=calls.delete(item.call_id) || nonempty(body.previous_response_id);
@@ -162,25 +197,11 @@ function mayWake(route,body) {
                 return true;
             }
             if (type==='item_reference' || type==='reasoning') return nonempty(item.id) || nonempty(item.encrypted_content);
-            if (type==='message' || type==null) return contentInput(item?.content);
+            if (type==='message' || type==null) return messageInput(item,index+1<body.input.length);
             return contentInput([item]);
         });
     }
-    if (route!=='/api/chat' && route!=='/v1/chat/completions') return false;
-    return Array.isArray(body.messages) && body.messages.length>0 && body.messages.every(m=>{
-        if (!nonempty(m?.role)) return false;
-        if (m.role==='assistant' && nonempty(m.function_call?.name)) return true;
-        if (m.role==='assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-            for (const tool of m.tool_calls) {
-                if (nonempty(tool?.id)) calls.add(tool.id);
-                else if (!nonempty(tool?.function?.name) && !nonempty(tool?.custom?.name)) return false;
-            }
-            return true;
-        }
-        // An empty result must refer to an earlier tool invocation.
-        if (m.role==='tool' && calls.delete(m.tool_call_id) && typeof m.content==='string') return true;
-        return route==='/api/chat' ? ollamaInput(m.content,m.images):contentInput(m.content);
-    });
+    return (route==='/api/chat' || route==='/v1/chat/completions') && chatHistoryInput(body.messages,route==='/api/chat');
 }
 function modelInfo(id,choices,chat,remote=false,agent=false) {
     const video=choices.some(images.video);

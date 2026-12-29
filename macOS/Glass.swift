@@ -41,33 +41,54 @@ enum HaloShape {
     static let badge = RoundedRectangle(cornerRadius: 6, style: .continuous)
 }
 
+// Fade within the panel's padding, before any glass crosses a display boundary.
+// Only the glass backgrounds observe this value, never the model or chat content.
+@MainActor @Observable final class PanelGlass {
+    private(set) var mix:Double=0
+
+    func update(_ panel:CGRect,screens:[CGRect]) {
+        let outside=screens.lazy.filter{!$0.isEmpty}.map { screen in
+            max(0,screen.minX-panel.minX,panel.maxX-screen.maxX,
+                screen.minY-panel.minY,panel.maxY-screen.maxY)
+        }.min() ?? 0
+        let t=min(1,Double(outside)/16)
+        let next=t*t*(3-2*t)
+        if next != mix {mix=next}
+    }
+}
+
 @available(macOS 26,*)
 private struct HaloGlass:View {
     let shape:RoundedRectangle
     let tint:Color?
     @Environment(\.appearsActive) private var active
+    @Environment(PanelGlass.self) private var panel:PanelGlass?
 
     var body:some View {
-        Color.clear.glassEffect(Glass.regular.tint(tint),in:shape)
-            .padding(-1.5).clipShape(shape)
-            .overlay {
-                // Inactive glass loses its tint and edge highlights. Restore only the
-                // finish so the real key window, text editing and live content stay independent.
-                if !active {
-                    GeometryReader { proxy in
-                        let height=max(1,proxy.size.height)
-                        let edge=min(0.5,5/height)
-                        let body=Color.white.opacity(height>80 ? 0.025:0.045)
-                        let rim=Color.white.opacity(height>80 ? 0.06:0.08)
-                        shape.fill(LinearGradient(stops:[
-                            .init(color:rim,location:0),.init(color:body,location:edge),
-                            .init(color:body,location:1-edge),.init(color:rim,location:1)
-                        ],startPoint:.top,endPoint:.bottom))
-                    }
-                    if let tint {shape.fill(tint)}
-                }
+        let mix=panel?.mix ?? 0
+        ZStack {
+            // A partially clipped native glass layer can sample white beyond the screen.
+            if mix<1 {
+                Color.clear.glassEffect(Glass.regular.tint(tint),in:shape)
+                    .padding(-1.5).clipShape(shape).opacity(1-mix)
             }
-            .allowsHitTesting(false)
+            // Reuse the inactive highlights and tint over the live window backdrop.
+            if !active || mix>0 {
+                let finish=active ? mix:1
+                GeometryReader { proxy in
+                    let height=max(1,proxy.size.height)
+                    let edge=min(0.5,5/height)
+                    let alpha=(height>80 ? 0.025:0.045)*finish+0.08*mix
+                    let body=Color.white.opacity(alpha)
+                    let rim=Color.white.opacity(alpha+0.035*finish)
+                    shape.fill(LinearGradient(stops:[
+                        .init(color:rim,location:0),.init(color:body,location:edge),
+                        .init(color:body,location:1-edge),.init(color:rim,location:1)
+                    ],startPoint:.top,endPoint:.bottom))
+                }
+                if let tint {shape.fill(tint).opacity(finish)}
+            }
+        }.allowsHitTesting(false)
     }
 }
 
@@ -326,6 +347,7 @@ struct PageCard:View {
             HStack(spacing:0) {caption;Spacer(minLength:0);illustration}
                 .padding(.leading,20).padding(.trailing,10)
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .scrollEntryContent()
                 .haloSurface(HaloShape.panel)
                 .contentShape(HaloShape.panel)
         }.buttonStyle(QuietButton())
@@ -427,7 +449,7 @@ struct ContextButton:View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(QuietButton(dimWhenDisabled: false))
-        .accessibilityLabel("选择上下文").accessibilityValue(value.map(contextLabel) ?? "尚未选择模型")
+        .accessibilityLabel("选择模型参数").accessibilityValue(value.map{"上下文 "+contextLabel($0)} ?? "尚未选择模型")
     }
 }
 
@@ -457,14 +479,15 @@ private struct ContextLayers: View {
     }
 }
 
-// Measure the row before transforming it. Reversing a scroll retraces the same
-// path and stopping never schedules more movement or changes the scroll range.
+// The row follows native scrolling exactly. Only the artwork and labels inside
+// its padding can slide, so adjacent surfaces and hit targets stay aligned.
 struct ScrollEntry:Equatable {
+    enum Layer {case row, content}
     let offset:CGFloat
     let opacity:Double
     static let still=Self(offset:0,opacity:1)
 
-    static func motion(height:CGFloat,viewport:CGRect?,initialTop:CGFloat)->Self {
+    static func motion(_ layer:Layer,height:CGFloat,viewport:CGRect?,initialTop:CGFloat)->Self {
         guard height>0,let viewport,viewport.height>0 else{return .still}
         let top=viewport.minY>0
         let visible=min(height,viewport.maxY)-max(0,viewport.minY)
@@ -474,12 +497,14 @@ struct ScrollEntry:Equatable {
         if initial>0 {distance=min(distance,initial)}
         guard visible<distance else{return .still}
         let t=max(0,visible/distance)
-        // Start flush with the clip edge. Even a sliver stays visible, and
-        // both the offset and its slope reach zero before the row moves inside.
         func ease(_ x:CGFloat)->CGFloat {x*x*(3-2*x)}
-        let slide=ease(t<0.4 ? t/0.4 : (1-t)/0.6)
-        return Self(offset:(top ? -1:1)*min(10,distance*0.15)*slide,
-                    opacity:0.06+0.94*ease(t))
+        switch layer {
+        case .row:
+            return Self(offset:0,opacity:0.06+0.94*ease(t))
+        case .content:
+            let slide=ease(t<0.4 ? t/0.4 : (1-t)/0.6)
+            return Self(offset:(top ? -1:1)*min(4,distance*0.06)*slide,opacity:1)
+        }
     }
 }
 
@@ -525,10 +550,11 @@ private struct ScrollEntries:ViewModifier {
 
 private struct ScrollRow:ViewModifier {
     @Environment(\.scrollEntryOrigin) private var origin
+    let layer:ScrollEntry.Layer
     func body(content:Content)->some View {
-        content.visualEffect { [origin] effect,proxy in
+        content.visualEffect { [origin,layer] effect,proxy in
             let motion=origin.map { start in
-                ScrollEntry.motion(height:proxy.size.height,viewport:proxy.bounds(of:.scrollView),
+                ScrollEntry.motion(layer,height:proxy.size.height,viewport:proxy.bounds(of:.scrollView),
                                    initialTop:start+(proxy.bounds(of:.named("entryList"))?.minY ?? 0))
             } ?? .still
             return effect.offset(y:motion.offset).opacity(motion.opacity)
@@ -543,7 +569,8 @@ extension View {
             .coordinateSpace(name:"entryList")
             .background {if origin.wrappedValue==nil {ScrollStart(origin:origin).allowsHitTesting(false)}}
     }
-    func scrollEntry()->some View {modifier(ScrollRow())}
+    func scrollEntry()->some View {modifier(ScrollRow(layer:.row))}
+    func scrollEntryContent()->some View {modifier(ScrollRow(layer:.content))}
 }
 
 struct ContextBrowser:View {
@@ -574,6 +601,7 @@ struct ContextBrowser:View {
                 .lineLimit(1)
             }
             .frame(maxWidth:.infinity).frame(height:cardHeight)
+            .scrollEntryContent()
             .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15):nil)
             .overlay(alignment:.topTrailing) {
                 if current {
@@ -605,7 +633,7 @@ struct ContextBrowser:View {
         let options=model.contexts
         VStack(alignment:.leading,spacing:20){
             HStack(alignment:.center,spacing:10) {
-                Text("上下文").centeredText(.modelTitle)
+                Text("模型参数").centeredText(.modelTitle)
                 if let limit=model.maxContext {
                     contextValue(Double(limit)/1024,prefix:"最高 ")
                         .centeredText(.glimmer(12,500))

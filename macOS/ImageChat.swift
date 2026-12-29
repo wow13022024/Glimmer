@@ -41,6 +41,7 @@ struct ImageContextBrowser:View {
             }
             .foregroundStyle(active ? accent:Color.primary)
             .frame(maxWidth:.infinity).frame(height:height)
+            .scrollEntryContent()
             .haloSurface(HaloShape.row,tint:active ? accent.opacity(0.15):nil)
             .overlay(alignment:.topTrailing) {
                 if active {
@@ -105,7 +106,7 @@ struct ImageContextBrowser:View {
         let strength=m.selected?.canSetStrength==true
         VStack(spacing:spacing) {
             HStack {
-                Text("上下文").centeredText(.modelTitle)
+                Text("模型参数").centeredText(.modelTitle)
                 Spacer()
                 Button {m.choosingContext=false} label:{
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold)).foregroundStyle(.secondary)
