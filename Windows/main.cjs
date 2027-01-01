@@ -16,7 +16,7 @@ const trayFile=path.join(__dirname,'tray.html');
 const mainURL=pathToFileURL(file).href,chatURL=mainURL+'#chat';
 const chatHeight=350;
 const chatActions=new Set(['state','send','cancel','clear','readImage','thumbnail','saveImage']);
-const actions=new Set(['state','initialize','scan','addService','select','context','imageSettings','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','resetUsage','autoCheckUpdates','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
+const actions=new Set(['state','initialize','scan','addService','select','context','imageSettings','start','stop','addFolder','removeFolder','share','resetShareKey','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','resetUsage','autoCheckUpdates','reasoningEffort','idleEnabled','idleMinutes','unifiedAccess','oneShare','resetOneShareKey']);
 let win, tray, backend, updater, shuttingDown=false, finished=false, picked=null;
 let chat=null,chatOpen=false,chatReady=false,mediaDraft=null,resettingUsage=false;
 let trayIcon, trayPhase='', trayStatus='', trayBorrowed=false, trayStopTimer, popup, taskbarHidden=false;
@@ -325,6 +325,7 @@ function bind(){
         if(action==='initialize')sentCatalog=undefined;
         if(['share','oneShare','launchAtLogin','autoConnect','hideTrayIcon','hideTaskbarIcon','autoCheckUpdates','idleEnabled','unifiedAccess'].includes(action) && typeof arg!=='boolean')return;
         if((action==='share' || action==='oneShare') && (action==='oneShare')!==backend.snapshot().unifiedAccess)return;
+        if(action==='reasoningEffort' && (typeof arg?.id!=='string' || typeof arg.value!=='string'))return;
         if(action==='idleMinutes' && ![5,15,30,60].includes(arg))return;
         if(action==='resetUsage'){
             if(arg!==true || resettingUsage || !win.isVisible() || !win.isFocused() || win.isMinimized())return;
@@ -389,6 +390,13 @@ function bind(){
             case 'usage':return backend.usageReport(value===true ? true:'auto');
             case 'minimize':win.minimize();break;
             case 'close':closeWindow();break;
+            case 'copyAgentInfo':{
+                if(shuttingDown || !backend.local?.port)return false;
+                const text=require('./model-routing.cjs').agentConnectionText(backend.local.port,backend.routingSnapshot());
+                if(!text)return false;
+                clipboard.writeText(text);
+                return true;
+            }
             case 'copy':clipboard.writeText(backend.snapshot().endpoint);return true;
             case 'shareInfo':return backend.shareInfo();
             case 'oneShareCopy':

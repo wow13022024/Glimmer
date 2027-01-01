@@ -64,6 +64,7 @@ struct UsageCount: Codable, Equatable {
 // Keep only numeric snapshots for one request, never add overlapping totals.
 struct ReplyUsage {
     private var prompt:Int?,generated:Int?,total:Int?,detail:Int?,hits:Int?,misses:Int?
+    private var mediaInput=[String:Int](),mediaOutput=[String:Int]()
     // Explicit details win. Validate a split hit/miss pair only once its input is known.
     private func cacheHits(_ input:Int?)->Int? {
         if let detail,detail<=(input ?? Int.max) {return detail}
@@ -105,6 +106,13 @@ struct ReplyUsage {
         }
         if let t=matchingBreakdown(input) {
             input=t.input+t.cache; output=t.output; cache=t.cache
+        }
+        // Explicit totals and engine counters already include the media. Only
+        // fill missing directions when their breakdown fits the reported total.
+        let inputCount=input ?? (mediaInput.isEmpty ? nil:mediaInput.values.reduce(0,+))
+        let outputCount=output ?? (mediaOutput.isEmpty ? nil:mediaOutput.values.reduce(0,+))
+        if (inputCount ?? 0)+(outputCount ?? 0) <= (total ?? Int.max) {
+            input=inputCount; output=outputCount
         }
         guard input != nil || output != nil || total != nil else{return nil}
         if let input,let cached=cacheHits(input),cached<=input {cache=cached}
@@ -169,6 +177,24 @@ struct ReplyUsage {
         return value
     }
 
+    // Cache, predictions and reasoning are subsets, not additional modalities.
+    private func mediaTokens(_ previous:[String:Int],_ sources:Any?...)->[String:Int]? {
+        // Aliases in one event can be complementary. The inner response wins per channel.
+        var changes=[String:Int]()
+        source: for case let details as Object in sources {
+            var updates=[String:Int]()
+            for key in ["text_tokens","image_tokens","audio_tokens","video_tokens"] {
+                guard let part=details[key],!(part is NSNull) else{continue}
+                guard let count=number(part) else{continue source}
+                updates[key]=count
+            }
+            changes.merge(updates){first,_ in first}
+        }
+        guard !changes.isEmpty else{return nil}
+        let counts=previous.merging(changes){_,new in new}
+        return counts.values.reduce(0,+)<=Int32.max ? counts:nil
+    }
+
     // A Responses wrapper and its payload describe one event. Resolve aliases before comparing it to prior progress.
     private func replyMetrics(_ outer:Object?,_ inner:Object?)->Object? {
         guard let outer,let inner else{return inner ?? outer}
@@ -212,8 +238,19 @@ struct ReplyUsage {
             if first==nil {first=now}
             last=now
         }
-        let usage=replyMetrics(obj["usage"] as? Object,(obj["response"] as? Object)?["usage"] as? Object)
+        let outer=obj["usage"] as? Object,inner=(obj["response"] as? Object)?["usage"] as? Object
+        let usage=replyMetrics(outer,inner)
         var reported=false
+        if usage != nil {
+            if let count=mediaTokens(mediaInput,inner?["prompt_tokens_details"],inner?["input_tokens_details"],
+                                     outer?["prompt_tokens_details"],outer?["input_tokens_details"]) {
+                mediaInput=count; reported=true
+            }
+            if let count=mediaTokens(mediaOutput,inner?["completion_tokens_details"],inner?["output_tokens_details"],
+                                     outer?["completion_tokens_details"],outer?["output_tokens_details"]) {
+                mediaOutput=count; reported=true
+            }
+        }
         if let flag=usage?["estimated"] as? NSNumber,CFGetTypeID(flag)==CFBooleanGetTypeID(),flag.boolValue {estimated=true}
         let times=obj["timings"] as? Object
         let predicted=number(times?["predicted_n"])
@@ -257,7 +294,8 @@ struct ReplyUsage {
             } else if predicted>=(nextBreakdown?.output ?? 0) {nextBreakdown=counts}
             reported=true
         }
-        let tokens=predicted ?? output,current=generated ?? breakdown?.output
+        let tokens=predicted ?? output
+        let current=generated ?? (mediaOutput.isEmpty ? breakdown?.output:counts?.output)
         if let current,nextTiming?.tokens==current {
             let prior=timing
             timing=nextTiming
@@ -319,7 +357,7 @@ struct ReplyMeter {
     var shared=false
     private var protectErrors:Bool {shared || publicID != nil}
     private static let backendError=Data(#"{"error":{"message":"本机模型服务不可用"}}"#.utf8)
-    static let outputLimitMessage="输出上限不足 请提高上限或关闭思考"
+    static let outputLimitMessage="输出上限不足 请提高输出上限"
     static let outputLimitError=Data(#"{"error":{"message":"\#(outputLimitMessage)","type":"invalid_request_error","code":"empty_output_limit"}}"#.utf8)
     var chatChoices:Int?
     private var skipLimit=false

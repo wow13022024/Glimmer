@@ -20,12 +20,19 @@ with zipfile.ZipFile(binary) as z:
         if name.startswith('locales/') and name not in ('locales/zh-CN.pak','locales/en-US.pak'):continue
         if name=='resources/default_app.asar':continue
         z.extract(name,payload)
-for file in ['index.html','style.css','main.cjs','preload.cjs','tray.html','tray.cjs','backend.cjs','preferences.cjs','view-state.cjs','service-control.cjs','service-catalog.cjs','engine-host.cjs','lifecycle.cjs','gguf.cjs','model-metadata.cjs','model-display.js','discovery.cjs','strata.cjs','forks.cjs','inferssd.cjs','engines.cjs','images.cjs','ports.cjs','model-routing.cjs','scheduler.cjs','lan.cjs','usage.cjs','updater.cjs','chat-transcript.js','renderer.js']:
+for file in ['index.html','style.css','main.cjs','preload.cjs','tray.html','tray.cjs','backend.cjs','preferences.cjs','view-state.cjs','service-control.cjs','service-catalog.cjs','engine-host.cjs','pdf-input.cjs','lifecycle.cjs','gguf.cjs','model-metadata.cjs','model-display.js','discovery.cjs','strata.cjs','forks.cjs','inferssd.cjs','engines.cjs','images.cjs','ports.cjs','model-routing.cjs','scheduler.cjs','lan.cjs','usage.cjs','updater.cjs','chat-transcript.js','renderer.js']:
     if file.endswith(('.js','.cjs')):subprocess.run(['node','--check',here/file],check=True)
     shutil.copy2(here/file,app/file)
+pdf=app/'pdfjs'
+(pdf/'build').mkdir(parents=True)
+for name in ('pdfjs','pdfjs_worker'):
+    shutil.copy2(deps[name],pdf/'build')
+shutil.copytree(deps['pdfjs_cmaps'],pdf/'cmaps')
+shutil.copytree(deps['pdfjs_fonts'],pdf/'standard_fonts')
+shutil.copy2(deps['pdfjs_license'],pdf/'LICENSE')
 shutil.copy2(windows_icons(work),app/'Icon.png')
 shutil.copytree(root/'Resources/Lucide',app/'Lucide')
-for asset in ['ImageEngine.py','ModelRules.json','Share.svg','Usage.svg','UserAvatar.svg','Tea.png','ChironGoRoundTCVF.ttf','ChironGoRoundTC-LICENSE.md','UpdateKey.txt']:
+for asset in ['ImageEngine.py','AgentHelper.txt','ModelRules.json','Share.svg','Usage.svg','UserAvatar.svg','Tea.png','ChironGoRoundTCVF.ttf','ChironGoRoundTC-LICENSE.md','UpdateKey.txt']:
     shutil.copy2(root/'Resources'/asset,app/asset)
 (app/'package.json').write_text(json.dumps(dict(name='glimmer-local',productName=v['name'],main='main.cjs',version=v['version'],build=v['build']),ensure_ascii=False))
 shutil.copytree(deps['ollama'],engine)

@@ -1,9 +1,33 @@
 {
+  "reasoningLevels": [
+    ["OpenRouter discovery", {"supported_parameters":["reasoning"],"reasoning":{"supported_efforts":["xhigh","low","low","max"]}}, ["low","xhigh","max"], null, true],
+    ["No adjustable variants", {"supported_parameters":["reasoning"],"reasoning":{"supported_efforts":[]}}, null, null, true],
+    ["Ollama unsupported", {"capabilities":["thinking"],"thinking":{"values":[false],"default":false}}, [], null, false],
+    ["Ollama boolean", {"thinking":{"values":[true,false],"default":true}}, ["none","on"], "on", true],
+    ["Ollama named", {"thinking":{"values":[false,"low","high"],"default":"low"},"chat_template":"{{ enable_thinking }}"}, ["none","low","high"], "low", true],
+    ["LM Studio", {"capabilities":{"reasoning":{"allowed_options":["off","low","medium","high"],"default":"medium"}}}, ["none","low","medium","high"], "medium", true],
+    ["label only", {"capabilities":["thinking"]}, null, null, true],
+    ["comment only", {"chat_template":"{# reasoning_effort in ['low','high'] #}{{ messages }}{# enable_thinking #}"}, null, null, false],
+    ["no names", {"supported_parameters":["reasoning_effort"]}, null, null, true],
+    ["scalar is not a menu", {"reasoning_effort":"medium"}, null, null, false],
+    ["boolean only", {"chat_template":"{{ enable_thinking | default(true) }}"}, ["none","on"], "on", true],
+    ["switch only", {"reasoning":{"thinks":false,"off":true,"efforts":[]}}, ["none","on"], "none", true],
+    ["Splash Qwen4", {"reasoning":{"thinks":true,"off":true,"efforts":["low","high","xhigh"],"default":"high"}}, ["none","low","high","xhigh"], "high", true],
+    ["Qwen4 template", {"chat_template":"{% if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('invalid') }}{% endif %}{% set effort = reasoning_effort if reasoning_effort is not none else 'high' %}"}, ["none","low","high","xhigh"], "high", true],
+    ["explicit enum", {"reasoning_effort":{"enum":["high","low","low","auto","xhigh"],"default":"low"},"chat_template":"{{ enable_thinking }}"}, ["low","high","xhigh"], "low", true],
+    ["case and order", {"capabilities":{"Reasoning":{"settings":["Max","minimal","HIGH","low","medium"],"default":"Medium"}}}, ["minimal","low","medium","high","max"], "medium", true],
+    ["single strength", {"reasoning_efforts":["high"],"default_reasoning_effort":"low"}, ["high"], null, true],
+    ["unsupported", {"supports_thinking":false,"chat_template":"{{ enable_thinking }}","reasoning_efforts":["low","high"]}, [], null, false],
+    ["empty declaration", {"capabilities":{"reasoning":{"efforts":[]}},"chat_template":"{{ enable_thinking }}"}, [], null, false],
+    ["disabled", {"capabilities":{"REASONING":{"enabled":false}},"reasoning_efforts":["low","high"]}, [], null, false],
+    ["model info", {"model_info":{"tokenizer.chat_template":"{% if reasoning_effort in ['high','low'] %}{{ reasoning_effort }}{% endif %}"}}, ["low","high"], null, true],
+    ["ignore arbitrary tag", {"tags":["reasoning_effort","high","low"]}, null, null, false]
+  ],
   "shortReplies": [
-    [{"think":false}, "none"],
-    [{"thinking":false}, "none"],
-    [{"enable_thinking":false}, "none"],
-    [{"chat_template_kwargs":{"enable_thinking":false,"untrusted":"drop"}}, "none"]
+    [{"think":false}, "high"],
+    [{"thinking":false}, "high"],
+    [{"enable_thinking":false}, "high"],
+    [{"chat_template_kwargs":{"enable_thinking":false,"untrusted":"drop"}}, "high"]
   ],
   "models": [
     ["plain", {"type":"llm","vision_config":{},"capabilities":{"vision":false,"reasoning":{"enabled":false},"tool_calling":false},"chat_template":"tools tool_calls enable_thinking"}, ["文本"]],
@@ -24,6 +48,9 @@
     ["template-extra", {"chat_template":{"untrusted":"{{ tools }} {{ tool_calls }}"}}, []]
   ],
   "metadata": [
+    ["effort-template", {"model_info":{"tokenizer.chat_template":"{% if reasoning_effort == 'high' %}{{ messages }}{% endif %}"}}, ["文本","思考"]],
+    ["effort-disabled", {"chat_template":"{{ reasoning_effort }}","capabilities":{"reasoning":false}}, ["文本"]],
+    ["effort-lookalike", {"chat_template":"{{ legacy_reasoning_effort_backup }}"}, ["文本"]],
     ["mixed-declarations", {"capabilities":["completion","mlx","Q4_K_M","dflash2"],"vision_config":{},"model_info":{"tokenizer.chat_template":"tools tool_calls enable_thinking"}}, ["文本","视觉","工具","思考"]],
     ["filtered", {"capabilities":{"vision":false,"tools":false,"reasoning":false},"vision_config":{},"model_info":{"tokenizer.chat_template":"tools tool_calls enable_thinking"}}, ["文本"]],
     ["chat-api", {"capabilities":["chat", "tool-calling", "reasoning-effort"]}, ["文本", "工具", "思考"]],
@@ -38,7 +65,16 @@
     ["language", {"type":"llm","audio_config":{},"language_model_only":true,"capabilities":{"video":true}}, ["文本"]],
     ["mixed-case", {"type":"llm","chat_template":"tools tool_calls enable_thinking","vision_config":{},"capabilities":{"Tools":false,"VISION":{"enabled":false},"Reasoning":false}}, ["文本"]],
     ["valid-input", {"input_modalities":[null],"architecture":{"input_modalities":["text","image","audio","video"]}}, ["文本","视觉","音频","视频"]],
-    ["video", {"input_modalities":["text","audio","video"],"capabilities":{"video":{"enabled":false}}}, ["文本","音频"]]
+    ["video", {"input_modalities":["text","audio","video"],"capabilities":{"video":{"enabled":false}}}, ["文本","音频"]],
+    ["omni-encoders", {"model_type":"qwen_omni","thinker_config":{"vision_config":{},"audio_config":{},"video_config":{}}}, ["文本","视觉","音频","视频"]],
+    ["omni-disabled", {"type":"llm","thinker_config":{"vision_config":{},"audio_config":{},"video_config":{}},"capabilities":{"chat_vision":false,"supports_audio_input":false,"video_input":false}}, ["文本"]],
+    ["omni-restricted", {"type":"llm","thinker_config":{"vision_config":{},"audio_config":{},"video_config":{}},"architecture":{"input_modalities":["text","audio"]}}, ["文本","音频"]],
+    ["chat-inputs", {"input_modalities":["text","input_image","input_audio","input_video"]}, ["文本","视觉","音频","视频"]],
+    ["vision-flags", {"type":"llm","supports_vision":true,"supports_audio_input":{"enabled":true},"capabilities":{"video-understanding":true}}, ["文本","视觉","音频","视频"]],
+    ["disabled-encoder", {"type":"llm","vision_config":{"enabled":false},"audio_config":{"enabled":false},"video_config":{"enabled":false}}, ["文本"]],
+    ["decoder-only", {"type":"llm","output_modalities":["text","image","video","audio"],"talker_config":{"audio_config":{}}}, ["文本"]],
+    ["editing-refs", {"type":"llm","input_modalities":["text","image"],"capabilities":{"image_edit":true,"video_generation":true}}, ["文本"]],
+    ["chat-and-edit", {"type":"llm","input_modalities":["text","image"],"capabilities":{"image_edit":true,"chat_vision":true}}, ["文本","视觉"]]
   ],
   "variants": [
     ["qwen4:35b-a3b-dflash2-nvfp4", {
@@ -349,6 +385,20 @@
     ["/v1/chat/completions", {"think":false,"thinking":true}, "plain"],
     ["/v1/chat/completions", {"think":null,"thinking":true,"tools":[{"type":"function"}]}, "all"],
     ["/v1/chat/completions", {"chat_template_kwargs":{"reasoning_effort":"low"}}, "reasoner"],
+    ["/v1/chat/completions", {"reasoning_effort":"HIGH"}, "reasoner"],
+    ["/v1/responses", {"reasoning":{"effort":"xHigh"}}, "reasoner"],
+    ["/v1/chat/completions", {"chat_template_kwargs":{"reasoning_effort":"Medium"}}, "reasoner"],
+    ["/v1/chat/completions", {"thinking":{"budget_tokens":1024}}, "reasoner"],
+    ["/v1/responses", {"reasoning":{"budget_tokens":1024}}, "reasoner"],
+    ["/v1/chat/completions", {"thinking":{"enabled":true}}, "reasoner"],
+    ["/v1/chat/completions", {"thinking":{"type":"disabled","budget_tokens":128}}, "plain"],
+    ["/v1/chat/completions", {"thinking":{"enabled":false,"budget_tokens":128}}, "plain"],
+    ["/v1/responses", {"reasoning":{"enabled":false,"budget_tokens":128}}, "plain"],
+    ["/v1/responses", {"reasoning":{"effort":"none","budget_tokens":128}}, "plain"],
+    ["/v1/chat/completions", {"think":false,"thinking":{"budget_tokens":128}}, "plain"],
+    ["/v1/chat/completions", {"thinking":{"budget_tokens":true}}, "plain"],
+    ["/v1/responses", {"reasoning":{"budget_tokens":1.5}}, "plain"],
+    ["/v1/chat/completions", {"thinking":{"budget_tokens":2147483648}}, "plain"],
     ["/v1/chat/completions", {"reasoning":{"enabled":true}}, "reasoner"],
     ["/v1/chat/completions", {"reasoning":{"enabled":1}}, "plain"],
     ["/v1/chat/completions", {"thinking_budget":128}, "reasoner"],

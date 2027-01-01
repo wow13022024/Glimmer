@@ -274,7 +274,7 @@ test('One 声明接口能力 按任务和指定模型选择引擎 且不把路�
     const {base,calls,activated}=await localServer(t,{models,selected:text,one:false,recent:['b'],ready:false});
     const catalog=(await (await fetch(base+'/v1/models')).json()).data;
     const one=catalog.find(m=>m.id===alias),both=['text','image'];
-    assert.deepEqual(one.capabilities,{input:both,output:both,tools:true,chat_vision:true,image_generation:true,image_edit:true});
+    assert.deepEqual(one.capabilities,{input:both,output:both,tools:true,chat_vision:true,pdf_text:true,image_generation:true,image_edit:true});
     assert.deepEqual(one.architecture,{input_modalities:both,output_modalities:both});
     assert.deepEqual(one.supported_parameters,['tools']);
     assert.equal(catalog.find(m=>m.id==='editor').capabilities.image_generation,false);
@@ -579,6 +579,18 @@ test('十张参考图同一次推理，发送中可读，切换模型仍在，�
     assert(!fs.existsSync(session));
 });
 
+test('One 在图片模型耗时接近时沿用最近选择，速度优势达到三成时优先快模型，点名时保持指定模型',()=>{
+    const {localTarget}=require('../Windows/model-routing.cjs');
+    const text={id:'text',name:'text',backend:'GGUF'};
+    const recent={id:'first',name:'example',backend:'SD.cpp',imageMode:'both'};
+    const other={...recent,id:'second',name:'sd-test'};
+    const state={models:[text,other,recent],selected:text,one:true,ready:true,recent:[text.id,recent.id,other.id]};
+    const pick=(speed,body={})=>localTarget({...state,speed:m=>m===other?speed:10},generate,{model:alias,...body});
+    assert.equal(pick(12),recent);
+    assert.equal(pick(13),other);
+    assert.equal(pick(20,{image_model:recent.name}),recent);
+});
+
 test('真实 Python 适配器 + 模拟 sd-cli 接通对话、休眠唤醒、本机和局域网 API，统计与历史互相独立',
     {skip:process.platform==='win32'?'该隔离脚本使用 Unix 解释器入口':false,timeout:30000},async t=>{
     const home=folder(t),dir=path.join(home,'Models'),cli=path.join(home,'sd-cli');
@@ -845,7 +857,11 @@ test('真实 Python 适配器 + 模拟 sd-cli 接通对话、休眠唤醒、本�
     assert.equal(next.s.phase,'off');
     assert.equal((await remoteChat()).status,200);
     assert.equal(next.s.selected.id,text.id);
-    assert.equal((await post(remote,generate,alias,{},token)).status,200);
+    // Both pipelines now have speed samples. Python startup jitter must not
+    // preselect sd-test and skip the port-conflict switch exercised below.
+    const sameRate=t.mock.method(next.usage,'speed',()=>1);
+    try {assert.equal((await post(remote,generate,alias,{},token)).status,200);}
+    finally {sameRate.mock.restore();}
     assert.equal(next.s.selected.id,image.id);
     const ref=editForm(alias,'image[]');
     ref.set('image_model',other.name);

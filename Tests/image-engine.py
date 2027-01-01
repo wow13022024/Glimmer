@@ -202,6 +202,12 @@ class Validation(unittest.TestCase):
     def test_token_usage(self):
         for reported, expected in [
             ({"total_tokens": 73, "prompt_tokens": True}, {"total_tokens": 73}),
+            ({"input_tokens_details": {"text_tokens": 13, "image_tokens": 320, "cached_tokens": 21},
+              "output_tokens_details": {"video_tokens": 650}},
+             {"prompt_tokens": 333, "completion_tokens": 650, "total_tokens": 983, "prompt_tokens_details": {"cached_tokens": 21}}),
+            ({"output_tokens_details": {"image_tokens": 288}}, {"completion_tokens": 288}),
+            ({"total_tokens": 8, "prompt_tokens_details": {"image_tokens": 99}}, {"total_tokens": 8}),
+            ({"total_tokens": 8, "input_tokens": 5, "input_tokens_details": {"text_tokens": 2}}, {"total_tokens": 8, "prompt_tokens": 5}),
             ({"input_tokens": 12, "input_tokens_details": {"cached_tokens": 4, "other": 8}},
              {"prompt_tokens": 12, "prompt_tokens_details": {"cached_tokens": 4}}),
             ({"input_tokens": 0}, {"prompt_tokens": 0}),
@@ -210,6 +216,8 @@ class Validation(unittest.TestCase):
             ({"prompt_tokens": "7"}, {"prompt_tokens": 10, "completion_tokens": 1024, "total_tokens": 1034}),
         ]:
             self.assertEqual(engine.token_usage(reported, 10, 1024), dict(expected, estimated=False))
+        self.assertEqual(engine.token_usage({"input_tokens_details": {"audio_tokens": 56}}, 4, 0, estimated=True),
+                         {"prompt_tokens": 56, "estimated": False})
         self.assertEqual(engine.token_usage(None, 8, 0), {"prompt_tokens": 8, "estimated": False})
 
     def test_input(self):

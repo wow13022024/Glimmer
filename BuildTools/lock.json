@@ -5,7 +5,8 @@
     "ollama_windows": "0.40.25-win-x64",
     "electron": "44.4.3",
     "makensis": "3.13",
-    "sevenzip": "26.06_1"
+    "sevenzip": "26.06_1",
+    "pdfjs": "5.6.205"
   },
   "shared": {
     "ollama_license": {
@@ -59,6 +60,26 @@
     "sevenzip": {
       "path": "sevenzip/{sevenzip}/libexec/7zz",
       "sha256": "f45be05e8a8dbc25643865d183443a587a49e8b95e3bb796252141c5bb9ace7c"
+    },
+    "pdfjs": {
+      "path": "electron/{electron}/node_modules/pdfjs-dist/legacy/build/pdf.min.mjs",
+      "sha256": "0d29c4871eff0b72f3896825f2673ddf7dfbccf815a7095a5d14f5aa68fab0e5"
+    },
+    "pdfjs_worker": {
+      "path": "electron/{electron}/node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs",
+      "sha256": "7fc442c268d107d656755252cf38c422a88e825b7f0caaac6a5f58364dff4179"
+    },
+    "pdfjs_cmaps": {
+      "path": "electron/{electron}/node_modules/pdfjs-dist/cmaps",
+      "sha256": "5c20d9894e8a5b3f600952e7d410edcea966d968329f57e8333a5c9bd2771c83"
+    },
+    "pdfjs_fonts": {
+      "path": "electron/{electron}/node_modules/pdfjs-dist/standard_fonts",
+      "sha256": "0a57d87ce8cb6a2455b07590d291a3e9c916a96d944bac38e32e6ee0d3112ced"
+    },
+    "pdfjs_license": {
+      "path": "electron/{electron}/node_modules/pdfjs-dist/LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
     }
   }
 }

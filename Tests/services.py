@@ -67,7 +67,7 @@ class Echo(BaseHTTPRequestHandler):
     return self.answer('{"capabilities":["completion"],"model_info":{"context_length":8192},"details":{"quantization_level":"Q4_K_M"}}')
    if body['model']=='qwen4:fixture' and (signals/'refresh-requested').exists():
     pause('refresh')
-   try:self.answer('{"remote_host":null,"capabilities":["COMPLETION","tools","thinking","vision"],"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
+   try:self.answer('{"remote_host":null,"capabilities":["COMPLETION","tools","thinking","vision"],"thinking":{"values":["low","high"],"default":"high"},"model_info":{"general.architecture":"llama","llama.context_length":131072}}')
    except (BrokenPipeError,ConnectionResetError):pass
   elif self.path=='/api/v1/models/load' and not (signals/'loading').exists():
    pause('loading')

@@ -63,6 +63,8 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var maxContext:Int?
     var diskUsageID:String?
     var capabilities:[String]?
+    var reasoningLevels:[String]?
+    var defaultReasoningLevel:String?
     var servicePort:Int?
     var manifestPath:String?
     var manifestDigest:String?
@@ -70,7 +72,8 @@ struct LocalModel:Identifiable,Equatable,Codable {
     var repository:String?
     var mlxType:String?
     var mlxClasses:[String]?
-    var mlxArchitecture:MLXRuntime.Architecture? {mlxType.map{.init(type:$0,classes:mlxClasses ?? [])}}
+    var mlxVision:Bool?
+    var mlxArchitecture:MLXRuntime.Architecture? {mlxType.map{.init(type:$0,classes:mlxClasses ?? [],vision:mlxVision==true)}}
     var apiEngine:APIEngine?
     var apiOwner:String?
     var engineLabel:APIEngine?
@@ -202,6 +205,8 @@ enum Catalog {
                 if LocalModel.quantization(model.name)==nil {model.notes=meta.notes}
                 model.maxContext=meta.maxContext
                 model.capabilities=meta.capabilities
+                model.reasoningLevels=meta.reasoningLevels
+                model.defaultReasoningLevel=meta.defaultReasoningLevel
             }
             total+=bytes
         }
@@ -221,7 +226,7 @@ enum Catalog {
         return n.boolValue
     }
     // Inspect only the default and tool templates. Never execute user-supplied Jinja.
-    static func chatTemplate(_ value:Any?)->String? {
+    static func chatTemplate(_ value:Any?,includeTools:Bool=true)->String? {
         if let text=value as? String {return text.contains(where:{!$0.isWhitespace}) ? text:nil}
         var choices=value as? Object ?? [:]
         if let rows=value as? [Any] {
@@ -229,30 +234,127 @@ enum Catalog {
                 if let name=row["name"] as? String {choices[name]=row["template"]}
             }
         }
-        let text=["default","tool_use"].compactMap{choices[$0] as? String}.joined(separator:"\n")
+        let names=includeTools ? ["default","tool_use"]:["default"]
+        let text=names.compactMap{choices[$0] as? String}.joined(separator:"\n")
         return text.contains(where:{!$0.isWhitespace}) ? text:nil
     }
-    static func features(_ info:Object,chatService:Bool=false)->[String]? {
-        func canonical(_ value:String)->String {
-            value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().replacingOccurrences(of:"-",with:"_")
+    private static func metadataTemplate(_ info:Object)->String? {
+        let raw=info["chat_template"] ?? (info["model_info"] as? Object)?["tokenizer.chat_template"] ?? info["tokenizer.chat_template"]
+        guard let text=chatTemplate(raw) else{return nil}
+        guard text.contains("{#") else{return text}
+        var result="",rest=text[...]
+        while let start=rest.range(of:"{#") {
+            result+=rest[..<start.lowerBound]
+            guard let end=rest[start.upperBound...].range(of:"#}") else{return result}
+            rest=rest[end.upperBound...]
         }
-        func strings(_ value:Any?)->[String] {
-            (value as? [Any] ?? []).compactMap{($0 as? String).map(canonical)}.filter{!$0.isEmpty}
+        return result+rest
+    }
+    static let reasoningOrder=["none","on","minimal","low","medium","high","xhigh","max"]
+    private static func reasoningValue(_ value:Any)->String? {
+        if value is NSNumber,let enabled=capabilityFlag(value) {return enabled ? "on":"none"}
+        guard let raw=value as? String else{return nil}
+        let name=raw.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        return name=="off" ? "none":name
+    }
+    // A default value or a generic "thinking" flag does not describe available levels.
+    // Keep an explicitly empty declaration distinct from missing /api/tags metadata.
+    static func reasoningLevels(_ info:Object)->[String]? {
+        let caps=normalizedCapabilities(info)
+        if capabilityFlag(caps["reasoning"])==false ||
+           (capabilityFlag(caps["reasoning"]) != true && (capabilityFlag(caps["thinking"])==false || capabilityFlag(caps["reasoning_effort"])==false)) ||
+           capabilityFlag(info["supports_reasoning"])==false || capabilityFlag(info["supports_thinking"])==false {return []}
+        func ordered(_ values:[Any])->[String] {
+            let declared=Set(values.prefix(32).compactMap(reasoningValue))
+            if declared==["none"] {return []}
+            return reasoningOrder.filter(declared.contains)
         }
+        // Ollama /api/show can mix booleans and named strengths. [false] means unsupported.
+        if let options=(info["thinking"] as? Object)?["values"] as? [Any] {return ordered(options)}
+        for scope in [info,caps,info["model_info"] as? Object,info["text_config"] as? Object].compactMap({$0}) {
+            let reasoning=scope["reasoning"] as? Object ?? [:]
+            if capabilityFlag(reasoning["supported"])==false {return []}
+            if let values=reasoning["supported_efforts"] as? [String],!values.isEmpty {return ordered(values)}
+            // Splash reports only prompt-distinct strengths. A separate off switch
+            // can exist even if all enabled strengths render an identical prompt.
+            if let efforts=reasoning["efforts"] as? [String],capabilityFlag(reasoning["off"])==true {
+                return efforts.isEmpty ? ["none","on"]:ordered(["none"]+efforts)
+            }
+            let fields=["supported_reasoning_efforts","reasoning_effort_levels","reasoning_levels","reasoning_efforts","reasoning_effort"]
+            let nested=["allowed_options","settings","levels","efforts","effort","values","options"]
+            for value in fields.compactMap({scope[$0]}) + nested.compactMap({reasoning[$0]}) {
+                let spec=value as? Object
+                if let values=(spec?["enum"] ?? spec?["values"] ?? spec?["levels"] ?? value) as? [String] {
+                    return values.isEmpty && capabilityFlag(reasoning["thinks"])==true ? ["on"]:ordered(values)
+                }
+            }
+        }
+        let template=metadataTemplate(info) ?? ""
+        // Match literal Jinja lists only, never execute a model's template.
+        if let match=template.firstMatch(of:#/\breasoning_effort\s+(?:not\s+)?in\s*[\[(]([^\])]{1,256})[\])]/#) {
+            let choices=match.1.split(separator:",").compactMap { part -> String? in
+                guard let token=part.wholeMatch(of:#/\s*['"]([A-Za-z]+)['"]\s*/#) else{return nil}
+                return String(token.1)
+            }
+            if !choices.isEmpty {return ordered(choices)}
+        }
+        if template.contains(#/\benable_thinking\b/#) || (info["supported_parameters"] as? [String])?.contains("enable_thinking")==true {
+            return ["none","on"]
+        }
+        return nil
+    }
+    static func defaultReasoningLevel(_ info:Object,levels:[String]?)->String? {
+        guard let levels,!levels.isEmpty else{return nil}
+        func supported(_ value:Any)->String? {
+            guard let level=reasoningValue(value) else{return nil}
+            return levels.contains(level) ? level:nil
+        }
+        if let value=(info["thinking"] as? Object)?["default"] {return supported(value)}
+        for scope in [info,normalizedCapabilities(info),info["model_info"] as? Object,info["text_config"] as? Object].compactMap({$0}) {
+            let reasoning=scope["reasoning"] as? Object ?? [:]
+            for value in [scope["default_reasoning_effort"],scope["reasoning_effort_default"],scope["reasoning_effort"],
+                          reasoning["default"],reasoning["default_effort"],reasoning["effort"]] {
+                if let raw=(value as? Object)?["default"] as? String ?? value as? String {return supported(raw)}
+            }
+            if let thinks=capabilityFlag(reasoning["thinks"]) {return supported(thinks ? "on":"none")}
+        }
+        guard let template=metadataTemplate(info) else{return nil}
+        if let match=template.firstMatch(of:#/\breasoning_effort\s*(?:\|\s*default\s*\(|if\s+reasoning_effort\s+is\s+not\s+none\s+else)\s*['"]([A-Za-z]+)['"]/#) {
+            return supported(String(match.1))
+        }
+        if let match=template.firstMatch(of:#/\benable_thinking\s*\|\s*default\s*\(\s*(true|false)\s*\)/#) {
+            return supported(match.1=="true" ? "on":"none")
+        }
+        return nil
+    }
+    private static func canonicalCapability(_ value:String)->String {
+        value.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().replacingOccurrences(of:"-",with:"_")
+    }
+    private static func normalizedCapabilities(_ info:Object)->Object {
         var caps=Object()
         for (key,value) in info["capabilities"] as? Object ?? [:] {
-            let name=canonical(key)
+            let name=canonicalCapability(key)
             if capabilityFlag(caps[name]) != false {caps[name]=value}
         }
+        return caps
+    }
+    static func features(_ info:Object,chatService:Bool=false)->[String]? {
+        func strings(_ value:Any?)->[String] {
+            (value as? [Any] ?? []).compactMap{($0 as? String).map(canonicalCapability)}.filter{!$0.isEmpty}
+        }
+        let caps=normalizedCapabilities(info)
         var flags=Set(strings(info["capabilities"])),disabled=Set<String>()
         if flags.isEmpty,info["type"] as? String=="llm" || (info["model_type"] as? String)?.isEmpty==false {flags.insert("completion")}
-        if info["vision_config"] is Object {flags.insert("vision")}
-        if info["audio_config"] is Object {flags.insert("audio")}
-        let template=info["chat_template"] ?? (info["model_info"] as? Object)?["tokenizer.chat_template"] ?? info["tokenizer.chat_template"]
-        if let template=chatTemplate(template) {
+        // Omni encoders can live under the thinker. Output decoders are not chat inputs.
+        let thinker=info["thinker_config"] as? Object
+        for name in ["vision","audio","video"] {
+            let key=name+"_config"
+            if let encoder=(info[key] ?? thinker?[key]) as? Object,capabilityFlag(encoder) != false {flags.insert(name)}
+        }
+        if let template=metadataTemplate(info) {
             flags.insert("completion")
             if template.contains("tools") && template.contains("tool_calls") {flags.insert("tools")}
-            if template.contains("enable_thinking") {flags.insert("thinking")}
+            if template.contains(#/\b(?:enable_thinking|reasoning_effort)\b/#) {flags.insert("thinking")}
         }
         for (name,value) in caps {
             if capabilityFlag(value)==true || (name=="reasoning" && (value as? Object).map({$0["enabled"]==nil})==true) {
@@ -261,27 +363,41 @@ enum Catalog {
         }
         // Only capability-bearing parameters imply support. Never display arbitrary API options.
         let params=strings(info["supported_parameters"])
-        for pair in ModelRules.shared.capabilities where pair[1]=="工具" || pair[1]=="思考" {
-            if params.contains(pair[0]) {flags.insert(pair[0])}
-            if capabilityFlag(caps[pair[0]])==false {disabled.insert(pair[1])}
+        if capabilityFlag(info["supports_reasoning"])==true || capabilityFlag(info["supports_thinking"])==true {flags.insert("thinking")}
+        let media:Set<String>=["视觉","音频","视频"]
+        for pair in ModelRules.shared.capabilities {
+            let key=pair[0],label=pair[1]
+            if media.contains(label) {
+                if key.hasPrefix("supports_"),let enabled=capabilityFlag(info[key]) {
+                    if enabled {flags.insert(key)} else {disabled.insert(label)}
+                }
+            } else if label=="工具" || label=="思考" {
+                if params.contains(key) {flags.insert(key)}
+            } else {continue}
+            if capabilityFlag(caps[key])==false {disabled.insert(label)}
         }
         // A direct provider declaration takes precedence over a legacy alias.
         if capabilityFlag(caps["tools"])==true {disabled.remove("工具")}
         if capabilityFlag(caps["reasoning"])==true {disabled.remove("思考")}
+        if capabilityFlag(info["supports_reasoning"])==false || capabilityFlag(info["supports_thinking"])==false {
+            disabled.insert("思考")
+        }
         let input=[info["input_modalities"],(info["architecture"] as? Object)?["input_modalities"],
                    (info["modalities"] as? Object)?["input"],caps["input"]]
         let declared=input.lazy.map(strings).first{!$0.isEmpty}
         let inputs=declared ?? strings(info["modalities"])
-        flags.formUnion(inputs)
         // A reference image for edits does not imply that chat can read images.
-        let languageOnly=capabilityFlag(info["language_model_only"])==true
-        let listsText=declared?.contains("text")==true
-        if languageOnly || capabilityFlag(caps["image"])==false || capabilityFlag(caps["vision"])==false || capabilityFlag(caps["chat_vision"])==false ||
-            (listsText && !inputs.contains("image") && !inputs.contains("vision")) {
+        if !flags.isDisjoint(with:["image_edit","image_editing","image_to_image","image_to_video","video_generation"]),
+           !ModelRules.shared.capabilities.contains(where:{$0[1]=="视觉" && $0[0] != "image" && flags.contains($0[0])}) {
             disabled.insert("视觉")
         }
-        if languageOnly || capabilityFlag(caps["audio"])==false || (listsText && !inputs.contains("audio")) {disabled.insert("音频")}
-        if languageOnly || capabilityFlag(caps["video"])==false || (listsText && !inputs.contains("video")) {disabled.insert("视频")}
+        flags.formUnion(inputs)
+        flags.subtract(["image_edit","image_editing","image_to_image","image_to_video","image_generation","video_generation","audio_generation"])
+        if capabilityFlag(info["language_model_only"])==true {disabled.formUnion(media)}
+        if declared?.contains("text")==true {
+            let allowed=ModelRules.shared.capabilities.filter{inputs.contains($0[0])}.map{$0[1]}
+            disabled.formUnion(media.subtracting(allowed))
+        }
         // Explicit limits must not be mistaken for omitted service metadata and filled from cache.
         if chatService && !disabled.isEmpty {flags.insert("text")}
         var labels=[String]()
@@ -460,6 +576,11 @@ enum Catalog {
                 if key=="tokenizer.chat_template",type==8 {
                     guard let template=string() else{return incomplete}
                     if model.capabilities==nil {model.readMetadata(["chat_template":template])}
+                    else if model.reasoningLevels==nil {
+                        let metadata:Object=["chat_template":template]
+                        model.reasoningLevels=reasoningLevels(metadata)
+                        model.defaultReasoningLevel=defaultReasoningLevel(metadata,levels:model.reasoningLevels)
+                    }
                     continue
                 }
                 var length:UInt64=1
@@ -830,8 +951,8 @@ enum Catalog {
     static func inspectedMLX(_ dir:URL,headers:SwitchHeaders?=nil)->LocalModel? {
         inspectedSnapshot(dir,mistral:nil,headers:headers)?.mlx
     }
-    static func templateFile(in dir:URL)->String? {
-        let file=dir.appendingPathComponent("chat_template.jinja").resolvingSymlinksInPath()
+    static func templateFile(in dir:URL,name:String="chat_template.jinja")->String? {
+        let file=dir.appendingPathComponent(name).resolvingSymlinksInPath()
         guard localItem(file),let size=regularSize(file),size>0,size<=4*1024*1024 else{return nil}
         return chatTemplate(try? String(contentsOf:file,encoding:.utf8))
     }
@@ -860,24 +981,29 @@ enum Catalog {
         guard supportsChat(info,name:model.modelName ?? name) else{return nil}
         model.mlxType=type
         model.mlxClasses=classes
+        model.mlxVision=layout.vision
         var meta=info
         let tokenizerFile=dir.appendingPathComponent("tokenizer_config.json").resolvingSymlinksInPath()
         let tokenizer=localItem(tokenizerFile) ? dict(tokenizerFile):nil
-        let template=chatTemplate(tokenizer?["chat_template"])
-        var plainTemplate=tokenizer?["chat_template"] is String ? template:nil
-        if template==nil || (mistral != nil && plainTemplate==nil) {
-            plainTemplate=templateFile(in:dir)
-        }
-        if let text=template ?? plainTemplate {meta["chat_template"]=text}
+        // A standalone tool template only replaces its own slot, never the default prompt.
+        let standalone=templateFile(in:dir)
+        let tools=templateFile(in:dir,name:"chat_templates/tool_use.jinja")
+        let plainTemplate=standalone ?? chatTemplate(tokenizer?["chat_template"] as? String)
+        let main=standalone ?? chatTemplate(tokenizer?["chat_template"],includeTools:tools==nil)
+            ?? chatTemplate(info["chat_template"],includeTools:tools==nil)
+        if main != nil || tools != nil {meta["chat_template"]=[main,tools].compactMap{$0}.joined(separator:"\n")}
         model.readMetadata(meta)
+        if !layout.vision {model.capabilities?.removeAll{$0=="视觉"}}
         // A template collection can describe MLX features but cannot qualify a plain mistral.rs launch.
         let variant=layout.plain ? mistral.flatMap{AppleCLI.mistralVariant(model,$0,info,tokenizer,plainTemplate)}:nil
         return (model,variant)
     }
     static func strataModel(_ profile:StrataProfile)->LocalModel {
-        LocalModel(backend:profile.backend,name:profile.name,path:profile.file,notes:profile.quant.map{[$0]} ?? [],
-                   size:profile.size,maxContext:profile.maxContext,capabilities:profile.vision ? ["文本","视觉"]:["文本"],
-                   detectedTags:profile.detectedTags)
+        var flags=profile.vision ? ["文本","视觉"]:["文本"]
+        if profile.reasoningLevels?.isEmpty==false {flags.append("思考")}
+        return LocalModel(backend:profile.backend,name:profile.name,path:profile.file,notes:profile.quant.map{[$0]} ?? [],
+                   size:profile.size,maxContext:profile.maxContext,capabilities:flags,
+                   reasoningLevels:profile.reasoningLevels,defaultReasoningLevel:profile.defaultReasoningLevel,detectedTags:profile.detectedTags)
     }
     static func files(_ custom:[String],defaults:Bool=true,environment:[String:String]=ProcessInfo.processInfo.environment,
                       userHome:URL=home,useIndex:Bool=true)->[LocalModel] {
@@ -1236,6 +1362,10 @@ enum Catalog {
                let cached=prior[name]?.first(where:{$0.servicePort==port && $0.size==bytes && $0.manifestDigest==digest}) {
                 if model.maxContext==nil {model.maxContext=cached.maxContext}
                 if model.capabilities==nil {model.capabilities=cached.capabilities}
+                if !scannedDigests.contains(digest),model.reasoningLevels==nil {
+                    model.reasoningLevels=cached.reasoningLevels
+                    model.defaultReasoningLevel=cached.defaultReasoningLevel
+                }
                 // Prefer this scan's manifest and engine declarations to inferred tags from a previous scan.
                 if !scannedDigests.contains(digest),model.modelFormat==nil || model.modelFormat==cached.modelFormat {
                     if model.layerPrecisions==nil {
@@ -1379,6 +1509,10 @@ enum Catalog {
                 continue
             }
             let i=ports[0],source=sources[0]
+            if let levels=models[i].reasoningLevels {
+                models[source].reasoningLevels=levels
+                models[source].defaultReasoningLevel=models[i].defaultReasoningLevel
+            }
             if !previousStrata.contains(where:{$0.id==models[source].id}),
                let prior=previousStrata.first(where:{$0.id==models[i].id}) {
                 models[source].diskUsageID=prior.usageID
@@ -1394,6 +1528,10 @@ enum Catalog {
             if models[i].layerPrecisions==nil {models[i].layerPrecisions=copy.layerPrecisions}
             if models[i].modelFormat==nil {models[i].modelFormat=copy.modelFormat}
             if models[i].capabilities==nil {models[i].capabilities=copy.capabilities}
+            if models[i].reasoningLevels==nil {
+                models[i].reasoningLevels=copy.reasoningLevels
+                models[i].defaultReasoningLevel=copy.defaultReasoningLevel
+            }
             if let limit=copy.maxContext {models[i].maxContext=limit}
             models[i].diskUsageID=copy.usageID
             if models[i].manifestDigest != nil {
@@ -1465,9 +1603,11 @@ enum AppleCLI {
               local("tokenizer.json") != nil,local("tokenizer_config.json") != nil,
               let tokenizer,tokenizer["auto_map"]==nil,let plainTemplate else{return nil}
         var item=variant(source,.mistralrs)
-        if !(tokenizer["chat_template"] is String) {
-            item.capabilities=Catalog.features(info.merging(["chat_template":plainTemplate]){_,v in v})
-        }
+        let details=info.merging(["chat_template":plainTemplate]){_,v in v}
+        item.capabilities=Catalog.features(details)
+        item.reasoningLevels=Catalog.reasoningLevels(details)
+        item.defaultReasoningLevel=Catalog.defaultReasoningLevel(details,levels:item.reasoningLevels)
+        if source.mlxVision != true {item.capabilities?.removeAll{$0=="视觉"}}
         item.modelFormat="SAFETENSORS"
         if classes[0]=="Mistral3ForConditionalGeneration" {
             guard info["text_config"] is Object,info["vision_config"] is Object,
@@ -1559,7 +1699,8 @@ enum AppleCLI {
     }
     static func variant(_ source:LocalModel,_ kind:Backend,_ draft:String?=nil)->LocalModel {
         var model=LocalModel(backend:kind,name:source.name,path:source.path,notes:source.notes,size:source.size,
-                             maxContext:source.maxContext,capabilities:source.capabilities)
+                             maxContext:source.maxContext,capabilities:source.capabilities,reasoningLevels:source.reasoningLevels,
+                             defaultReasoningLevel:source.defaultReasoningLevel)
         model.modelName=source.modelName
         model.modelFormat=source.backend.rawValue
         model.detectedTags=source.detectedTags
@@ -1636,8 +1777,12 @@ enum AppleCLI {
         let config=dict(dir.appendingPathComponent("config.json"))
         let limit=Catalog.contextLimit(config)
         let notes=name.lowercased().contains("muse-glimmer") ? []:["DFlash2"]
+        let sources=[record,config,capabilities].compactMap{$0}
+        let levels=sources.lazy.compactMap(Catalog.reasoningLevels).first
         var model=LocalModel(backend:.splash,name:name,path:link.path,notes:notes,size:size,maxContext:limit.map{min($0,1048576)},
-                          capabilities:Catalog.features(capabilities),modelFormat:format=="gguf" ? "GGUF":"MLX")
+                          capabilities:Catalog.features(capabilities),reasoningLevels:levels,
+                          defaultReasoningLevel:sources.lazy.compactMap{Catalog.defaultReasoningLevel($0,levels:levels)}.first,
+                          modelFormat:format=="gguf" ? "GGUF":"MLX")
         // Only the validated target describes the model. The draft may have its own precision.
         if format=="mlx-affine",let config {
             model.detectTags(config)
@@ -1684,6 +1829,7 @@ enum MLXRuntime {
     struct Architecture:Hashable {
         let type:String
         var classes:[String]=[]
+        var vision=false
         // Only the top-level architecture identifies a standalone draft, never a DFlash badge.
         var draftOnly:Bool {
             classes.isEmpty ? type.lowercased()=="dflash":classes.allSatisfy{$0.lowercased().hasSuffix("draftmodel")}
@@ -1695,9 +1841,19 @@ enum MLXRuntime {
         return config["architectures"] as? [String] ?? []
     }
 
+    // Text-only repacks often retain the upstream vision_config but omit preprocessing files.
+    private static func visionEnabled(in folder:URL,config:Object)->Bool {
+        guard Catalog.features(config)?.contains("视觉")==true else{return false}
+        return ["preprocessor_config.json","processor_config.json"].contains {
+            let file=folder.appendingPathComponent($0).resolvingSymlinksInPath()
+            // A native processor can coexist with an auto_map hint. Do not import checkpoint code.
+            return Catalog.localItem(file) && dict(file)?.isEmpty==false
+        }
+    }
+
     private typealias Launcher=(file:URL,root:URL)
-    private static func server(in bin:URL)->Launcher? {
-        let file=bin.appendingPathComponent("mlx_lm.server")
+    private static func server(in bin:URL,vision:Bool)->Launcher? {
+        let file=bin.appendingPathComponent(vision ? "mlx_vlm.server":"mlx_lm.server")
         guard let root=launcherRoot(file) else{return nil}
         return (file,root)
     }
@@ -1724,14 +1880,14 @@ enum MLXRuntime {
         return file.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
     }
 
-    private static func virtualServer(in root:URL)->Launcher? {
+    private static func virtualServer(in root:URL,vision:Bool=false)->Launcher? {
         guard fm.isReadableFile(atPath:root.appendingPathComponent("pyvenv.cfg").path) else{return nil}
-        return server(in:root.appendingPathComponent("bin"))
+        return server(in:root.appendingPathComponent("bin"),vision:vision)
     }
 
     // Only a user-selected project may supply a .venv. Never look beside downloaded weights.
     static func projectEnvironment(in folder:URL)->URL? {
-        [folder,folder.appendingPathComponent(".venv"),folder.appendingPathComponent("venv")].first{virtualServer(in:$0) != nil}
+        [folder,folder.appendingPathComponent(".venv"),folder.appendingPathComponent("venv")].first{virtualServer(in:$0) != nil || virtualServer(in:$0,vision:true) != nil}
     }
 
     static func serverBins(_ env:[String:String],_ userHome:URL)->[URL] {
@@ -1746,6 +1902,7 @@ enum MLXRuntime {
         let path=(env["PATH"] ?? "").split(separator:":").filter{$0.hasPrefix("/")}.map{URL(fileURLWithPath:String($0))}
         let shortcuts=[directory("PIPX_BIN_DIR")].compactMap{$0}
         var bins=active + shortcuts + [bin,tools.appendingPathComponent("mlx-lm/bin"),tools.appendingPathComponent("mlx_lm/bin"),
+            tools.appendingPathComponent("mlx-vlm/bin"),tools.appendingPathComponent("mlx_vlm/bin"),
             data.appendingPathComponent("pipx/venvs/mlx-lm/bin"),userHome.appendingPathComponent(".local/bin"),userHome.appendingPathComponent(".lmstudio/bin"),
             URL(fileURLWithPath:"/opt/homebrew/bin"),URL(fileURLWithPath:"/usr/local/bin")] + path
         // Finder does not inherit an activated shell. Limit discovery to managed install roots,
@@ -1798,7 +1955,7 @@ enum MLXRuntime {
         }
         return [:]
     }
-    private static func modules(in root:URL,matching types:Set<Architecture>)->Set<Architecture> {
+    private static func modules(in root:URL,matching types:Set<Architecture>,vision:Bool)->Set<Architecture> {
         var names=Set<Architecture>()
         let lib=root.appendingPathComponent("lib")
         var sites=[lib.appendingPathComponent("python/site-packages")]
@@ -1806,7 +1963,7 @@ enum MLXRuntime {
             sites.append(lib.appendingPathComponent(name+"/site-packages"))
         }
         for site in sites {
-            let package=site.appendingPathComponent("mlx_lm")
+            let package=site.appendingPathComponent(vision ? "mlx_vlm":"mlx_lm")
             let folder=package.appendingPathComponent("models")
             guard let files=try? fm.contentsOfDirectory(atPath:folder.path) else{continue}
             let aliases=moduleNames(in:package,matching:types)
@@ -1835,18 +1992,22 @@ enum MLXRuntime {
                         environment:[String:String]=ProcessInfo.processInfo.environment,userHome:URL=home)->[Architecture:URL] {
         var result=[Architecture:URL]()
         guard !types.isEmpty else{return result}
-        var checked=Set<String>()
-        func match(_ launcher:Launcher) {
-            guard checked.insert(launcher.root.resolvingSymlinksInPath().path).inserted else{return}
-            for name in modules(in:launcher.root,matching:types) where result[name]==nil {result[name]=launcher.file}
-        }
-        if let preferredEnvironment,preferredEnvironment.hasPrefix("/"),
-           let file=virtualServer(in:URL(fileURLWithPath:preferredEnvironment,isDirectory:true)) {match(file)}
-        if result.count<types.count {
-            for bin in serverBins(environment,userHome) {
+        let bins=serverBins(environment,userHome)
+        for vision in [true,false] {
+            let pending=Set(types.filter{result[$0]==nil && (!vision || $0.vision)})
+            guard !pending.isEmpty else{continue}
+            let target=result.count + pending.count
+            var checked=Set<String>()
+            func match(_ launcher:Launcher) {
+                guard checked.insert(launcher.root.resolvingSymlinksInPath().path).inserted else{return}
+                for name in modules(in:launcher.root,matching:pending,vision:vision) where result[name]==nil {result[name]=launcher.file}
+            }
+            if let preferredEnvironment,preferredEnvironment.hasPrefix("/"),
+               let file=virtualServer(in:URL(fileURLWithPath:preferredEnvironment,isDirectory:true),vision:vision) {match(file)}
+            for bin in bins {
                 if Task.isCancelled {return [:]}
-                if let file=server(in:bin) {match(file)}
-                if result.count==types.count {break}
+                if result.count==target {break}
+                if let file=server(in:bin,vision:vision) {match(file)}
             }
         }
         return result
@@ -1925,7 +2086,9 @@ enum MLXRuntime {
     static func validatedSize(in folder:URL,config:Object,headers:Catalog.SwitchHeaders?=nil)throws->Int64 {
         try validatedLayout(in:folder,config:config,headers:headers).size
     }
-    static func validatedLayout(in folder:URL,config:Object,headers:Catalog.SwitchHeaders?)throws->(size:Int64,plain:Bool) {
+    private static let imageComponents:Set<Substring>=["visual","vision","vision_model","vision_tower","vision_encoder",
+        "vision_transformer","image_encoder","image_tower","vision_backbone","vpm","vit","img_encoder","image_model"]
+    static func validatedLayout(in folder:URL,config:Object,headers:Catalog.SwitchHeaders?)throws->(size:Int64,plain:Bool,vision:Bool) {
         guard let type=config["model_type"] as? String,
               type.range(of:#"\A[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}\z"#,options:.regularExpression) != nil else {
             throw Issue("无法读取 MLX 配置 请检查模型目录")
@@ -1964,6 +2127,9 @@ enum MLXRuntime {
         }
         guard !shards.isEmpty else{throw Issue("缺少 MLX 权重，请检查模型目录。")}
         var total:Int64=0,indexed=0,plain=true
+        // Reuse the validated shard headers. Text-only repacks often retain the original vision_config.
+        let checkVision=config["vision_config"] is Object || (config["thinker_config"] as? Object)?["vision_config"] is Object
+        var tower=false
         var packedKeys=Set<String>()
         for shard in shards {
             try Task.checkCancellation()
@@ -1972,6 +2138,7 @@ enum MLXRuntime {
                   let shardInfo=tensorInfo(in:folder.appendingPathComponent(shard),bytes:bytes,headers:headers),!shardInfo.names.isEmpty else{throw invalid}
             plain = plain && shardInfo.plain
             for key in shardInfo.names {
+                if checkVision && !tower && key.split(separator:".").contains(where:imageComponents.contains) {tower=true}
                 if let expected=map?[key] {
                     guard expected==shard else{throw invalid}
                     indexed+=1
@@ -1998,7 +2165,7 @@ enum MLXRuntime {
             default:throw incompatible
             }
         }
-        return (total,plain && packedKeys.isEmpty)
+        return (total,plain && packedKeys.isEmpty,tower && visionEnabled(in:folder,config:config))
     }
 
     static func resolve(_ model:LocalModel,preferredEnvironment:String?=nil,
@@ -2009,11 +2176,14 @@ enum MLXRuntime {
               let type=config["model_type"] as? String else {
             throw Issue("无法读取 MLX 配置，请检查模型目录。")
         }
-        _=try validatedSize(in:folder,config:config,headers:headers)
-        let architecture=Architecture(type:type,classes:classes(config))
+        let layout=try validatedLayout(in:folder,config:config,headers:headers)
+        let architecture=Architecture(type:type,classes:classes(config),vision:layout.vision)
         guard let engine=engines(for:[architecture],preferredEnvironment:preferredEnvironment,
                                  environment:environment,userHome:userHome)[architecture] else {
             throw Issue("未找到支持此架构的 MLX 引擎。")
+        }
+        if model.engineLabel == .vlm,engine.lastPathComponent != "mlx_vlm.server" {
+            throw Issue("未找到匹配的 MLX-VLM 引擎 请刷新列表")
         }
         return engine
     }

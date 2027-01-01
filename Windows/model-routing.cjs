@@ -1,9 +1,10 @@
 'use strict';
 
 const images=require('./images.cjs');
-const {OL,LIVE,LM,GG,API,managed,apiLabels,rules,validLimit,nameQuant}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,GG,API,managed,apiLabels,rules,validLimit,nameQuant,reasoningOrder}=require('./model-metadata.cjs');
 const {displayTitle,featureLabels,capabilityLabel}=require('./model-display.js').createModelDisplay(rules);
-const {ollamaAlternate}=require('./ports.cjs');
+const {ollamaAlternate,valid}=require('./ports.cjs');
+const {RequestError}=require('./scheduler.cjs');
 
 class Invalid extends Error {}
 function requireValid(ok) {if (!ok) throw new Invalid();}
@@ -86,6 +87,26 @@ function contextDemand(route,body) {
     return {needed:Math.max(floor,Math.ceil(input/3)+(validLimit(output)?output:0)),continuation};
 }
 
+// Resolve explicit strengths only after media, tools and context. A stale
+// Agent catalog must not turn a light request into an expensive default.
+function checkEffort(levels,effort) {
+    if (effort && levels.length && !levels.includes(effort))
+        throw new RequestError(422,'当前可用模型不支持此思考档位 请刷新模型列表或省略档位');
+}
+function pinned(item,effort) {
+    if (item && effort) checkEffort(declaredStrengths(item),effort);
+    return item;
+}
+function reasoningCandidates(choices,{enabled,effort}) {
+    if (!enabled) return choices;
+    const capable=choices.filter(thinking);
+    if (effort) {
+        const exact=capable.filter(m=>m.reasoningLevels?.includes(effort));
+        if (exact.length) return exact;
+        for (const item of capable) checkEffort(declaredStrengths(item),effort);
+    }
+    return capable.length ? capable:choices;
+}
 function adaptiveChoice(state,choices,demand,low,excludedID,reason) {
     if (demand) {
         const fit=[],possible=[];
@@ -101,9 +122,9 @@ function adaptiveChoice(state,choices,demand,low,excludedID,reason) {
         // for long requests, without displacing a live service on short ones.
         if (fit.length && demand.needed>8192) choices=fit;
         else if (possible.length) choices=possible;
-        else return excludedID===undefined ? preferred(state,choices):undefined;
+        else return excludedID===undefined ? pinned(preferred(state,choices),reason.effort):undefined;
     }
-    if (reason && choices.some(thinking)) choices=choices.filter(thinking);
+    choices=reasoningCandidates(choices,reason);
     if (excludedID!==undefined) choices=choices.filter(m=>m.id!==excludedID);
     const first=preferred(state,choices);
     if (choices.length<2 || demand?.continuation) return first;
@@ -129,7 +150,14 @@ const supports=(m,label)=>!images.enabled(m) && Array.isArray(m.capabilities) &&
 const unreportedInputs=m=>!['文本','视觉','音频','视频'].some(label=>supports(m,label));
 const vision=m=>supports(m,'视觉');
 const toolModel=m=>supports(m,'工具');
-const thinking=m=>supports(m,'思考');
+// Older Strata Qwen4 endpoints accept effort but omit it from /v1/models.
+// This is a wire default only. Never invent slider positions from a name.
+const strataQwen=m=>m.reasoningLevels===undefined &&
+    (m.backend==='Strata' || m.apiEngine==='strata' || m.owner==='strata') &&
+    /(?:^|[^a-z0-9])qwen[-_ ]?4(?:$|[^a-z0-9])/i.test(m.name);
+const thinking=m=>!images.enabled(m) && (Array.isArray(m.reasoningLevels)
+    ? m.reasoningLevels.some(value=>value!=='none' && reasoningOrder.includes(value))
+    : supports(m,'思考') || strataQwen(m));
 const toolOutput=type=>type==='function_call_output' || type==='custom_tool_call_output';
 const hasObjects=items=>Array.isArray(items) && items.some(v=>v && typeof v==='object' && !Array.isArray(v));
 function usesTools(body) {
@@ -148,15 +176,89 @@ function usesTools(body) {
         (m?.role==='assistant' && (hasObjects(m.tool_calls) ||
             typeof m.function_call?.name==='string' && m.function_call.name.length>0)));
 }
-function usesReasoning(body) {
-    const template=body.chat_template_kwargs;
+const budgetKeys=['reasoning_budget_tokens','thinking_token_budget','thinking_budget','thinking_budget_tokens'];
+const strengthOrder=reasoningOrder.filter(level=>level!=='none' && level!=='on');
+function explicitReasoning(body) {
+    return ['think','thinking','enable_thinking','reasoning_effort',...budgetKeys].some(k=>body[k]!=null) ||
+        body.reasoning?.effort!=null || body.reasoning?.enabled!=null || body.reasoning?.budget_tokens!=null ||
+        body.chat_template_kwargs?.enable_thinking!=null || body.chat_template_kwargs?.reasoning_effort!=null;
+}
+function declaredStrengths(item) {
+    if (images.enabled(item) || !Array.isArray(item?.reasoningLevels)) return [];
+    return strengthOrder.filter(level=>item.reasoningLevels.includes(level));
+}
+function effortOptions(item) {
+    const levels=declaredStrengths(item);
+    return levels.length>=2 ? levels:[];
+}
+function preferredStrength(item,levels,choice) {
+    return [choice,item.defaultReasoningLevel,'high','medium'].find(value=>levels.includes(value)) ?? levels.at(-1);
+}
+function requestedEffort(body,levels=strengthOrder) {
+    for (const value of [body.reasoning_effort,body.reasoning?.effort,body.think,body.chat_template_kwargs?.reasoning_effort]) {
+        if (typeof value==='string' && levels.includes(value.toLowerCase())) return value.toLowerCase();
+    }
+}
+function applyReasoning(body,item,route,choice,one=false) {
+    const native=route==='/api/chat' || route==='/api/generate';
+    if ((!native && route!=='/v1/responses' && route!=='/v1/chat/completions') || !thinking(item)) return;
+    const levels=declaredStrengths(item);
+    // Wake can replace stale catalog levels with the engine's actual scale.
+    if (one) checkEffort(levels,requestedEffort(body));
+    const requested=requestedEffort(body,strataQwen(item) ? strengthOrder:levels);
+    // Clients use several spellings. Strip contradictory switches only on a
+    // reasoning model, preserving positive budgets, summaries and other options.
+    const template=body.chat_template_kwargs,reasoning=body.reasoning;
+    const templateLevel=template?.reasoning_effort!=null;
+    delete body.reasoning_effort;
+    if (body.think!=null) body.think=true;
+    if (body.enable_thinking!=null) body.enable_thinking=true;
+    if (body.thinking && typeof body.thinking==='object') {
+        if (body.thinking.enabled!=null) body.thinking.enabled=true;
+        if (body.thinking.type!=null && body.thinking.type!=='adaptive') body.thinking.type='enabled';
+    } else if (body.thinking!=null) body.thinking=true;
+    for (const option of [body.thinking,reasoning]) {
+        if (option && typeof option==='object' && !validLimit(option.budget_tokens)) delete option.budget_tokens;
+    }
+    for (const key of budgetKeys) if (!validLimit(body[key])) delete body[key];
+    if (template && typeof template==='object') {
+        delete template.reasoning_effort;
+        if (template.enable_thinking!=null) template.enable_thinking=true;
+        if (!Object.keys(template).length) delete body.chat_template_kwargs;
+    }
+    if (reasoning && typeof reasoning==='object') {
+        delete reasoning.effort;
+        if (reasoning.enabled!=null) reasoning.enabled=true;
+        if (!Object.keys(reasoning).length) delete body.reasoning;
+    } else if (reasoning!==true) delete body.reasoning;
+    const effort=requested ?? preferredStrength(item,levels,choice) ?? (strataQwen(item) ? 'high':undefined);
+    if (native) body.think=effort ?? true;
+    else if (!effort) body.chat_template_kwargs={...body.chat_template_kwargs,enable_thinking:true};
+    else {
+        if (route==='/v1/responses') body.reasoning={...body.reasoning,effort};
+        else body.reasoning_effort=effort;
+        // MLX renders the prompt from template kwargs. An Ollama MLX badge alone is not an MLX server.
+        if (templateLevel || item.backend===API && /^mlx(?:[-_.]v?lm)?$/i.test(item.apiEngine || item.owner))
+            body.chat_template_kwargs={...body.chat_template_kwargs,reasoning_effort:effort,enable_thinking:true};
+    }
+    // Only an explicit, accepted, adjustable level can change a saved choice.
+    if (levels.length>1) return requested;
+}
+function reasoningRequest(body) {
+    const effort=requestedEffort(body);
+    return {effort,enabled:usesReasoning(body,effort)};
+}
+function usesReasoning(body,level=requestedEffort(body)) {
+    if (level) return true;
+    const template=body.chat_template_kwargs,thinking=body.thinking;
     const effort=body.reasoning_effort ?? body.reasoning?.effort ?? body.think ??
         body.enable_thinking ?? template?.enable_thinking ?? template?.reasoning_effort;
-    if (effort!=null) return effort===true || ['minimal','low','medium','high','xhigh'].includes(effort);
-    if (typeof body.thinking?.type==='string') return ['enabled','adaptive'].includes(body.thinking.type);
-    const flag=body.thinking ?? body.reasoning?.enabled;
+    if (effort!=null) return effort===true || typeof effort==='string' && strengthOrder.includes(effort.toLowerCase());
+    if (typeof thinking?.type==='string') return ['enabled','adaptive'].includes(thinking.type);
+    const flag=(thinking && typeof thinking==='object' && !Array.isArray(thinking) ? thinking.enabled:thinking) ?? body.reasoning?.enabled;
     if (flag!=null) return flag===true;
-    return validLimit(body.reasoning_budget_tokens ?? body.thinking_token_budget ?? body.thinking_budget ?? body.thinking_budget_tokens);
+    return validLimit(body.reasoning_budget_tokens ?? body.thinking_token_budget ?? body.thinking_budget ??
+        body.thinking_budget_tokens ?? thinking?.budget_tokens ?? body.reasoning?.budget_tokens);
 }
 const nonempty=v=>typeof v==='string' && /\S/u.test(v);
 // An inline media header alone must not trigger a model switch.
@@ -303,24 +405,37 @@ function modelInfo(id,choices,chat,remote=false,agent=false) {
     const image_edit=pictures.length>0,image_generation=pictures.some(m=>m.imageMode!=='edit');
     const tools=choices.some(toolModel);
     const input=['text'],output=chat ? ['text']:[];
-    if (video || image_edit || !remote && choices.some(vision)) input.push('image');
-    if (agent && choices.some(m=>supports(m,'音频'))) input.push('audio');
-    if (agent && choices.some(m=>supports(m,'视频'))) input.push('video');
+    if (video || image_edit || choices.some(vision)) input.push('image');
+    if (choices.some(m=>supports(m,'音频'))) input.push('audio');
+    if (choices.some(m=>supports(m,'视频'))) input.push('video');
     if (image_edit) output.push('image');
     if (video) output.push('video');
     const architecture={input_modalities:input,output_modalities:output};
-    return {id,object:'model',created:0,owned_by:remote ? 'local':'glimmer',...architecture,
+    // One can switch engines after discovery. Only advertise shared named levels.
+    const thinkers=choices.filter(thinking);
+    const levels=declaredStrengths(thinkers[0]).filter(level=>thinkers.every(m=>m.reasoningLevels?.includes(level)));
+    return {id,...(levels.length && {reasoning_levels:levels}),object:'model',created:0,owned_by:remote ? 'local':'glimmer',...architecture,
         architecture,supported_parameters:tools ? ['tools']:[],capabilities:{input,output,tools,image_generation,image_edit,
-            ...(video && {video_generation:true})}};
+            ...(video && {video_generation:true}),...(agent && {chat_vision:choices.some(vision)}),
+            ...(agent && chat && {pdf_text:true}),...(agent && thinkers.length && {reasoning:true})}};
 }
 // Badges may originate in a private engine's free-form metadata. Publish
 // only recognized formats, engines and variant/quantization labels.
 const agentLabels=new Set(featureLabels([OL,LIVE,LM,GG,API,...managed,...apiLabels.values(),
     'Diffusers','SD.cpp','SAFETENSORS','ONNX','MLX','DFlash2',...(rules.variantBadges || []).map(([label])=>label),
     ...rules.ggufTypes.filter(Boolean)]));
+// Keep path-shaped and private engine IDs callable locally but out of client discovery.
+function privateAgentValue(value) {
+    return value.includes('://') || value.includes('\\') ||
+        /^(?:[a-z]:\/|file:|https?:|data:|localhost:|\/|~\/|(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:[:/]|$))|(?:^|\/)\.\.(?:\/|$)|:[^ ]*@/i.test(value);
+}
+function agentModelID(id) {
+    return Buffer.byteLength(id)<=256 && !privateAgentValue(id) && !['__proto__','prototype','constructor'].includes(id) &&
+        /^(?:(?:hf\.co\/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.-]*\/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.:+@ -]*$/u.test(id);
+}
 function agentVariant(m,id,ambiguous) {
     const title=displayTitle(m),output=modality(m);
-    const name=!title || /^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//i.test(title) ? id:title;
+    const name=!title || privateAgentValue(title) || typeof m.modelName==='string' && privateAgentValue(m.modelName) ? id:title;
     const features=featureLabels([m.backend,...(m.badges || [])].filter(v=>typeof v==='string'))
         .filter(v=>agentLabels.has(v) || nameQuant(v)?.toUpperCase()===v);
     return {name,output,features,...(ambiguous.has(routeKey(m)) ? {requires_selection:true}:{selector:output+'_model'})};
@@ -341,9 +456,32 @@ function localCatalog(state,native=false,requested,{agent=false}={}) {
             info.variants=variants.sort((a,b)=>info.output_modalities.indexOf(a.output)-info.output_modalities.indexOf(b.output));
             info.name=variants[0].name;
         }
-        info.capabilities.chat_vision=items.some(vision);
-        if (items.some(thinking)) info.capabilities.reasoning=true;
-        if (id!==alias && validLimit(text?.maxContext)) info.max_context=text.maxContext;
+        if (text) {
+            // Keep the hardware maximum separate from the configured or running context.
+            const limits=items.filter(m=>!images.enabled(m)).map(m=>{
+                const value=state.contextLimit ? state.contextLimit(m):m.maxContext;
+                return validLimit(m.maxContext) && validLimit(value) ? Math.min(m.maxContext,value):value;
+            });
+            if (limits.every(validLimit)) info.context_length=limits.reduce((a,b)=>Math.min(a,b));
+            if (id!==alias && validLimit(text.maxContext)) info.max_context=text.maxContext;
+            if (info.reasoning_levels) {
+                const thinker=items.find(thinking);
+                const choice=preferredStrength(thinker,declaredStrengths(thinker),state.reasoningChoice?.(thinker));
+                if (info.reasoning_levels.includes(choice)) info.reasoning_effort=choice;
+            }
+        }
+        if (id!==alias) {
+            if (privateAgentValue(id)) info.agent_eligible=false;
+            for (const item of items.filter(images.enabled)) {
+                const defaults=state.mediaDefaults?.(item);
+                if (images.video(item)) {
+                    info.video_parameters={...(defaults ?? images.savedOptions(undefined,item)),sizes:item.videoSizes ?? rules.videoSizes,max_reference_images:1};
+                } else if (item.imageMode) {
+                    const {size,steps}=images.options({size:defaults});
+                    info.image_parameters={size,steps,supports_strength:item.imageMode==='strength',max_reference_images:item.imageLimit ?? 1};
+                }
+            }
+        }
         return info;
     }
     // Agent detail queries and the One LAN listing need only one public row.
@@ -355,6 +493,104 @@ function localCatalog(state,native=false,requested,{agent=false}={}) {
     groups.delete(alias);
     const names=state.one ? [alias,...groups.keys()]:[...groups.keys(),alias];
     return names.map(id=>row(id,id===alias ? choices:groups.get(id)));
+}
+// Discovery is regenerated from the same authorized catalog used for routing.
+const discoveryPath='/v1/opencode/models',bootstrapPath='/v1/opencode.json';
+const groupID='glimmer-windows',groupName='Glimmer · Windows';
+function agentConnection(data,port) {
+    const one=data.find(m=>m.id===alias),model=one || data[0],caps=model?.capabilities;
+    const routes={};
+    const route=(path,selector)=>one ? {path,selector}:{path};
+    if (model?.output_modalities.includes('text')) routes.chat=route('/chat/completions','text_model');
+    if (caps?.image_generation) routes.image_generation=route('/images/generations','image_model');
+    if (caps?.image_edit) routes.image_edit=route('/images/edits','image_model');
+    if (caps?.video_generation) routes.video_generation=route('/videos/generations','video_model');
+    return {provider_id:'glimmer',provider_name:groupName,platform:'Windows',
+        base_url:'http://127.0.0.1:'+port+'/v1',protocol:'openai-compatible',authentication:'none',
+        group_id:groupID,group_by:'base_url',opencode:{config:bootstrapPath,discovery:discoveryPath},...(one && {unified_model:alias}),routes};
+}
+// Only the live loopback listener and routable IDs belong on the clipboard.
+function agentConnectionText(port,state) {
+    if (!valid(port) || !state?.selected) return;
+    const data=localCatalog(state);
+    const {base_url:base,routes}=agentConnection(data,port);
+    if (!Object.keys(routes).length) return;
+    const path=require('node:path'),fs=require('node:fs');
+    const file=path.join(__dirname,'AgentHelper.txt');
+    let setup;
+    try {setup=fs.readFileSync(fs.existsSync(file)?file:path.join(__dirname,'../Resources/AgentHelper.txt'),'utf8').trim();}
+    catch {return;}
+    if (!setup) return;
+    const lines=[setup,'',
+        '分组  '+groupName+'（'+groupID+'）',
+        '本机 API  '+base+'（OpenAI 兼容）',
+        '认证  无需密钥，客户端必填时使用 glimmer',
+        '统一模型 ID  '+alias,
+        '实时模型清单  GET '+base+'/models'
+    ];
+    for (const [key,label] of [['chat','对话'],['image_generation','生图'],['image_edit','编辑图片'],['video_generation','生成视频']])
+        if (routes[key]) lines.push(label+'  POST '+base+routes[key].path);
+    if (routes.chat) lines.push('Codex  POST '+base+'/responses（仅在引擎支持 Responses 时使用独立提供商和配置，不替换登录账号）');
+    if (routes.chat || routes.image_generation) lines.push('OpenCode 分组配置  GET http://127.0.0.1:'+port+bootstrapPath+'（支持时合并 providers，保留 discovery 和图片条目）');
+    const ids={};
+    let budget=2048;
+    for (const {id,output_modalities} of data) {
+        if (id===alias) continue;
+        // Omit the snapshot rather than present a partial list or paste untrusted free text.
+        const bytes=Buffer.byteLength(id);
+        budget-=output_modalities.length*(bytes+3);
+        if (budget<0 || !agentModelID(id)) {
+            budget=-1;
+            break;
+        }
+        for (const mode of output_modalities) (ids[mode]??=[]).push(id);
+    }
+    const snapshot=JSON.stringify(ids);
+    if (budget>=0 && Object.keys(ids).length && Buffer.byteLength(snapshot)<=2048) lines.push('各输出类型的模型 ID  '+snapshot);
+    else lines.push('模型 ID 清单已省略，请读取实时模型清单。');
+    return lines.join('\n');
+}
+function openCodeConfig(port,state) {
+    const provider={name:groupName,package:'@opencode/ai/providers/openai-compatible',
+        settings:{baseURL:'http://127.0.0.1:'+port+'/v1',apiKey:'glimmer'},
+        discovery:{format:'openrouter',path:discoveryPath}};
+    // Keep one upstream ID for port matching. Named image tools pin the engine in the body.
+    const rows=state ? localCatalog(state,false,undefined,{agent:true}):[];
+    const one=rows.find(row=>row.id===alias);
+    if (one?.capabilities.image_generation) {
+        const reserved=new Set(rows.map(row=>row.id));
+        const used=new Set(rows.filter(row=>row.output_modalities.includes('text')).map(row=>row.id));
+        provider.models={};
+        function add(row,id) {
+            const base=id ?? 'Glimmer One Image';
+            let key=base;
+            for (let n=1;used.has(key) || (key!==base && reserved.has(key));n++) key=base+(n===1?' Image':' Image '+n);
+            used.add(key);
+            provider.models[key]={type:'image',modelID:alias,
+                package:'@opencode/ai/providers/openai-compatible/images',settings:{apiKey:'glimmer'},
+                capabilities:{tools:false,input:row.capabilities.image_edit?['text','image']:['text'],output:['image']},
+                ...(id && {body:{image_model:id}})};
+        }
+        add(one);
+        for (const row of rows) {
+            const {id}=row;
+            if (!row.capabilities.image_generation || !row.variants?.some(v=>v.selector==='image_model') || !agentModelID(id)) continue;
+            add(row,id);
+        }
+    }
+    return {$schema:'https://opencode.ai/config.json',providers:{[groupID]:provider}};
+}
+function openCodeRows(rows) {
+    return rows.filter(r=>r.output_modalities.includes('text') && !privateAgentValue(r.id)).map(r=>{
+        const caps=r.capabilities,params=[];
+        if (caps.tools) params.push('tools','tool_choice');
+        if (caps.reasoning) params.push('reasoning');
+        const input=r.input_modalities.filter(m=>m!=='image' || caps.chat_vision);
+        input.push('file');
+        return {id:r.id,name:r.name || r.id,architecture:{input_modalities:input,output_modalities:['text']},
+            ...(caps.reasoning && {reasoning:{supported_efforts:r.reasoning_levels ?? []}}),
+            supported_parameters:params,...(r.context_length && {context_length:r.context_length})};
+    });
 }
 function namedImage(models,id) {
     if (typeof id!=='string' || !id.trim() || id===alias) throw new Invalid();
@@ -399,7 +635,7 @@ function localTarget(state,route,body,excludedID,owner,queued) {
         if (!selected || matches.length!==1 || selected.name===name && compatible(selected) && selected!==matches[0]) return;
         const item=matches[0];
         if (chatInputs(route,body).some(label=>!supports(item,label)) && !unreportedInputs(item)) return;
-        return item;
+        return pinned(item,requestedEffort(body));
     }
     if (Object.hasOwn(body,hint)) {
         requireValid(image);
@@ -421,7 +657,8 @@ function localTarget(state,route,body,excludedID,owner,queued) {
             return (body.strength===undefined || m.imageMode==='strength') &&
                 (!Array.isArray(body.images) || body.images.length<=m.imageLimit);
         };
-        const inputs=image ? []:chatInputs(route,body),tools=!image && usesTools(body),reason=!image && usesReasoning(body);
+        const inputs=image ? []:chatInputs(route,body),tools=!image && usesTools(body);
+        const reason=image ? {}:reasoningRequest(body);
         const supportsInputs=m=>inputs.every(label=>supports(m,label));
         const adaptive=id===alias && route!=='/api/show' && (image || mayWake(route,body));
         if (!adaptive && excludedID!==undefined) return;
@@ -435,14 +672,15 @@ function localTarget(state,route,body,excludedID,owner,queued) {
             if (!original || !supportsInputs(original) && !unreportedInputs(original)) return;
             const limit=state.contextLimit?.(original) ?? original.maxContext;
             if (validLimit(limit) && demand?.needed>limit) return;
-            return original;
+            return pinned(original,reason.effort);
         }
         const low=adaptive && state.lowMemory?.();
         // Keep an admitted target if it still fits, even after another stream switched models.
         if (queued && !localChoices(state,native).includes(queued)) return;
         const preferredItem=queued ?? (excludedID===undefined ? selected:undefined);
         if (preferredItem && accepts(preferredItem) && supportsInputs(preferredItem) &&
-            (!tools || toolModel(preferredItem)) && (!reason || thinking(preferredItem))) {
+            (!tools || toolModel(preferredItem)) && (!reason.enabled || thinking(preferredItem)) &&
+            (!reason.effort || preferredItem.reasoningLevels?.includes(reason.effort))) {
             if (!adaptive) return preferredItem;
             const limit=state.contextLimit?.(preferredItem) ?? preferredItem.maxContext;
             const fits=!demand || demand.needed<=(validLimit(limit) ? limit:8192);
@@ -457,8 +695,7 @@ function localTarget(state,route,body,excludedID,owner,queued) {
         // Keep input and tool constraints ahead of an optional reasoning preference.
         if (tools && candidates.some(toolModel)) candidates=candidates.filter(toolModel);
         if (adaptive) return adaptiveChoice(state,candidates,demand,low,excludedID,reason);
-        if (reason && candidates.some(thinking)) candidates=candidates.filter(thinking);
-        return preferred(state,candidates);
+        return preferred(state,reasoningCandidates(candidates,reason));
     }
     if (id===undefined) {
         if (one) return;
@@ -481,4 +718,6 @@ function localTarget(state,route,body,excludedID,owner,queued) {
     if (alternate) return localChoices(state,native).find(m=>ollama(m) && m.name===alternate);
 }
 
-module.exports={alias,ollama,vision,modelInfo,localCatalog,localTarget,matchesSource,mayWake,usesReasoning,Invalid,requireValid};
+module.exports={agentConnection,agentConnectionText,bootstrapPath,chatInputs,supports,effortOptions,preferredStrength,
+    applyReasoning,explicitReasoning,budgetKeys,reasoningRequest,requestedEffort,openCodeConfig,openCodeRows,discoveryPath,
+    alias,ollama,vision,modelInfo,localCatalog,localTarget,matchesSource,mayWake,usesReasoning,Invalid,requireValid};

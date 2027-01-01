@@ -48,6 +48,27 @@ function replyMetrics(outer,inner) {
     };
 }
 
+// Media detail counts overlap the directional totals. Cache and reasoning are
+// subsets, not extra input or output channels. Keep numeric fields only.
+const mediaKeys=['text_tokens','image_tokens','audio_tokens','video_tokens'];
+function mediaTokens(previous,...sources) {
+    // Aliases in one event can be complementary. The inner response wins per channel.
+    let changes;
+    for (const details of sources) {
+        if (!details || typeof details!=='object') continue;
+        if (mediaKeys.some(k=>details[k]!=null && !valid(details[k]))) continue;
+        for (const k of mediaKeys) {
+            if (details[k]==null) continue;
+            changes??={};
+            changes[k]??=details[k];
+        }
+    }
+    if (!changes) return;
+    const counts={...previous,...changes};
+    counts.total=mediaKeys.reduce((sum,k)=>sum+(counts[k] ?? 0),0);
+    if (valid(counts.total)) return counts;
+}
+
 // Keep the most advanced other sample until an explicit count or total disambiguates the two.
 function retainPrior(active,saved,incoming) {
     return active!=null && active!==incoming && (saved===incoming || active>=(saved ?? 0));
@@ -92,7 +113,16 @@ class ReplyUsage {
         }
         const t=this.matchingBreakdown(prompt);
         if (prompt==null && t) prompt=t.input+t.cache;
-        const output=this.output ?? t?.output;
+        let output=this.output ?? t?.output;
+        // Apply these last, so even a late partial breakdown cannot replace a
+        // native count. Conflicting breakdowns leave the total unassigned.
+        if (this.mediaInput || this.mediaOutput) {
+            const inputCount=prompt ?? this.mediaInput?.total,outputCount=output ?? this.mediaOutput?.total;
+            if (this.total==null || (inputCount ?? 0)+(outputCount ?? 0)<=this.total) {
+                prompt=inputCount;
+                output=outputCount;
+            }
+        }
         if (prompt==null && output==null && this.total==null) return null;
         const cached=this.cacheHits(prompt);
         const cache=prompt!=null && cached<=prompt ? cached:(t?.cache ?? 0);
@@ -123,7 +153,17 @@ class ReplyUsage {
             this.first??=now;
             this.last=now;
         }
-        const usage=replyMetrics(obj?.usage,obj?.response?.usage);
+        const outer=obj?.usage,inner=obj?.response?.usage;
+        const usage=replyMetrics(outer,inner);
+        let media=false;
+        if (usage) {
+            const inputCount=mediaTokens(this.mediaInput,inner?.prompt_tokens_details,inner?.input_tokens_details,
+                outer?.prompt_tokens_details,outer?.input_tokens_details);
+            const outputCount=mediaTokens(this.mediaOutput,inner?.completion_tokens_details,inner?.output_tokens_details,
+                outer?.completion_tokens_details,outer?.output_tokens_details);
+            if (inputCount) {this.mediaInput=inputCount;media=true;}
+            if (outputCount) {this.mediaOutput=outputCount;media=true;}
+        }
         if (usage?.estimated===true) this.estimated=true;
         const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
         const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
@@ -131,7 +171,7 @@ class ReplyUsage {
         const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,obj?.prompt_eval_cached_count];
         const hit=usage?.prompt_cache_hit_tokens,miss=usage?.prompt_cache_miss_tokens;
         const unconfirmed=this.output==null;
-        const explicit=prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || hit!==undefined || details.some(n=>n!==undefined);
+        const explicit=media || prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || hit!==undefined || details.some(n=>n!==undefined);
         if (explicit) {
             // A cache-only frame can precede the first prompt, but not carry across a revision.
             if (this.prompt!=null && prompt!=null && this.prompt!==prompt) {
@@ -170,7 +210,8 @@ class ReplyUsage {
                 this.breakdown=counts;
             } else if (predicted>=(this.nextBreakdown?.output ?? 0)) this.nextBreakdown=counts;
         }
-        const tokens=predicted ?? output, current=this.output ?? this.breakdown?.output;
+        const tokens=predicted ?? output;
+        const current=this.output ?? (this.mediaOutput ? this.counts?.output:this.breakdown?.output);
         if (current!=null && this.nextTiming?.tokens===current) {
             const prior=this.timing;
             this.timing=this.nextTiming;

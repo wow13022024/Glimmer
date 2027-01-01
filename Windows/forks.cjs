@@ -6,8 +6,8 @@ const path=require('node:path');
 const {randomBytes}=require('node:crypto');
 const {isDeepStrictEqual}=require('node:util');
 const {json,local,store,tensorHeader}=require('./engines.cjs');
-const {key,validLimit,cleanName}=require('./model-metadata.cjs');
-const {nativeHeader,profileQuant,headerQuant,mtpEnabled}=require('./strata.cjs');
+const {key,validLimit,cleanName,reasoningLevels,defaultReasoningLevel}=require('./model-metadata.cjs');
+const {nativeHeader,profileQuant,headerMetadata,mtpEnabled}=require('./strata.cjs');
 
 // The setup scripts install packages and download weights. Only run serve.server
 // in an existing installation, never a launcher found by the model scanner.
@@ -206,7 +206,7 @@ async function check(root,cfg,plans,ggufHeader,active,target) {
     }
     const seen=new Set();
     // Tensor-pack indices can put an auxiliary file first. Only a direct model identifies the main weight.
-    let quant=profileQuant(cfg,direct.length ? file:undefined);
+    let quant=profileQuant(cfg,direct.length ? file:undefined),levels=reasoningLevels(cfg),defaultLevel;
     let total=0,budget=64*1024*1024;
     for (const part of data) {
         if (!active() || !local(part)) return;
@@ -217,10 +217,17 @@ async function check(root,cfg,plans,ggufHeader,active,target) {
         if (!plans.has(key(real))) plans.set(key(real),null);
         const bytes=await size(real);
         if (/\.(?:gguf|dfly2)$/i.test(part)) {
-            const inspect=!quant && direct.length && key(real)===primary;
+            const inspect=(!quant || !levels) && direct.length && key(real)===primary;
             const header=await ggufHeader(real,inspect ? undefined:24);
             if (!header) return;
-            if (inspect) quant=headerQuant(header,bytes,split ? Number(split[2]):1);
+            if (inspect) {
+                const metadata=headerMetadata(header,bytes,split ? Number(split[2]):1);
+                quant ??= metadata.ggufQuant;
+                if (!levels) {
+                    levels=metadata.reasoningLevels;
+                    defaultLevel=metadata.defaultReasoningLevel;
+                }
+            }
         } else if (/\.strata$/i.test(part)) {
             if (kind!=='strata-hy4' || !await nativeHeader(real,bytes)) return;
         } else if (/\.safetensors$/i.test(part)) {
@@ -235,7 +242,8 @@ async function check(root,cfg,plans,ggufHeader,active,target) {
     if (gpu.length && gpu.length<=16 && gpu.every(n=>Number.isInteger(n) && n>=0 && n<256)) config.gpu=cfg.gpu;
     for (const field of ['arch','layer_split','drafting','reasoning_effort'])
         if (typeof cfg[field]==='string' && /^[\w.,:+-]{1,80}$/.test(cfg[field])) config[field]=cfg[field];
-    const plan={...root,file,name,config,maxContext,port:cfg.port,vision,quant,size:total};
+    if (levels) defaultLevel=defaultReasoningLevel(cfg,levels) ?? defaultLevel;
+    const plan={...root,file,name,config,maxContext,port:cfg.port,vision,quant,reasoningLevels:levels,defaultReasoningLevel:defaultLevel,size:total};
     if (!flags.has('no-draft')) {
         const tags=[];
         if (flags.has('dflash') && !same(file,flags.get('dflash'))) tags.push('dflash');

@@ -278,56 +278,160 @@ function detectTags(m,info) {
 }
 
 // Inspect only the default and tool templates. Never execute user-supplied Jinja.
-function chatTemplate(value) {
+function chatTemplate(value,includeTools=true) {
     if (typeof value==='string') return value.trim() ? value:'';
     if (Array.isArray(value)) value=Object.fromEntries(value.slice(0,16)
         .filter(row=>typeof row?.name==='string').map(row=>[row.name,row.template]));
-    return [value?.default,value?.tool_use].filter(v=>typeof v==='string').join('\n').trim();
+    return [value?.default,includeTools && value?.tool_use].filter(v=>typeof v==='string').join('\n').trim();
+}
+function metadataTemplate(info) {
+    const text=chatTemplate(info.chat_template ?? info.model_info?.['tokenizer.chat_template'] ?? info['tokenizer.chat_template']);
+    let result='',offset=0;
+    for (let start=text.indexOf('{#');start>=0;start=text.indexOf('{#',offset)) {
+        result+=text.slice(offset,start);
+        const end=text.indexOf('#}',start+2);
+        if (end<0) return result;
+        offset=end+2;
+    }
+    return result+text.slice(offset);
+}
+const reasoningOrder=Object.freeze(['none','on','minimal','low','medium','high','xhigh','max']);
+function reasoningValue(value) {
+    if (typeof value==='boolean') return value ? 'on':'none';
+    if (typeof value!=='string') return;
+    const name=value.trim().toLowerCase();
+    return name==='off' ? 'none':name;
+}
+// undefined means the service omitted its capabilities. An explicit [] clears prior choices.
+function reasoningLevels(info) {
+    const caps=normalizedCapabilities(info);
+    if ([caps.reasoning,info.supports_reasoning,info.supports_thinking].some(v=>capabilityFlag(v)===false) ||
+        capabilityFlag(caps.reasoning)!==true && [caps.thinking,caps.reasoning_effort].some(v=>capabilityFlag(v)===false)) return [];
+    function ordered(values) {
+        const declared=new Set(values.slice(0,32).map(reasoningValue).filter(Boolean));
+        if (declared.size===1 && declared.has('none')) return [];
+        return reasoningOrder.filter(v=>declared.has(v));
+    }
+    // Ollama /api/show allows both booleans and names. [false] means unsupported.
+    if (Array.isArray(info.thinking?.values)) return ordered(info.thinking.values);
+    const fields=['supported_reasoning_efforts','reasoning_effort_levels','reasoning_levels','reasoning_efforts','reasoning_effort'];
+    const nested=['allowed_options','settings','levels','efforts','effort','values','options'];
+    for (const scope of [info,caps,info.model_info,info.text_config].filter(Boolean)) {
+        const reasoning=scope.reasoning ?? {};
+        if (capabilityFlag(reasoning.supported)===false) return [];
+        if (Array.isArray(reasoning.supported_efforts) && reasoning.supported_efforts.length &&
+            reasoning.supported_efforts.every(v=>typeof v==='string')) return ordered(reasoning.supported_efforts);
+        // Splash separates the off switch from prompt-distinct strengths.
+        if (Array.isArray(reasoning.efforts) && reasoning.efforts.every(v=>typeof v==='string') && reasoning.off===true) {
+            return reasoning.efforts.length ? ordered(['none',...reasoning.efforts]):['none','on'];
+        }
+        for (const value of [...fields.map(k=>scope[k]),...nested.map(k=>reasoning[k])]) {
+            const values=Array.isArray(value) ? value:value?.enum ?? value?.values ?? value?.levels;
+            if (Array.isArray(values) && values.every(v=>typeof v==='string')) {
+                return !values.length && reasoning.thinks===true ? ['on']:ordered(values);
+            }
+        }
+    }
+    // Match literal Jinja lists only, never execute a model's template.
+    const template=metadataTemplate(info);
+    const match=template.match(/\breasoning_effort\s+(?:not\s+)?in\s*[\[(]([^\])]{1,256})[\])]/);
+    if (match) {
+        const choices=match[1].split(',').map(v=>v.match(/^\s*['"]([A-Za-z]+)['"]\s*$/)?.[1]).filter(Boolean);
+        if (choices.length) return ordered(choices);
+    }
+    if (/\benable_thinking\b/.test(template) ||
+        Array.isArray(info.supported_parameters) && info.supported_parameters.includes('enable_thinking')) return ['none','on'];
+}
+function defaultReasoningLevel(info,levels=reasoningLevels(info)) {
+    if (!levels?.length) return;
+    function supported(raw) {
+        const level=reasoningValue(raw);
+        return levels.includes(level) ? level:undefined;
+    }
+    if (info.thinking?.default!==undefined) return supported(info.thinking.default);
+    for (const scope of [info,normalizedCapabilities(info),info.model_info,info.text_config].filter(Boolean)) {
+        const reasoning=scope.reasoning ?? {};
+        for (const value of [scope.default_reasoning_effort,scope.reasoning_effort_default,scope.reasoning_effort,
+            reasoning.default,reasoning.default_effort,reasoning.effort]) {
+            const raw=value?.default ?? value;
+            if (typeof raw==='string') return supported(raw);
+        }
+        if (typeof reasoning.thinks==='boolean') return supported(reasoning.thinks ? 'on':'none');
+    }
+    const template=metadataTemplate(info);
+    const effort=template.match(/\breasoning_effort\s*(?:\|\s*default\s*\(|if\s+reasoning_effort\s+is\s+not\s+none\s+else)\s*['"]([A-Za-z]+)['"]/);
+    if (effort) return supported(effort[1]);
+    const toggle=template.match(/\benable_thinking\s*\|\s*default\s*\(\s*(true|false)\s*\)/);
+    if (toggle) return supported(toggle[1]==='true' ? 'on':'none');
+}
+const canonicalCapability=v=>v.trim().toLowerCase().replaceAll('-','_');
+const media=['视觉','音频','视频'];
+const mediaInputs=new Set(['图像',...media,...rules.capabilities.filter(([,label])=>media.includes(label)).map(([key])=>key)]);
+// The managed OVMS launch uses text_generation, even if the source model was multimodal.
+function runtimeCapabilities(backend,labels) {
+    if (backend!=='OpenVINO') return labels;
+    return labels.filter(label=>typeof label==='string' && !mediaInputs.has(canonicalCapability(label)));
+}
+function normalizedCapabilities(info) {
+    const caps=Object.create(null);
+    if (info.capabilities && typeof info.capabilities==='object' && !Array.isArray(info.capabilities)) for (const [key,value] of Object.entries(info.capabilities)) {
+        const name=canonicalCapability(key);
+        if (capabilityFlag(caps[name])!==false) caps[name]=value;
+    }
+    return caps;
 }
 function features(info,chatService=false) {
     const object=v=>v!==null && typeof v==='object' && !Array.isArray(v);
-    const canonical=v=>v.trim().toLowerCase().replaceAll('-','_');
-    const strings=v=>Array.isArray(v)?v.filter(x=>typeof x==='string').map(canonical).filter(Boolean):[];
-    const caps=Object.create(null);
-    if (object(info.capabilities)) for (const [key,value] of Object.entries(info.capabilities)) {
-        const name=canonical(key);
-        if (capabilityFlag(caps[name])!==false) caps[name]=value;
-    }
+    const strings=v=>Array.isArray(v)?v.filter(x=>typeof x==='string').map(canonicalCapability).filter(Boolean):[];
+    const caps=normalizedCapabilities(info);
     const flags=new Set(strings(info.capabilities));
     const disabled=new Set();
     if (!flags.size && (info.type==='llm' || typeof info.model_type==='string' && info.model_type)) flags.add('completion');
-    if (object(info.vision_config)) flags.add('vision');
-    if (object(info.audio_config)) flags.add('audio');
-    const template=chatTemplate(info.chat_template ?? info.model_info?.['tokenizer.chat_template'] ?? info['tokenizer.chat_template']);
+    // Omni encoders can live under the thinker. Output decoders are not chat inputs.
+    for (const name of ['vision','audio','video']) {
+        const key=name+'_config',encoder=Object.hasOwn(info,key)?info[key]:info.thinker_config?.[key];
+        if (object(encoder) && capabilityFlag(encoder)!==false) flags.add(name);
+    }
+    const template=metadataTemplate(info);
     if (template) {
         flags.add('completion');
         if (template.includes('tools') && template.includes('tool_calls')) flags.add('tools');
-        if (template.includes('enable_thinking')) flags.add('thinking');
+        if (/\b(?:enable_thinking|reasoning_effort)\b/.test(template)) flags.add('thinking');
     }
     for (const [name,value] of Object.entries(caps)) {
         if (capabilityFlag(value)===true || (name==='reasoning' && object(value) && !Object.hasOwn(value,'enabled'))) flags.add(name);
     }
     // Only capability-bearing parameters imply support. Never display arbitrary API options.
     const params=strings(info.supported_parameters);
+    if (capabilityFlag(info.supports_reasoning)===true || capabilityFlag(info.supports_thinking)===true) flags.add('thinking');
     for (const [key,label] of rules.capabilities) {
-        if (label!=='工具' && label!=='思考') continue;
-        if (params.includes(key)) flags.add(key);
+        if (media.includes(label)) {
+            if (key.startsWith('supports_')) {
+                if (capabilityFlag(info[key])===true) flags.add(key);
+                if (capabilityFlag(info[key])===false) disabled.add(label);
+            }
+        } else if (label==='工具' || label==='思考') {
+            if (params.includes(key)) flags.add(key);
+        } else continue;
         if (capabilityFlag(caps[key])===false) disabled.add(label);
     }
     // A direct provider declaration takes precedence over a legacy alias.
     if (capabilityFlag(caps.tools)===true) disabled.delete('工具');
     if (capabilityFlag(caps.reasoning)===true) disabled.delete('思考');
+    if (capabilityFlag(info.supports_reasoning)===false || capabilityFlag(info.supports_thinking)===false) disabled.add('思考');
     const declared=[info.input_modalities,info.architecture?.input_modalities,info.modalities?.input,caps.input]
         .map(strings).find(v=>v.length);
     const types=declared ?? strings(info.modalities);
-    for (const type of types) flags.add(type);
     // Image input can mean reference pictures for editing without chat vision.
-    const languageOnly=capabilityFlag(info.language_model_only)===true;
-    const listsText=declared?.includes('text');
-    if (languageOnly || capabilityFlag(caps.image)===false || capabilityFlag(caps.vision)===false || capabilityFlag(caps.chat_vision)===false ||
-        (listsText && !types.includes('image') && !types.includes('vision'))) disabled.add('视觉');
-    if (languageOnly || capabilityFlag(caps.audio)===false || (listsText && !types.includes('audio'))) disabled.add('音频');
-    if (languageOnly || capabilityFlag(caps.video)===false || (listsText && !types.includes('video'))) disabled.add('视频');
+    if (['image_edit','image_editing','image_to_image','image_to_video','video_generation'].some(k=>flags.has(k)) &&
+        !rules.capabilities.some(([key,label])=>label==='视觉' && key!=='image' && flags.has(key))) disabled.add('视觉');
+    for (const type of types) flags.add(type);
+    for (const key of ['image_edit','image_editing','image_to_image','image_to_video','image_generation','video_generation','audio_generation']) flags.delete(key);
+    if (capabilityFlag(info.language_model_only)===true) for (const label of media) disabled.add(label);
+    if (declared?.includes('text')) {
+        const allowed=rules.capabilities.filter(([key])=>types.includes(key)).map(([,label])=>label);
+        for (const label of media) if (!allowed.includes(label)) disabled.add(label);
+    }
     // Explicit limits must not be mistaken for omitted service metadata and filled from cache.
     if (chatService && disabled.size) flags.add('text');
     const labels=new Set();
@@ -347,8 +451,16 @@ function readMetadata(m, info={}) {
         if (validModelTitle(file)) m.modelName=file;
     }
     const knownChat=m.backend===API || m.backend===LIVE || m.backend===LM || m.capabilities?.length>0;
-    const caps=features(info,knownChat);
+    const caps=runtimeCapabilities(m.backend,features(info,knownChat));
     if (caps.length) m.capabilities=caps;
+    else if (m.capabilities) m.capabilities=runtimeCapabilities(m.backend,m.capabilities);
+    const levels=reasoningLevels(info);
+    if (levels!==undefined) {
+        m.reasoningLevels=levels;
+        m.defaultReasoningLevel=defaultReasoningLevel(info,levels);
+    }
+    if (m.reasoningLevels?.length===0 && m.capabilities?.includes('思考')) m.capabilities=m.capabilities.filter(v=>v!=='思考');
+    if (m.reasoningLevels?.length && !m.imageMode && !m.capabilities?.includes('思考')) m.capabilities=[...(m.capabilities ?? []),'思考'];
     if (typeof m.quant==='string') m.quant=quantLabel(m.quant);
     else if (m.quant!=null) delete m.quant;
     if (Object.keys(info).length) {
@@ -419,4 +531,4 @@ function entry(backend, name, file = '', size = 0) {
     return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
 }
 
-module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,chatTemplate,capabilityFlag,readMetadata,rules,entry,entryID,cleanName,isEngineName,modelLeaf,isNonChatName,engineRole,supportsChat,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};
+module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,runtimeCapabilities,chatTemplate,capabilityFlag,reasoningOrder,reasoningLevels,defaultReasoningLevel,readMetadata,rules,entry,entryID,cleanName,isEngineName,modelLeaf,isNonChatName,engineRole,supportsChat,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};

@@ -4,7 +4,7 @@
 // across a refresh, even if another process reused the same port.
 const path=require('node:path');
 const {createHash,randomUUID}=require('node:crypto');
-const {OL,LIVE,LM,API,ST,GG,key,apiLabels,engineRole,supportsChat,modelLeaf,readMetadata,detectTags,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,exactQuant}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,API,ST,GG,key,apiLabels,engineRole,supportsChat,modelLeaf,readMetadata,detectTags,entry,cleanName,isEngineName,validModelTitle,validLimit,contextLimit,exactQuant,reasoningLevels,defaultReasoningLevel}=require('./model-metadata.cjs');
 const {ggufTitle}=require('./gguf.cjs');
 const {request}=require('./engine-host.cjs');
 const {ReplyUsage}=require('./usage.cjs');
@@ -202,6 +202,10 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
             m.usageID=copy.id;
             if (m.digest) m.manifest=copy.manifest;
             if (!m.capabilities.length) m.capabilities=copy.capabilities;
+            if (!m.reasoningLevels) {
+                m.reasoningLevels=copy.reasoningLevels;
+                m.defaultReasoningLevel=copy.defaultReasoningLevel;
+            }
             m.detectedTags ??= copy.detectedTags;
             m.layerPrecisions ??= copy.layerPrecisions;
             m.format ||= copy.format;
@@ -220,6 +224,10 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
         if (!m) continue;
         if (!m.maxContext && validLimit(cached.maxContext)) m.maxContext=cached.maxContext;
         if (!m.capabilities.length) m.capabilities=cached.capabilities;
+        if (!m.manifest && !m.reasoningLevels) {
+            m.reasoningLevels=cached.reasoningLevels;
+            m.defaultReasoningLevel=cached.defaultReasoningLevel;
+        }
         // A new declaration supersedes the old layer map, even when the digest stayed the same.
         if (hasPrecision(m) || (m.format && m.format!==cached.format)) {
             if (m.quant && m.quant===cached.quant && (!m.format || m.format===cached.format)) {
@@ -255,8 +263,15 @@ function combine(files, api, studio, compatible, previous=[], recheck) {
     const strataPorts=Map.groupBy(apis.filter(item=>profileAPI(item.apiEngine)),profileKey);
     const bySource=Map.groupBy(apis,item=>[item.apiEngine,apiOwner(item),item.id].join('|'));
     for (const records of bySource.values()) for (const item of records) {
-        if (profileAPI(item.apiEngine) && strataPorts.get(profileKey(item))?.length===1 &&
-            installed.get(apiLabels.get(item.apiEngine)+'|'+item.id)?.length===1) continue;
+        const profiles=installed.get(apiLabels.get(item.apiEngine)+'|'+item.id);
+        if (profileAPI(item.apiEngine) && strataPorts.get(profileKey(item))?.length===1 && profiles?.length===1) {
+            const levels=reasoningLevels(item);
+            if (levels) {
+                const [profile]=profiles;
+                models.set(profile.id,readMetadata({...profile,reasoningLevels:levels,defaultReasoningLevel:defaultReasoningLevel(item,levels)}));
+            }
+            continue;
+        }
         const m=entry(API,item.id,'',apiWeightSize(item));
         const digest=weightDigest(item);
         if (digest) m.digest=digest;

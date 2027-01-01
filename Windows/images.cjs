@@ -620,5 +620,5 @@ class History {
         this.dispose();
     }
 }
-module.exports={asImage,script,backends,enabled,candidate,inspect,runtime,runtimeKey,routes,videoRoute,video,videoOptions,responseLimit,
+module.exports={asVideo,asImage,script,backends,enabled,candidate,inspect,runtime,runtimeKey,routes,videoRoute,video,videoOptions,responseLimit,
     aliasTarget,editForm,maxBody,maxEditBody,payload,localPayload,chatPayload,result,options,savedOptions,History,messageLimit};

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 // Exercise the real relay with disposable engines. DEBUG confines both listeners to loopback.
 @main struct OnDemandTests {
@@ -37,7 +38,10 @@ import Foundation
             let light=LocalModel(backend:.ollama,name:"light",size:row["lightSize"] as? Int64 ?? 50,maxContext:4096)
             let fast=LocalModel(backend:.ollama,name:"fast",size:120,maxContext:32768,
                                 capabilities:row["fastTools"] as? Bool==true ? ["文本","工具"]:["文本"])
-            let models=[base,light,fast]
+            var models=[base,light,fast]
+            if let levels=row["levels"] as? [[String]] {
+                for i in models.indices {models[i].reasoningLevels=levels[i]}
+            }
             prefs.set(row["saved"],forKey:base.contextKey)
             defer {prefs.removeObject(forKey:base.contextKey)}
             let rates=row["speeds"] as? [Double]
@@ -46,7 +50,7 @@ import Foundation
             let recent=prefs.stringArray(forKey:"recentEngines")
             if media {prefs.set([photo.id,base.id],forKey:"recentEngines")}
             defer {if media {prefs.set(recent,forKey:"recentEngines")}}
-            let routing=LocalRouting(current:media ? photo:base,models:media ? [light,fast,base,photo]:models,preferences:prefs,
+            let routing=LocalRouting(current:media ? photo:models[0],models:media ? [models[1],models[2],models[0],photo]:models,preferences:prefs,
                 isReady:row["ready"] as? Bool==true,actualContext:row["actual"] as? Int,
                 lowMemory:{row["low"] as? Bool==true},speed:{rates?[models.firstIndex(of:$0)!]},
                 prepare:{_,_,_ in nil},record:{_,_ in})
@@ -59,11 +63,42 @@ import Foundation
                                ["type":"custom_tool_call_output","call_id":"a","output":"ok"],["role":"user","content":"next"]]
             }
             let excluded=models.first{$0.name==row["exclude"] as? String}?.id
-            let target=try? routing.target(id,route:row["route"] as? String ?? "/v1/chat/completions",body:body,excluding:excluded)
-            precondition(target?.name==row["pick"] as? String,"\(row["case"]!): \(target?.name ?? "-")")
+            do {
+                let target=try routing.target(id,route:row["route"] as? String ?? "/v1/chat/completions",body:body,excluding:excluded)
+                precondition(target.name==row["pick"] as? String,"\(row["case"]!): \(target.name)")
+            } catch let error as Rejection {
+                precondition(row["pick"] is NSNull || row["error"] as? Int==error.rawValue,"\(row["case"]!): \(error)")
+            }
         }
     }
 
+    static func imageTools(_ prefs:UserDefaults)throws {
+        let chat=LocalModel(backend:.gguf,name:"Brush")
+        let paint=LocalModel(backend:.image,name:chat.name,path:"paint",capabilities:["文生图","图像编辑"])
+        let photo=LocalModel(backend:.image,name:"Brush Image",path:"photo",capabilities:["文生图"])
+        let edit=LocalModel(backend:.image,name:"Edit",capabilities:["图像编辑"])
+        let video=LocalModel(backend:.image,name:"Movie",capabilities:["文生视频"],imagePipeline:"ltx-mlx")
+        let models=[chat,paint,photo,edit,video]+["/private/a","__proto__","{env:SECRET}"].map{
+            LocalModel(backend:.image,name:$0,capabilities:["文生图"])
+        }
+        for current in [paint,photo] {
+            let routing=LocalRouting(current:current,models:models,preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+            var ids=Set<String>()
+            let rows=routing.listing([LANAccess.alias]+routing.choices.map(\.name).filter{ids.insert($0).inserted},local:true)
+            let config=OpenCodeDiscovery.config(port:11434,models:rows)
+            let provider=(config["providers"] as! [String:Object])["glimmer-mac"]!
+            let entries=provider["models"] as! [String:Object]
+            precondition(entries.count==3 && entries[chat.name]==nil && entries["Glimmer One Image"]?["body"]==nil)
+            for (key,item) in [("Brush Image 2",paint),("Brush Image",photo)] {
+                let entry=entries[key]!,hint=entry["body"] as! Object
+                precondition(entry["modelID"] as? String==LANAccess.alias && hint["image_model"] as? String==item.name)
+                let inputs=(entry["capabilities"] as? Object)?["input"] as? [String]
+                precondition(inputs==(item.id==photo.id ? ["text"]:["text","image"]))
+                let target=try routing.target(LANAccess.alias,route:ImageOptions.generate,body:hint)
+                precondition(target.id==item.id)
+            }
+        }
+    }
     static func modalities(_ prefs:UserDefaults)throws {
         try adaptiveRouting(prefs)
         let one=LANAccess.alias,chat="/v1/chat/completions"
@@ -74,6 +109,113 @@ import Foundation
         let both=LocalModel(backend:.image,name:text.name,capabilities:["文生图","图像编辑","图生图"])
         func routing(_ models:[LocalModel])->LocalRouting {
             LocalRouting(current:models[0],models:models,preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+        }
+        do {
+            var thinker=LocalModel(backend:.gguf,name:"reasoner",maxContext:32768,capabilities:["文本","思考"])
+            precondition(thinker.effortOptions.isEmpty)
+            thinker.reasoningLevels=["high","none","high","low","unknown"]
+            precondition(thinker.effortOptions==["low","high"])
+            prefs.set("high",forKey:thinker.effortKey)
+            defer {prefs.removeObject(forKey:thinker.effortKey)}
+            let effort=thinker.reasoningPolicy(prefs)
+            precondition(effort.choice=="high" && text.reasoningPolicy(prefs).choice=="auto")
+            let original=prefs.string(forKey:"reasoningEffort")
+            defer {prefs.set(original,forKey:"reasoningEffort")}
+            prefs.set("high",forKey:"reasoningEffort")
+            let r=routing([text,thinker])
+            var body:Object=["model":one,"messages":[["role":"user","content":"Hi"]]]
+            let target=try r.target(one,route:chat,body:body)
+            precondition(target.id==text.id) // Saved defaults do not influence One's routing.
+            body["reasoning_effort"]="high"
+            let requested=try r.target(one,route:chat,body:body)
+            precondition(requested.id==thinker.id)
+            body["reasoning_effort"]=nil
+            body["think"]=false
+            let plain=try r.target(one,route:chat,body:body)
+            precondition(plain.id==text.id)
+            effort.apply(to:&body,route:chat)
+            precondition(body["reasoning_effort"] as? String=="high" && body["think"] as? Bool==true)
+            var override:Object=["reasoning_effort":"low","enable_thinking":false,"thinking_budget":32,
+                                 "reasoning":["enabled":false],"chat_template_kwargs":["reasoning_effort":"off"]]
+            effort.apply(to:&override,route:chat)
+            precondition(override["reasoning_effort"] as? String=="low" && override["enable_thinking"] as? Bool==true)
+            precondition(override["thinking_budget"] as? Int==32 && (override["reasoning"] as? Object)?["enabled"] as? Bool==true)
+            precondition((override["chat_template_kwargs"] as? Object)?["reasoning_effort"] as? String=="low")
+            var binary=thinker
+            binary.reasoningLevels=["none","on"]
+            precondition(binary.reasoningPolicy(prefs).choice=="auto")
+            precondition(binary.effortOptions.isEmpty)
+            var switchRequest:Object=["think":false]
+            binary.reasoningPolicy(prefs).apply(to:&switchRequest,route:"/api/generate")
+            precondition(switchRequest["think"] as? Bool==true)
+            var openRequest:Object=["reasoning_effort":"none","chat_template_kwargs":["enable_thinking":false]]
+            binary.reasoningPolicy(prefs).apply(to:&openRequest,route:chat)
+            precondition((openRequest["chat_template_kwargs"] as? Object)?["enable_thinking"] as? Bool==true)
+            precondition(openRequest["reasoning_effort"]==nil)
+            binary.reasoningLevels=["none","high"]
+            precondition(binary.effortOptions.isEmpty && binary.reasoningPolicy(prefs).choice=="high")
+            binary.reasoningLevels=[]
+            precondition(!binary.reasoningPolicy(prefs).enabled)
+            var mlx=LocalModel(backend:.mlx,name:"MLX",reasoningLevels:["low","high"],defaultReasoningLevel:"low")
+            var mlxRequest=Object()
+            mlx.reasoningPolicy(prefs).apply(to:&mlxRequest,route:chat)
+            precondition((mlxRequest["chat_template_kwargs"] as? Object)?["reasoning_effort"] as? String=="low")
+            mlx.defaultReasoningLevel="none"
+            precondition(mlx.reasoningPolicy(prefs).choice=="high")
+            var template:Object=["chat_template_kwargs":["enable_thinking":false]]
+            effort.apply(to:&template,route:chat)
+            precondition(template["reasoning_effort"] as? String=="high" && (template["chat_template_kwargs"] as? Object)?["enable_thinking"] as? Bool==true)
+            var native=Object()
+            effort.apply(to:&native,route:"/api/chat")
+            precondition(native["think"] as? String=="high")
+            prefs.set("low",forKey:thinker.effortKey)
+            var response:Object=["reasoning":["summary":"auto"]]
+            thinker.reasoningPolicy(prefs).apply(to:&response,route:"/v1/responses")
+            precondition(response["reasoning"] as? [String:String]==["effort":"low","summary":"auto"])
+            let books=routing([text,thinker,editor]).listing([text.name,thinker.name,editor.name,one],local:true)
+            precondition((books[0]["capabilities"] as? Object)?["pdf_text"] as? Bool==true)
+            precondition((books[2]["capabilities"] as? Object)?["pdf_text"]==nil)
+            let rows=OpenCodeDiscovery.rows(books)
+            precondition(rows.count==3 && rows[1]["context_length"] as? Int==32768)
+            precondition(rows[1]["supported_parameters"] as? [String]==["reasoning"])
+            precondition(books[1]["reasoning_levels"] as? [String]==["low","high"] && books[1]["reasoning_effort"] as? String=="low")
+            precondition(books[2]["image_parameters"] != nil && books[2]["context_length"]==nil)
+            prefs.set(16.0,forKey:thinker.contextKey)
+            defer {prefs.removeObject(forKey:thinker.contextKey)}
+            let ids=[one,thinker.name,text.name]
+            let saved=routing([thinker,text,editor]).listing(ids,local:true)
+            precondition(saved[1]["max_context"] as? Int==32768 && saved[1]["context_length"] as? Int==16384)
+            precondition(saved[0]["context_length"] as? Int==16384 && saved[0]["reasoning_effort"] as? String=="low")
+            precondition(saved[0]["reasoning_levels"] as? [String]==["low","high"])
+            for item in OpenCodeDiscovery.rows(saved).prefix(2) {
+                precondition((item["reasoning"] as? [String:[String]])?["supported_efforts"]==["low","high"])
+            }
+            let shared=routing([thinker,text]).listing([one])[0]
+            precondition(shared["reasoning_levels"] as? [String]==["low","high"] && shared["reasoning_effort"]==nil)
+            let live=LocalRouting(current:thinker,models:[thinker,text],preferences:prefs,isReady:true,actualContext:8192,
+                                  prepare:{_,_,_ in nil},record:{_,_ in})
+            let running=OpenCodeDiscovery.rows(live.listing(ids,local:true))
+            precondition(running[0]["context_length"] as? Int==8192 && running[1]["context_length"] as? Int==8192)
+            let unknown=LocalModel(backend:.compatible,name:"unknown")
+            precondition(routing([thinker,unknown]).listing([one],local:true)[0]["context_length"]==nil)
+            precondition(live.listing([one])[0]["context_length"]==nil)
+            var second=LocalModel(backend:.gguf,name:"second",reasoningLevels:["medium","high","xhigh"])
+            let mixed=routing([thinker,second]).listing([one,thinker.name,second.name],local:true)
+            precondition(mixed.compactMap{$0["reasoning_levels"] as? [String]}==[["high"],["low","high"],["medium","high","xhigh"]])
+            precondition(mixed[0]["reasoning_effort"]==nil)
+            precondition(routing([second,thinker]).listing([one])[0]["reasoning_levels"] as? [String]==["high"])
+            second.reasoningLevels=["medium","xhigh"]
+            let disjoint=routing([thinker,second]).listing([one],local:true)
+            precondition(disjoint[0]["reasoning_effort"]==nil)
+            precondition((OpenCodeDiscovery.rows(disjoint)[0]["reasoning"] as? Object)?["supported_efforts"] as? [String]==[])
+            second.reasoningLevels=["none","on"]
+            precondition(routing([thinker,second]).listing([one])[0]["reasoning_levels"]==nil)
+            let legacy=LocalModel(backend:.strata,name:"Qwen4-35B",capabilities:["文本"])
+            let old=routing([legacy,thinker])
+            precondition(old.listing([one])[0]["reasoning_levels"]==nil)
+            let legacyRequest=try old.target(one,route:chat,body:["think":true,"messages":[["role":"user","content":"Hello"]]])
+            precondition(legacyRequest.id==legacy.id)
+            precondition((rows[2]["architecture"] as? Object)?["input_modalities"] as? [String]==["text","file"])
         }
         let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-capabilities.json"))) as! [String:[[Any]]]
         let shared=routing(fixtures["models"]!.map {row in
@@ -138,7 +280,38 @@ import Foundation
         }
         precondition(catalog.listing(["missing"]).isEmpty)
         precondition(catalog.listing([text.name]).first?["output_modalities"] as? [String]==mixed)
-        let editOnly=routing([editor]).listing([one])[0]
+        let config=OpenCodeDiscovery.config(port:11434,models:rows)
+        let provider=(config["providers"] as? Object)?["glimmer-mac"] as? Object
+        let imageProvider=(provider?["models"] as? Object)?["Glimmer One Image"] as? Object
+        precondition(imageProvider?["modelID"] as? String==one && imageProvider?["type"] as? String=="image")
+        let editCatalog=routing([editor])
+        let editOnly=editCatalog.listing([one])[0]
+        let editText=editCatalog.agentConnectionText(port:11744)!
+        precondition(editText.contains("/images/edits") && !editText.contains("/images/generations") &&
+                     !editText.contains("Codex") && !editText.contains("/chat/") && !editText.contains("OpenCode"))
+        precondition(editCatalog.agentConnectionText(port:0)==nil)
+        let spaced=LocalModel(backend:.compatible,name:"org/Qwen4 35B-A3B:4bit")
+        let grouped=routing([spaced,editor])
+        let snippet=grouped.agentConnectionText(port:11744)!
+        for field in ["glimmer-mac","Glimmer · Mac","Glimmer One","context_length","group_id","写入并验证配置","保留其他服务","text_model","/v1/opencode.json"] {
+            precondition(snippet.contains(field),field)
+        }
+        precondition(snippet.contains(spaced.name) && snippet.contains(#""edit""#))
+        precondition(OpenCodeDiscovery.rows(grouped.listing([spaced.name],local:true)).first?["id"] as? String==spaced.name)
+        for unsafe in ["/Users/secret/model.gguf","C:/secret/model.gguf","https://private/token","file:private.gguf",
+                       "127.0.0.1:14567","operator:pass@host","../private/model",String(repeating:"a",count:257)] {
+            let privateCatalog=routing([editor,LocalModel(backend:.compatible,name:unsafe)])
+            let copy=privateCatalog.agentConnectionText(port:11744)!
+            precondition(copy.contains("11744/v1/models") && !copy.contains(unsafe) && !copy.contains(#""edit""#))
+            if unsafe.count<=256 {
+                let exported=privateCatalog.listing([unsafe,one],local:true)
+                precondition(exported.first?["id"] as? String==unsafe)
+                precondition(OpenCodeDiscovery.rows(exported).compactMap{$0["id"] as? String}==[one])
+            }
+        }
+        let many=(0..<110).map{LocalModel(backend:.compatible,name:"owner/model-123456789-"+String($0))}
+        let compact=routing([editor]+many).agentConnectionText(port:11744)!
+        precondition(compact.contains("11744/v1/models") && !compact.contains(#""edit""#))
         precondition(editOnly["output_modalities"] as? [String]==["image"] && (editOnly["capabilities"] as? Object)?["image_generation"] as? Bool==false)
         let base="http://127.0.0.1:11744/v1"
         let editInfo=localAgentInfo(baseURL:base,models:[editOnly],routed:true)
@@ -167,7 +340,8 @@ import Foundation
         let privateRow=routing([privateItem]).listing([privateItem.name],local:true)[0]
         precondition((privateRow["variants"] as! [Object])[0]["features"] as? [String]==["本机 API"])
         precondition(versions.listing([standard.name])[0]["variants"]==nil)
-        for privateName in ["/private/a","file:///private/a","C:\\private\\a","../private/a","~/private/a"] {
+        for privateName in ["/private/a","file:///private/a","C:\\private\\a","../private/a","~/private/a",
+                            "https://private/token","127.0.0.1:14567","operator:pass@host"] {
             var item=qwen
             item.modelName=privateName
             let row=routing([item]).listing([item.name],local:true)[0]
@@ -229,7 +403,7 @@ import Foundation
             precondition(info["input_modalities"] as? [String]==inputs && info["output_modalities"] as? [String]==["text","video"])
             precondition((info["architecture"] as? Object)?["input_modalities"] as? [String]==inputs)
             precondition((info["capabilities"] as? Object)?["input"] as? [String]==inputs)
-            precondition(all.listing([one])[0]["input_modalities"] as? [String]==["text","image"])
+            precondition(all.listing([one])[0]["input_modalities"] as? [String]==inputs)
         }
         let agent=LocalModel(backend:.gguf,name:"agent",capabilities:["vision","tools"])
         let agentRouting=routing([vision,text,agent])
@@ -319,6 +493,8 @@ import Foundation
             let info=localAgentInfo(baseURL:"http://127.0.0.1:11744/v1",models:listing,routed:true)
             let routes=info["routes"] as! [String:[String:String]]
             precondition(routes.count==4)
+            let connection=catalog.agentConnectionText(port:11744)!
+            precondition(routes.values.allSatisfy{connection.contains("11744/v1"+$0["path"]!)})
             let variants=listing[1]["variants"] as! [Object]
             precondition(listing[0]["variants"]==nil && variants.compactMap{$0["output"] as? String}==["text","image","video"])
             precondition(variants.compactMap{$0["selector"] as? String}==["text_model","image_model","video_model"])
@@ -509,6 +685,7 @@ import Foundation
         let defaults=UserDefaults(suiteName:domain)!
         try imageNames(defaults)
         try modalities(defaults)
+        try imageTools(defaults)
         try videoSelection(defaults)
         try await refreshedQueue(defaults)
         let config=root.appendingPathComponent(UUID().uuidString+".json")
@@ -525,6 +702,27 @@ import Foundation
         precondition(OpenCodeEndpoint.match([endpoint()],tagged)==nil)
         try Data(separate.utf8).write(to:config)
         let m=Model(preferences:defaults)
+        do {
+            var model=LocalModel(backend:.gguf,name:"A",capabilities:["思考"])
+            model.reasoningLevels=["none","low","high","xhigh"]
+            let other=LocalModel(backend:.gguf,name:"B",capabilities:["思考"])
+            let previous=m.selected
+            m.selected=model
+            m.setReasoningEffort("high",for:model)
+            try check(m.reasoningEffort=="high" && defaults.string(forKey:model.effortKey)=="high","Save selected level")
+            m.setReasoningEffort("medium",for:model)
+            m.setReasoningEffort("none",for:model)
+            try check(m.reasoningEffort=="high","No invented levels")
+            m.selected=other
+            m.setReasoningEffort("low",for:model)
+            m.setReasoningEffort("high",for:other)
+            try check(m.reasoningEffort=="auto" && defaults.object(forKey:other.effortKey)==nil,"Stale or unsupported level")
+            m.selected=model
+            try check(m.reasoningEffort=="high","Remember by model")
+            m.setReasoningEffort("auto",for:model)
+            try check(defaults.object(forKey:model.effortKey)==nil,"Restore default")
+            m.selected=previous
+        }
         let temp=root.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:temp,withIntermediateDirectories:false)
         defer {
@@ -569,8 +767,9 @@ import Foundation
             let result=try JSONSerialization.jsonObject(with:data) as? Object
             return (result?["data"] as? [Object] ?? []).compactMap{$0["id"] as? String}
         }
-        func chat(_ id:String?,_ base:String,_ key:String?=nil,messages:[Object]=[["role":"user","content":"Hi"]],hint:String?=nil) async throws ->Int {
+        func chat(_ id:String?,_ base:String,_ key:String?=nil,messages:[Object]=[["role":"user","content":"Hi"]],hint:String?=nil,effort:String?=nil) async throws ->Int {
             var body:Object=["messages":messages,"max_tokens":1,"stream":false]
+            body["reasoning_effort"]=effort
             body["model"]=id
             body["text_model"]=hint
             var req=try m.request("/chat/completions",body,at:base)
@@ -593,6 +792,40 @@ import Foundation
             return status
         }
         try check(await ids(local)==[a.name,b.name,one],"Selected model first")
+        for path in ["/opencode.json","/opencode/models"] {
+            let (data,response)=try await m.session.data(for:m.request(path,at:local))
+            let body=try JSONSerialization.jsonObject(with:data) as! Object
+            try check((response as! HTTPURLResponse).statusCode==200,"Discovery without loading")
+            if path.hasSuffix(".json") {
+                let provider=(body["providers"] as? Object)?["glimmer-mac"] as? Object
+                try check((provider?["settings"] as? Object)?["baseURL"] as? String==local &&
+                          (provider?["discovery"] as? Object)?["path"] as? String==OpenCodeDiscovery.catalog,"OpenCode local bootstrap")
+            }else{
+                try check((body["data"] as? [Object])?.compactMap{$0["id"] as? String}==[a.name,b.name,one],"Agent chat catalog")
+            }
+        }
+        // Refresh an existing client's short window without reloading the service or the model.
+        let priorContext=defaults.object(forKey:b.contextKey)
+        defaults.set(8.0,forKey:b.contextKey)
+        for path in ["/models","/opencode/models"] {
+            let (data,_)=try await m.session.data(for:m.request(path,at:local))
+            let body=try JSONSerialization.jsonObject(with:data) as! Object
+            let items=body["data"] as! [Object]
+            try check(items.filter{[one,b.name].contains($0["id"] as! String)}.compactMap{$0["context_length"] as? Int}==[8192,8192],
+                      "Configured limits on a live local listener")
+        }
+        defaults.set(priorContext,forKey:b.contextKey)
+        let clipboard=NSPasteboard.withUniqueName()
+        defer {clipboard.releaseGlobally()}
+        m.copyAgentInfo(to:clipboard)
+        let info=clipboard.string(forType:.string) ?? ""
+        try check(info.contains("Glimmer · Mac（glimmer-mac）") && info.contains("Glimmer One") &&
+                  info.contains("GET "+local+"/models") && info.contains("GET "+local+"/opencode.json") &&
+                  info.contains("POST "+local+"/responses") && info.contains("POST "+local+"/chat/completions"),
+                  "Agent connection uses the live listener")
+        try check(info.contains(#"["Demand","DemandAlt"]"#) && !info.contains("Twin") &&
+                  !info.contains(temp.path) && !info.contains("/images/") && !info.contains("/videos/") &&
+                  !m.unifiedAccess && m.phase == .off,"Only routable local IDs, no engine wake or mode change")
         try check(await chat(one,local,messages:[])>=400,"Malformed alias request")
         try check(await picture(["model":one,"prompt":"hello"])>=400,"No image engine")
         try check(!m.unifiedAccess,"A probe changed modes")
@@ -974,6 +1207,29 @@ import Foundation
         try await wait("Named text usage"){calls(otherText,"lan")==before+1}
         try check(await chat(one,local,hint:textModel.name)==200 && m.selected?.id==textModel.id,"One local named text switch")
         try check(m.unifiedAccess && m.oneSharing.id==listener && m.oneSharing.access?.url==remote,"Text selector moved listener")
+        do {
+            // Give the tiny fixture a real per-model scale without changing its weights.
+            let original=m.selected!,index=m.models.firstIndex{$0.id==original.id}!
+            var tuned=original
+            tuned.reasoningLevels=["none","low","high"]
+            m.selected=tuned
+            m.models[index]=tuned
+            try check(await chat(one,remote,"wrong",effort:"low")==401 && m.reasoningEffort=="high","Unauthorized effort")
+            try check(await chat(one,local,effort:"LOW")==200,"Local One effort")
+            try await wait("Local effort reflected in slider"){m.reasoningEffort=="low"}
+            try check(defaults.string(forKey:tuned.effortKey)=="low","Missing saved agent effort")
+            try check(await chat(one,local,effort:"none")==200 && m.reasoningEffort=="low","Invalid effort changed preference")
+            try check(await chat(one,remote,token,effort:"high")==200,"LAN One effort")
+            try await wait("Shared effort reflected in slider"){m.reasoningEffort=="high"}
+            let sent=ContinuousClock.now
+            m.setReasoningEffort("low",for:tuned)
+            m.setReasoningEffort("high",for:tuned,sentAt:sent)
+            try check(m.reasoningEffort=="low" && defaults.string(forKey:otherText.effortKey)==nil,"Late response or cross-model preference")
+            m.setReasoningEffort("auto",for:tuned)
+            m.selected=original
+            m.models[index]=original
+            print("Agent effort, local and shared One, manual selection and stale requests OK")
+        }
         m.setSharing(false,one:true)
         m.stop()
         try await wait("LAN One stop"){m.phase == .off}

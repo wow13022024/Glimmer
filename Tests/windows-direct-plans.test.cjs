@@ -7,6 +7,8 @@ const os=require('node:os');
 const path=require('node:path');
 const {createHash}=require('node:crypto');
 const {discover,inspect,prepare}=require('../Windows/engines.cjs');
+const {API,readMetadata}=require('../Windows/model-metadata.cjs');
+const {modelInfo}=require('../Windows/model-routing.cjs');
 
 async function fixture(t) {
     const home=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'Glimmer 引擎 ')));
@@ -241,6 +243,27 @@ test('解析 Hugging Face 快照中的 Safetensors，拒绝越界索引、缺片
     assert(!await read(file));
 });
 
+test('独立工具模板保留内嵌主模板的思考档位，独立主模板优先',async t=>{
+    const {read,write}=await fixture(t);
+    const dir='Models/Qwen4-35B-A3B/';
+    const file=write(dir+'config.json','{"model_type":"qwen4"}');
+    write(dir+'tokenizer.json','{}');
+    write(dir+'model.safetensors',tensor('a'));
+    write(dir+'chat_templates/tool_use.jinja','{{ tools }} {{ tool_calls }}');
+    const main="{% if reasoning_effort in ['low','high'] %}{{ messages }}{% endif %}";
+    for (const chat_template of [main,[{name:'default',template:main},{name:'tool_use',template:'{{ enable_thinking }}'}]]) {
+        write(dir+'tokenizer_config.json',JSON.stringify({chat_template}));
+        const plan=await read(file);
+        assert.deepEqual(plan.capabilities,['文本','工具','思考']);
+        assert.deepEqual(plan.reasoningLevels,['low','high']);
+    }
+    write(dir+'tokenizer_config.json',JSON.stringify({chat_template:{default:'{{ messages }}',tool_use:'{{ enable_thinking }}'}}));
+    assert.deepEqual((await read(file)).capabilities,['文本','工具']);
+    write(dir+'tokenizer_config.json',JSON.stringify({chat_template:main}));
+    write(dir+'chat_template.jinja','{{ messages }}');
+    assert.deepEqual((await read(file)).capabilities,['文本','工具']);
+});
+
 test('mistral.rs 核对架构、模板、视觉处理器、原始浮点权重和分片完整性',async t=>{
     const {home,env,write,launch}=await fixture(t);
     write('.cargo/bin/mistralrs.exe','MZ');
@@ -257,6 +280,7 @@ test('mistral.rs 核对架构、模板、视觉处理器、原始浮点权重和
     const last=write(dir+'model-00002-of-00002.safetensors',tensor('b','F16'));
     write(dir+'tokenizer_config.json','{}');
     assert(!await read(),'缺少对话模板');
+    write(dir+'tokenizer_config.json',JSON.stringify({chat_template:'{{ messages }} {{ enable_thinking }}'}));
     const template=write(dir+'chat_template.jinja','{{ messages }} {{ tools }} {{ tool_calls }}');
     const plan=await read();
     assert.equal(plan.backend,'mistral.rs');
@@ -284,6 +308,12 @@ test('mistral.rs 核对架构、模板、视觉处理器、原始浮点权重和
     write(dir+'preprocessor_config.json','{}');
     assert(!await read(),'视觉处理器为空');
     write(dir+'preprocessor_config.json','{"image_processor_type":"PixtralImageProcessor"}');
+    assert.deepEqual((await read()).capabilities,['文本'],'文本分片不应标为视觉模型');
+    const tower='model.vision_tower.patch.weight';
+    const index=key=>write(dir+'model.safetensors.index.json',JSON.stringify({weight_map:{
+        a:path.basename(first),[key]:path.basename(last)}}));
+    index(tower);
+    fs.writeFileSync(last,tensor(tower,'F16'));
     assert.deepEqual((await read()).capabilities,['文本','视觉']);
     assert.equal((await read()).maxContext,131072);
     config({...vision,language_model_only:true});
@@ -293,6 +323,7 @@ test('mistral.rs 核对架构、模板、视觉处理器、原始浮点权重和
     config({...vision,vision_config:[]});
     assert(!await read());
     config(mixtral);
+    index('b');
     fs.writeFileSync(last,tensor('b','U8'));
     assert(!await read(),'没有声明量化配置的整数权重');
     fs.writeFileSync(last,tensor('b'));
@@ -329,12 +360,26 @@ test('只将完整的 OpenVINO IR 交给本机 OVMS，以内存图启动，不�
         write(dir+'config.json',raw);
         assert(!await read(file));
     }
-    write(dir+'config.json','{"model_type":"qwen3","max_position_embeddings":65536}');
+    write(dir+'config.json',JSON.stringify({model_type:'qwen3',max_position_embeddings:65536,
+        thinker_config:{vision_config:{},audio_config:{},video_config:{}}}));
+    write(dir+'tokenizer_config.json','{"chat_template":"{{ messages }}"}');
+    write(dir+'chat_template.jinja','{{ messages }} {{ enable_thinking }}');
+    write(dir+'chat_templates/tool_use.jinja','{{ tools }} {{ tool_calls }}');
     const plan=await read(file);
+    assert.deepEqual(plan.capabilities,['文本','工具','思考']);
+    assert.deepEqual(plan.reasoningLevels,['none','on']);
     assert.equal(plan.maxContext,65536);
     const {arg,args}=await launch(plan);
     assert.equal(arg('--model_path'),path.dirname(file));
     assert.equal(arg('--task'),'text_generation');
+    const restored=readMetadata({...plan,capabilities:[...plan.capabilities,'视觉','audio','VIDEO-INPUT']});
+    assert.deepEqual(restored.capabilities,plan.capabilities);
+    const reported={capabilities:['text','tools','thinking','vision','audio','video']};
+    const live=readMetadata(restored,reported);
+    assert.deepEqual(live.capabilities,plan.capabilities);
+    assert.deepEqual(modelInfo('Glimmer One',[live],true).input_modalities,['text']);
+    const external=readMetadata({backend:API,name:plan.name,apiEngine:'ovms'},reported);
+    assert.deepEqual(modelInfo('Glimmer One',[external],true).input_modalities,['text','image','audio','video']);
     assert.equal(arg('--rest_port'),'32011');
     assert.equal(arg('--rest_bind_address'),'127.0.0.1');
     assert.equal(arg('--port'),'0');

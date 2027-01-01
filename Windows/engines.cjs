@@ -5,7 +5,7 @@ const path=require('node:path');
 const os=require('node:os');
 const {execFile}=require('node:child_process');
 const {createHash,randomBytes}=require('node:crypto');
-const {validLimit,contextLimit,features,chatTemplate,rules,nameQuant,configuredQuant,detectTags,isEngineName,supportsChat}=require('./model-metadata.cjs');
+const {validLimit,contextLimit,features,runtimeCapabilities,chatTemplate,reasoningLevels,defaultReasoningLevel,rules,nameQuant,configuredQuant,detectTags,isEngineName,supportsChat}=require('./model-metadata.cjs');
 const {localPath}=require('./discovery.cjs');
 
 const local=file=>localPath(file) && !/(?:^|[\\/])(?:OneDrive(?: - [^\\/]+)?|iCloudDrive|Dropbox|Google Drive|\$Recycle\.Bin)(?:[\\/]|$)/i.test(file);
@@ -217,13 +217,11 @@ async function mistralTemplate(dir,config) {
     }
     const tokenizer=await json(path.join(dir,'tokenizer_config.json'),4*MiB);
     if (tokenizer.auto_map) return;
-    const template=tokenizer.chat_template;
-    if (typeof template==='string' && template.trim()) return template;
-    return templateFile(dir);
+    return await templateFile(dir) || (typeof tokenizer.chat_template==='string' ? tokenizer.chat_template.trim():undefined);
 }
 
-async function templateFile(dir) {
-    const file=path.join(dir,'chat_template.jinja'),n=await size(file);
+async function templateFile(dir,name='chat_template.jinja') {
+    const file=path.join(dir,name),n=await size(file).catch(()=>0);
     if (n>0 && n<=4*MiB) return (await bytes(file,n)).toString().trim();
 }
 
@@ -235,7 +233,8 @@ async function safetensors(dir,config,active,mistral) {
         if (auxiliary.test(name)) return;
         const template=await mistralTemplate(dir,config);
         if (!template) return;
-        capabilities=features({...config,chat_template:template});
+        config={...config,chat_template:template};
+        capabilities=features(config);
     } else if (!seppiaModel([name,config._name_or_path,config.name_or_path]) ||
         !/qwen4|qwen3[._]?[56]_?moe|nemochonk|inkling|muse|glimmer/i.test(arch) ||
         config.quantization?.group_size) return;
@@ -246,12 +245,16 @@ async function safetensors(dir,config,active,mistral) {
     if (index && (!map || typeof map!=='object' || Array.isArray(map))) return;
     const files=map ? [...new Set(Object.values(map))]:['model.safetensors'];
     if (!files.length || files.length>512) return;
-    let total=0,budget=64*MiB,indexed=0;
+    let total=0,budget=64*MiB,indexed=0,visionTower=false;
+    // Check the already validated headers. Text-only exports can retain the original vision configuration.
+    const visionKey=/(?:^|\.)(?:visual|vision|vision_model|vision_tower|vision_encoder|vision_transformer|image_encoder|image_tower|vision_backbone|vpm|vit|img_encoder|image_model)(?:\.|$)/;
     for (const leaf of files) {
         if (!active() || typeof leaf!=='string' || !/^[\w.-]+\.safetensors$/i.test(leaf)) return;
         const shard=await tensorHeader(path.join(dir,leaf),budget,mistral);
         if (!shard) return;
         budget-=shard.header;
+        if (!visionTower && (config.vision_config || config.thinker_config?.vision_config))
+            visionTower=shard.names.some(name=>visionKey.test(name));
         if (map) for (const key of shard.names) {
             if (map[key]===leaf) indexed++;
             else if (mistral) return;
@@ -259,7 +262,12 @@ async function safetensors(dir,config,active,mistral) {
         total+=shard.size;
     }
     if (map && indexed!==Object.keys(map).length) return;
-    return {name,size:total,config,capabilities};
+    if (visionTower && !mistral) {
+        const processor=await optionalJSON(path.join(dir,'preprocessor_config.json')).catch(()=>null) ??
+            await optionalJSON(path.join(dir,'processor_config.json')).catch(()=>null);
+        visionTower=!!processor && Object.keys(processor).length>0;
+    }
+    return {name,size:total,config,capabilities,visionTower};
 }
 
 async function openvino(dir,config,active) {
@@ -273,6 +281,7 @@ async function openvino(dir,config,active) {
             (await bytes(bin,64)).toString().startsWith('version https://git-lfs.github.com/')) return;
         total+=n;
     }
+    // This IR layout contains only the text graph, tokenizer and detokenizer.
     return {name:folderName(dir),size:total,config};
 }
 
@@ -297,11 +306,11 @@ async function inspect(file,engines,gguf,active=()=>true,requested) {
         else if (configFile) data=await safetensors(dir,configFile,active,mistral);
         else if (leaf.endsWith('.gguf') && gguf?.size && gguf.path===file) {
             const name=path.parse(file).name.replace(/-\d{5}-of-\d{5}$/i,'');
-            if (seppiaModel([name,gguf.modelName])) data={name,size:gguf.size,capabilities:gguf.capabilities,
+            if (seppiaModel([name,gguf.modelName])) data={name,size:gguf.size,capabilities:gguf.capabilities,reasoningLevels:gguf.reasoningLevels,defaultReasoningLevel:gguf.defaultReasoningLevel,
                 maxContext:gguf.maxContext,quant:gguf.quant || gguf.ggufQuant};
         }
         if (!active() || !data) return;
-        const {config={},name,...meta}=data;
+        const {config={},name,visionTower,...meta}=data;
         const alias=name.trim().replace(/[^\p{L}\p{N}_.-]+/gu,'-').replace(/^[_.-]+|[_.-]+$/g,'');
         if (!alias || alias.length>255) return;
         // A generic folder can hide a model ID. Never use the training path as a launch alias.
@@ -319,11 +328,20 @@ async function inspect(file,engines,gguf,active=()=>true,requested) {
         const maxContext=validLimit(data.maxContext) ? data.maxContext:contextLimit(config) ?? undefined;
         detectTags(meta,config);
         if (!meta.quant) meta.quant=configuredQuant(config) || undefined;
+        let details=config;
         if (!mistral && (configFile || leaf==='openvino_model.xml')) {
             const tokenizer=await optionalJSON(path.join(dir,'tokenizer_config.json'),4*MiB).catch(()=>null);
-            const template=chatTemplate(tokenizer?.chat_template) || await templateFile(dir).catch(()=>null);
-            meta.capabilities=features({type:'llm',...config,chat_template:template || config.chat_template});
+            const standalone=await templateFile(dir).catch(()=>null);
+            const tools=await templateFile(dir,'chat_templates/tool_use.jinja').catch(()=>null);
+            const main=standalone || chatTemplate(tokenizer?.chat_template,!tools) || chatTemplate(config.chat_template,!tools);
+            details={type:'llm',...config,chat_template:[main,tools].filter(Boolean).join('\n') || undefined};
+            meta.capabilities=runtimeCapabilities(backend,features(details));
         }
+        if (meta.reasoningLevels===undefined) {
+            meta.reasoningLevels=reasoningLevels(details);
+            if (meta.reasoningLevels) meta.defaultReasoningLevel=defaultReasoningLevel(details,meta.reasoningLevels);
+        }
+        if (visionTower===false && meta.capabilities) meta.capabilities=meta.capabilities.filter(label=>label!=='视觉');
         return {backend,file,...engine,name:alias,capabilities:['文本'],...meta,maxContext};
     } catch {return;}
 }

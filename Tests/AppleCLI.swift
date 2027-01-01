@@ -139,7 +139,10 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
         try check(found().map(\.name)==[a.name],"accepted Mistral 3 without preprocessor")
         let preprocessor=second.appendingPathComponent("preprocessor_config.json")
         try Data(#"{"image_processor_type":"PixtralImageProcessor"}"#.utf8).write(to:preprocessor)
+        try check(!found().contains{$0.name==b.name && $0.capabilities?.contains("视觉")==true},"missing vision weights accepted")
+        try tensor("F16","vision_tower.patch.weight").write(to:second.appendingPathComponent("model.safetensors"))
         try check(found().contains{$0.name==b.name && $0.capabilities?.contains("视觉")==true},"missed Mistral 3 vision")
+        try weight.write(to:second.appendingPathComponent("model.safetensors"))
         try fm.removeItem(at:preprocessor)
         for key in ["quantization","quantization_config","text_config"] {
             var quantized=config
@@ -372,17 +375,23 @@ if args[:2]==['models','types']:
         if typ=='qwen4': print(typ)
     sys.exit(0)
 arg=lambda key: args[args.index(key)+1]
-assert args[0]=='serve' and arg('--host')=='127.0.0.1'
+vlm=kind=='mlx_vlm.server'
+assert (vlm or args[0]=='serve') and arg('--host')=='127.0.0.1'
 assert os.getenv('HF_HUB_OFFLINE')=='1' and os.getenv('TRANSFORMERS_OFFLINE')=='1'
-key=os.environ[kind.upper()+'_API_KEY']
+key=os.environ['MLX_VLM_SERVER_API_KEY' if vlm else kind.upper()+'_API_KEY']
 assert len(key)>32 and key not in args
 name=arg('--model')
-if kind=='basalt':
+if vlm:
+    assert os.getenv('MLX_TRUST_REMOTE_CODE')=='false' and not os.getenv('HF_TOKEN')
+    assert Path(name,'preprocessor_config.json').is_file() and '--persistent-cache' not in args
+    alias=name
+elif kind=='basalt':
     assert '--rest' in args and '--no-cloud-fallback' in args and arg('--session-log')=='off'
     assert Path(arg('--model-path'),'config.json').is_file()
     alias='claude-local/'+name.replace('/','--')
 else:
     assert '--offline' in args and arg('--max-context')=='8192' and arg('--idle-release')=='off'
+    assert '--persistent-cache' not in args and '--cache-dir' not in args
     if '--model-dir' in args:
         assert Path(arg('--model-dir')).exists() and Path(arg('--draft-model'),'model.safetensors').is_file()
         target=Path(arg('--model-dir'))
@@ -408,17 +417,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
     def do_GET(self):
         global seen
-        if kind=='basalt':
+        if vlm:
+            assert self.path=='/health'
+            self.answer(dict(status='healthy',model_ready=seen,loaded_model=name,preload_in_progress=not seen,effective_context_limit=16384))
+            seen=True
+        elif kind=='basalt':
             assert self.path=='/v1/models/current'
             self.answer(dict(owned_by=kind,id=alias,display_name='wrong' if cli.with_name('wrong').exists() else name,is_ready=seen,effective_context=65536))
             seen=True
         else:
             assert self.path=='/v1/models'
-            self.answer(dict(data=[dict(owned_by=kind,id=name,context_length=8192)]))
+            self.answer(dict(data=[dict(owned_by=kind,id=name,context_length=8192,
+                                        reasoning=dict(thinks=True,efforts=['low','high','xhigh'],default='low',off=True))]))
     def do_POST(self):
         body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        assert body['model']==alias and (kind!='basalt' or seen)
+        assert body['model']==alias and (kind=='splash' or seen)
+        if vlm and body['messages'][-1]['content']!='Hi':
+            assert body['messages'][-1]['content'][1]['type']=='image_url'
         assert self.path=='/v1/chat/completions'
+        if kind=='splash' and body['messages'][-1]['content']=='hello':
+            assert body['reasoning_effort']=='xhigh' and body.get('enable_thinking') is not False
         choice=dict(message=dict(role='assistant',content='ok'))
         if body['messages'][-1]['content']=='limit':
             choice=dict(message=dict(reasoning_content='hidden'),finish_reason='length')
@@ -536,7 +554,13 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
             try check(app.actualContext==(model.backend == .basalt ? 65536:8192),"wrong effective context")
             func usage()->UsageCount {UsageReport(app.usage.rows,period:2,selected:app.selected,models:app.models).local}
             try check(usage().calls==0,"billed warmup")
-            let body:Object=["model":model.name,"messages":[["role":"user","content":"hello"]],"stream":false]
+            var body:Object=["model":model.name,"messages":[["role":"user","content":"hello"]],"stream":false]
+            if model.backend == .splash {
+                try check(app.selected?.effortOptions==["low","high","xhigh"] && app.reasoningEffort=="low","Live Splash declaration")
+                app.setReasoningEffort("xhigh",for:model)
+                body["reasoning_effort"]="none"
+                body["enable_thinking"]=false
+            }
             _=try await app.json("/v1/chat/completions",body,at:app.endpoint)
             try await wait{usage().calls==1}
             try check(usage().input==7 && usage().output==2,"lost usage")
@@ -566,7 +590,29 @@ http.server.HTTPServer((arg('--host'),int(arg('--port'))),Handler).serve_forever
         }
         try fm.removeItem(at:dir.appendingPathComponent("target/model.gguf"))
         try check(files().count==3,"missing installed weight accepted")
-        print("Basalt and Splash offline CLI discovery, preflight, authenticated readiness, local API usage and worker cleanup OK")
+        let vlm=library.appendingPathComponent("Fixture-VL-4bit")
+        try write(vlm.appendingPathComponent("config.json"),#"{"model_type":"fixture_vl","vision_config":{},"text_config":{}}"#)
+        try write(vlm.appendingPathComponent("tokenizer.json"),"{}")
+        try write(vlm.appendingPathComponent("preprocessor_config.json"),#"{"image_processor_type":"Fixture"}"#)
+        let tower=#"{"model.visual.blocks.0.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#
+        try write(vlm.appendingPathComponent("model.safetensors"),field(tower.utf8.count)+tower+"x")
+        try write(bin.appendingPathComponent("mlx_vlm.server"),server,executable:true)
+        try write(home.appendingPathComponent(".local/lib/python3.12/site-packages/mlx_vlm/models/fixture_vl/__init__.py"),"# fixture")
+        app.scan(folder:vlm.path)
+        try await wait{!app.scanning}
+        guard let visual=app.models.first(where:{$0.name==vlm.lastPathComponent}) else{throw Issue("missing VLM")}
+        try check(visual.engineLabel == .vlm && visual.capabilityLabels.contains("视觉"),"VLM engine label")
+        app.select(visual)
+        app.start()
+        try await wait{app.phase == .ready}
+        try check(app.actualContext==16384 && app.chatName==visual.path,"MLX-VLM health or private model path \(app.chatName) \(app.actualContext ?? -1) vs \(visual.path)")
+        let content:[Object]=[["type":"text","text":"test"],["type":"image_url","image_url":["url":"data:image/png;base64,iVBORw0KGgo="]]]
+        let body:Object=["model":visual.name,"messages":[["role":"user","content":content] as Object],"stream":false]
+        let result=try await app.json("/v1/chat/completions",body,at:app.endpoint)
+        try check(result["model"] as? String==visual.name,"private model path leaked")
+        app.stop()
+        try await wait{app.phase == .off}
+        print("Basalt, Splash and MLX-VLM discovery, authenticated readiness, local API usage and worker cleanup OK")
         #endif
     }
 }

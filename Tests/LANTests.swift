@@ -359,6 +359,10 @@ private func check(_ condition: Bool, _ description: String) throws {
         server.updateRouting(state(a),unified:true)
         try await post(["prompt":"more","context":tokens])
         try check(recorded.dropFirst(10)==[b.name,b.name],"Large context owner or usage")
+        let source="data:application/pdf;base64,"+pdfSample("PDF sample").base64EncodedString()
+        let part:Object=["type":"input_file","filename":"secret.pdf","file_data":source]
+        let data=try await post(["input":[["role":"user","content":[part]] as Object]])
+        try check(String(decoding:data,as:UTF8.self).contains("PDF received"),"Missing Responses PDF extract")
     }
 
     @MainActor static func loadedContext(port:Int,backend:Int,host:LANHost) async throws {
@@ -403,6 +407,22 @@ private func check(_ condition: Bool, _ description: String) throws {
                 try check(attempts==expected,"Post-load routing \(shared) \(named) \(attempts)")
             }
         }
+    }
+
+    static func pdfRequests(_ address:String,key:String?,model:String,pinned:String?=nil)async throws {
+        let source="data:application/pdf;base64,"+pdfSample("PDF sample",pages:2).base64EncodedString()
+        func post(_ data:String,_ token:String?)async throws->(Int,Data) {
+            let file:Object=["type":"file","file":["filename":"secret.pdf","file_data":data]]
+            var body:Object=["model":model,"messages":[["role":"user","content":[file]] as Object]]
+            body["text_model"]=pinned
+            return try await fetch(request(address+"/chat/completions",key:token,body:body))
+        }
+        if key != nil {try check(try await post("bad",nil).0==401,"PDF parsing bypassed authorization")}
+        try check(try await post("https://example.invalid/secret.pdf",key).0==400,"External PDF URL accepted")
+        let (empty,why)=try await post("data:application/pdf;base64,"+pdfSample().base64EncodedString(),key)
+        try check(empty==422 && String(decoding:why,as:UTF8.self).contains("pdf_no_text"),"Blank PDF did not fail explicitly")
+        let (ok,reply)=try await post(source,key)
+        try check(ok==200 && String(decoding:reply,as:UTF8.self).contains("PDF received"),"Missing chat PDF extract")
     }
 
     @MainActor static func run() async throws {
@@ -574,6 +594,7 @@ private func check(_ condition: Bool, _ description: String) throws {
                        key:try await keys.keyForCopy(restored))
         try check(a.key == b.key && b.model == "fixture-b", "key changed on restart")
         try await list(b)
+        try await pdfRequests(b.url,key:b.key,model:b.model)
         let replacement = try await keys.reset()
         server.replaceKey(replacement)
         try check(replacement != verifier, "reset did not rotate the key")
@@ -789,6 +810,68 @@ private func check(_ condition: Bool, _ description: String) throws {
             guard target.matchesSource(of:vision) && wake && one else{return nil}
             return EngineRoute(port:backend,model:vision.name,key:nil)
         },record:{_,_ in})
+        do {
+            var model=LocalModel(backend:.ollama,name:"fixture-a",maxContext:16384,capabilities:["audio","video","reasoning"])
+            model.reasoningLevels=["low","xhigh"]
+            let suite="glimmer.effort.tests."+UUID().uuidString
+            let prefs=UserDefaults(suiteName:suite)!
+            defer {prefs.removePersistentDomain(forName:suite)}
+            prefs.set("xhigh",forKey:model.effortKey)
+            let fixed=try server.start(host:host,backendPort:backend,model:model.name,verifier:rotated,onLoss:{})
+            let loaded=LocalRouting(current:model,models:[model,plain],preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+            server.updateRouting(loaded,unified:false)
+            let (_,info)=try await fetch(request(fixed.url+"/models",key:next.key))
+            let entries=(try JSONSerialization.jsonObject(with:info) as? Object)?["data"] as? [Object]
+            try check(entries?.count==1 && entries?.first?["id"] as? String==model.name &&
+                      entries?.first?["reasoning_levels"] as? [String]==["low","xhigh"] &&
+                      entries?.first?["reasoning_effort"]==nil,"Fixed share lost the active engine scale")
+            server.stop()
+            let state=LocalRouting(current:plain,models:[plain,model],preferences:prefs,isReady:true,actualContext:8192,prepare:{target,_,_ in
+                guard target.id==model.id else{return nil}
+                return EngineRoute(port:backend,model:model.name,key:nil,effort:target.reasoningPolicy(prefs))
+            },record:{_,_ in})
+            let shared=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:rotated,
+                                        one:true,routing:state,onLoss:{})
+            defer {server.stop()}
+            let path=shared.url+"/opencode/models"
+            try check(try await fetch(request(path)).0==401,"Discovery bypassed authentication")
+            try check(try await fetch(request(shared.url+"/opencode.json",key:next.key)).0==404,"Public bootstrap")
+            let (_,data)=try await fetch(request(path,key:next.key))
+            let rows=(try JSONSerialization.jsonObject(with:data) as? Object)?["data"] as? [Object]
+            try check(rows?.count==1 && rows?.first?["id"] as? String==LANAccess.alias &&
+                      (rows?.first?["architecture"] as? Object)?["input_modalities"] as? [String]==["text","audio","video","file"],
+                      "Unexpected network discovery")
+            try check((rows?.first?["reasoning"] as? Object)?["supported_efforts"] as? [String]==["low","xhigh"],
+                      "Missing network effort variants")
+            try check(rows?.first?["context_length"] as? Int==8192 && rows?.first?["variants"]==nil &&
+                      rows?.first?["reasoning_effort"]==nil,"Unexpected One discovery context or private fields")
+            let unknown=LocalModel(backend:.compatible,name:"unknown")
+            let partial=LocalRouting(current:plain,models:[plain,unknown],preferences:prefs,prepare:{_,_,_ in nil},record:{_,_ in})
+            server.updateRouting(partial,unified:true)
+            let (_,unspecified)=try await fetch(request(path,key:next.key))
+            let noLimit=(try JSONSerialization.jsonObject(with:unspecified) as? Object)?["data"] as? [Object]
+            try check(noLimit?.count==1 && noLimit?.first?["context_length"]==nil,"Guessed unknown network context")
+            server.updateRouting(state,unified:true)
+            try check(try await fetch(request(shared.url+"/chat/completions",key:next.key,
+                body:["model":LANAccess.alias,"messages":[text],"reasoning_effort":"medium"])).0==422,
+                "A stale client effort must not run at a higher default")
+            let (_,raw)=try await fetch(request(shared.url+"/models",key:next.key))
+            let publicRows=(try JSONSerialization.jsonObject(with:raw) as? Object)?["data"] as? [Object]
+            try check(publicRows?.first?["reasoning_levels"] as? [String]==["low","xhigh"] &&
+                      publicRows?.first?["reasoning_effort"]==nil && publicRows?.first?["context_length"]==nil,
+                      "Shared levels must not contain user preferences")
+            func send(_ url:String)async throws->Int {
+                let audio:Object=["type":"input_audio","input_audio":["data":"UklGRjAAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQwAAAAAAAAAAAAAAAAAAAA=","format":"wav","extra":"strip"]]
+                let movie:Object=["type":"video_url","video_url":["url":url,"extra":"strip"]]
+                let messages:[Object]=[["role":"user","content":[audio,movie]]]
+                return try await fetch(request(shared.url+"/chat/completions",key:next.key,
+                    body:["model":LANAccess.alias,"messages":messages])).0
+            }
+            for url in ["file:///etc/hosts","https://invalid.example/clip.mp4","data:video/mp4;base64,AA=="] {
+                try check(try await send(url)==400,"Invalid media")
+            }
+            try check(try await send("data:video/mp4;base64,AAAADGZ0eXAxMjM0AAAADG1vb3YxMjM0AAAADG1kYXQxMjM0")==200,"Shared mixed media")
+        }
         let one=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:rotated,one:true,routing:routing,onLoss:{})
         defer {server.stop()}
         try await list(Client(access:one,key:next.key))
@@ -809,6 +892,8 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(status==200 && visionAnswer?["model"] as? String==LANAccess.alias,"One vision route or public ID")
         try localServer.startLocal(port:taken,backendPort:backend,name:plain.name,model:plain.name,ollama:true,
                                    routing:routing,onUsage:{_ in})
+        try await pdfRequests(a.url,key:nil,model:LANAccess.alias,pinned:vision.name)
+        try await pdfRequests(one.url,key:next.key,model:LANAccess.alias,pinned:vision.name)
         for path in [a.url+"/models",root+"models"] {
             let (status,data)=try await fetch(request(path))
             let json=try JSONSerialization.jsonObject(with:data) as? Object
@@ -816,7 +901,8 @@ private func check(_ condition: Bool, _ description: String) throws {
             let info=json?["glimmer"] as? Object
             let routes=info?["routes"] as? [String:[String:String]]
             try check(status==200 && info?["provider_name"] as? String=="Glimmer · Mac" &&
-                      info?["provider_id"] as? String=="glimmer" && info?["platform"] as? String=="macOS" &&
+                      info?["provider_id"] as? String=="glimmer" && info?["group_id"] as? String=="glimmer-mac" &&
+                      info?["platform"] as? String=="macOS" &&
                       info?["base_url"] as? String==a.url && info?["authentication"] as? String=="none" &&
                       info?["group_by"] as? String=="base_url" && info?["protocol"] as? String=="openai-compatible" &&
                       info?["unified_model"] as? String==LANAccess.alias,"Missing local Agent configuration")

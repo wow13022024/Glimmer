@@ -165,7 +165,15 @@ struct SettingsPanel: View {
     var body:some View {
         VStack(spacing:!choosingIdle ? 14:16) {
             HStack {
-                Text(choosingIdle ? "智能休眠":"设置").centeredText(.modelTitle)
+                HStack(spacing:8) {
+                    Text("设置").centeredText(.modelTitle)
+                    if choosingIdle {
+                        Image(systemName:"chevron.right").font(.system(size:14,weight:.semibold))
+                            .foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text("智能休眠").centeredText(.modelTitle)
+                    }
+                }.lineLimit(1).accessibilityElement(children:.combine)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button(action:back) {
                     Image(systemName:"xmark").font(.system(size:11,weight:.semibold))
@@ -194,6 +202,8 @@ struct SettingsPanel: View {
                         Binding(get:{m.idleEnabled},set:m.setIdleEnabled),open:{choosingIdle=true})
                         .scrollEntry()
                     resetRow.scrollEntry()
+                    actionRow("doc.on.doc","Agent-Helper","复制模型接入与分组指令","复制"){m.copyAgentInfo()}
+                        .scrollEntry()
                     row("arrow.down.circle","自动检查更新","发现新版本时提醒我",
                         Binding(get:{m.autoCheckUpdates},set:m.setAutoCheckUpdates),checkNow:{m.checkUpdates?()})
                         .scrollEntry()
@@ -228,9 +238,9 @@ struct SettingsPanel: View {
         .onExitCommand(perform:back)
     }
 
-    private var disclosure:some View {
-        Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold))
-            .foregroundStyle(.secondary).frame(width:16,height:16).accessibilityHidden(true)
+    // Both leading actions share a center relative to the switch, regardless of symbol width.
+    private func accessory<Content:View>(_ content:Content)->some View {
+        content.frame(width:26,height:26).padding(.trailing,5)
     }
 
     private var idleOptions:some View {
@@ -247,7 +257,7 @@ struct SettingsPanel: View {
                         Spacer()
                         if active {
                             Image(systemName:"checkmark").font(.system(size:14,weight:.semibold))
-                                .accessibilityHidden(true)
+                                .frame(width:38).accessibilityHidden(true)
                         }
                     }.foregroundStyle(active ? accent:Color.primary)
                         .frame(height:50).contentShape(Rectangle())
@@ -259,7 +269,7 @@ struct SettingsPanel: View {
     private func label(_ icon:String,_ title:String,_ detail:String)->some View {
         HStack(spacing:12) {
             Group {
-                if ["arrow.down.circle","arrow.counterclockwise","moon","link"].contains(icon) {
+                if ["arrow.down.circle","arrow.counterclockwise","moon","link","externaldrive","doc.on.doc"].contains(icon) {
                     Image(systemName:icon).font(.system(size:19,weight:.medium))
                 }else{lucideIcon(icon,size:20)}
             }.foregroundStyle(accent)
@@ -287,14 +297,18 @@ struct SettingsPanel: View {
     }
 
     private var resetRow:some View {
-        Button {confirmingReset=true} label:{
+        actionRow("arrow.counterclockwise","重置统计数据","清除所有模型的用量记录","重置"){confirmingReset=true}
+    }
+
+    private func actionRow(_ icon:String,_ title:String,_ detail:String,_ value:String,_ action:@escaping ()->Void)->some View {
+        Button(action:action) {
             HStack(spacing:0) {
-                label("arrow.counterclockwise","重置统计数据","清除所有模型的用量记录")
-                Text("重置").centeredBody(600).foregroundStyle(accent).frame(width:54)
+                label(icon,title,detail)
+                Text(value).centeredBody(600).foregroundStyle(accent).frame(width:54)
             }.padding(.leading,16).padding(.trailing,8).contentShape(Rectangle())
                 .haloSurface(HaloShape.row)
         }.buttonStyle(QuietButton(dimWhenDisabled:false))
-        .accessibilityLabel("重置统计数据").accessibilityHint("清除所有模型的用量记录")
+        .accessibilityLabel(Text(title)).accessibilityValue(Text(value)).accessibilityHint(Text(detail))
     }
 
     private func row(_ icon:String,_ title:String,_ detail:String,_ value:Binding<Bool>,
@@ -303,13 +317,16 @@ struct SettingsPanel: View {
             Button(action:open ?? {value.wrappedValue.toggle()}) {
                 HStack(spacing:0) {
                     label(icon,title,detail)
-                    if open != nil {disclosure.padding(.trailing,5)}
+                    if open != nil {
+                        accessory(Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold))
+                            .foregroundStyle(.secondary).accessibilityHidden(true))
+                    }
                 }
             }.buttonStyle(QuietButton(dimWhenDisabled:false)).accessibilityHidden(open==nil)
                 .accessibilityLabel(title+"详情")
             if let checkNow {
-                RefreshButton(title:"立即检查更新",refresh:checkNow)
-                    .font(.system(size:14,weight:.medium)).foregroundStyle(accent).padding(.trailing,5)
+                accessory(RefreshButton(title:"立即检查更新",refresh:checkNow)
+                    .font(.system(size:14,weight:.medium)).foregroundStyle(accent))
             }
             GlimmerSwitch(label:title,isOn:value,dimWhenDisabled:false).accessibilityHint(detail)
         }

@@ -243,6 +243,10 @@ extension LocalModel {
         // A busy API may report just the wire ID. Its missing fields are not a rename.
         let remote=backend == .compatible || backend == .studio || backend == .external
         model.modelName=fresh.modelName ?? (remote ? modelName:nil)
+        if !remote || fresh.reasoningLevels != nil {
+            model.reasoningLevels=fresh.reasoningLevels
+            model.defaultReasoningLevel=fresh.defaultReasoningLevel
+        }
         if remote {
             model.capabilities=fresh.capabilities ?? capabilities
             model.maxContext=fresh.maxContext ?? maxContext
@@ -579,6 +583,11 @@ extension LocalModel {
     mutating func readMetadata(_ info:Object,refreshingService:Bool=false) {
         let knownChat=backend == .compatible || backend == .external || backend == .studio || capabilities?.isEmpty==false
         if let values=Catalog.features(info,chatService:knownChat) {capabilities=values}
+        if let levels=Catalog.reasoningLevels(info) {
+            reasoningLevels=levels
+            defaultReasoningLevel=Catalog.defaultReasoningLevel(info,levels:levels)
+            if levels.isEmpty {capabilities?.removeAll{$0=="思考"}}
+        }
         let details=info["details"] as? Object
         if backend == .ollama || backend == .external {
             if ((info["runner"] ?? details?["runner"]) as? String)?.lowercased()=="mlx" {modelFormat="MLX"}
@@ -608,10 +617,12 @@ extension LocalModel {
     }
     var capabilityLabels:[String] {
         let aliases=ModelRules.aliases,order=ModelRules.shared.capabilityOrder
-        let values=(capabilities ?? []).compactMap { value -> String? in
+        var values=(capabilities ?? []).compactMap { value -> String? in
             if !isImage,ModelRules.variantWords.contains(ModelRules.normalizeVariant(value.lowercased())) {return nil}
             return aliases[value.uppercased().replacingOccurrences(of:"-",with:"_")] ?? value.uppercased()
         }
+        if reasoningLevels?.isEmpty==true {values.removeAll{$0=="思考"}}
+        if !isImage,reasoningLevels?.isEmpty==false {values.append("思考")}
         var labels=order.filter{values.contains($0)}
         for value in values where !labels.contains(value) {labels.append(value)}
         return labels

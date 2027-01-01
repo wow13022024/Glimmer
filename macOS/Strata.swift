@@ -15,6 +15,8 @@ struct StrataProfile:Sendable,Equatable {
     private let config:Data
     private(set) var backend:Backend = .strata
     var detectedTags:[String]? = nil
+    var reasoningLevels:[String]? = nil
+    var defaultReasoningLevel:String? = nil
 
     private static func draftTags(mtp:Bool,dflash:Bool=false)->[String]? {
         let tags=(dflash ? ["dflash"]:[])+(mtp ? ["mtp"]:[])
@@ -362,14 +364,22 @@ struct StrataProfile:Sendable,Equatable {
                 (component=="engine" && ["dense.bin","experts.bin"].allSatisfy({present(mtp.appendingPathComponent($0))})) else{return nil}
         }
         var size:Int64=0,quant=profileQuant(cfg,name,primary)
+        var levels=Catalog.reasoningLevels(cfg)
+        var defaultLevel=Catalog.defaultReasoningLevel(cfg,levels:levels)
         for weight in weights {
             guard present(weight),let bytes=regularSize(weight),bytes<=Int64.max-size else{return nil}
             switch weight.pathExtension.lowercased() {
             case "gguf":
                 guard let header=Catalog.ggufHeader(weight,size:bytes,total:weight==primary ? volumes:1) else{return nil}
-                if weight==primary,quant==nil {
+                if weight==primary,quant==nil || levels==nil {
                     var metadata=LocalModel(backend:.gguf,name:name)
-                    if Catalog.readGGUF(header,size:bytes,into:&metadata,total:volumes) {quant=metadata.notes.first}
+                    if Catalog.readGGUF(header,size:bytes,into:&metadata,total:volumes) {
+                        quant=quant ?? metadata.notes.first
+                        if levels==nil {
+                            levels=metadata.reasoningLevels
+                            defaultLevel=Catalog.defaultReasoningLevel(cfg,levels:levels) ?? metadata.defaultReasoningLevel
+                        }
+                    }
                 }
             case "strata":guard native(weight) else{return nil}
             default:return nil
@@ -402,7 +412,7 @@ struct StrataProfile:Sendable,Equatable {
         var vision=arg("--vision") != nil || arg("--vision-shard") != nil
         if let v=cfg["vision"] as? Object,let reader=path(v["exe"] as? String),reader.lastPathComponent=="strata-vision",
            installed.contains(reader.deletingLastPathComponent().path),fm.isExecutableFile(atPath:reader.path),
-           path(v["model"] as? String)==primary,let mm=path(v["mmproj"] as? String),present(mm),Catalog.ggufHeader(mm) != nil {
+           path(v["model"] as? String)==primary,let mm=path(v["mmproj"] as? String),mm != primary,present(mm),Catalog.ggufHeader(mm) != nil {
             safe["vision"]=["exe":reader.path,"mmproj":mm.path,"model":primary.path,"gpu":v["gpu"] as? Bool ?? true] as Object
             vision=true
         }
@@ -411,7 +421,8 @@ struct StrataProfile:Sendable,Equatable {
         let mtp=safe["qwen4_mtp"] != nil || arg("--mtp") != nil ||
             (safe["mtp"] as? Bool==true && arg("--draft-tokens").flatMap(Int.init) != 0)
         return StrataProfile(name:name,file:primary.path,size:size,maxContext:ctx,quant:quant,vision:vision,port:cfg["port"] as? Int,
-                             control:control,store:store,config:data,detectedTags:draftTags(mtp:mtp))
+                             control:control,store:store,config:data,detectedTags:draftTags(mtp:mtp),
+                             reasoningLevels:levels,defaultReasoningLevel:defaultLevel)
     }
 
     // Both upstream checkouts use serve.server with a local Metal engine. Only
@@ -568,7 +579,7 @@ struct StrataProfile:Sendable,Equatable {
         }
         if poly,let vision=cfg["vision"] as? Object,let reader=path(vision["exe"] as? String),
            reader.path==cwd.appendingPathComponent("build-vision/bin/strata-vision").path,fm.isExecutableFile(atPath:reader.path),
-           path(vision["model"] as? String)==primary,let mm=path(vision["mmproj"] as? String),present(mm),Catalog.ggufHeader(mm) != nil {
+           path(vision["model"] as? String)==primary,let mm=path(vision["mmproj"] as? String),mm != primary,present(mm),Catalog.ggufHeader(mm) != nil {
             safe["vision"]=["exe":reader.path,"model":primary.path,"mmproj":mm.path,"gpu":vision["gpu"] as? Bool ?? true] as Object
             companions.append(mm.path)
         }
@@ -576,9 +587,12 @@ struct StrataProfile:Sendable,Equatable {
         for part in companions where reserved[part]==nil {reserved.updateValue(nil,forKey:part)}
         let quant=profileQuant(cfg,name,primary)
         let tags=seen.contains("--no-draft") ? nil:draftTags(mtp:hasMTP && safe["mtp"] as? Bool != false,dflash:hasDFlash)
+        let levels=Catalog.reasoningLevels(cfg) ?? gguf.reasoningLevels
+        let fallback=gguf.defaultReasoningLevel.flatMap {levels?.contains($0)==true ? $0:nil}
         return StrataProfile(name:name,file:primary.path,size:gguf.size,maxContext:min(ctx,gguf.maxContext ?? ctx),
             quant:quant ?? gguf.notes.first,vision:safe["vision"] != nil,port:cfg["port"] as? Int,control:control,store:base,config:data,
-            backend:backend,detectedTags:tags)
+            backend:backend,detectedTags:tags,reasoningLevels:levels,
+            defaultReasoningLevel:Catalog.defaultReasoningLevel(cfg,levels:levels) ?? fallback)
     }
 
     func prepare(port:Int,context:Int,directory:URL,apiKey:String,environment:[String:String]) throws ->

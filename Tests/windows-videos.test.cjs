@@ -256,6 +256,8 @@ test('One 同模型并发继续共用加载，等待切换可取消且队列有�
 
 // Real backend, private child processes, loopback HTTP and session files. Only the GPU workers and NIC are fixtures.
 test('One 本机和授权网络三类切换、按需启动、休眠唤醒、会话与单模型共享隔离',async t=>{
+    // Do not let the test host's real memory pressure decide which film wakes.
+    const memory=t.mock.method(os,'freemem',()=>Math.floor(os.totalmem()/2));
     const home=folder(t),dir=path.join(home,'models');
     checkpoint(dir,'Film-A');
     checkpoint(dir,'Film-B','LTX2Pipeline');
@@ -454,6 +456,13 @@ httpd.server_close()
     assert(b.lan===listener && b.shareKey(true)===key && b.s.unifiedAccess);
     assert.equal(b.usage.snapshot(film).periods[0].lan.images,1);
     await b.invoke('oneShare',false);
+    assert.equal((await post(local,video,{video_model:film.name})).status,200);
+    await b.sleep(b.track);
+    assert(b.s.sleeping);
+    memory.mock.mockImplementation(()=>1024*1024);
+    assert.equal((await post(local,video)).status,200);
+    assert(!b.s.sleeping && b.s.selected.name==='Film-A');
+    // Explicit requests stay pinned even under pressure.
     assert.equal((await post(local,video,{model:film.name})).status,200);
     assert(!b.s.unifiedAccess);
     await b.invoke('share',true);

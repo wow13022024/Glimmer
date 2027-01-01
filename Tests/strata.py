@@ -140,7 +140,7 @@ class Control(BaseHTTPRequestHandler):
         if self.path == '/v1/responses':
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if (request.get('model') != name or request.get('max_output_tokens') != 128
-                    or request.get('reasoning') != {'effort': 'none'} or 'reasoning_effort' in request):
+                    or request.get('reasoning') != {'effort': 'high'} or 'reasoning_effort' in request):
                 return self.send_error(400)
             return self.respond({'status': 'completed', 'output_text': 'ok', 'usage': {'input_tokens': 5, 'output_tokens': 2}})
         if self.path != '/v1/chat/completions':

@@ -85,6 +85,26 @@ import Foundation
         }
         try check(item.title=="Qwen4 35B-A3B" && item.badges.contains("UD-Q4_K_XL") && item.contexts.last==128,"name, quantization or context")
         try check(files(root).map(\.id)==[item.id] && files(prepared).map(\.id)==[item.id],"custom folder and trunk alias")
+        do {
+            let reader=engine.appendingPathComponent("strata-vision")
+            let projector=prepared.appendingPathComponent("mmproj-Qwen4.gguf")
+            try write(reader,"#!/bin/sh\nexit 1\n",executable:true)
+            try write(projector,gguf)
+            func visual(_ mm:URL)throws->Bool {
+                var profile=cfg
+                profile["vision"]=["exe":reader.path,"model":trunk.path,"mmproj":mm.path]
+                try save(original,profile)
+                guard let model=files().first(where:{$0.id==item.id}) else{throw Issue("missing text fallback")}
+                return model.capabilityLabels.contains("视觉")
+            }
+            try check(try visual(projector),"valid Strata visual component missing")
+            try check(try !visual(trunk),"main weight reused as projector")
+            try write(projector,"partial")
+            try check(try !visual(projector),"incomplete projector advertised")
+            try fm.removeItem(at:projector)
+            try check(try !visual(projector),"missing projector advertised")
+            try save(original,cfg)
+        }
         let variant="qwen4-35b-a3b-abliterated-ud-q4-k-xl"
         try save(original,cfg.merging(["model_name":variant]){_,v in v})
         let changed=files().first
@@ -417,14 +437,14 @@ import Foundation
                       result?["caps"] as? [String:Int]==caps && result?["effort"] as? String==expect,
                       "short reply or changed client settings \(caps) LAN=\(lan) One=\(app.unifiedAccess)")
         }
-        try await budget(["max_tokens":8],expect:"none")
-        try await budget(["max_completion_tokens":64],lan:true,expect:"none")
-        try await budget(["max_tokens":8],lan:true,flags:["think":false],expect:"none")
-        try await budget(["max_tokens":129],expect:"default")
+        try await budget(["max_tokens":8],expect:"high")
+        try await budget(["max_completion_tokens":64],lan:true,expect:"high")
+        try await budget(["max_tokens":8],lan:true,flags:["think":false],expect:"high")
+        try await budget(["max_tokens":129],expect:"high")
         app.setUnifiedAccess(true)
         try await wait{app.oneSharing.access != nil}
-        try await budget(["max_completion_tokens":64],expect:"none")
-        try await budget(["max_tokens":8],lan:true,stream:true,expect:"none")
+        try await budget(["max_completion_tokens":64],expect:"high")
+        try await budget(["max_tokens":8],lan:true,stream:true,expect:"high")
         let source=URL(fileURLWithPath:#filePath).deletingLastPathComponent().appendingPathComponent("model-capabilities.json")
         let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:source)) as! [String:[[Any]]]
         let shortReplies=fixtures["shortReplies"]!
@@ -432,7 +452,7 @@ import Foundation
             try await budget(["max_tokens":8],lan:true,stream:true,flags:row[0] as! Object,expect:row[1] as! String)
         }
         try await budget(["max_tokens":64],lan:true,effort:"high",flags:["think":false],expect:"high")
-        try await budget([:],expect:"default")
+        try await budget([:],expect:"high")
         try await wait{local().calls==6}
         let final=UsageReport(app.usage.rows,period:2,selected:app.selected,models:app.models)
         let expectedLAN=5+shortReplies.count

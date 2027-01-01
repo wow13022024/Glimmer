@@ -4,7 +4,7 @@ const fsp=require('node:fs/promises');
 const path=require('node:path');
 const strata=require('./strata.cjs');
 const {localPath}=require('./discovery.cjs');
-const {GG,OL,readMetadata,detectTags,rules:{ggufTypes,ggufVisionProjectors,capabilityOrder},entry,cleanName,isEngineName,isNonChatName,key,validLimit,exactQuant}=require('./model-metadata.cjs');
+const {GG,OL,readMetadata,reasoningLevels,defaultReasoningLevel,detectTags,rules:{ggufTypes,ggufVisionProjectors,capabilityOrder},entry,cleanName,isEngineName,isNonChatName,key,validLimit,exactQuant}=require('./model-metadata.cjs');
 
 const firstHeaderBytes=1024*1024,extraHeaderBytes=64*1024,maxMetadataBytes=32*1024*1024;
 // Only grow the first volume for an unfinished metadata field. Tensor data and
@@ -136,6 +136,11 @@ function readGGUF(buf,size,m,part=0,parts=1,projectorFor,offsets) {
             if (key==='tokenizer.chat_template' && type===8) {
                 const template=str();
                 if (!m.capabilities.length) readMetadata(m,{chat_template:template});
+                else if (!m.reasoningLevels) {
+                    const info={chat_template:template};
+                    m.reasoningLevels=reasoningLevels(info);
+                    if (m.reasoningLevels) m.defaultReasoningLevel=defaultReasoningLevel(info,m.reasoningLevels);
+                }
                 continue;
             }
             if (type===9) {type=u32();length=u64();}
@@ -215,6 +220,10 @@ async function inspectOllamaWeight(file,stat,item,headers) {
     }
     if (item) {
         if (!item.capabilities.length) item.capabilities=meta.capabilities.slice();
+        if (!item.reasoningLevels) {
+            item.reasoningLevels=meta.reasoningLevels;
+            item.defaultReasoningLevel=meta.defaultReasoningLevel;
+        }
         if (meta.maxContext) item.maxContext=meta.maxContext;
         item.format ||= 'GGUF';
         if (meta.detectedTags) item.detectedTags=meta.detectedTags;
@@ -264,19 +273,24 @@ async function pairVision(model,active,folders=new Map()) {
     }
 }
 const auxiliary=/mmproj|dflash2-draft|(?:^|[-_. ])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$/i;
+function ggufParts(file) {
+    const split=path.basename(file).match(/-(\d{5})-of-(\d{5})\.gguf$/i);
+    if (!split) return [file];
+    const count=Number(split[2]);
+    if (!count || count>512 || split[1]!=='00001') return [];
+    return Array.from({length:count},(_,i)=>file.replace(/-00001-of-(?=\d{5}\.gguf$)/i,'-'+String(i+1).padStart(5,'0')+'-of-'));
+}
 async function inspectGGUF(file,active=()=>true) {
     const name=path.basename(file);
     if (!cleanName(name.slice(0,-5)) || isNonChatName(name) || auxiliary.test(name) || strata.prepared.test(file)) return;
-    const split=name.match(/-(\d{5})-of-(\d{5})\.gguf$/i);
-    const count=split ? Number(split[2]):1;
-    if (!count || count>512 || (split && split[1]!=='00001')) return;
+    const parts=ggufParts(file),count=parts.length;
+    if (!count) return;
     const model=entry(GG,name.slice(0,-5),file);
-    if (split) model.modelName=ggufTitle(name);
+    if (count>1 || /-00001-of-00001\.gguf$/i.test(name)) model.modelName=ggufTitle(name);
     const shards=new Set();
     for (let n=1;n<=count;n++) {
         if (!active()) return;
-        const part=n===1 ? file:file.replace(/-00001-of-(?=\d{5}\.gguf$)/i,'-'+String(n).padStart(5,'0')+'-of-');
-        const real=await fsp.realpath(part);
+        const real=await fsp.realpath(parts[n-1]);
         if (!localPath(real) || strata.prepared.test(real) || isNonChatName(real) ||
             auxiliary.test(path.basename(real)) || shards.has(key(real))) return;
         shards.add(key(real));
@@ -289,4 +303,4 @@ async function inspectGGUF(file,active=()=>true) {
     return readMetadata(model);
 }
 
-module.exports={ggufHeader,readGGUF,inspectGGUF,inspectOllamaWeight,ggufTitle,auxiliary,pairVision};
+module.exports={ggufParts,ggufHeader,readGGUF,inspectGGUF,inspectOllamaWeight,ggufTitle,auxiliary,pairVision};

@@ -23,6 +23,7 @@ private func checkLateGGUFTemplate() throws {
     for fields in [[template,vocab],[vocab,template]] {
         let data=try write(fields)
         precondition(Catalog.inspectedGGUF(model,headers:cache)?.capabilities==["文本","工具","思考"])
+        precondition(Catalog.inspectedGGUF(model,headers:cache)?.reasoningLevels==["none","on"])
         try data.dropLast().write(to:file)
         precondition(Catalog.inspectedGGUF(model,headers:cache)==nil)
     }
@@ -126,6 +127,15 @@ func checkMLXCatalog() throws {
     precondition(endpoints.map(\.name)==["tools","vision","text"])
     precondition(endpoints.map(\.capabilities)==[["文本","视觉","工具"],["文本","视觉"],["文本"]])
     let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-capabilities.json"))) as! [String:[[Any]]]
+    for row in fixtures["reasoningLevels"]! {
+        var item=LocalModel(backend:.compatible,name:row[0] as! String)
+        item.readMetadata(row[1] as! Object)
+        precondition(item.reasoningLevels==row[2] as? [String],item.name)
+        precondition(item.defaultReasoningLevel==row[3] as? String,item.name)
+        precondition(item.capabilityLabels.contains("思考")==row[4] as? Bool,item.name)
+        item.readMetadata(["supports_reasoning":false])
+        precondition(item.reasoningLevels==[] && item.defaultReasoningLevel==nil && !item.capabilityLabels.contains("思考"))
+    }
     for row in fixtures["metadata"]! {
         var item=LocalModel(backend:.compatible,name:row[0] as! String)
         item.readMetadata(row[1] as! Object)
@@ -209,6 +219,18 @@ func checkMLXCatalog() throws {
     precondition(staleTag.badges==["本机 API","ABLITERATED"])
     let onlyID=LocalModel(backend:.compatible,name:staleTag.name)
     precondition(staleTag.refreshingDisplay(from:onlyID)==staleTag)
+    var adjustable=onlyID
+    adjustable.readMetadata(["reasoning":["efforts":["low","high"],"default":"low"] as Object])
+    precondition(adjustable.refreshingDisplay(from:onlyID).defaultReasoningLevel=="low")
+    var restricted=onlyID
+    restricted.readMetadata(["supports_reasoning":false])
+    precondition(adjustable.refreshingDisplay(from:restricted).reasoningLevels==[])
+    precondition(adjustable.refreshingDisplay(from:restricted).defaultReasoningLevel==nil)
+    let profile=LocalModel(backend:.strata,name:"Orbit-7B",reasoningLevels:["low","high"])
+    let server:Object=["id":profile.name,"servicePort":16601,"owned_by":"strata",
+                       "reasoning":["efforts":["high","xhigh"],"default":"xhigh"] as Object]
+    let combined=Catalog.merge([profile],nil,nil,["models":[server]],engines:[16601:.strata])
+    precondition(combined.count==1 && combined[0].reasoningLevels==["high","xhigh"] && combined[0].defaultReasoningLevel=="xhigh")
     staleTag.readMetadata(["capabilities":["uncensored":false]])
     precondition(staleTag.badges==["本机 API"])
     let pinned=Catalog.serviceModels(.compatible,["models":[["id":splashName,"owned_by":"splash","servicePort":9090]]]).first!
@@ -298,7 +320,7 @@ func checkMLXCatalog() throws {
         return Int64(data.count)
     }
     try put("tokenizer.json")
-    try weights("model.safetensors",["a"],dtype:"F16",bytes:2)
+    try weights("model.safetensors",["a","model.vision_tower.patch.weight"],dtype:"F16",bytes:2)
     try put("tokenizer_config.json",#"{"chat_template":"{{ messages }}"}"#)
     try put("preprocessor_config.json",#"{"image_processor_type":"PixtralImageProcessor"}"#)
     for disabled in [false,true] {
@@ -306,6 +328,7 @@ func checkMLXCatalog() throws {
         let found=Catalog.inspectedSnapshot(folder,mistral:root.appendingPathComponent("mistralrs"))
         let expected=disabled ? ["文本"]:["文本","视觉"]
         precondition(found?.mlx.capabilities==expected && found?.mistral?.capabilities==expected)
+        precondition(found?.mlx.mlxVision == !disabled)
     }
     try fm.removeItem(at:folder.appendingPathComponent("tokenizer_config.json"))
     try fm.removeItem(at:folder.appendingPathComponent("preprocessor_config.json"))
@@ -313,9 +336,31 @@ func checkMLXCatalog() throws {
     let firstSize=try weights("model.safetensors",["a"])
     try put("chat_template.jinja","{% if tools %}{{ tool_calls }}{% endif %}{{ enable_thinking }}")
     precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具","思考"])
+    precondition(Catalog.inspectedMLX(folder)?.reasoningLevels==["none","on"])
     try put("tokenizer_config.json",#"{"chat_template":[{"name":"default","template":"{{ messages }}"},{"name":"tool_use","template":"{{ tools }} {{ tool_calls }}"}]}"#)
+    precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具","思考"])
+    try put("chat_template.jinja","{{ messages }}")
+    precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本"])
+    precondition(Catalog.inspectedMLX(folder)?.reasoningLevels==nil)
+    try fm.removeItem(at:folder.appendingPathComponent("chat_template.jinja"))
+    precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具"])
+    try fm.createDirectory(at:folder.appendingPathComponent("chat_templates"),withIntermediateDirectories:true)
+    try put("chat_templates/tool_use.jinja","{{ tools }} {{ tool_calls }}")
+    let mainTemplate="{% if reasoning_effort in ['low','high'] %}{{ messages }}{% endif %}"
+    for embedded:Any in [mainTemplate,[["name":"default","template":mainTemplate],
+                                      ["name":"tool_use","template":"{{ enable_thinking }}"]]] {
+        try JSONSerialization.data(withJSONObject:["chat_template":embedded]).write(to:folder.appendingPathComponent("tokenizer_config.json"))
+        let mixed=Catalog.inspectedMLX(folder)
+        precondition(mixed?.capabilities==["文本","工具","思考"])
+        precondition(mixed?.reasoningLevels==["low","high"])
+    }
+    try put("tokenizer_config.json",#"{"chat_template":{"default":"{{ messages }}","tool_use":"{{ enable_thinking }}"}}"#)
+    precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具"])
+    try put("tokenizer_config.json",#"{"chat_template":"{{ enable_thinking }}"}"#)
+    try put("chat_template.jinja","{{ messages }}")
     precondition(Catalog.inspectedMLX(folder)?.capabilities==["文本","工具"])
     try fm.removeItem(at:folder.appendingPathComponent("chat_template.jinja"))
+    try fm.removeItem(at:folder.appendingPathComponent("chat_templates"))
     try fm.removeItem(at:folder.appendingPathComponent("tokenizer_config.json"))
     let models=Catalog.files([folder.path],defaults:false)
     precondition(models.count==1 && models[0].backend == .mlx && models[0].maxContext==8192)
@@ -379,6 +424,32 @@ func checkMLXCatalog() throws {
     precondition(MLXRuntime.engines(for:[unique],environment:[:],userHome:root).isEmpty)
     let tool=try entry(tools.appendingPathComponent("mlx-lm"))
     let local=try entry(venv)
+    do {
+        let vlm=tools.appendingPathComponent("mlx-vlm")
+        let script=vlm.appendingPathComponent("bin/mlx_vlm.server")
+        let module=vlm.appendingPathComponent("lib/python3.12/site-packages/mlx_vlm/models/llama")
+        try fm.createDirectory(at:script.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try fm.createDirectory(at:module,withIntermediateDirectories:true)
+        try fm.copyItem(at:tool,to:script)
+        try Data("fixture".utf8).write(to:module.appendingPathComponent("__init__.py"))
+        try put("config.json",#"{"model_type":"llama","vision_config":{}}"#)
+        try put("preprocessor_config.json",#"{"image_processor_type":"Fixture","auto_map":{"AutoProcessor":"custom.Fixture"}}"#)
+        let stripped=Catalog.inspectedMLX(folder)!
+        precondition(stripped.mlxVision==false && !stripped.capabilityLabels.contains("视觉"))
+        try weights("model.safetensors",["a","model.visual.blocks.0.embed.weight"])
+        let text=MLXRuntime.Architecture(type:"llama")
+        let vision=Catalog.inspectedMLX(folder)!.mlxArchitecture!
+        let matches=MLXRuntime.engines(for:[vision,text],environment:[:],userHome:root)
+        precondition(vision.vision && matches[vision]==script && matches[text]==tool)
+        let visual=try resolve()
+        precondition(visual==script)
+        try fm.removeItem(at:folder.appendingPathComponent("preprocessor_config.json"))
+        let fallback=try resolve()
+        precondition(fallback==tool)
+        try fm.removeItem(at:vlm)
+        try weights("model.safetensors",["a"])
+        try put("config.json",#"{"model_type":"llama","max_position_embeddings":8192}"#)
+    }
     func auto(_ env:[String:String])->String? {
         MLXRuntime.engines(for:["llama"],environment:env,userHome:root)["llama"]?.path
     }

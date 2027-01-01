@@ -33,7 +33,7 @@ async function local(t, answer, autostart=true, owned, preferredPort, secondSize
     let interfaces=wifi(), peer='192.168.45.89', base='', busy=false;
     const engine=http.createServer(async (req,res)=>{
         let body='';
-        for await(const data of req) body+=data;
+        for await(const data of req.setEncoding('utf8')) body+=data;
         const reply=obj=>res.end(JSON.stringify(obj));
         switch (req.url) {
             case '/api/tags':return reply({models:[{name:'local-a',size:1000},{name:'local-b',size:secondSize}]});
@@ -1466,10 +1466,10 @@ test('本机与局域网生成允许空闲 20 分钟，查询与模型详情仍�
     assert.deepEqual(timeouts,[['/api/ps',240000],['/api/show',240000],['/v1/responses',1200000],['/v1/chat/completions',1200000]]);
 });
 
-test('Strata Qwen4 短请求保留输出上限，显式思考、长回复和其他引擎不受影响',async t=>{
+test('Strata Qwen4 短请求保留思考与输出上限，耗尽时明确报错且不重放',async t=>{
     const {b,calls,chat}=await local(t,(body,res)=>{
         const short=(body.max_completion_tokens ?? body.max_tokens)<=128;
-        const empty=short && body.reasoning_effort!=='none' && body.messages[0].content==='short';
+        const empty=short && body.reasoning_effort!=='none' && body.messages[0].content==='exhaust';
         const answer={content:empty?'':'ok'},finish_reason=empty?'length':'stop';
         if (body.stream) {
             res.setHeader('Content-Type','text/event-stream');
@@ -1481,16 +1481,28 @@ test('Strata Qwen4 短请求保留输出上限，显式思考、长回复和其�
     model.apiEngine='strata';
     model.name='qwen4-35b-a3b-ud-q4_k_xl';
     const messages=[{role:'user',content:'short'}];
+    assert.deepEqual(b.snapshot().reasoningLevels,[]);
     for (const [id,key,cap] of [[model.name,'max_tokens',8],['Glimmer One','max_completion_tokens',64]]) {
         const result=await localPost(base,id,{messages,[key]:cap});
         assert.equal((await result.json()).choices[0].message.content,'ok');
         assert.equal(calls.at(-1).payload[key],cap);
+        assert.equal(calls.at(-1).payload.reasoning_effort,'high');
         assert.deepEqual(calls.at(-1).payload.messages,messages);
     }
     await b.invoke('oneShare',true);
     const result=await chat({model:'Glimmer One',messages,stream:true,max_tokens:128},{token:b.shareKey(true)});
     assert.match(await result.text(),/"content":"ok"/);
     assert.equal(calls.at(-1).payload.max_tokens,128);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
+    const count=calls.length;
+    const limited=await localPost(base,'Glimmer One',{messages:[{role:'user',content:'exhaust'}],max_tokens:2});
+    assert.equal(limited.status,422);
+    const failure=await limited.json();
+    assert.equal(failure.error.code,'empty_output_limit');
+    assert.doesNotMatch(failure.error.message,/关闭思考/);
+    assert.equal(calls.length,count+1);
+    assert.equal(calls.at(-1).payload.max_tokens,2);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
     const remote=fields=>chat({model:'Glimmer One',messages,max_tokens:8,...fields},{token:b.shareKey(true)});
     for (const [fields,effort] of require('./model-capabilities.json').shortReplies) {
         const reply=await remote(fields);
@@ -1504,15 +1516,15 @@ test('Strata Qwen4 短请求保留输出上限，显式思考、长回复和其�
     for (const fields of [{think:false,reasoning_effort:'high'},{enable_thinking:false,think:true},
         {think:0},{think:false,max_tokens:129}]) {
         await (await remote({...fields,messages:[{role:'user',content:'other'}]})).text();
-        assert.equal(calls.at(-1).payload.reasoning_effort,fields.reasoning_effort);
+        assert.equal(calls.at(-1).payload.reasoning_effort,'high');
     }
     for (const extra of [{max_tokens:129},{max_tokens:null},{reasoning_effort:'high'},
         {think:true},{reasoning:{effort:'medium'}},{thinking_budget:20},{chat_template_kwargs:{enable_thinking:true}}]) {
         await (await localPost(base,'Glimmer One',{max_tokens:64,...extra})).text();
-        assert.equal(calls.at(-1).payload.reasoning_effort,extra.reasoning_effort);
+        assert.equal(calls.at(-1).payload.reasoning_effort,extra.reasoning?.effort ?? 'high');
     }
     await (await localPost(base,model.name,{input:'ok',max_output_tokens:32},'/v1/responses')).text();
-    assert.deepEqual(calls.at(-1).payload.reasoning,{effort:'none'});
+    assert.deepEqual(calls.at(-1).payload.reasoning,{effort:'high'});
     model.apiEngine=undefined;
     await (await localPost(base,model.name,{max_tokens:8})).text();
     assert.equal(calls.at(-1).payload.reasoning_effort,undefined);
@@ -2785,8 +2797,9 @@ test('Agent 本机接入使用实际端口与同一分组，仅发布对话模�
     const base='http://127.0.0.1:'+close.port;
     const get=async route=>(await fetch(base+route)).json();
     const response=await get('/v1/models');
-    assert.deepEqual(response.glimmer,{provider_id:'glimmer',provider_name:'Glimmer · Windows',platform:'Windows',
+    assert.deepEqual(response.glimmer,{provider_id:'glimmer',group_id:'glimmer-windows',provider_name:'Glimmer · Windows',platform:'Windows',
         protocol:'openai-compatible',authentication:'none',base_url:base+'/v1',group_by:'base_url',
+        opencode:{config:'/v1/opencode.json',discovery:'/v1/opencode/models'},
         unified_model:'Glimmer One',routes:{chat:{path:'/chat/completions',selector:'text_model'},
             image_edit:{path:'/images/edits',selector:'image_model'}}});
     assert.deepEqual(await get('/models'),response);
@@ -2795,6 +2808,13 @@ test('Agent 本机接入使用实际端口与同一分组，仅发布对话模�
     assert.equal(one.name,'Glimmer One');
     assert.equal(chat.name,'Qwen4 35B-A3B');
     assert.equal(chat.max_context,131072);
+    assert.equal(chat.capabilities.pdf_text,true);
+    assert.equal(editor.capabilities.pdf_text,undefined);
+    assert.equal(one.context_length,131072);
+    state.contextLimit=()=>8192;
+    const discovered=await get('/v1/opencode/models');
+    assert.deepEqual(discovered.data.map(m=>[m.id,m.context_length]),[[text.name,8192],['Glimmer One',8192]]);
+    delete state.contextLimit;
     assert.equal(editor.max_context,undefined);
     assert.equal(one.max_context,undefined);
     assert.equal(one.capabilities.chat_vision,false);
@@ -3779,4 +3799,273 @@ test((shared?'共享':'本机')+' One 排队刷新后重新核对视觉能力 '+
     const target=b.s.models.find(m=>m.name==='Vega-7B');
     assert.equal(b.usage.snapshot(target).periods[2][shared?'lan':'local'].calls,named ? 0:count);
     assert.equal(b.oneJobs.running.size+b.oneJobs.waiting.length,0);
+});
+
+test('思考强度偏好跨启动保存，接受有效请求后同步档位，网络发现不泄漏本机分组',async t=>{
+    const {b,make,send,chat,calls}=await local(t);
+    const base=b.s.endpoint,model=b.s.selected;
+    model.capabilities=['文本','思考','工具'];
+    b.track.item.capabilities=model.capabilities;
+    assert.equal(b.snapshot().reasoningEffort,'auto');
+    assert.deepEqual(b.snapshot().reasoningLevels,[]);
+    const set=value=>b.invoke('reasoningEffort',{id:model.id,value});
+    assert.equal((await set('high')).reasoningEffort,'auto');
+    model.reasoningLevels=['none','low','medium','high'];
+    model.defaultReasoningLevel='low';
+    b.invalidateCatalog();
+    assert.deepEqual((await set('high')).reasoningLevels,['low','medium','high']);
+    assert.equal(b.snapshot().selected.defaultReasoningLevel,'low');
+    assert.equal((await set('xhigh')).reasoningEffort,'high');
+    assert.equal((await b.invoke('reasoningEffort','medium')).reasoningEffort,'high');
+    const saved=make();
+    assert.equal(saved.preferredReasoning(saved.s.models.find(m=>m.id===model.id)),'high');
+    const info=require('../Windows/model-routing.cjs').agentConnectionText(b.local.port,b.routingSnapshot());
+    assert.ok(info.includes('Glimmer · Windows（glimmer-windows）') && info.includes('Glimmer One'));
+    for (const route of ['/models','/opencode.json','/responses','/chat/completions'])
+        assert.ok(info.includes(base+'/v1'+route));
+    assert.ok(info.includes('local-a') && !info.includes('/images/') && !info.includes('/videos/'));
+    const config=await (await fetch(base+'/v1/opencode.json')).json();
+    const provider=config.providers['glimmer-windows'];
+    assert.equal(provider.settings.baseURL,base+'/v1');
+    assert.equal(provider.discovery.format,'openrouter');
+    assert.equal((await fetch(base+provider.discovery.path,{headers:{origin:'https://example.com'}})).status,403);
+    assert.equal(calls.length,0);
+    const localChat=async(route,extra)=>{
+        const request={model:model.name,messages:[{role:'user',content:'Hi'}],...extra};
+        const r=await fetch(base+route,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(request)});
+        assert.equal(r.status,200,await r.text());
+        return calls.at(-1).payload;
+    };
+    assert.equal((await localChat('/v1/chat/completions')).reasoning_effort,'high');
+    assert.equal((await localChat('/v1/chat/completions',{reasoning_effort:'low'})).reasoning_effort,'low');
+    assert.equal(b.snapshot().reasoningEffort,'low');
+    assert.equal(make().preferredReasoning(model),'low');
+    assert.equal((await localChat('/v1/chat/completions',{think:false})).reasoning_effort,'low');
+    assert.equal((await localChat('/v1/responses',{input:'Hello',reasoning:{summary:'auto',effort:'medium'}})).reasoning.effort,'medium');
+    assert.equal((await set('none')).reasoningEffort,'medium');
+    assert.equal((await localChat('/api/chat')).think,'medium');
+    assert.equal((await localChat('/api/chat',{think:'HIGH'})).think,'high');
+    assert.equal(b.snapshot().reasoningEffort,'high');
+    assert.equal((await localChat('/api/chat',{think:false})).think,'high');
+    await b.invoke('share',true);
+    const remote=await (await send(provider.discovery.path)).json();
+    assert.deepEqual(remote.data.map(row=>row.id),[model.name]);
+    assert.equal((await send(provider.discovery.path,{token:'invalid'})).status,401);
+    assert.equal((await send('/v1/opencode.json')).status,404);
+    assert.equal((await chat()).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
+    assert.equal((await chat({reasoning_effort:'none'})).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
+    assert.equal((await chat({thinking_budget:256})).status,200);
+    assert.equal(calls.at(-1).payload.thinking_budget,256);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
+    await set('medium');
+    assert.equal((await chat({reasoning:{effort:'low'}})).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'low');
+    assert.equal((await chat()).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'low');
+    assert.equal(make().preferredReasoning(model),'low');
+    assert.equal((await chat({chat_template_kwargs:{enable_thinking:false}})).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'low');
+    model.reasoningLevels=['none','on'];
+    assert.equal(b.snapshot().reasoningEffort,'auto');
+    assert.equal((await chat()).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,undefined);
+    assert.deepEqual(calls.at(-1).payload.chat_template_kwargs,{enable_thinking:true});
+    assert.equal((await set('on')).reasoningEffort,'auto');
+    model.reasoningLevels=['low','medium'];
+    assert.equal((await set('auto')).reasoningEffort,'low');
+    assert.equal(make().preferredReasoning(model),'low');
+});
+
+test('One 点名切换只应用目标模型的偏好，陈旧操作及保存失败都不覆盖当前值',async t=>{
+    const {b,chat,calls}=await local(t);
+    const [a,other]=b.s.models,model='Glimmer One';
+    a.reasoningLevels=['low','high'];
+    other.reasoningLevels=['low','medium'];
+    const set=(id,value)=>b.invoke('reasoningEffort',{id,value});
+    assert.equal((await set(a.id,'high')).reasoningEffort,'high');
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const named=async item=>{
+        const r=await chat({model,text_model:item.name},{token:b.shareKey(true)});
+        assert.equal(r.status,200,await r.text());
+        assert.equal(b.s.selected.id,item.id);
+        return calls.at(-1).payload;
+    };
+    assert.equal((await named(other)).reasoning_effort,'medium');
+    assert.equal((await set(a.id,'low')).reasoningEffort,'medium');
+    assert.equal((await set(other.id,'low')).reasoningEffort,'low');
+    assert.equal((await named(a)).reasoning_effort,'high');
+    assert.equal(b.snapshot().reasoningEffort,'high');
+    assert.equal((await named(other)).reasoning_effort,'low');
+    const response=await localPost(b.s.endpoint,model,{text_model:a.name});
+    assert.equal(response.status,200,await response.text());
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
+    const write=t.mock.method(b.preferences,'write',()=>{throw new Error('disk full');});
+    const state=await set(a.id,'low');
+    assert.equal(state.reasoningEffort,'high');
+    assert.ok(state.error);
+    write.mock.restore();
+    assert.equal((await set(a.id,'low')).reasoningEffort,'low');
+});
+
+test('内置聊天按当前模型下发原生思考参数，恢复默认仍会启用',async t=>{
+    const {b,calls}=await local(t,(_,res)=>res.end(JSON.stringify({message:{role:'assistant',content:'ok'},done:true})));
+    const item=b.s.selected;
+    item.reasoningLevels=['low','high'];
+    for (const [value,expected] of [['high','high'],['low','low'],['auto','high']]) {
+        await b.invoke('reasoningEffort',{id:item.id,value});
+        assert.equal((await b.invoke('send','hello')).error,'');
+        assert.equal(calls.at(-1).payload.think,expected);
+    }
+});
+
+test('旧版全局强度不会跨模型继承，停机和休眠时修改无需提前唤醒',async t=>{
+    const owned={events:[]};
+    const {b,calls,make}=await local(t,null,false,owned);
+    const item=b.s.selected;
+    item.reasoningLevels=['low','high'];
+    const old=JSON.parse(fs.readFileSync(b.path,'utf8'));
+    fs.writeFileSync(b.path,JSON.stringify({...old,catalogVersion:10,reasoningEffort:'low'}));
+    const upgraded=make();
+    assert.equal(upgraded.s.catalogReady,false);
+    assert.equal(upgraded.preferredReasoning(item),'high');
+    const set=value=>b.invoke('reasoningEffort',{id:item.id,value});
+    assert.equal((await set('low')).reasoningEffort,'low');
+    assert.deepEqual(owned.events,[]);
+    await b.invoke('idleEnabled',true);
+    await b.invoke('start');
+    await b.sleep(b.track);
+    assert.equal((await set('high')).sleeping,true);
+    assert.deepEqual(owned.events,['load','unload']);
+    const response=await localPost(b.s.endpoint,item.name);
+    assert.equal(response.status,200,await response.text());
+    assert.deepEqual(owned.events,['load','unload','load']);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'high');
+});
+
+test('共享仅接受已声明的内嵌音视频并过滤外部引用，One 不暴露真实模型列表',async t=>{
+    const {b,send,chat,calls}=await local(t);
+    const media=[{type:'input_audio',input_audio:{format:'wav',data:'UklGRjAAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQwAAAAAAAAAAAAAAAAAAAA=',extra:1}},
+        {type:'video_url',video_url:{url:'data:video/mp4;base64,AAAADGZ0eXAxMjM0AAAADG1vb3YxMjM0AAAADG1kYXQxMjM0',extra:1}}];
+    const messages=[{role:'user',content:media}];
+    await b.invoke('share',true);
+    assert.equal((await chat({messages})).status,400);
+    await b.invoke('share',false);
+    b.track.item.capabilities=b.s.selected.capabilities=['audio','video','reasoning'];
+    b.s.selected.reasoningLevels=['low','xhigh'];
+    await b.invoke('reasoningEffort',{id:b.s.selected.id,value:'xhigh'});
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const opts={token:b.shareKey(true)},model='Glimmer One';
+    const list=await (await send('/v1/opencode/models',opts)).json();
+    assert.deepEqual(list.data.map(m=>m.id),[model]);
+    assert.deepEqual(list.data[0].architecture.input_modalities,['text','audio','video','file']);
+    for (const url of ['file:///tmp/m.mp4','https://example.org/v.mp4','data:video/mp4;base64,AA==']) {
+        assert.equal((await chat({model,messages:[{role:'user',content:[{type:'video_url',video_url:{url}}]}]},opts)).status,400);
+    }
+    assert.equal(calls.length,0);
+    const res=await chat({model,messages},opts);
+    assert.equal(res.status,200,await res.text());
+    const payload=calls.at(-1).payload;
+    assert.equal(payload.reasoning_effort,'xhigh');
+    assert.equal(payload.model,'local-a');
+    assert.ok(!JSON.stringify(payload).includes('extra'));
+});
+
+test('One 本机与网络发现只公布共同档位和可用上下文，旧档位不得静默升档',async t=>{
+    const {b,send,chat,calls}=await local(t);
+    const [a,other]=b.s.models,model='Glimmer One';
+    a.reasoningLevels=['low','high'];
+    other.reasoningLevels=['medium','xhigh'];
+    other.capabilities=['文本','工具'];
+    a.maxContext=32768;
+    other.maxContext=16384;
+    b.s.actualContext=b.track.actual=8192;
+    b.invalidateCatalog();
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const opts={token:b.shareKey(true)};
+    const [entry]=(await (await send('/v1/opencode/models',opts)).json()).data;
+    assert.equal(entry.context_length,8192);
+    assert.deepEqual(entry.reasoning.supported_efforts,[]);
+    assert.equal(entry.variants,undefined);
+    assert.equal(entry.reasoning_effort,undefined);
+    const [shared]=(await (await send('/v1/models',opts)).json()).data;
+    assert.equal(shared.context_length,undefined);
+    const fields={reasoning_effort:'low',tool_choice:'required'};
+    for (const r of [await chat({model,...fields},opts),await localPost(b.s.endpoint,model,fields)]) {
+        assert.equal(r.status,422);
+        assert.match((await r.json()).error.message,/思考档位/);
+    }
+    assert.equal(calls.length,0);
+    assert.equal(b.s.selected.id,a.id);
+    assert.equal((await chat({model,reasoning_effort:'medium'},opts)).status,200);
+    assert.equal(calls.at(-1).payload.reasoning_effort,'medium');
+    assert.equal(b.s.selected.id,other.id);
+    assert.equal(b.snapshot().reasoningEffort,'medium');
+});
+
+test('Agent 切档仅在引擎接受后记住，不能被失败请求、迟到响应和旧模型覆盖',async t=>{
+    const replies=[];
+    const {b,calls,events,make,chat}=await local(t,(_,res)=>replies.push(status=>{
+        res.writeHead(status,{'content-type':'application/json'});
+        res.end(JSON.stringify({choices:[{message:{content:'ok'}}]}));
+    }));
+    const [item,other]=b.s.models,model='Glimmer One';
+    item.reasoningLevels=['low','medium','high'];
+    other.reasoningLevels=['low','high'];
+    b.invalidateCatalog();
+    const set=value=>b.invoke('reasoningEffort',{id:item.id,value});
+    await set('high');
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const token=b.shareKey(true),current=()=>b.snapshot().reasoningEffort;
+    const issue=async (level,target=item,remote=false)=>{
+        const index=replies.length;
+        const fields={text_model:target.name,reasoning_effort:level};
+        const request=remote ? chat({model,...fields},{token}):localPost(b.s.endpoint,model,fields);
+        await wait(()=>replies[index]);
+        return async (status=200)=>{
+            replies[index](status);
+            const r=await request;
+            await r.text();
+            return r.status;
+        };
+    };
+    const first=await issue('LOW',item,true);
+    assert.equal(current(),'high');
+    assert.equal(calls[0].payload.reasoning_effort,'low');
+    assert.equal(await first(),200);
+    assert.equal(current(),'low');
+    assert.equal(events.findLast(e=>e?.reasoningEffort)?.reasoningEffort,'low');
+    assert.equal(make().preferredReasoning(item),'low');
+    assert.equal((await chat({model,reasoning_effort:'medium'},{token:'invalid'})).status,401);
+    assert.equal(await (await issue('high'))(503),503);
+    assert.equal(current(),'low');
+    const slow=await issue('high');
+    const fast=await issue('medium');
+    assert.equal(await fast(),200);
+    assert.equal(await slow(),200);
+    assert.equal(current(),'medium');
+    const pending=await issue('high');
+    assert.equal((await set('medium')).reasoningEffort,'medium');
+    await pending();
+    assert.equal(current(),'medium');
+    await (await issue(undefined))();
+    assert.equal(calls.at(-1).payload.reasoning_effort,'medium');
+    await (await issue('low',other,true))();
+    assert.equal(b.s.selected.id,other.id);
+    assert.equal(current(),'low');
+    assert.equal(make().preferredReasoning(other),'low');
+    await (await issue(undefined))();
+    assert.equal(b.s.selected.id,item.id);
+    assert.equal(current(),'medium');
+    const write=t.mock.method(b.preferences,'write',()=>{throw new Error('disk full');});
+    await (await issue('low'))();
+    assert.equal(current(),'medium');
+    assert.ok(b.s.error);
+    write.mock.restore();
+    assert.equal(make().preferredReasoning(item),'medium');
 });

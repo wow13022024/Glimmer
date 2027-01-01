@@ -49,6 +49,11 @@ class Backend(BaseHTTPRequestHandler):
         if self.path in ('/v1/responses', '/api/generate'):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             responses = self.path == '/v1/responses'
+            if responses and 'PDF sample' in str(body['input']):
+                part = body['input'][0]['content'][0]
+                if part.get('type') != 'input_text' or 'file_data' in str(body) or 'secret.pdf' in str(body):
+                    self.server.failures.append('Responses received an unprocessed PDF')
+                return self.reply({'status': 'completed', 'output_text': 'PDF received'})
             if body['model'] in ('state-a', 'state-b'):
                 if not responses:
                     self.send_response(200)
@@ -93,6 +98,16 @@ class Backend(BaseHTTPRequestHandler):
         if 'text_model' in data:
             self.server.failures.append('routing hint forwarded to backend')
         prompt = data['messages'][-1]['content']
+        if isinstance(prompt, list) and prompt[0].get('type') == 'input_audio':
+            if (len(prompt) != 2 or set(prompt[0]['input_audio']) != {'format', 'data'} or
+                    set(prompt[1]['video_url']) != {'url'} or data.get('reasoning_effort') != 'xhigh' or
+                    data['model'] != 'fixture-a' or self.headers.get('Authorization')):
+                self.server.failures.append('incorrect multimodal routing or reasoning')
+            return self.reply({'choices': [{'message': {'role': 'assistant', 'content': 'accepted'}}]})
+        if 'PDF sample' in str(prompt):
+            if '第 2 页' not in str(prompt) or 'file_data' in str(data) or 'secret.pdf' in str(data):
+                self.server.failures.append('chat received an unprocessed or incomplete PDF')
+            return self.reply({'choices': [{'message': {'role': 'assistant', 'content': 'PDF received'}}]})
         if prompt == '你好' and data.get('response_format') != {'type':'json_object'}:
             self.server.failures.append('shared JSON mode lost or not sanitized')
         if prompt == 'partial' and data.get('max_tokens') == 128:
@@ -226,8 +241,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / 'lan-test'
         subprocess.run(['swiftc', '-parse-as-library', '-DDEBUG', ROOT / 'macOS/Catalog.swift', ROOT / 'macOS/ModelDisplay.swift', ROOT / 'macOS/Strata.swift', ROOT / 'macOS/InferSSD.swift',
-                        ROOT / 'macOS/ModelRouting.swift', ROOT / 'macOS/EngineScheduler.swift', ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift', ROOT / 'macOS/ImageModels.swift', ROOT / 'macOS/Images.swift',
-                        ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
+                        ROOT / 'macOS/Ports.swift', ROOT / 'macOS/ModelRouting.swift', ROOT / 'macOS/EngineScheduler.swift', ROOT / 'macOS/PDFInput.swift', ROOT / 'macOS/LAN.swift', ROOT / 'macOS/Usage.swift', ROOT / 'macOS/ImageModels.swift', ROOT / 'macOS/Images.swift',
+                        ROOT / 'Tests/PDFSample.swift', ROOT / 'Tests/LANTests.swift', '-o', test], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:
             server.gate = threading.Event()
             server.pairs = {name: threading.Event() for name in ('local', 'remote', 'single')}

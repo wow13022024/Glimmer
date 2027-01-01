@@ -44,6 +44,24 @@ func checkScrollEntry() {
     }
 }
 
+@MainActor func checkIconAppearance() {
+    struct Probe:View {
+        @Environment(\.appearsActive) var active
+        var body:some View { (active ? Color.white:Color.black).frame(width:4,height:4) }
+    }
+    let glass=PanelGlass()
+    func render(_ active:Bool)->Data {
+        let surface=LauncherSurface(content:Probe(),glass:glass).environment(\.appearsActive,active)
+        return ImageRenderer(content:surface).cgImage!.dataProvider!.data! as Data
+    }
+    let normal=render(true),inactive=render(false)
+    precondition(normal != inactive)
+    glass.holdActiveAppearance=true
+    precondition(render(false)==normal && render(true)==normal)
+    glass.holdActiveAppearance=false
+    precondition(render(false)==inactive)
+}
+
 @MainActor func checkPickerRefresh() {
     let m=Model()
     let folder=m.portHome.path // isolated, empty test home
@@ -202,6 +220,7 @@ extension Delegate {
         Task { [self] in
             checkPanelRecovery()
             checkGlassClipping()
+            checkIconAppearance()
             checkPeriodTracking()
             checkPanelEdges()
             checkScrollEntry()
@@ -1127,7 +1146,16 @@ extension Delegate {
             await scrollSettings(66)
             click(130,rowY(3));await pause()
             expectIcons(menuHidden:true,dockHidden:false)
-            click(332,rowY(4));await pause()
+            let originalHide=w.canHide,originalScroll=settings.contentView.bounds.minY
+            click(332,rowY(4))
+            // Check during the transition, not only once it has settled.
+            for _ in 0..<8 {
+                try? await Task.sleep(for:.milliseconds(16))
+                precondition(w.isVisible && w.frame==initialWindow && m.page == .settings)
+                precondition(settings.contentView.bounds.minY==originalScroll && w.mainPanel.isDescendant(of:w.contentView!))
+            }
+            await pause()
+            precondition(w.canHide==originalHide)
             expectIcons(menuHidden:false,dockHidden:true)
             w.performClose(nil);await pause()
             precondition(!w.isVisible && status.isVisible)
@@ -1141,21 +1169,25 @@ extension Delegate {
             expectIcons(menuHidden:false,dockHidden:true)
             click(130,rowY(4));await pause()
             expectIcons(menuHidden:false,dockHidden:false)
-            precondition(settings.documentView?.frame.height==518)
-            await scrollSettings(264)
-            snapshot("GlimmerSettingsMore")
+            let lastRow=8
+            precondition(settings.documentView?.frame.height==CGFloat(lastRow*66+56))
+            await scrollSettings(CGFloat((lastRow-3)*66))
+            snapshot("GlimmerSettingsLast")
+            precondition(w.frame==initialWindow)
             var checks=0
             m.checkUpdates={checks+=1}
             precondition(m.autoCheckUpdates)
-            click(130,rowY(7));await pause()
+            click(130,rowY(lastRow));await pause()
             precondition(!m.autoCheckUpdates && w.frame==initialWindow)
             click(318,52);await pause()
             precondition(checks==0)
-            click(287,rowY(7));await pause()
+            click(287,rowY(lastRow));await pause()
             precondition(checks==1 && !m.autoCheckUpdates)
-            click(332,rowY(7));await pause()
+            click(332,rowY(lastRow));await pause()
             precondition(checks==1 && m.autoCheckUpdates && w.frame==initialWindow)
             precondition(!m.idleEnabled && m.idleMinutes==15 && !m.unifiedAccess)
+            await scrollSettings(264)
+            snapshot("GlimmerSettingsMore")
             let offset=settings.contentView.bounds.minY
             let idleY=rowY(5)
             click(130,idleY);await pause()
@@ -1175,7 +1207,7 @@ extension Delegate {
                 precondition(m.idleMinutes==value && m.idleEnabled==enabled && w.frame==initialWindow)
                 precondition(m.page == .settings && settings.contentView.bounds.minY==offset)
             }
-            click(292,idleY);await pause()
+            click(287,idleY);await pause()
             escape();await pause()
             precondition(m.page == .settings && m.idleEnabled && m.idleMinutes==15 && settings.contentView.bounds.minY==offset)
             click(332,idleY);await pause()
@@ -1271,11 +1303,30 @@ extension Delegate {
             let original=m.selected
             let previous=m.context
             var fixture=LocalModel(backend:.ollama,name:"context:fixture",maxContext:1048576)
+            fixture.reasoningLevels=["none","low","high","xhigh"]
+            fixture.defaultReasoningLevel="high"
             m.selected=fixture
             m.context=32
+            for count in 2...6 {
+                for i in 0..<count {
+                    let stop=Double(i)
+                    let near=stop+(i==count-1 ? -0.03:0.03)
+                    precondition(EffortTrack.snap(near,count:count,width:208)==stop)
+                }
+                precondition(EffortTrack.snap(0.33,count:count,width:208)==0.33)
+            }
             let initialHeight=w.frame.height
             click(309,222);await pause();snapshot("HaloContexts")
             precondition(m.choosingContext && w.frame.height==initialHeight)
+            click(113,324);await pause()
+            precondition(m.reasoningEffort=="low" && m.context==32 && m.choosingContext)
+            mouse(.leftMouseDown,113,324)
+            mouse(.leftMouseDragged,303,324);await pause()
+            precondition(m.reasoningEffort=="low")
+            mouse(.leftMouseUp,303,324);await pause()
+            precondition(m.reasoningEffort=="xhigh")
+            click(344,324);await pause()
+            precondition(m.reasoningEffort=="high" && m.preferences.object(forKey:fixture.effortKey)==nil)
             escape();await pause()
             precondition(!m.choosingContext && m.context==32)
             click(338,222);await pause()
@@ -1285,19 +1336,19 @@ extension Delegate {
             for (i,n) in [8,16,32,64].enumerated(){
                 click(309,222);await pause()
                 precondition(m.choosingContext)
-                click(76+CGFloat(i%3)*118,154+CGFloat(i/3)*120);await pause()
+                click(76+CGFloat(i%3)*118,148+CGFloat(i/3)*109);await pause()
                 precondition(!m.choosingContext && m.context==Double(n))
                 snapshot("HaloContext"+String(n))
             }
             m.context=1024
             click(309,222);await pause()
             precondition(m.choosingContext && w.frame.height==initialHeight)
-            guard let grid=scrollView(in:w.contentView!,height:232) else{fatalError("Missing context grid")}
+            guard let grid=scrollView(in:w.contentView!,height:210) else{fatalError("Missing context grid")}
             let top=w.frame.height-grid.convert(grid.bounds,to:nil).maxY
-            precondition(!w.isMovableByWindowBackground && grid.contentView.bounds.minY==120)
+            precondition(!w.isMovableByWindowBackground && grid.contentView.bounds.minY==109)
             await verifyPartialScroll(grid)
             // The last cell, both gaps, the margin and the cut-off corner are all empty.
-            for (x,y) in [(313,top+170),(135,top+52),(195,top+116),(135,top+116),(12,top+45),(24,top+1)] {
+            for (x,y) in [(313,top+170),(135,top+52),(195,top+105),(135,top+105),(12,top+45),(24,top+1)] {
                 // sendEvent alone bypasses the system's choice of which window gets the click.
                 let point=NSPoint(x:CGFloat(x),y:w.frame.height-y)
                 precondition(NSWindow.windowNumber(at:w.convertPoint(toScreen:point),belowWindowWithWindowNumber:0)==w.windowNumber,
@@ -1318,13 +1369,13 @@ extension Delegate {
                 precondition(movement*CGFloat(delta)>0 && m.choosingContext && m.context==1024)
             }
             // Reverse direction and click the newly visible edge before a timed animation could settle.
-            for offset:CGFloat in [0,24,120,80] {
+            for offset:CGFloat in [0,24,109,69] {
                 grid.contentView.scroll(to:NSPoint(x:0,y:offset))
                 grid.reflectScrolledClipView(grid.contentView)
                 try? await Task.sleep(for:.milliseconds(40))
                 precondition(grid.contentView.bounds.minY==offset)
             }
-            // At offset 80 the first card ends at 32 pt, then the 8 pt gap starts.
+            // At offset 69 the first card ends at 32 pt, then the 8 pt gap starts.
             click(195,top+36)
             try? await Task.sleep(for:.milliseconds(30))
             precondition(m.choosingContext && m.context==1024,"滑入时点击卡片外的留白不应选中")

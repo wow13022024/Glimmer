@@ -63,7 +63,7 @@
         <button id="contextControl" aria-haspopup="dialog" aria-controls="contextPicker" disabled>
           <span id="contextText">—</span>
         </button>
-        <span id="actual" hidden></span>
+        <button id="actual" aria-haspopup="dialog" aria-controls="contextPicker" hidden></button>
       </div>
       <div class="row">
         <span class="label"><svg><use href="#i-network"/></svg>本地服务</span>
@@ -165,7 +165,7 @@
   </section>
   <section id="settingsPanel" role="dialog" aria-labelledby="settingsTitle" hidden>
     <div class="row">
-      <h2 id="settingsTitle">设置</h2>
+      <h2 id="settingsTitle"><span>设置</span><svg aria-hidden="true"><use href="#i-next"/></svg><span id="settingsDetail"></span></h2>
       <button id="dismissSettings" class="glass" aria-label="返回功能"><svg><use href="#i-close"/></svg></button>
     </div>
     <div id="settingRows">
@@ -209,6 +209,11 @@
           <span class="preferenceIcon"><svg aria-hidden="true"><use href="#i-refresh"/></svg></span>
           <span class="preferenceText"><strong id="resetUsageTitle">重置统计数据</strong><span id="resetUsageHint">清除所有模型的用量记录</span></span>
           <span aria-hidden="true">重置</span>
+        </button>
+        <button id="copyAgentInfo" class="glass preference preferenceAction">
+          <span class="preferenceIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="8" width="12" height="14" rx="2"/><path d="M6 16H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/></svg></span>
+          <span class="preferenceText"><strong>Agent-Helper</strong><span>复制模型接入与分组指令</span></span>
+          <span>复制</span>
         </button>
         <div class="glass preference withDetail">
           <label for="autoCheckUpdates">
@@ -287,6 +292,11 @@
       <label class="glass" hidden>时长<input type="range" min="1" max="5" id="videoSeconds"><output for="videoSeconds"></output></label>
     </div>
     <div id="sizes"><div id="contextGrid"></div></div>
+    <div id="effortRow" class="glass" hidden>
+      <label for="reasoningEffort">思考强度</label>
+      <input type="range" id="reasoningEffort" min="0" max="1" step="1" disabled>
+      <button id="effortValue" aria-controls="reasoningEffort" disabled>默认</button>
+    </div>
   </section>
   <section id="picker" role="dialog" aria-labelledby="pickerTitle" hidden>
     <div class="row">

@@ -1,6 +1,16 @@
 import SwiftUI
 import Combine
 
+// Keep both hosting views mounted when AppKit briefly changes the key window.
+struct LauncherSurface<Content:View>:View {
+    let content:Content
+    let glass:PanelGlass
+    @Environment(\.appearsActive) private var active
+    var body:some View {
+        content.environment(glass).environment(\.appearsActive,active || glass.holdActiveAppearance)
+    }
+}
+
 // A single key window keeps the title bar, shadow and field editor active in both panels.
 @MainActor final class LauncherWindow:NSWindow {
     private static let mainSize=NSSize(width:390,height:367)
@@ -13,6 +23,53 @@ import Combine
     private var chatChanges:AnyCancellable?
     private var backingChanges:AnyCancellable?
     private var screenChanges:AnyCancellable?
+    private var iconFocus:AnyCancellable?
+    private var iconChange:(start:TimeInterval,canHide:Bool)?
+
+    fileprivate func endIconChange() {
+        guard let change=iconChange else{return}
+        iconFocus=nil
+        iconChange=nil
+        canHide=change.canHide
+        mainGlass.holdActiveAppearance=false
+        chatGlass.holdActiveAppearance=false
+    }
+
+    func applyActivationPolicy(_ policy:NSApplication.ActivationPolicy)->Bool {
+        endIconChange()
+        guard NSApp.isActive,isKeyWindow,!isMiniaturized,isVisible else{return NSApp.setActivationPolicy(policy)}
+        let start=ProcessInfo.processInfo.systemUptime
+        iconChange=(start,canHide)
+        canHide=false
+        mainGlass.holdActiveAppearance=true
+        chatGlass.holdActiveAppearance=true
+        let center=NotificationCenter.default
+        iconFocus=center.publisher(for:NSWindow.didResignKeyNotification,object:self)
+            .merge(with:center.publisher(for:NSApplication.didResignActiveNotification,object:NSApp))
+            .receive(on:DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self,iconChange?.start==start else{return}
+                let elapsed=ProcessInfo.processInfo.systemUptime-start
+                let inputs:[CGEventType]=[.leftMouseDown,.rightMouseDown,.otherMouseDown,.keyDown]
+                guard elapsed<0.2,isVisible,isOnActiveSpace,!isMiniaturized,!NSApp.isHidden,
+                      NSApp.keyWindow==nil || NSApp.keyWindow===self,
+                      inputs.allSatisfy({CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0)>=elapsed})
+                else{endIconChange();return}
+                guard !NSApp.isActive || !isKeyWindow else{return}
+                iconFocus=nil
+                if !NSApp.isActive {NSApp.activate()}
+                if !isKeyWindow {makeKey()}
+            }
+        guard NSApp.setActivationPolicy(policy) else{endIconChange();return false}
+        // Cancel a pending activation yield without reordering the window.
+        if NSApp.isActive {NSApp.activate()}
+        // Expiry only releases protection. Never bring the window forward on a timer.
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.2) { [weak self] in
+            guard self?.iconChange?.start==start else{return}
+            self?.endIconChange()
+        }
+        return true
+    }
 
     // A screen may still intersect the conversation but no longer contain the launcher.
     static func recoveryTopLeft(_ frame:NSRect,in areas:[NSRect])->NSPoint? {
@@ -60,7 +117,7 @@ import Combine
     }
 
     init(model:Model) {
-        mainPanel=Self.panel(Panel(m:model).environment(mainGlass),size:Self.mainSize)
+        mainPanel=Self.panel(LauncherSurface(content:Panel(m:model),glass:mainGlass),size:Self.mainSize)
         super.init(contentRect:NSRect(origin:.zero,size:Self.mainSize),
                    styleMask:[.titled,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
         isOpaque=false;backgroundColor = .clear;hasShadow=true
@@ -106,7 +163,7 @@ import Combine
             let height=open ? Self.expandedHeight : Self.mainSize.height
             setFrame(NSRect(x:frame.minX,y:frame.maxY-height,width:frame.width,height:height),display:false)
             if open {
-                let chat=Self.panel(ChatPanel(m:model).environment(chatGlass),size:Self.chatSize)
+                let chat=Self.panel(LauncherSurface(content:ChatPanel(m:model),glass:chatGlass),size:Self.chatSize)
                 contentView?.addSubview(chat)
                 chatPanel=chat
             }
@@ -203,38 +260,22 @@ import Combine
             status=NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
             status.menu=actionsMenu(application:false)
         }
-        // Restore the other entry point before hiding either icon.
-        if showIcon && status?.isVisible == false {status.isVisible=true}
+        // Populate the menu item before exposing it, then switch the Dock policy.
+        if let status,showIcon {
+            let image=m.displayPhase == .ready ? MenuBarIcon.running : MenuBarIcon.idle
+            if status.button?.image !== image {status.button?.image=image}
+            if !status.isVisible {status.isVisible=true}
+        }
         let policy:NSApplication.ActivationPolicy = m.hideDockIcon ? .accessory:.regular
         if NSApp.activationPolicy() != policy {
-            let wasKey=NSApp.isActive && NSApp.keyWindow===window
-            let canHide=window.canHide
-            window.canHide=false
-            defer {window.canHide=canHide}
-            guard NSApp.setActivationPolicy(policy) else {
+            guard window.applyActivationPolicy(policy) else {
                 m.setHideDockIcon(NSApp.activationPolicy() == .accessory)
                 m.showNotice("无法切换程序坞图标")
                 return
             }
-            if wasKey && policy == .accessory {
-                // AppKit resigns the key window asynchronously when the Dock icon disappears.
-                let changedAt=ProcessInfo.processInfo.systemUptime
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.07) { [weak self] in
-                    guard let self,!quitting,m.hideDockIcon,window.isVisible,window.isOnActiveSpace,
-                          !window.isMiniaturized,!NSApp.isHidden,NSApp.keyWindow==nil else{return}
-                    // Respect a click or keyboard switch to another app during the transition.
-                    let elapsed=ProcessInfo.processInfo.systemUptime-changedAt
-                    let input:[CGEventType]=[.leftMouseDown,.rightMouseDown,.otherMouseDown,.keyDown]
-                    guard input.allSatisfy({CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0)>=elapsed}) else{return}
-                    // Finder may already be active after the Dock removes our icon.
-                    self.show()
-                }
-            } else if wasKey {window.makeKeyAndOrderFront(nil)}
         }
         if let status {
             if !showIcon && status.isVisible {status.isVisible=false}
-            let image=m.displayPhase == .ready ? MenuBarIcon.running : MenuBarIcon.idle
-            if status.button?.image !== image {status.button?.image=image}
             let tooltip="Glimmer"+(m.idleStatus.map{" · "+$0} ?? "")
                 + (m.access == nil ? "":" · 网络共享中")
                 + (m.oneSharing.access == nil ? "":" · Glimmer One 共享中")
@@ -281,6 +322,7 @@ import Combine
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
     func applicationWillTerminate(_ notification:Notification) {m.cleanChatSession()}
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{
+        window?.endIconChange()
         m.disableRouting()
         if m.phase != .off {quitting=true;m.pending=nil;m.stop(releaseControl:false);return .terminateLater}
         return .terminateNow

@@ -289,6 +289,25 @@ def token_usage(reported, count, visual, estimated=False):
                 if type(value) is int and 0 <= value <= 0x7fffffff:
                     usage[keys[0]] = value
                     break
+        # Native per-modality counts outrank the tokenizer/grid estimate. Do
+        # not add cached or reasoning tokens to the channels they overlap.
+        breakdown = {}
+        for direction, alias in (("prompt", "input"), ("completion", "output")):
+            key = direction + "_tokens"
+            if key in usage:
+                continue
+            for name in (direction, alias):
+                details = reported.get(name + "_tokens_details")
+                if not isinstance(details, dict):
+                    continue
+                values = [details.get(k) for k in ("text_tokens", "image_tokens", "audio_tokens", "video_tokens")]
+                values = [v for v in values if v is not None]
+                if all(type(v) is int and v >= 0 for v in values) and 0 < sum(values) <= 0x7fffffff:
+                    breakdown[key] = sum(values)
+                    break
+        known = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+        if "total_tokens" not in usage or known + sum(breakdown.values()) <= usage["total_tokens"]:
+            usage.update(breakdown)
     if usage:
         estimated = reported.get("estimated") is True
         for field in ("prompt_tokens_details", "input_tokens_details"):

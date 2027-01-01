@@ -1,7 +1,90 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {alias,localCatalog,localTarget}=require('../Windows/model-routing.cjs');
+const {alias,localCatalog,localTarget,effortOptions,applyReasoning}=require('../Windows/model-routing.cjs');
+
+test('Agent-Helper 按实际能力复制本机分组，过滤私有数据，不切换模型',()=>{
+    const {agentConnectionText,openCodeRows}=require('../Windows/model-routing.cjs');
+    const a={id:'a',name:'owner/qwen4:35b',backend:'GGUF',path:'C:\\private\\weights',apiKey:'token-secret'};
+    const b={id:'b',name:'canvas',backend:'Diffusers',imageMode:'edit'};
+    const twin={id:'c',name:'Twin',backend:'GGUF'};
+    const state={selected:a,models:[a,b,twin,{...twin,id:'d'}],one:false};
+    const copy=()=>agentConnectionText(11744,state);
+    assert.equal(agentConnectionText(0,state),undefined);
+    assert.equal(agentConnectionText(11744,{models:[]}),undefined);
+    const mixed=copy();
+    for (const field of ['glimmer-windows','Glimmer · Windows','Glimmer One','context_length','group_id','写入并验证配置','保留其他服务','text_model','/v1/opencode.json'])
+        assert.ok(mixed.includes(field),field);
+    assert.ok(mixed.includes('11744/v1/images/edits') && mixed.includes('owner/qwen4:35b'));
+    assert.doesNotMatch(mixed,/token-secret|private|Twin|images\/generations/);
+    assert.equal(state.one,false);
+    assert.equal(state.selected,a);
+    state.selected=b;
+    state.models=[b];
+    const edit=copy();
+    assert.ok(edit.includes('/images/edits') && edit.includes('canvas'));
+    assert.doesNotMatch(edit,/OpenCode|Codex|\/chat\/|images\/generations/);
+    const spaced={...a,name:'org/Qwen4 35B-A3B:4bit'};
+    state.models=[b,spaced];
+    assert.ok(copy().includes(spaced.name) && copy().includes(b.name));
+    const discovered=()=>openCodeRows(localCatalog(state,false,undefined,{agent:true}));
+    assert.ok(discovered().some(row=>row.id===spaced.name));
+    for (const name of ['/Users/secret/model.gguf','C:/secret/model.gguf','https://private/token','file:private.gguf',
+                        '127.0.0.1:14567','operator:pass@host','../private/model','a'.repeat(257)]) {
+        state.models=[b,{...a,name}];
+        const value=copy();
+        assert.ok(value.includes('11744/v1/models') && !value.includes(name) && !value.includes(b.name));
+        if (name.length<=256) {
+            assert.ok(localCatalog(state).some(row=>row.id===name));
+            assert.deepEqual(discovered().map(row=>row.id),[alias]);
+            state.models=[b,{...a,modelName:name}];
+            assert.equal(discovered().find(row=>row.id===a.name).name,a.name);
+        }
+    }
+    state.models=[b,...Array.from({length:110},(_,i)=>({...a,name:'owner/model-123456789-'+i}))];
+    assert.ok(copy().includes('11744/v1/models') && !copy().includes(b.name));
+});
+
+test('OpenCode 图片工具按原始 ID 绑定，避开对话模型与重名，保留统一端口',t=>{
+    const {openCodeConfig,openCodeRows}=require('../Windows/model-routing.cjs');
+    const {configs,oneBinding,dedicated}=require('../Windows/ports.cjs');
+    const fs=require('node:fs'),path=require('node:path');
+    const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'glimmer-bootstrap-'));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const text={id:'a',backend:'GGUF',name:'Brush'};
+    const a={id:'paint',name:text.name,backend:'Diffusers',imageMode:'both'};
+    const b={...a,id:'photo',name:'Brush Image'};
+    const models=[text,a,b,{...a,name:'editor',imageMode:'edit'},{...a,name:'movie',imageMode:'video'},
+        ...['/private/weights','__proto__','{env:SECRET}','https://private/user'].map(name=>({...a,id:name,name}))];
+    const state={models,selected:a,one:false};
+    const provider=()=>openCodeConfig(11744,state).providers['glimmer-windows'];
+    for (const selected of [a,b]) {
+        state.selected=selected;
+        const tools=provider().models;
+        assert.deepEqual(Object.keys(tools).sort(),['Brush Image','Brush Image 2','Glimmer One Image']);
+        assert.equal(tools['Glimmer One Image'].body,undefined);
+        assert.deepEqual(openCodeRows(localCatalog(state,false,undefined,{agent:true})).map(m=>m.id),['Brush',alias]);
+        for (const [key,target] of [['Brush Image 2',a],['Brush Image',b]]) {
+            const tool=tools[key];
+            assert.equal(tool.type,'image');
+            assert.equal(tool.modelID,alias);
+            assert.equal(tool.body.image_model,target.name);
+            const request={model:tool.modelID,...tool.body,prompt:'test',size:'1360x768'};
+            assert.equal(localTarget(state,'/v1/images/generations',request),target);
+            assert.equal(request.size,'1344x768');
+        }
+    }
+    const file=path.join(dir,'opencode.json');
+    fs.writeFileSync(file,JSON.stringify(openCodeConfig(11744,state)));
+    const entry=oneBinding(configs(dir,{OPENCODE_CONFIG:file}),alias,models);
+    assert.equal(entry.port,11744);
+    assert.ok(dedicated(entry));
+    models.push({...b,id:'other'});
+    assert.equal(provider().models['Brush Image'],undefined);
+    state.models=[text,{...a,name:'editor',imageMode:'edit'}];
+    state.selected=text;
+    assert.equal(provider().models,undefined);
+});
 
 test('本机 Agent 汇总不同模型的工具与思考能力，单项、详情和网络列表按各自范围返回',()=>{
     const agent={id:'a',backend:'GGUF',name:'agent',capabilities:['文本','工具']};
@@ -86,6 +169,16 @@ test('本机分组按对话、图片和视频分别标记可用选择器，不�
     const state={models:[image,text,video],selected:video,one:true,ready:true,recent:[]};
     const list=()=>localCatalog(state,false,undefined,{agent:true});
     const [one,row]=list();
+    const {openCodeConfig,openCodeRows}=require('../Windows/model-routing.cjs');
+    const config=openCodeConfig(11600,state);
+    const profile=config.providers['glimmer-windows'];
+    assert.equal(profile.name,'Glimmer · Windows');
+    assert.equal(profile.models['Glimmer One Image'].type,'image');
+    assert.equal(profile.models['Glimmer One Image'].modelID,alias);
+    assert.deepEqual(openCodeRows(list()).map(r=>r.id),[alias,text.name]);
+    assert.doesNotMatch(JSON.stringify(config),/token-secret|private/);
+    assert.equal(profile.models[text.name+' Image'].body.image_model,image.name);
+    assert.equal(profile.models[text.name],undefined);
     assert.equal(one.variants,undefined);
     assert.deepEqual(row.variants.map(v=>v.output),['text','image','video']);
     assert.deepEqual(row.variants[0],{name:'Qwen4 35B-A3B',output:'text',features:['GGUF','Q4_K_M'],selector:'text_model'});
@@ -144,7 +237,7 @@ test('One 本机音视频输入匹配对话能力，视频生成与网络共享�
     assert.deepEqual(info.architecture.input_modalities,info.input_modalities);
     assert.deepEqual(info.capabilities.input,info.input_modalities);
     assert.deepEqual(info.output_modalities,['text','video']);
-    assert.deepEqual(localCatalog(state,false,alias)[0].input_modalities,['text','image']);
+    assert.deepEqual(localCatalog(state,false,alias)[0].input_modalities,info.input_modalities);
     state.models.pop();
     assert.equal(pick([sound,clip]),undefined);
     assert.equal(pick([sound,{type:'image_url',image_url:'file'}]),undefined);
@@ -214,6 +307,7 @@ test('One 按实际上下文、内存与历史速度选模，保持会话和备�
             size:[100,row.lightSize??50,120][i],maxContext:[row.baseLimit??8192,4096,32768][i],
             capabilities:i===0 && row.tools ? ['文本','工具','思考']:['文本']}));
         if (row.fastTools) models[2].capabilities.push('工具');
+        row.levels?.forEach((levels,i)=>models[i].reasoningLevels=levels);
         if (row.afterMedia) models.push({id:'photo',name:'photo',backend:'Diffusers',imageMode:'both'});
         const state={models,selected:row.afterMedia ? models[3]:models[0],recent:row.afterMedia ? ['photo','base']:[],one:true,ready:row.ready===true,
             lowMemory:()=>row.low,speed:m=>row.speeds?.[models.indexOf(m)],
@@ -221,6 +315,158 @@ test('One 按实际上下文、内存与历史速度选模，保持会话和备�
         const body={model:row.model??alias,messages:[{role:'user',content:'字'.repeat(row.chars??1)}],...row.body};
         if (row.toolChars) body.input=[{type:'custom_tool_call',name:'read',call_id:'a',input:'字'.repeat(row.toolChars)},
             {type:'custom_tool_call_output',call_id:'a',output:'ok'},{role:'user',content:'next'}];
-        assert.equal(localTarget(state,row.route??'/v1/chat/completions',body,row.exclude)?.name??null,row.pick,row.case);
+        const pick=()=>localTarget(state,row.route??'/v1/chat/completions',body,row.exclude);
+        if (row.error) assert.throws(pick,{statusCode:row.error},row.case);
+        else assert.equal(pick()?.name??null,row.pick,row.case);
     }
+});
+
+test('One 仅公布可共用的思考档位，不伪造默认选择或影响单模型',()=>{
+    const {openCodeRows}=require('../Windows/model-routing.cjs');
+    const a={id:'a',name:'A',backend:'GGUF',reasoningLevels:['none','low','high']};
+    const b={id:'b',name:'B',backend:'GGUF',reasoningLevels:['medium','high','xhigh']};
+    const state={selected:a,models:[a,b],one:true,recent:[],reasoningChoice:()=>'low'};
+    const catalog=()=>localCatalog(state,false,undefined,{agent:true});
+    assert.deepEqual(catalog().map(m=>m.reasoning_levels),[['high'],['low','high'],['medium','high','xhigh']]);
+    assert.equal(catalog()[0].reasoning_effort,undefined);
+    state.selected=b;
+    assert.deepEqual(localCatalog(state)[0].reasoning_levels,['high']);
+    b.reasoningLevels=['medium','xhigh'];
+    assert.deepEqual(openCodeRows(catalog())[0].reasoning.supported_efforts,[]);
+    assert.equal(catalog()[0].reasoning_effort,undefined);
+    b.reasoningLevels=['none','on'];
+    assert.equal(catalog()[0].reasoning_levels,undefined);
+    delete b.reasoningLevels;
+    Object.assign(b,{name:'Qwen4-35B',backend:'Strata',capabilities:['文本']});
+    assert.equal(catalog()[0].reasoning_levels,undefined);
+    assert.equal(localTarget(state,'/v1/chat/completions',{model:alias,think:true,messages:[{role:'user',content:'Hi'}]}),b);
+    assert.throws(()=>applyReasoning({reasoning_effort:'xhigh'},a,'/v1/chat/completions','low',true),{statusCode:422});
+});
+
+test('只有客户端显式要求思考时才引导 One 选模，模型偏好不改变调度',()=>{
+    const text={id:'t',name:'t',backend:'GGUF',capabilities:['文本','工具']};
+    const smart={id:'s',name:'s',backend:'GGUF',capabilities:['文本','思考']};
+    const vision={id:'v',name:'v',backend:'GGUF',capabilities:['文本','视觉']};
+    const state={selected:text,models:[text,smart,vision],one:true,ready:true,reasoningEffort:'medium'};
+    const pick=fields=>localTarget(state,'/v1/chat/completions',{model:alias,messages:[{role:'user',content:'Hi'}],...fields});
+    assert.equal(pick(),text);
+    assert.equal(pick({reasoning_effort:'medium'}),smart);
+    assert.equal(pick({reasoning_effort:'none'}),text);
+    assert.equal(pick({chat_template_kwargs:{enable_thinking:false}}),text);
+    assert.equal(pick({tools:[{type:'function'}]}),text);
+    assert.equal(pick({messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,AA=='}}]}]}),vision);
+    const {openCodeRows}=require('../Windows/model-routing.cjs');
+    const list=()=>openCodeRows(localCatalog(state,false,undefined,{agent:true}));
+    assert.deepEqual(list()[0].architecture.input_modalities,['text','image','file']);
+    assert.ok(list()[0].supported_parameters.includes('reasoning'));
+    state.models.pop();
+    assert.deepEqual(list().map(m=>m.id),[alias,'t','s']);
+    assert.deepEqual(list()[0].architecture.input_modalities,['text','file']);
+});
+
+test('思考强度至少需要两种可调档位，只有开关或固定值也保持开启',()=>{
+    const model={id:'a',backend:'GGUF',name:'test',capabilities:['文本','思考']};
+    const send=(choice,body={},route='/v1/chat/completions')=>{
+        applyReasoning(body,model,route,choice);
+        return body;
+    };
+    assert.deepEqual(effortOptions(model),[]);
+    const enabled={chat_template_kwargs:{enable_thinking:true}};
+    assert.deepEqual(send('high'),enabled);
+    model.reasoningLevels=['high'];
+    assert.deepEqual(effortOptions(model),[]);
+    assert.deepEqual(send('auto'),{reasoning_effort:'high'});
+    model.reasoningLevels=['on','none','on','bogus'];
+    assert.deepEqual(effortOptions(model),[]);
+    assert.deepEqual(send('none',{chat_template_kwargs:{custom:1,enable_thinking:false}}),
+        {chat_template_kwargs:{custom:1,enable_thinking:true}});
+    assert.deepEqual(send('auto'),enabled);
+    assert.deepEqual(send('auto',{},'/api/chat'),{think:true});
+    assert.deepEqual(send('none',{think:false},'/api/generate'),{think:true});
+    assert.deepEqual(send('on',{think:false}),{...enabled,think:true});
+    assert.deepEqual(send('high'),enabled);
+    model.reasoningLevels=['none','minimal','high','max'];
+    assert.deepEqual(effortOptions(model),['minimal','high','max']);
+    assert.deepEqual(send('auto'),{reasoning_effort:'high'});
+    assert.deepEqual(send('low'),{reasoning_effort:'high'});
+    assert.deepEqual(send('max'),{reasoning_effort:'max'});
+    assert.deepEqual(send('minimal',{reasoning:{summary:'auto'}},'/v1/responses'),{reasoning:{summary:'auto',effort:'minimal'}});
+    assert.deepEqual(send('none'),{reasoning_effort:'high'});
+    assert.deepEqual(send('high',{reasoning_effort:'none'}),{reasoning_effort:'high'});
+    assert.deepEqual(send('high',{},'/api/generate'),{think:'high'});
+    assert.deepEqual(send('high',{},'/api/show'),{});
+    assert.deepEqual(effortOptions({...model,backend:'Diffusers'}),[]);
+    model.capabilities=['文本'];
+    model.reasoningLevels=[];
+    assert.deepEqual(send('max'),{});
+});
+
+test('关闭字段不覆盖模型思考，保留有效正强度、正预算、其他模板与输出上限',()=>{
+    const model={id:'t',name:'Qwen4',backend:'Strata',capabilities:['文本','思考'],
+        reasoningLevels:['none','medium','xhigh'],defaultReasoningLevel:'xhigh'};
+    const send=(args,choice='auto')=>{
+        applyReasoning(args,model,'/v1/chat/completions',choice);
+        return args;
+    };
+    assert.deepEqual(send({think:false,enable_thinking:false,thinking:{type:'disabled'},reasoning:{enabled:false,effort:'none'},
+        chat_template_kwargs:{enable_thinking:false,reasoning_effort:'off',custom:true},thinking_budget:0,max_tokens:4}),
+        {reasoning_effort:'xhigh',think:true,enable_thinking:true,thinking:{type:'enabled'},reasoning:{enabled:true},
+            chat_template_kwargs:{custom:true,reasoning_effort:'xhigh',enable_thinking:true},max_tokens:4});
+    assert.deepEqual(send({reasoning_effort:'off',reasoning:{effort:'medium'}}),{reasoning_effort:'medium'});
+    assert.deepEqual(send({reasoning_effort:'low'},'medium'),{reasoning_effort:'medium'});
+    assert.deepEqual(send({think:false,thinking_budget:384}),{think:true,thinking_budget:384,reasoning_effort:'xhigh'});
+    assert.deepEqual(send({thinking:{type:'enabled',budget_tokens:128}}),
+        {thinking:{type:'enabled',budget_tokens:128},reasoning_effort:'xhigh'});
+    assert.deepEqual(send({thinking:{enabled:false,budget_tokens:0}}),{thinking:{enabled:true},reasoning_effort:'xhigh'});
+    model.defaultReasoningLevel='none';
+    assert.deepEqual(send({}),{reasoning_effort:'medium'});
+    model.reasoningLevels=['minimal','low'];
+    assert.deepEqual(send({}),{reasoning_effort:'low'});
+    model.reasoningLevels=[];
+    model.capabilities=['文本'];
+    assert.deepEqual(send({}),{});
+});
+
+test('MLX 服务同步模板与接口强度，Ollama 使用 MLX 权重时仍走自身协议',()=>{
+    const model={id:'t',name:'Qwen4',backend:'本机 API',reasoningLevels:['low','high']};
+    for (const owner of ['mlx','mlx_lm','mlx-vlm','MLX.LM']) {
+        const body={reasoning_effort:'LOW',chat_template_kwargs:{keep:'yes',enable_thinking:false}};
+        applyReasoning(body,{...model,owner},'/v1/chat/completions','high');
+        assert.deepEqual(body,{reasoning_effort:'low',chat_template_kwargs:{keep:'yes',reasoning_effort:'low',enable_thinking:true}});
+    }
+    const body={};
+    applyReasoning(body,{...model,backend:'Ollama 服务',badges:['MLX'],owner:'mlx'},'/v1/chat/completions','high');
+    assert.deepEqual(body,{reasoning_effort:'high'});
+});
+
+test('Agent-Helper 区分模型上限、配置值和已加载的上下文，统一入口仅承诺公共能力',()=>{
+    const {openCodeRows}=require('../Windows/model-routing.cjs');
+    const a={id:'a',name:'A',backend:'GGUF',maxContext:32768,reasoningLevels:['high','none','low']};
+    const b={id:'b',name:'B',backend:'GGUF',maxContext:65536};
+    const image={id:'img',name:'canvas',backend:'Diffusers',imageMode:'strength'};
+    const video={id:'vid',name:'movie',backend:'Diffusers',imageMode:'video',videoSizes:['704x448']};
+    const state={selected:a,models:[a,b,image,video],one:true,contextLimit:m=>m===a ? 16384:m.maxContext,
+        reasoningChoice:()=>'low',mediaDefaults:m=>m===image?'1024x1024':{size:'704x448',seconds:4}};
+    const catalog=()=>localCatalog(state,false,undefined,{agent:true});
+    const [one,first,,pic,film]=catalog();
+    assert.equal(one.context_length,16384);
+    assert.equal(one.reasoning_effort,'low');
+    assert.deepEqual(one.reasoning_levels,['low','high']);
+    assert.deepEqual(openCodeRows(catalog()).map(r=>r.reasoning?.supported_efforts),[['low','high'],['low','high'],undefined]);
+    assert.deepEqual(localCatalog(state)[0].reasoning_levels,['low','high']);
+    assert.equal(localCatalog(state)[0].reasoning_effort,undefined);
+    assert.equal(first.context_length,16384);
+    assert.equal(first.max_context,32768);
+    assert.deepEqual(first.reasoning_levels,['low','high']);
+    assert.equal(first.reasoning_effort,'low');
+    assert.equal(pic.image_parameters.size,'1024x1024');
+    assert.equal(pic.image_parameters.supports_strength,true);
+    assert.equal(film.video_parameters.seconds,4);
+    assert.equal(pic.context_length,undefined);
+    assert.equal(localCatalog(state)[0].context_length,undefined);
+    state.contextLimit=m=>m===a ? 8192:m.maxContext;
+    assert.deepEqual(openCodeRows(catalog()).map(m=>m.context_length),[8192,8192,65536]);
+    state.contextLimit=m=>m===a ? 65536:undefined;
+    assert.equal(catalog()[0].context_length,undefined);
+    assert.equal(catalog()[1].context_length,32768);
 });

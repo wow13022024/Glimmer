@@ -275,18 +275,18 @@ struct Panel:View {
                             .disabled(!m.selectable)
                             .accessibilityLabel("选择模型参数")
                             .accessibilityValue(m.selected?.isVideo==true ? "尺寸 \(m.imageSize)，时长 \(m.videoSeconds) 秒":"尺寸 \(m.imageSize)")
-                    } else if m.actualContext == nil && (m.selected?.backend == .mlx || m.selected?.backend == .basalt || m.selected?.backend == .compatible || m.controlledService != nil) {
-                        Group {
-                            if let max=m.selected?.maxContext {contextValue(Double(max)/1024,prefix:"引擎管理 · 最高 ")}
-                            else {Text("引擎管理")}
-                        }.centeredBody().foregroundStyle(.secondary)
-                    } else if m.borrowed || m.controlledService != nil || (m.actualContext != nil && m.actualContext != m.contextTokens) {
-                        Group {
-                            if let actual=m.actualContext {contextValue(Double(actual)/1024)}
-                            else {Text("已有服务")}
-                        }.centeredBody().frame(minWidth:80)
+                    } else if m.managedContext {
+                        Button {m.choosingContext=true} label:{
+                            Group {
+                                if let actual=m.actualContext {contextValue(Double(actual)/1024)}
+                                else if let max=m.selected?.maxContext {contextValue(Double(max)/1024,prefix:"引擎管理 · 最高 ")}
+                                else {Text("引擎管理")}
+                            }.centeredBody().foregroundStyle(m.actualContext==nil ? .secondary:.primary)
+                                .frame(minWidth:80,minHeight:26).contentShape(Rectangle())
+                        }.buttonStyle(QuietButton(dimWhenDisabled:false))
+                            .disabled(!m.selectable || m.selected==nil).accessibilityLabel("选择模型参数")
                     } else {
-                        ContextButton(value:m.selected == nil ? nil:m.context){m.choosingContext=true}.disabled(m.phase != .off || !m.selectable || m.selected == nil)
+                        ContextButton(value:m.selected == nil ? nil:m.context){m.choosingContext=true}.disabled(!m.selectable || m.selected == nil)
                     }
                 }.font(.contextText).frame(height:26).id(m.selected?.id)
                 HStack {
@@ -342,14 +342,7 @@ struct Panel:View {
             else if !navigating,m.browsing {ModelBrowser(m:m,progress:m.scanProgress)}
             else if !navigating,m.choosingContext,let model=m.selected {
                 if model.isImage {ImageContextBrowser(m:m)}
-                else {
-                    ContextBrowser(value:m.context,model:model,choose:{n in
-                        guard m.phase == .off,model==m.selected,model.contexts.contains(n) else{return}
-                        m.context=n
-                        m.preferences.set(n,forKey:model.contextKey)
-                        m.choosingContext=false
-                    },close:{m.choosingContext=false})
-                }
+                else {ContextBrowser(m:m,model:model)}
             }
         }
         .overlay(alignment:.top) {

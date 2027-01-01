@@ -454,7 +454,16 @@ test('磁盘模型可独立启动、预热、聊天、计量、停止、恢复�
         const ready=await b.invoke('start');
         assert.equal(ready.phase,'ready',model.backend+' '+ready.error);
         assert.equal(ready.borrowed,false);
-        assert(ready.readySince && ready.selected.capabilities.includes('视觉'));
+        assert(ready.readySince);
+        // The fixture advertises vision for every backend. The managed OVMS
+        // text graph must still expose only text, including after startup.
+        assert.equal(ready.selected.capabilities.includes('视觉'),model.backend!=='OpenVINO',model.backend);
+        if (model.backend==='OpenVINO') {
+            const catalog=await (await fetch(ready.endpoint+'/v1/models')).json();
+            const row=catalog.data.find(m=>m.id===model.name);
+            assert.deepEqual(row.input_modalities,['text']);
+            assert.equal(row.capabilities.chat_vision,false);
+        }
         const {pid,port,ctx,auth}=marker();
         assert.notEqual(Number(new URL(ready.endpoint).port),port);
         assert.equal(ctx,model.backend==='OpenVINO'?40960:8192);

@@ -20,8 +20,8 @@ function preload(rules){
     {id:'l',name:'Lab/DeepSeek-Long-Name-Model-Example',title:'Lab/DeepSeek-Long-Name-Model-Example',backend:'LM Studio',badges:['LM Studio'],size:7e9}
   ];
   const state={models,selected:models[0],context:32,contextOptions:[8,16,32,64],phase:'off',endpoint:'http://127.0.0.1:11434',turns:[],folders:[],hardware:'AMD Ryzen 7 9700X',memoryGB:32,generating:false,error:'',
-    launchAtLogin:false,autoConnect:false,hideTrayIcon:false,hideTaskbarIcon:false,autoCheckUpdates:true,idleEnabled:false,idleMinutes:15,unifiedAccess:false,unifiedPort:null,
-    oneShareEnabled:false,oneSharing:false,oneShareBusy:false,oneShareDevices:0,oneShareURL:'',oneShareError:''};
+    launchAtLogin:false,autoConnect:false,hideTrayIcon:false,hideTaskbarIcon:false,reasoningEffort:'auto',autoCheckUpdates:true,idleEnabled:false,idleMinutes:15,unifiedAccess:false,unifiedPort:null,
+    reasoningLevels:[],oneShareEnabled:false,oneSharing:false,oneShareBusy:false,oneShareDevices:0,oneShareURL:'',oneShareError:''};
   const shareOff={sharing:false,shareBusy:false,shareDevices:0,shareURL:'',shareModel:'',shareError:''};
   const sharedModels=new Set();
   const refreshSharing=()=>{
@@ -60,6 +60,10 @@ function preload(rules){
           return {...structuredClone(state),addedService:window.connected};
         case 'context':state.context=arg;break;
         case 'imageSettings':state.imageSettings=arg;break;
+        case 'reasoningEffort':
+          if (arg.id!==state.selected.id || !(arg.value==='auto' || state.reasoningLevels.includes(arg.value))) throw Error('模型或思考档位不匹配');
+          state.reasoningEffort=arg.value==='auto' ? state.selected.defaultReasoningLevel : arg.value;
+          break;
         case 'thumbnail':
           if (window.delayThumbnail===arg) return new Promise(resolve=>window.finishThumbnail=resolve);
           return window.png;
@@ -156,6 +160,7 @@ function preload(rules){
       if(action==='about')return {version:window.previewVersion,project:'https://github.com/wow13022024/Glimmer',feedback:'mooebing@gmail.com'};
       if(action==='openFeedback')return window.delayMail ? new Promise(resolve=>window.finishMail=resolve):!window.mailUnavailable;
       if (action==='checkUpdates') window.notify('update',{phase:'checking'});
+      if (action==='copyAgentInfo') return !window.localUnavailable;
       if (action==='dismissUpdate') window.notify('update',{phase:'idle'});
       if (action==='installUpdate') window.notify('update',{phase:'downloading',progress:0});
       if (action==='usage') return window.delayUsage ? new Promise(resolve=>window.releaseUsage=resolve):structuredClone(window.totals);
@@ -290,6 +295,237 @@ async function checkPageEntries(page,selector,count) {
   await checkFreeScroll(page,grid);
   await grid.evaluate(el=>el.querySelector('[data-extra]')?.remove());
 }
+async function showSettingsRowsFrom(page,control) {
+  await page.locator(control).evaluate(el=>el.closest('.preference').scrollIntoView({block:'start'}));
+  await page.waitForTimeout(340);
+}
+async function checkNativeSlider(page,id) {
+  assert.deepEqual(await page.locator('#'+id).evaluate(input=>{
+    const row=input.closest('.glass'),style=getComputedStyle(input);
+    const text=document.createRange();
+    text.selectNodeContents(row.querySelector('label') ?? row.firstChild);
+    const name=text.getBoundingClientRect(),track=input.getBoundingClientRect();
+    const bounds=row.getBoundingClientRect(),value=row.lastElementChild.getBoundingClientRect();
+    text.selectNodeContents(row.lastElementChild);
+    const ink=text.getBoundingClientRect();
+    return [input.type,style.appearance,style.accentColor,bounds.height,
+      name.left-bounds.left,track.left-name.right,value.left-track.right,value.width,bounds.right-value.right,
+      ink.width<=value.width && Math.abs(ink.left+ink.width/2-value.left-value.width/2)<.1];
+  }),['range','auto','rgb(255, 192, 102)',44,15,12,12,id==='reasoningEffort' ? 28:40,15,true],
+  id+' 应保留系统滑杆、两侧等距和固定宽度数值居中');
+}
+async function checkReasoning(page,view) {
+  const saved=await page.evaluate(()=>window.glimmer.invoke('state'));
+  const update=patch=>page.evaluate(patch=>window.setState(patch),patch);
+  const changes=()=>page.evaluate(()=>window.calls.filter(([op])=>op==='reasoningEffort').map(([,arg])=>arg));
+  const range=page.getByRole('slider',{name:'思考强度',exact:true});
+  const checkValue=async label=>{
+    assert.equal(await page.textContent('#effortValue'),label);
+    assert.equal(await range.getAttribute('aria-valuetext'),label);
+    await checkNativeSlider(page,'reasoningEffort');
+  };
+  const selected={...saved.selected,maxContext:1048576,defaultReasoningLevel:'low'};
+  const levels=['low','high','xhigh'];
+  await update({selected,context:32,contextOptions:[8,16,32,64,128,256,512,1024],reasoningLevels:levels,reasoningEffort:'low'});
+  await page.click('#contextControl');
+  const grid=await page.locator('#sizes').boundingBox(),row=await page.locator('#effortRow').boundingBox();
+  assert.deepEqual([row.x,row.width,row.y-grid.y-grid.height,row.height],[grid.x,grid.width,12,44]);
+  assert(await range.isEnabled());
+  await checkValue('轻度');
+  const progress=()=>range.evaluate(el=>100*el.valueAsNumber/el.max);
+  assert.equal(await progress(),0);
+  assert(await page.locator('#effortValue').evaluate(button=>{
+    const rail=document.getElementById('reasoningEffort');
+    const width=rail.getBoundingClientRect().width;
+    const saved=button.textContent;
+    button.textContent='高';
+    const text=document.createRange();
+    text.selectNodeContents(button);
+    const ink=text.getBoundingClientRect(),box=button.getBoundingClientRect();
+    const centered=Math.abs(ink.left+ink.width/2-box.left-box.width/2)<.1;
+    const stable=box.width===28 && rail.getBoundingClientRect().width===width;
+    button.textContent=saved;
+    return centered && stable;
+  }),'未来的单字档位也应在双字列内居中且不改变滑杆宽度');
+  assert.equal(await page.locator('#effortStops,#contextPicker datalist,#contextPicker input[list]').count(),0);
+  const track=await range.boundingBox();
+  const spacing=(track.width-16)/(levels.length-1);
+  const points=levels.map((_,i)=>track.x+8+i*spacing);
+  await page.mouse.move(points[0],row.y+22);
+  await page.mouse.down();
+  await page.mouse.move(points[1]+4,row.y+22,{steps:6});
+  await checkValue('高等');
+  assert.equal(await progress(),50,'靠近档位自动吸附');
+  await page.mouse.move(points[1]+.3*spacing,row.y+22);
+  assert(Math.abs(await progress()-65)<1,'离开定位点后滑块继续跟手');
+  assert.deepEqual(await changes(),[],'拖动时先预览，松开后才保存');
+  await page.mouse.up();
+  assert.equal(await progress(),50);
+  assert.deepEqual(await changes(),[{id:selected.id,value:'high'}]);
+  await page.mouse.move(180,52);
+  await view('Windows-enabled');
+  await range.press('End');
+  await checkValue('极高');
+  await range.press('Home');
+  await checkValue('轻度');
+  await range.press('ArrowRight');
+  await checkValue('高等');
+  await page.keyboard.press('Escape');
+  await page.click('#contextControl');
+  await checkValue('高等');
+  await page.mouse.click(points[2],row.y+22);
+  await checkValue('极高');
+  await page.click('#effortValue');
+  await checkValue('轻度');
+  assert.deepEqual((await changes()).at(-1),{id:selected.id,value:'auto'});
+  await update({selected:{...selected,defaultReasoningLevel:'high'},reasoningEffort:'high'});
+  assert.equal(await progress(),50);
+  await checkValue('高等');
+  await update({reasoningLevels:['minimal','medium','max'],reasoningEffort:'minimal'});
+  await checkValue('极轻');
+  await range.press('ArrowRight');
+  await checkValue('中等');
+  await range.press('End');
+  await checkValue('极致');
+  const before=await changes();
+  for (const reasoningLevels of [['high'],[]]) {
+    await update({reasoningLevels});
+    assert(await range.isDisabled());
+    await checkValue('默认');
+    await page.mouse.click(points.at(-1),row.y+22);
+    assert.deepEqual(await changes(),before);
+  }
+  await view('Windows-disabled');
+  const cards=page.locator('#sizes button');
+  const current=page.locator('#sizes button[aria-pressed="true"]');
+  await update({phase:'ready',reasoningLevels:levels,reasoningEffort:'high'});
+  assert.equal(await cards.count(),8);
+  assert.equal(await current.textContent(),'32K当前档位');
+  assert(await cards.evaluateAll(rows=>rows.every(row=>row.disabled &&
+    getComputedStyle(row).filter===(row.getAttribute('aria-pressed')==='true'?'none':'opacity(0.6)'))));
+  await view('Windows-active');
+  const dragToMax=async()=>{
+    await page.mouse.move(points[1],row.y+22);
+    await page.mouse.down();
+    await page.mouse.move(points[2],row.y+22,{steps:4});
+  };
+  await dragToMax();
+  await update({reasoningEffort:'low'});
+  await checkValue('极高');
+  assert.equal(await progress(),100,'Agent 回执不得打断正在拖动的滑杆');
+  assert.deepEqual(await changes(),before);
+  await page.mouse.up();
+  const committed=[...before,{id:selected.id,value:'xhigh'}];
+  assert.deepEqual(await changes(),committed,'以松手时手动选择的档位为准');
+  await update({reasoningEffort:'high'});
+  await dragToMax();
+  await update({reasoningEffort:'low'});
+  await range.dispatchEvent('pointercancel',{pointerId:1});
+  await page.mouse.up();
+  await checkValue('轻度');
+  assert.deepEqual(await changes(),committed,'取消拖动应恢复最新档位');
+  await page.keyboard.press('ArrowRight');
+  await checkValue('高等');
+  const keyboard=[...committed,{id:selected.id,value:'high'}];
+  assert.deepEqual(await changes(),keyboard);
+  await dragToMax();
+  await update({reasoningEffort:'low'});
+  await page.mouse.move(points[1],row.y+22);
+  await page.mouse.up();
+  const manual=[...keyboard,{id:selected.id,value:'high'}];
+  assert.deepEqual(await changes(),manual,'拖回起始档位也应优先采用手动选择');
+  await dragToMax();
+  await update({reasoningLevels:['minimal','medium','max'],reasoningEffort:'minimal'});
+  await page.mouse.move(points[1],row.y+22);
+  await page.mouse.up();
+  await checkValue('极轻');
+  assert.deepEqual(await changes(),manual,'可用档位改变后不得把旧手势交给新档位');
+  const session=await page.context().newCDPSession(page);
+  const touch=(type,x)=>session.send('Input.dispatchTouchEvent',{
+    type,touchPoints:x===undefined ? [] : [{x,y:row.y+22}]
+  });
+  try {
+    await session.send('Emulation.setTouchEmulationEnabled',{enabled:true});
+    await touch('touchStart',points[0]);
+    await touch('touchMove',points[2]);
+    await checkValue('极致');
+    await update({reasoningLevels:levels,reasoningEffort:'high'});
+    await touch('touchMove',points[0]);
+    await touch('touchEnd');
+    await checkValue('高等');
+    assert.deepEqual(await changes(),manual,'触摸手势也不能沿用旧档位');
+  } finally {
+    await session.send('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await session.detach();
+  }
+  await dragToMax();
+  await update({selected:saved.models[1]});
+  await page.mouse.up();
+  assert(await page.isHidden('#contextPicker'));
+  assert.deepEqual(await changes(),manual,'切换模型应取消未完成的手势');
+  await update({selected});
+  await page.click('#contextControl');
+  await checkValue('高等');
+  const next=await cards.nth(1).boundingBox();
+  await page.mouse.click(next.x+20,next.y+20);
+  assert.equal(await current.textContent(),'32K当前档位');
+  await page.mouse.wheel(0,600);
+  await page.waitForFunction(()=>document.getElementById('sizes').scrollTop===109);
+  assert.equal(await progress(),50);
+  await page.keyboard.press('Escape');
+  await update({sleeping:true});
+  await page.click('#contextControl');
+  assert(await current.isDisabled() && await range.isEnabled());
+  await update({controlled:true,actualContext:8192});
+  assert.equal(await current.locator('.sizeValue').textContent(),'8K');
+  assert.equal(await cards.count(),8);
+  await update({actualContext:40*1024});
+  assert.deepEqual(await cards.locator('.sizeValue').allTextContents(),['8K','16K','32K','40K','64K','128K','256K','512K','1M']);
+  assert.equal(await current.textContent(),'40K当前档位');
+  await update({actualContext:1024*1024});
+  assert.equal(await current.textContent(),'1M当前档位');
+  assert.equal(await page.locator('#sizes').evaluate(el=>el.scrollTop),109);
+  assert.deepEqual(await cards.evaluateAll(rows=>rows.slice(6).map((el,i)=>
+    el.getBoundingClientRect().left===rows[i].getBoundingClientRect().left)),[true,true]);
+  await page.mouse.click(grid.x+grid.width-30,grid.y+grid.height-30);
+  assert(await current.isVisible(),'末行空位不得穿透到主界面');
+  await view('Windows-last');
+  await page.keyboard.press('Escape');
+  await update({actualContext:null});
+  await page.click('#actual');
+  assert.equal(await cards.count(),8);
+  assert.equal(await current.count(),0);
+  await update({selected:saved.selected});
+  assert.equal(await cards.count(),1);
+  assert(await cards.isDisabled() && await range.isEnabled());
+  assert.equal(await cards.locator('.sizeValue').textContent(),'引擎管理');
+  assert.deepEqual(await cards.boundingBox(),{x:grid.x,y:grid.y,width:106,height:101});
+  await range.press('ArrowLeft');
+  assert.deepEqual((await changes()).at(-1),{id:selected.id,value:'low'});
+  await update({selected:saved.models[1]});
+  assert(await page.isHidden('#contextPicker'));
+  await update({controlled:false,sleeping:false,...saved});
+}
+async function checkModelSettings(page) {
+  assert.equal(await page.locator('#settingsPanel #reasoningEffort').count(),0);
+  assert.deepEqual(await page.locator('#copyAgentInfo .preferenceText > *').allTextContents(),
+    ['Agent-Helper','复制模型接入与分组指令']);
+  assert(!await page.evaluate(()=>window.calls.some(([op])=>op==='copyAgentInfo')));
+  const widths=await page.evaluate(()=>['resetUsage','copyAgentInfo'].map(id=>{
+    const row=document.getElementById(id);
+    return {icon:row.querySelector('.preferenceIcon').getBoundingClientRect().x,
+      text:row.querySelector('.preferenceText').getBoundingClientRect().x,
+      fits:[...row.querySelectorAll('.preferenceText > *')].every(el=>el.scrollWidth<=el.clientWidth+1)};
+  }));
+  assert.ok(widths.every(row=>row.fits && row.icon===widths[0].icon && row.text===widths[0].text));
+  for (const unavailable of [true,false]) {
+    await page.evaluate(flag=>{window.localUnavailable=flag;},unavailable);
+    await page.click('#copyAgentInfo');
+    assert.equal(await page.textContent('#notice'),unavailable?'本地服务尚未就绪':'已复制接入指令');
+    await page.click('#notice');
+  }
+  assert.equal(await page.evaluate(()=>window.calls.filter(([op])=>op==='copyAgentInfo').length),2);
+}
 async function checkUpdates(page,view){
   const auto=page.getByRole('switch',{name:'自动检查更新',exact:true});
   const check=page.getByRole('button',{name:'立即检查更新',exact:true});
@@ -303,11 +539,24 @@ async function checkUpdates(page,view){
   const icon=await check.boundingBox(),track=await auto.locator('.switchTrack').boundingBox();
   assert.equal(icon.y+icon.height/2,track.y+track.height/2);
   assert.equal(icon.x+icon.width+12,track.x);
+  const arrow=await page.locator('#showIdle > svg').boundingBox();
+  assert.equal(arrow.width,26);
+  assert.deepEqual([arrow.x,arrow.width],[icon.x,icon.width]);
+  for (const selector of ['#showIdle > svg','#checkUpdates svg','.preference .switchTrack','#resetUsage > :last-child','#copyAgentInfo > :last-child']) {
+    const column=selector.endsWith('svg')?icon:track;
+    const positions=await rows.locator(selector).evaluateAll(els=>els.map(el=>{
+      const row=el.closest('.preference').getBoundingClientRect(),box=el.getBoundingClientRect();
+      return [box.x+box.width/2,box.y+box.height/2-row.y-row.height/2];
+    }));
+    assert(positions.length && positions.every(([x,dy])=>x===column.x+column.width/2 && dy===0),selector+' 应在所属列和设置行中居中');
+  }
   assert(await check.evaluate(el=>getComputedStyle(el).color===getComputedStyle(document.querySelector('#resetUsage svg')).color));
   assert(await rows.evaluate(el=>{
     const {top,bottom}=el.getBoundingClientRect(),last=[...el.firstElementChild.children].slice(-4);
     return last[0].getBoundingClientRect().top===top && last.at(-1).getBoundingClientRect().bottom===bottom;
   }));
+  await checkModelSettings(page);
+  await showSettingsRowsFrom(page,'#hideTaskbarIcon');
   const reset=page.getByRole('button',{name:'重置统计数据',exact:true});
   const modal=page.locator('#resetDialog');
   const countReset=()=>page.evaluate(()=>window.calls.filter(([op])=>op==='resetUsage').length);
@@ -328,7 +577,7 @@ async function checkUpdates(page,view){
   await rows.evaluate(el=>el.scrollTop-=15);
   await modal.waitFor({state:'hidden'});
   assert(await page.isVisible('#settingsPanel') && await page.isHidden('#notice'));
-  await rows.evaluate(el=>el.scrollTop=el.scrollHeight);
+  await showSettingsRowsFrom(page,'#hideTaskbarIcon');
   await reset.click();
   await page.keyboard.press('Escape');
   assert(await modal.isHidden() && await page.isVisible('#settingsPanel') && await reset.isEnabled());
@@ -336,8 +585,11 @@ async function checkUpdates(page,view){
   await page.keyboard.press('Enter');
   assert(await modal.isHidden() && await page.isHidden('#notice'));
   await reset.click();
-  await page.mouse.click(icon.x+3,icon.y+3);
-  assert(await modal.isHidden() && await check.isEnabled(),'点击空白处应取消，不能点击到下层的检查更新');
+  const helper=await page.locator('#copyAgentInfo').boundingBox();
+  const countCopies=()=>page.evaluate(()=>window.calls.filter(([op])=>op==='copyAgentInfo').length);
+  const copies=await countCopies();
+  await page.mouse.click(helper.x+20,helper.y+helper.height/2);
+  assert(await modal.isHidden() && await countCopies()===copies,'点击空白处应取消，不能点击到下层的 Agent-Helper');
   await reset.click();
   await page.evaluate(()=>window.dispatchEvent(new Event('blur')));
   assert(await modal.isHidden());
@@ -362,6 +614,7 @@ async function checkUpdates(page,view){
   assert.equal(await page.textContent('#notice'),'统计数据已重置');
   assert.equal(await countReset(),2);
   await page.click('#notice');
+  await showSettingsRowsFrom(page,'#copyAgentInfo');
   await page.click('#updateTitle');
   assert.equal(await auto.getAttribute('aria-checked'),'false');
   const checkPaint=await controlPaint(page,'#checkUpdates');
@@ -514,7 +767,8 @@ async function checkSettingsPanel(page,view,homeHeight){
   assert.deepEqual(await panel.getByRole('switch').evaluateAll(rows=>rows.map(el=>[el.id,el.closest('.preference').offsetHeight])),
     [['launchAtLogin',56],['autoConnect',56],['unifiedAccess',56],['hideTrayIcon',56],['hideTaskbarIcon',56],['idleEnabled',56],['autoCheckUpdates',56]]);
   assert.deepEqual(await panel.locator('.preference strong').allTextContents(),
-    ['开机自启','自动连接','Glimmer One','隐藏托盘图标','隐藏任务栏图标','智能休眠','重置统计数据','自动检查更新']);
+    ['开机自启','自动连接','Glimmer One','隐藏托盘图标','隐藏任务栏图标','智能休眠','重置统计数据','Agent-Helper','自动检查更新']);
+  assert(await panel.locator('.preference').evaluateAll(rows=>rows.every(row=>row.offsetHeight===56)));
   assert(await panel.locator('.withDetail label, [role=switch], .switchTrack').evaluateAll(items=>
     items.length>0 && items.every(el=>getComputedStyle(el).cursor==='default')));
   assert(await panel.locator('.preferenceText').evaluateAll(labels=>labels.length>0 && labels.every(label=>{
@@ -620,6 +874,8 @@ async function checkSettingsPanel(page,view,homeHeight){
   const idle=panel.getByRole('switch',{name:'智能休眠',exact:true});
   const showIdle=panel.getByRole('button',{name:'选择智能休眠时长'});
   const checkIdle=async (minutes,enabled)=>{
+    assert(await page.getByRole('dialog',{name:'设置',exact:true}).isVisible());
+    assert(await page.isHidden('#settingsTitle svg'));
     assert.equal(await idle.isChecked(),enabled);
     assert.equal(await page.textContent('#idleHint'),'空闲 '+minutes+' 分钟后释放内存');
     assert(await page.locator('#idleHint').evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight));
@@ -627,11 +883,21 @@ async function checkSettingsPanel(page,view,homeHeight){
   };
   await checkIdle(15,false);
   const rows=page.locator('#settingRows');
-  await rows.evaluate(el=>{el.scrollTop=el.scrollHeight;});
-  await page.waitForTimeout(340);
+  await showSettingsRowsFrom(page,'#hideTaskbarIcon');
   const initialTop=await rows.evaluate(el=>el.scrollTop);
+  const switchBox=await idle.locator('.switchTrack').boundingBox();
   await showIdle.click();
-  assert(await page.getByRole('dialog',{name:'智能休眠',exact:true}).isVisible());
+  assert(await page.getByRole('dialog',{name:'设置 智能休眠',exact:true}).isVisible());
+  const [parent,separator,detail]=await panel.locator('#settingsTitle > *').evaluateAll(items=>items.map(el=>el.getBoundingClientRect().toJSON()));
+  assert.deepEqual([separator.left-parent.right,separator.width,detail.left-separator.right],[8,14,8]);
+  assert.equal(parent.top+parent.height/2,separator.top+separator.height/2);
+  assert.equal(parent.top,detail.top);
+  const checkmark=await panel.locator('#idleOptions button[aria-pressed="true"] svg').boundingBox();
+  assert.equal(checkmark.x+checkmark.width/2,switchBox.x+switchBox.width/2);
+  assert(await panel.locator('#idleOptions button').evaluateAll(buttons=>buttons.every(button=>{
+    const row=button.getBoundingClientRect(),mark=button.querySelector('svg').getBoundingClientRect();
+    return row.right-mark.x-mark.width/2===35 && row.y+row.height/2===mark.y+mark.height/2;
+  })),'智能休眠勾号应与上一级开关、重置及复制文字共用中心线');
   assert(await rows.isHidden() && await page.isHidden('#checkUpdates'));
   assert.equal(await page.evaluate(contentHeight),homeHeight);
   assert.deepEqual(await panel.locator('#idleOptions button').allTextContents(),['5 分钟','15 分钟','30 分钟','60 分钟']);
@@ -1235,8 +1501,9 @@ async function checkAutomaticTransitions(page) {
   await page.evaluate(saved=>window.setState({...saved,actualContext:null,controlled:false}),saved);
   await page.click('#contextControl');
   await page.evaluate(()=>window.setState({controlled:true}));
-  assert(await page.isHidden('#contextPicker') && !(await page.locator('#main').evaluate(el=>el.inert)));
-  assert(await page.locator('#appIcon:focus').count());
+  assert(await page.isVisible('#contextPicker') && await page.isDisabled('#sizes button'));
+  await page.keyboard.press('Escape');
+  assert(await page.locator('#actual:focus').count());
   await page.evaluate(()=>window.setState({controlled:false,selected:null,models:[]}));
   assert.equal(await page.textContent('#contextText'),'—');
   assert(await page.isDisabled('#contextControl'));
@@ -2589,6 +2856,7 @@ async function run(){
     assert.equal(await page.locator('select,#contextControl svg').count(),0);
     const initialHeight=await page.evaluate(contentHeight);
     await page.evaluate(()=>Promise.all(document.getAnimations().map(animation=>animation.finished)));
+    await checkReasoning(page,view);
     await stablePress('#contextControl');
     await page.click('#contextControl');
     await view('context');
@@ -2602,7 +2870,7 @@ async function run(){
       return {x,y,width,height,layers:el.querySelector('.contextStack').childElementCount};
     }));
     assert.deepEqual(cells.map(c=>c.layers),[1,2,3,4]);
-    assert.equal(cells[0].height,112);
+    assert.equal(cells[0].height,101);
     const grid=page.locator('#sizes');
     assert(await grid.evaluate(el=>el.clientHeight===el.scrollHeight));
     for(const [i,c] of cells.entries()){
@@ -2691,7 +2959,7 @@ async function run(){
     const labels=await page.locator('.contextCaption span:last-child').allTextContents();
     assert.deepEqual(labels,['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位','最大档位']);
     assert(labels.every(label=>[...label].length===4));
-    assert.deepEqual(await grid.evaluate(el=>[el.scrollHeight,el.clientHeight]),[352,232]);
+    assert.deepEqual(await grid.evaluate(el=>[el.scrollHeight,el.clientHeight]),[319,210]);
     const header=await page.locator('#contextTitle').boundingBox();
     const badge=await page.locator('#contextLimit').boundingBox();
     assert.equal(header.height,26);
@@ -2699,7 +2967,7 @@ async function run(){
     assert(Math.abs((badge.y+badge.height/2)-(header.y+header.height/2))<.1);
     const left=await sizes.nth(0).boundingBox(), right=await sizes.nth(2).boundingBox();
     assert.equal(left.x,header.x);
-    assert.equal(left.y,header.y+header.height+20);
+    assert.equal(left.y,header.y+header.height+12);
     assert(Math.abs(390-right.x-right.width-left.x)<.05);
     assert(await grid.evaluate(el=>el.clientWidth===el.offsetWidth && el.clientWidth===el.firstElementChild.offsetWidth));
     await checkCorners({12:'#sizes button',9:'.contextStack i'});
@@ -2724,9 +2992,9 @@ async function run(){
     assert.deepEqual(await contextRows(null),fullyShown(6));
     await checkGridMotion(grid,2);
     assert.deepEqual(await contextRows(20),[...fullyShown(6),13,13]);
-    assert.deepEqual(await contextRows(40),[...fullyShown(6),45,45]);
-    assert.deepEqual(await contextRows(120),fullyShown(5));
-    assert.deepEqual(await contextRows(100),[13,13,13,...fullyShown(5)]);
+    assert.deepEqual(await contextRows(40),[94,94,94,...fullyShown(3),45,45]);
+    assert.deepEqual(await contextRows(109),fullyShown(5));
+    assert.deepEqual(await contextRows(89),[13,13,13,...fullyShown(5)]);
     assert.deepEqual(await contextRows(0),fullyShown(6));
     await checkFreeScroll(page,grid);
     const middle=await sizes.nth(1).boundingBox(), below=await sizes.nth(3).boundingBox();
@@ -2780,6 +3048,7 @@ async function run(){
     assert.equal(await page.textContent('#contextText'),'2147483647');
     assert(await page.locator('#contextText').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth));
     await page.click('#contextControl');
+    assert.equal((await sizes.first().boundingBox()).x,header.x);
     await checkCards();
     await view('context-two');
     await page.keyboard.press('Escape');
@@ -2787,6 +3056,7 @@ async function run(){
     await page.click('#contextControl');
     assert.equal(await sizes.count(),1);
     assert.equal(await sizes.first().textContent(),'4K最大档位');
+    assert.equal((await sizes.first().boundingBox()).x,header.x);
     assert(await grid.evaluate(el=>el.clientHeight===el.scrollHeight && el.scrollTop===0));
     await page.keyboard.press('Escape');
     await page.evaluate(()=>window.setState({selected:window.currentModel,contextOptions:[8,16,32,64],context:16}));
@@ -3350,7 +3620,7 @@ async function run(){
     await page.click('#toggle');
     assert.equal(await page.textContent('#phase'),'已停止');
     await page.click('#toggle');
-    assert(await page.isDisabled('#contextControl'));
+    assert(await page.isEnabled('#contextControl'));
     assert(await page.isVisible('#toggle .stop') && await page.isHidden('#toggle .play'));
     const actionStyle=()=>page.locator('#toggle').evaluate(el=>{
       const {backgroundImage,backgroundColor}=getComputedStyle(el);
@@ -3983,6 +4253,7 @@ async function run(){
     await page.click('#contextControl');
     assert.equal(await page.textContent('#contextTitle'),'模型参数');
     assert.equal(await page.getAttribute('#contextControl','aria-label'),'选择模型参数，尺寸 1024 × 1024');
+    assert(await page.isHidden('#effortRow'));
     const imageGrid=page.locator('#imageSizes');
     assert.equal(await imageGrid.locator('button').count(),9);
     assert.equal(await imageGrid.evaluate(el=>el.clientHeight),154);
@@ -3992,6 +4263,17 @@ async function run(){
     assert.equal(await page.inputValue('#imageSteps'),'8');
     assert.equal(await page.textContent('#imageSteps + output'),'08');
     assert.equal(await page.textContent('#imageStrength + output'),'70%');
+    await checkNativeSlider(page,'imageSteps');
+    await checkNativeSlider(page,'imageStrength');
+    const strength=await page.locator('#imageStrength').boundingBox();
+    await page.mouse.click(strength.x+strength.width-3,strength.y+strength.height/2);
+    assert.equal(await page.textContent('#imageStrength + output'),'100%');
+    assert.equal(await page.evaluate(()=>window.calls.findLast(([op])=>op==='imageSettings')[1].strength),1);
+    await checkNativeSlider(page,'imageStrength');
+    assert.deepEqual(await page.locator('#imageStrength').boundingBox(),strength);
+    await page.mouse.move(180,52);
+    await view('Windows-image');
+    await page.focus('#imageSizes button[aria-pressed="true"]');
     assert(await imageGrid.locator('[aria-pressed="true"] .check').isVisible());
     const sliders=await page.locator('#imageSteps').boundingBox();
     await checkGridMotion(imageGrid,3);
@@ -4073,6 +4355,9 @@ async function run(){
         return Math.abs(rect.width/rect.height-w/h)<.01;
       })));
     assert.deepEqual(await page.locator('#videoSeconds').boundingBox(),durationSlider);
+    await checkNativeSlider(page,'videoSeconds');
+    await page.click('#contextTitle');
+    await view('Windows-video');
     await view('video-options');
     await checkGridMotion(imageGrid,3);
     await checkFreeScroll(page,imageGrid);

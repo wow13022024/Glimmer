@@ -73,7 +73,7 @@ function guardPress(...ids) {
   return ()=>{pointer=space=null;};
 }
 const cancelTogglePress=guardPress('toggle');
-const cancelContextPress=guardPress('contextControl');
+const cancelContextPress=guardPress('contextControl','actual');
 const cancelChatPress=guardPress('clear','confirmClear','send','attach','addImage');
 const cancelSharePress=guardPress('shareToggle','shareReset','shareLocalURL','shareURL','shareModel','shareKeyMask');
 
@@ -695,7 +695,7 @@ function update(next) {
   state = sameCatalog ? {...next,models:old.models}:next;
   const listChanged=!sameCatalog && modelDisplay.update(state.models);
   setAttr($('close'),'aria-label',state.hideTrayIcon ? '关闭窗口并最小化到任务栏' : '关闭窗口');
-  const {phase, selected, borrowed, actualContext, context, generating} = state;
+  const {phase, selected, borrowed, actualContext, context} = state;
   const off = phase === 'off';
   const ready = phase === 'ready';
   const changed = old.selected?.id !== selected?.id;
@@ -722,25 +722,30 @@ function update(next) {
   }
   const engineContext=state.controlled || ['本机 API','OpenVINO'].includes(selected?.backend);
   $('contextControl').toggleAttribute('hidden',Boolean(engineContext || borrowed || (actualContext && actualContext !== context*1024)));
-  const allowContext=!$('contextControl').hidden && !generating && (off || (imageModel() && ready));
+  const allowContext=selected && selectable() && !state.waking && (!imageModel() || !$('contextControl').hidden);
   const contextText=!selected ? '—':imageModel()?state.imageSettings.size.replace('x',' × '):contextLabel(context);
   $('contextControl').classList.toggle('imageSize',imageModel());
   if (changed || mediaChanged || !allowContext) cancelContextPress();
-  $('contextControl').toggleAttribute('disabled',!allowContext || !selected);
+  $('contextControl').toggleAttribute('disabled',!allowContext || $('contextControl').hidden);
+  $('actual').toggleAttribute('disabled',!allowContext || !$('contextControl').hidden);
   const parameterValue=(imageModel() ? '尺寸 ':'上下文 ')+contextText+
     (videoModel() ? '，时长 '+state.imageSettings.seconds+' 秒':'');
   setAttr($('contextControl'),'aria-label',selected ? '选择模型参数，'+parameterValue:'尚未选择模型');
-  if (!$('contextPicker').hidden) {
-    if (!allowContext || changed) closeContext();
-    else if (mediaChanged || old.selected?.maxContext !== selected?.maxContext || old.context !== context ||
-      Number.isInteger(old.imageSettings?.steps)!==Number.isInteger(state.imageSettings?.steps) ||
-      (videoModel() && JSON.stringify(old.selected?.videoSizes)!==JSON.stringify(selected.videoSizes))) openContext();
-  }
   setContextValue($('contextText'),contextText);
   $('actual').toggleAttribute('hidden',!$('contextControl').hidden);
   $('actual').classList.toggle('engineManaged',Boolean(engineContext && !actualContext));
   setContextValue($('actual'),actualContext ? contextLabel(actualContext/1024) :
     !engineContext ? '已有服务' : selected?.maxContext ? '引擎管理 · 最高 '+contextLabel(selected.maxContext/1024) : '引擎管理');
+  setAttr($('actual'),'aria-label','选择模型参数，'+$('actual').textContent);
+  if (!$('contextPicker').hidden) {
+    if (!allowContext || changed) closeContext();
+    else if (mediaChanged || old.selected?.maxContext !== selected?.maxContext || old.context !== context ||
+      old.phase!==phase || old.actualContext!==actualContext || old.controlled!==state.controlled || old.borrowed!==borrowed ||
+      Number.isInteger(old.imageSettings?.steps)!==Number.isInteger(state.imageSettings?.steps) ||
+      (videoModel() && JSON.stringify(old.selected?.videoSizes)!==JSON.stringify(selected.videoSizes))) openContext();
+    else if (!imageModel() && (old.reasoningEffort!==state.reasoningEffort ||
+        JSON.stringify(old.reasoningLevels)!==JSON.stringify(state.reasoningLevels))) renderEffort();
+  }
   copyLabel($('copy'),state.endpoint.replace(/^http:\/\//,''));
   if (state.unifiedAccess && state.oneShareError && state.oneShareError !== old.oneShareError) showNotice(state.oneShareError);
   else if (!state.unifiedAccess && state.shareError && state.shareError !== old.shareError) showNotice(state.shareError);
@@ -1142,6 +1147,7 @@ idleOptions.onkeydown=e=>{
   e.preventDefault();
   (previous ? e.target.previousElementSibling : e.target.nextElementSibling)?.focus();
 };
+$('copyAgentInfo').onclick=async()=>showNotice(await command('copyAgentInfo')?'已复制接入指令':'本地服务尚未就绪');
 function renderSettings() {
   for (const button of preferences) {
     const key=button.id;
@@ -1174,7 +1180,7 @@ $('showIdle').onclick=()=>{
   settingsTop=$('settingRows').scrollTop;
   $('settingRows').hidden=true;
   idleOptions.hidden=false;
-  setText($('settingsTitle'),$('idleTitle').textContent);
+  setText($('settingsDetail'),$('idleTitle').textContent);
   setAttr($('dismissSettings'),'aria-label','返回设置');
   renderSettings();
   const target=idleOptions.querySelector('[aria-pressed="true"]') || $('dismissSettings');
@@ -1197,7 +1203,7 @@ function closeSettings(back=true) {
   if (!idleOptions.hidden) {
     idleOptions.hidden=true;
     $('settingRows').hidden=false;
-    setText($('settingsTitle'),'设置');
+    setText($('settingsDetail'),'');
     setAttr($('dismissSettings'),'aria-label','返回功能');
     if (back) {
       showPageEntries($('settingRows'),undefined,settingsTop);
@@ -1830,7 +1836,7 @@ document.addEventListener('keydown',e => {
   if (e.key === 'Escape') { e.preventDefault(); shortcuts ? toggleShortcuts() : sizes ? closeContext() : closePicker(); return; }
   if (e.target.type==='range') return;
   if (modelWindow?.navigate(e)) {e.preventDefault();return;}
-  const rows = [...document.querySelectorAll(shortcuts ? '#shortcuts button' : sizes ? (imageModel()?'#imageSizes button':'#sizes button') : '#list .entry')];
+  const rows = [...document.querySelectorAll(shortcuts ? '#shortcuts button' : sizes ? (imageModel()?'#imageSizes button':'#sizes button:enabled') : '#list .entry')];
   if (e.key === 'Enter' && e.target === $('search') && rows.length===1) rows[0].click();
   const horizontal = sizes && ['ArrowLeft','ArrowRight'].includes(e.key);
   if (rows.length && (horizontal || ['ArrowUp','ArrowDown'].includes(e.key))) {
@@ -1858,13 +1864,14 @@ document.addEventListener('keydown',e => {
 $('minimize').onclick = () => command('minimize');
 $('close').onclick = () => command('close');
 function closeContext() {
+  cancelEffortDrag();
   $('sizes').onscroll=$('imageSizes').onscroll=null;
   $('contextPicker').hidden = true;
   $('main').inert = false;
-  returnHome($('contextControl'));
+  returnHome($('contextControl').hidden ? $('actual') : $('contextControl'));
 }
 $('dismissContext').onclick = closeContext;
-$('contextControl').onclick = openContext;
+$('contextControl').onclick = $('actual').onclick = openContext;
 function aspectRatio(width,height) {
   let a=width,b=height;
   while (b) [a,b]=[b,a%b];
@@ -1922,23 +1929,115 @@ function openImageOptions() {
   }
   positionContextGrid($('imageSizes'));
 }
+const effortLabels={minimal:'极轻',low:'轻度',medium:'中等',high:'高等',xhigh:'极高',max:'极致'};
+let effortDrag;
+function cancelEffortDrag() {
+  if (!effortDrag) return;
+  effortDrag=null;
+  const range=$('reasoningEffort');
+  // Chromium keeps sending touch input to a thumb even after disabling and reenabling it.
+  const replacement=range.cloneNode();
+  const focused=document.activeElement===range;
+  range.replaceWith(replacement);
+  if (focused) replacement.focus({preventScroll:true});
+}
+function restoreEffort() {
+  if (!effortDrag) return;
+  cancelEffortDrag();
+  renderEffort();
+}
+window.addEventListener('blur',restoreEffort);
+function renderEffort() {
+  const {id}=state.selected;
+  const levels=state.reasoningLevels ?? [];
+  const last=levels.length-1;
+  const choice=()=>levels.indexOf(state.reasoningEffort);
+  if (effortDrag) {
+    if (effortDrag.id===id && choice()>=0 && JSON.stringify(effortDrag.levels)===JSON.stringify(levels)) return;
+    cancelEffortDrag();
+  }
+  const range=$('reasoningEffort'),output=$('effortValue');
+  range.disabled=last<1 || choice()<0;
+  range.max=Math.max(1,last);
+  range.step='1';
+  const paint=(index,position=index)=>{
+    const label=range.disabled ? '默认' : effortLabels[levels[index]];
+    range.value=Math.max(0,position);
+    setAttr(range,'aria-valuetext',label);
+    setText(output,label);
+    output.disabled=range.disabled;
+    setAttr(output,'aria-label',output.disabled ? label : label+'，恢复默认思考强度');
+  };
+  const commit=async value=>{
+    if (range.disabled || $('contextPicker').hidden || state.selected?.id!==id) return;
+    await invoke('reasoningEffort',{id,value});
+    if (range.oninput===input && !effortDrag) paint(choice());
+  };
+  const choose=()=>{
+    const index=Math.round(range.valueAsNumber);
+    paint(index);
+    commit(levels[index]);
+  };
+  // Only pointer gestures travel between levels. Native keyboard commands
+  // always move by a whole step.
+  range.onpointerdown=e=>{
+    if (range.disabled || !e.isPrimary || e.button) return;
+    effortDrag={id,levels,pointer:e.pointerId};
+    range.step='any';
+  };
+  const input=()=>{
+    if (!effortDrag) return choose();
+    const position=range.valueAsNumber,index=Math.round(position);
+    const near=Math.abs(position-index)<=Math.min(.2,8*last/range.clientWidth);
+    paint(index,near ? index:position);
+  };
+  range.oninput=input;
+  range.onpointerup=e=>{
+    if (e.pointerId!==effortDrag?.pointer) return;
+    effortDrag=null;
+    range.step='1';
+    // Native change can be omitted when returning to the initial stop.
+    choose();
+  };
+  range.onpointercancel=range.onlostpointercapture=e=>{
+    if (e.pointerId===effortDrag?.pointer) restoreEffort();
+  };
+  output.onclick=()=>{
+    range.focus({preventScroll:true});
+    commit('auto');
+  };
+  paint(choice());
+}
 function openContext() {
-  if ($('contextControl').disabled || !state.selected) return;
+  if (($('contextControl').disabled && $('actual').disabled) || !state.selected) return;
   $('imageOptions').hidden=!imageModel();
-  $('sizes').hidden=imageModel();
-  if (imageModel()) return openImageOptions();
-  const options = state.contextOptions;
-  const captions = ['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位'];
+  $('sizes').hidden=$('effortRow').hidden=imageModel();
+  if (imageModel()) {
+    cancelEffortDrag();
+    return openImageOptions();
+  }
+  renderEffort();
+  const managed=$('contextControl').hidden;
+  const locked=state.phase!=='off' || managed;
+  const active=state.actualContext ? state.actualContext/1024 : managed ? null : state.context;
   const limit=state.selected.maxContext;
+  const sizes=state.contextOptions;
+  const options=!active && !limit ? [null] :
+    locked && active && !sizes.includes(active) ? [...sizes,active].sort((a,b)=>a-b) : sizes;
+  const captions = ['最小档位','轻量档位','标准档位','扩展档位','加长档位','超长档位','超大档位'];
   $('contextLimit').hidden=!limit;
   setContextValue($('contextLimitValue'),limit ? contextLabel(limit/1024) : '');
-  $('contextGrid').replaceChildren(...options.map((size,index) => {
-    const depth=Math.min(index+1,8);
-    const label=limit && index===options.length-1 ? '最大档位' : captions[Math.min(index,captions.length-1)];
-    const current = state.context === size;
+  $('contextGrid').replaceChildren(...options.map((size,position) => {
+    const index=sizes.indexOf(size);
+    const depth=size===null ? 3 : Math.min(position+1,8);
+    const current=active!==null && active===size;
+    const label=size===null ? '当前上下文' : locked && current ? '当前档位' :
+      limit && index===sizes.length-1 ? '最大档位' : captions[Math.min(index,captions.length-1)];
+    const value=size===null ? '引擎管理' : contextLabel(size);
     const row = node('button','glass');
-    row.setAttribute('aria-pressed',String(current));
-    row.setAttribute('aria-label',contextLabel(size)+' '+label);
+    row.disabled=locked;
+    if (size!==null) row.setAttribute('aria-pressed',String(current));
+    row.setAttribute('aria-label',value+' '+label);
     const stack = node('span','contextStack');
     stack.setAttribute('aria-hidden','true');
     stack.style.gridAutoRows=Math.min(6,17/Math.max(1,depth-1))+'px';
@@ -1949,11 +2048,11 @@ function openContext() {
     }
     const caption = node('span','contextCaption');
     const digits=node('span','sizeValue');
-    setContextValue(digits,contextLabel(size));
+    setContextValue(digits,value);
     caption.append(digits,node('span','',label));
     row.append(stack,caption);
     if (current) row.append(icon('ok','check'));
-    row.onclick = () => {
+    if (!locked) row.onclick = () => {
       closeContext();
       if (!current && state.phase === 'off') invoke('context',size);
     };
@@ -1962,6 +2061,7 @@ function openContext() {
   $('main').inert = true;
   $('contextPicker').hidden = false;
   positionContextGrid($('sizes'));
+  if (locked) ($('reasoningEffort').disabled ? $('dismissContext') : $('reasoningEffort')).focus({preventScroll:true});
 }
 function focusSize(target) {
   // Keep keyboard focus on the grid cell regardless of its content animation.

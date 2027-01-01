@@ -205,8 +205,18 @@ enum MemoryCondition {
         case .mlx:
             guard let runtime else{throw Issue("未选择 MLX 引擎")}
             // Use the entry point's own interpreter even if the app inherited another environment.
-            env["PYTHONHOME"]=nil
-            env["PYTHONPATH"]=nil
+            for name in env.keys where name.hasPrefix("PYTHON") || name.hasPrefix("MLX_VLM_") {env[name]=nil}
+            p.currentDirectoryURL=URL(fileURLWithPath:"/")
+            p.standardInput=FileHandle.nullDevice
+            if runtime.lastPathComponent=="mlx_vlm.server" {
+                upstreamKey=UUID().uuidString+UUID().uuidString
+                env["MLX_VLM_SERVER_API_KEY"]=upstreamKey
+                env["MLX_TRUST_REMOTE_CODE"]="false"
+                env["HF_TOKEN"]=nil
+                env["HUGGING_FACE_HUB_TOKEN"]=nil
+                env["HF_HUB_DISABLE_TELEMETRY"]="1"
+                env["PYTHONSAFEPATH"]="1"
+            }
             p.executableURL=runtime
             p.arguments=local+["--model",model.path]
         default:throw Issue("服务配置无效")
@@ -228,7 +238,7 @@ enum MemoryCondition {
         try p.run()
         process=p
         let pid=p.processIdentifier
-        if model.appleCLI || model.backend == .mistralrs || model.backend == .inferSSD || model.strataFamily || model.isImage,
+        if model.appleCLI || model.backend == .mlx || model.backend == .mistralrs || model.backend == .inferSSD || model.strataFamily || model.isImage,
            pid>1,getpgid(pid)==pid {engineGroup=pid}
         return upstreamKey
     }

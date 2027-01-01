@@ -12,6 +12,14 @@ test('兼容引擎返回 error:false 时仍处理正文，不覆盖明确的失�
     for (const row of failure) assert.equal(ReplyUsage.failed(row),true);
 });
 
+test('多模态明细补齐缺失方向，避免重复统计、覆盖原生总数或将缓存当作一种输入',()=>{
+    for (const [name,frames,expected] of require('./media-usage.json')) {
+        const meter=new ReplyUsage();
+        for (const frame of frames) meter.update(frame);
+        assert.deepEqual(meter.result(),responseCounts({usage:expected}),name);
+    }
+});
+
 function profile(t) {
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),'glimmer-counters-'));
     const books=[];
@@ -26,6 +34,21 @@ function profile(t) {
     });
     return {dir,open};
 }
+
+test('多模态输出明细与耗时或速度可以分帧到达，修正输出后不复用旧耗时',()=>{
+    const audio={output_tokens_details:{audio_tokens:40}};
+    for (const time of [{total_completion_time_sec:2},{avg_compl_tok_per_sec:20}]) {
+        for (const frames of [[audio,time],[time,audio],[{...audio,...time}]]) {
+            const meter=new ReplyUsage();
+            for (const usage of frames) meter.update({usage});
+            assert.deepEqual([meter.result().timedTokens,meter.result().seconds],[40,2]);
+            meter.update({usage:{output_tokens_details:{audio_tokens:60}}});
+            assert.deepEqual([meter.result().output,meter.result().seconds],[60,0]);
+            meter.update({usage:{output_tokens:70}});
+            assert.deepEqual([meter.result().output,meter.result().seconds],[70,0]);
+        }
+    }
+});
 
 test('mistral.rs 只按输出耗时或输出速度计量，不混入提示处理时间',()=>{
     const counts={prompt_tokens:32,completion_tokens:10,avg_tok_per_sec:14,total_time_sec:3};

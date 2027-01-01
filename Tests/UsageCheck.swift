@@ -1,6 +1,28 @@
 // cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 import class AppKit.NSWorkspace
+func checkMediaDetails() throws {
+    let data=try Data(contentsOf:URL(fileURLWithPath:"Tests/media-usage.json"))
+    for row in try JSONSerialization.jsonObject(with:data) as! [[Any]] {
+        var meter=ReplyUsage()
+        for frame in row[1] as! [Object] {meter.update(frame)}
+        precondition(meter.result==UsageCount.response(["usage":row[2]]),row[0] as! String)
+    }
+}
+try checkMediaDetails()
+
 func checkTimingCounts() {
+    let audio:Object=["output_tokens_details":["audio_tokens":40]]
+    for time:Object in [["total_completion_time_sec":2],["avg_compl_tok_per_sec":20]] {
+        for frames in [[audio,time],[time,audio],[audio.merging(time){_,new in new}]] {
+            var meter=ReplyUsage()
+            for frame in frames {meter.update(["usage":frame])}
+            precondition(meter.result?.timedTokens==40 && meter.result?.speed==20)
+            meter.update(["usage":["output_tokens_details":["audio_tokens":60]]])
+            precondition(meter.result?.output==60 && meter.result?.speed==nil)
+            meter.update(["usage":["output_tokens":70]])
+            precondition(meter.result?.output==70 && meter.result?.speed==nil)
+        }
+    }
     let counts:Object=["prompt_tokens":32,"completion_tokens":10,"avg_tok_per_sec":14,"total_time_sec":3]
     precondition(UsageCount.response(["usage":counts])?.speed==nil)
     for timing:Object in [["avg_compl_tok_per_sec":20],["total_completion_time_sec":0.5,"avg_compl_tok_per_sec":19.999]] {

@@ -8,7 +8,7 @@ struct ChatStream {
     let ollama:Bool
     let keepAlive:Int?
     let contextTokens:Int
-    let think:Bool
+    var effort=ReasoningPolicy()
     struct Result {
         let answer:String
         let usage:UsageCount?
@@ -58,10 +58,10 @@ struct ChatStream {
             var body:Object=["model":model,"messages":messages,"stream":true]
             if ollama {
                 if let keepAlive {body["keep_alive"]=keepAlive;body["options"]=["num_ctx":contextTokens]}
-                if think {body["think"]="high"}
             } else {
                 body["stream_options"]=["include_usage":true]
             }
+            effort.apply(to:&body,route:ollama ? "/api/chat":"/v1/chat/completions")
             var req=request
             req.httpMethod="POST"
             req.setValue("application/json",forHTTPHeaderField:"Content-Type")

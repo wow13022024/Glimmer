@@ -45,6 +45,7 @@ enum HaloShape {
 // Only the glass backgrounds observe this value, never the model or chat content.
 @MainActor @Observable final class PanelGlass {
     private(set) var mix:Double=0
+    var holdActiveAppearance=false
 
     func update(_ panel:CGRect,screens:[CGRect]) {
         let outside=screens.lazy.filter{!$0.isEmpty}.map { screen in
@@ -573,12 +574,113 @@ extension View {
     func scrollEntryContent()->some View {modifier(ScrollRow(layer:.content))}
 }
 
+// Fixed columns keep the native track still as numbers and effort labels change.
+struct ParameterSliderRow<Control:View>:View {
+    let title:String
+    let label:String
+    var enabled=true
+    var reset:(()->Void)?
+    @ViewBuilder let control:()->Control
+
+    private var readout:some View {
+        spacedText(label).monospacedDigit().centeredBody(500).foregroundStyle(enabled ? accent:Color.secondary)
+            .lineLimit(1).frame(width:reset==nil ? 40:28,height:32,alignment:.center).contentShape(Rectangle())
+    }
+
+    var body:some View {
+        HStack(spacing:12) {
+            Text(title).centeredBody(500).foregroundStyle(enabled ? Color.primary:Color.secondary)
+            control().tint(accent).environment(\.appearsActive,true)
+                .accessibilityLabel(title).accessibilityValue(label)
+            if let reset {
+                Button(action:reset){readout}.buttonStyle(QuietButton(dimWhenDisabled:false))
+                    .accessibilityLabel("恢复默认思考强度")
+            }else{readout.accessibilityHidden(true)}
+        }.disabled(!enabled).padding(.horizontal,15).frame(height:44).haloSurface(HaloShape.row)
+    }
+}
+
+// Keep the attraction zone narrow even when a model declares many levels.
+enum EffortTrack {
+    static func snap(_ position:Double,count:Int,width:CGFloat)->Double {
+        let threshold=min(0.2,8*Double(max(1,count-1))/max(1,Double(width)))
+        let nearest=position.rounded()
+        return abs(nearest-position)<=threshold ? nearest:position
+    }
+}
+
+private struct EffortSlider:View {
+    let levels:[String]
+    let selection:String
+    let choose:(String)->Void
+    // Keep continuous tracking local. Only publish a supported level on release.
+    @State private var drag:Double?
+    private var active:Bool {levels.count>1}
+    private var index:Int {levels.firstIndex(of:selection) ?? 0}
+    private var position:Double {drag ?? Double(index)}
+    private var last:Int {max(1,levels.count-1)}
+    private var label:String {
+        guard active else{return "默认"}
+        return ReasoningPolicy.labels[levels[min(last,max(0,Int(position.rounded())))]] ?? "默认"
+    }
+
+    private func move(_ delta:Int) {
+        let next=index+delta
+        if active,levels.indices.contains(next) {choose(levels[next])}
+    }
+
+    private func editing(_ tracking:Bool) {
+        guard active else{return}
+        if tracking {drag=Double(index)}
+        else if let value=drag {
+            let stop=min(last,max(0,Int(value.rounded())))
+            drag=nil
+            if stop != index {choose(levels[stop])}
+        }
+    }
+
+    private func rail(width:CGFloat)->some View {
+        let value=Binding<Double>(get:{position},set:{newValue in
+            guard active else{return}
+            if drag != nil {
+                drag=EffortTrack.snap(newValue,count:levels.count,width:width)
+            }else if newValue != Double(index) {move(newValue>Double(index) ? 1:-1)}
+        })
+        return Slider(value:value,in:0...Double(last),onEditingChanged:editing)
+            .accessibilityAdjustableAction {direction in move(direction == .increment ? 1:-1)}
+            .onKeyPress(.leftArrow) {move(-1);return .handled}
+            .onKeyPress(.rightArrow) {move(1);return .handled}
+            .frame(height:32)
+    }
+
+    var body:some View {
+        ParameterSliderRow(title:"思考强度",label:label,enabled:active,reset:{choose("auto")}) {
+            GeometryReader { geo in
+                rail(width:geo.size.width)
+            }.frame(height:32)
+        }
+    }
+}
+
 struct ContextBrowser:View {
-    let value:Double
+    @ObservedObject var m:Model
     let model:LocalModel
-    let choose:(Double)->Void
-    let close:()->Void
-    private let cardHeight:CGFloat=112
+    private var value:Double {m.actualContext.map{Double($0)/1024} ?? m.context}
+    private var unknownCurrent:Bool {m.managedContext && m.actualContext==nil}
+    private var contextOptions:[Double] {
+        if unknownCurrent && model.maxContext==nil {return []}
+        let options=model.contexts
+        return locked && !unknownCurrent && !options.contains(value) ? (options+[value]).sorted():options
+    }
+    private var locked:Bool {m.phase != .off || m.managedContext}
+    private func close(){m.choosingContext=false}
+    private func choose(_ n:Double) {
+        guard !locked,m.selectable,model==m.selected,model.contexts.contains(n) else{return}
+        m.context=n
+        m.preferences.set(n,forKey:model.contextKey)
+        close()
+    }
+    private let cardHeight:CGFloat=101
     private let columns=3
     private let rowGap:CGFloat=8
     private var viewport:CGFloat {2*cardHeight+rowGap}
@@ -589,11 +691,13 @@ struct ContextBrowser:View {
         return labels[min(index,labels.count-1)]
     }
     private func option(_ options:[Double],_ i:Int)->some View {
-        let n=options[i], label=caption(i,count:options.count)
-        let current=n==value
+        let n=options[i],current = !unknownCurrent && n==value
+        let original=model.contexts
+        let slot=original.firstIndex(of:n) ?? i
+        let label=current && locked ? "当前档位":caption(slot,count:original.count)
         return Button {choose(n)} label:{
             VStack(spacing:4) {
-                ContextLayers(count:min(i+1,8),selected:current)
+                ContextLayers(count:min(slot+1,8),selected:current)
                 VStack(spacing:2) {
                     contextValue(n).centeredText(.glimmer(15,600)).frame(height:18)
                     Text(label).centeredText(.glimmer(12),lift:0.5).foregroundStyle(.primary.opacity(0.72)).frame(height:16)
@@ -602,7 +706,8 @@ struct ContextBrowser:View {
             }
             .frame(maxWidth:.infinity).frame(height:cardHeight)
             .scrollEntryContent()
-            .haloSurface(HaloShape.row,tint:current ? accent.opacity(0.15):nil)
+            .background {if current {HaloShape.row.fill(accent.opacity(0.15))}}
+            .haloSurface(HaloShape.row)
             .overlay(alignment:.topTrailing) {
                 if current {
                     Image(systemName:"checkmark.circle.fill").font(.system(size:13))
@@ -610,7 +715,8 @@ struct ContextBrowser:View {
                 }
             }
         }
-        .buttonStyle(QuietButton()).contentShape(HaloShape.row).id(i)
+        .buttonStyle(QuietButton(dimWhenDisabled:false)).contentShape(HaloShape.row).id(i)
+        .disabled(locked).opacity(locked && !current ? 0.6:1)
         .accessibilityLabel(contextLabel(n)+"，"+label)
         .accessibilityAddTraits(current ? .isSelected:[])
     }
@@ -618,20 +724,20 @@ struct ContextBrowser:View {
         VStack(spacing:rowGap){
             ForEach(0..<((options.count+columns-1)/columns),id:\.self){row in
                 HStack(spacing:12) {
-                    ForEach(0..<min(columns,options.count),id:\.self) { col in
+                    ForEach(0..<columns,id:\.self) { col in
                         let index=row*columns+col
                         if index<options.count {option(options,index)}
                         else {Color.clear.frame(height:cardHeight)}
                     }
                 }
-                .frame(maxWidth:options.count<columns ? CGFloat(options.count)*118-12:.infinity)
                 .scrollEntry()
             }
         }
     }
     var body:some View {
-        let options=model.contexts
-        VStack(alignment:.leading,spacing:20){
+        let options=contextOptions
+        let levels=model.effortOptions
+        VStack(alignment:.leading,spacing:12){
             HStack(alignment:.center,spacing:10) {
                 Text("模型参数").centeredText(.modelTitle)
                 if let limit=model.maxContext {
@@ -646,8 +752,16 @@ struct ContextBrowser:View {
                         .frame(width:26,height:26).haloSurface(HaloShape.compact)
                 }.buttonStyle(QuietButton()).keyboardShortcut(.cancelAction).accessibilityLabel("关闭")
             }
-            if options.count>columns*2 {
-                let selected=options.firstIndex(of:value) ?? 0
+            if options.isEmpty {
+                VStack(spacing:4) {
+                    ContextLayers(count:3,selected:false)
+                    Text("引擎管理").centeredText(.glimmer(14,500))
+                    Text("当前上下文").centeredText(.glimmer(12)).foregroundStyle(.secondary)
+                }
+                .frame(width:106,height:cardHeight).haloSurface(HaloShape.row)
+                .frame(maxWidth:.infinity,alignment:.leading).frame(height:viewport,alignment:.top)
+            } else if options.count>columns*2 {
+                let selected=unknownCurrent ? 0:(options.firstIndex(of:value) ?? 0)
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         grid(options).scrollEntries()
@@ -657,11 +771,13 @@ struct ContextBrowser:View {
                     }
                 }.frame(height:viewport).id(options)
             }else{
-                grid(options).frame(maxWidth:.infinity)
+                grid(options).frame(maxWidth:.infinity).frame(height:viewport,alignment:.top)
             }
+            EffortSlider(levels:levels,selection:m.reasoningEffort) {m.setReasoningEffort($0,for:model)}
+                .id(levels).id(model.id)
         }
         .padding(.horizontal,23).padding(.top,6).padding(.bottom,18)
-        .frame(maxWidth:.infinity,maxHeight:.infinity)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
         .background {
             // Give gaps a hit target behind the controls without taking over scroll gestures.
             Color.clear.contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true)

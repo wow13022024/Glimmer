@@ -47,7 +47,7 @@ final class ServiceChats {
 
 // Keep the persisted catalog independent of per-model preferences and UI state.
 final class ModelLibrary {
-    static let version=12
+    static let version=14
     private let defaults:UserDefaults
     private(set) var hasCatalog=false
     private var upgrading=false

@@ -10,9 +10,15 @@ const {pipeline} = require('node:stream/promises');
 const {once}=require('node:events');
 
 const images=require('./images.cjs');
-const {alias,ollama,vision,modelInfo,localCatalog,localTarget,matchesSource,mayWake,usesReasoning,Invalid,requireValid}=require('./model-routing.cjs');
+const pdf=require('./pdf-input.cjs');
+function pdfError(res,e) {
+    if (!res.destroyed) json(res,e.status,{error:{message:e.message,type:e.status>=500?'server_error':'invalid_request_error',code:e.code}});
+}
+const {chatInputs,supports,discoveryPath,bootstrapPath,agentConnection,openCodeConfig,openCodeRows,explicitReasoning,
+    budgetKeys,reasoningRequest,alias,ollama,modelInfo,localCatalog,localTarget,matchesSource,mayWake,Invalid,requireValid}=require('./model-routing.cjs');
+const {validLimit}=require('./model-metadata.cjs');
 const {ReplyUsage,routingKey}=require('./usage.cjs');
-const outputLimitMessage='输出上限不足 请提高上限或关闭思考';
+const outputLimitMessage='输出上限不足 请提高上限后重试';
 const outputLimitError=JSON.stringify({error:{message:outputLimitMessage,type:'invalid_request_error',code:'empty_output_limit'}});
 const generationIdleMs = 20*60*1000;
 const controlIdleMs = 4*60*1000;
@@ -133,7 +139,7 @@ function toolFunction(raw,kind) {
     return allowed;
 }
 
-function textMessage(m,vision) {
+function textMessage(m) {
     requireValid(['user','assistant','system','tool','developer'].includes(m?.role));
     requireValid(!['image_url','video_url','audio','file','images','attachments'].some(k=>k in m));
     let content=m.content;
@@ -157,9 +163,24 @@ function textMessage(m,vision) {
     if (identifier(m.name)) msg.name=m.name;
     if (Array.isArray(content)) {
         requireValid(content.length>0);
-        if (vision && m.role==='user' && content.some(p=>p?.type==='image_url')) {
+        if (m.role==='user' && content.some(p=>p?.type!=='text')) {
             msg.content=content.map(p=>{
                 if (p?.type==='text' && typeof p.text==='string') return {type:'text',text:p.text};
+                if (p?.type==='input_audio') {
+                    const audio=p.input_audio;
+                    requireValid(audio?.format==='wav' && typeof audio.data==='string');
+                    const bytes=Buffer.from(audio.data,'base64');
+                    requireValid(bytes.length>44 && bytes.toString('base64')===audio.data &&
+                        bytes.toString('latin1',0,4)==='RIFF' && bytes.toString('latin1',8,12)==='WAVE' &&
+                        bytes.readUInt32LE(4)===bytes.length-8);
+                    return {type:'input_audio',input_audio:{format:'wav',data:audio.data}};
+                }
+                if (p?.type==='video_url') {
+                    const url=p.video_url?.url,prefix='data:video/mp4;base64,';
+                    requireValid(typeof url==='string' && url.startsWith(prefix));
+                    images.asVideo(url.slice(prefix.length));
+                    return {type:'video_url',video_url:{url}};
+                }
                 const url=p?.image_url?.url;
                 requireValid(p?.type==='image_url' && typeof url==='string' && /^data:image\/(png|jpeg);base64,/.test(url));
                 images.asImage(url);
@@ -178,26 +199,6 @@ function textMessage(m,vision) {
     return msg;
 }
 
-// Pick a per-request default only after One has selected the real engine.
-// Never spend more tokens than the client requested, or replay a tool call.
-function preferDirectAnswer(body,raw,item,route,shared=false) {
-    const responses=route==='/v1/responses';
-    if (!responses && route!=='/v1/chat/completions') return;
-    const cap=responses ? raw.max_output_tokens:raw.max_completion_tokens ?? raw.max_tokens;
-    if (!Number.isInteger(cap) || cap<1 || cap>128 ||
-        !(item.backend==='Strata' || item.apiEngine==='strata' || item.owner==='strata') ||
-        !/(?:^|[^a-z0-9])qwen[-_ ]?4(?:$|[^a-z0-9])/i.test(item.name)) return;
-    // Only the LAN allowlist drops these switches. Translate an explicit false
-    // to the safe Strata setting without forwarding arbitrary template options.
-    const flags=[raw.think,raw.thinking,raw.enable_thinking,raw.chat_template_kwargs?.enable_thinking];
-    if (flags.some(v=>v!=null && !(shared && v===false)) ||
-        ['reasoning_effort','reasoning','reasoning_budget_tokens','thinking_token_budget',
-            'thinking_budget','thinking_budget_tokens'].some(key=>raw[key]!=null) ||
-        raw.chat_template_kwargs?.reasoning_effort!=null) return;
-    if (responses) body.reasoning={effort:'none'};
-    else body.reasoning_effort='none';
-}
-
 // Validate the wire content once, before selection. The two optional routing hints
 // are consumed by One and never forwarded to the engine.
 function sharedChat(raw,model,legacyID,one) {
@@ -205,12 +206,13 @@ function sharedChat(raw,model,legacyID,one) {
         raw.messages.length>0 && raw.messages.length<=4096);
     requireValid(!['image_url','images','audio','files','attachments','web_search_options','input_audio','video_url','image_model','video_model'].some(k=>k in raw));
     if (raw.modalities!=null) requireValid(Array.isArray(raw.modalities) && raw.modalities.every(m=>m==='text'));
-    const out={model,messages:raw.messages.map(m=>textMessage(m,one))};
+    const out={model,messages:raw.messages.map(textMessage)};
     if (Object.hasOwn(raw,'text_model')) {
         requireValid(one);
         out.text_model=raw.text_model;
     }
-    if (one && usesReasoning(raw)) out.think=true;
+    const intent=reasoningRequest(raw);
+    if (one && explicitReasoning(raw)) out.think=intent.enabled;
     if (raw.response_format!=null) out.response_format=responseFormat(raw.response_format);
     for (const field of ['stream','parallel_tool_calls']) {
         if (raw[field]==null) continue;
@@ -219,7 +221,9 @@ function sharedChat(raw,model,legacyID,one) {
     }
     if (out.stream && typeof raw.stream_options?.include_usage==='boolean')
         out.stream_options={include_usage:raw.stream_options.include_usage};
-    if (typeof raw.reasoning_effort==='string') out.reasoning_effort=raw.reasoning_effort;
+    const effort=intent.effort ?? raw.reasoning_effort ?? raw.reasoning?.effort;
+    if (typeof effort==='string') out.reasoning_effort=effort;
+    for (const key of budgetKeys) if (validLimit(raw[key])) out[key]=raw[key];
     const ranges={temperature:[0,2],top_p:[0,1],frequency_penalty:[-2,2],presence_penalty:[-2,2]};
     for (const [key,[min,max]] of Object.entries(ranges)) {
         if (raw[key]==null) continue;
@@ -569,7 +573,7 @@ async function forward({gateway,port,model,key},body,res,signal,onUsage,localRou
     // Only actual generation reaches the indicator. Queries, preloads, queued
     // requests and engine warm-ups never pulse the running light.
     if (active) gateway.activity(1);
-    try {await proxy(port,body,res,signal,onUsage,localRoute,key,publicID);}
+    try {await proxy(port,body,res,signal,onUsage,localRoute,key,publicID,gateway,active);}
     finally {
         if (active) {
             gateway.activity(-1);
@@ -603,12 +607,13 @@ function takeBytes(parts,size) {
     return data;
 }
 
-async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicID) {
+async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicID,gateway,active) {
     const route=localRoute || '/v1/chat/completions';
     const generating=body && route!=='/api/show';
     const include=body?.stream_options?.include_usage===true;
     if (body?.stream && route.endsWith('/completions')) body.stream_options={...body.stream_options,include_usage:true};
     const started=performance.now();
+    const accepted=generating && !images.routes.includes(route) ? gateway.applyReasoning?.(body,route,active):undefined;
     const upstream=await new Promise((resolve,reject)=>{
         const headers={'Content-Type':'application/json'};
         if (upstreamKey) headers.Authorization='Bearer '+upstreamKey;
@@ -618,6 +623,7 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicI
         req.setTimeout(route===images.videoRoute ? videoIdleMs:generating ? generationIdleMs : controlIdleMs,()=>req.destroy(new Error('upstream timeout')));
         req.end(JSON.stringify(body));
     });
+    if (!signal.aborted && upstream.statusCode===200) accepted?.();
     if (images.routes.includes(route)) {
         if (upstream.statusCode!==200) {
             upstream.destroy();
@@ -681,18 +687,6 @@ async function proxy(port,body,res,signal,onUsage,localRoute,upstreamKey,publicI
 }
 
 const localRoutes=['/v1/chat/completions','/v1/completions','/v1/responses','/api/chat','/api/generate','/api/show',...images.routes];
-function agentConnection(data,port) {
-    const one=data.find(m=>m.id===alias),model=one || data[0],caps=model?.capabilities;
-    const routes={};
-    const route=(path,selector)=>one ? {path,selector}:{path};
-    if (model?.output_modalities.includes('text')) routes.chat=route('/chat/completions','text_model');
-    if (caps?.image_generation) routes.image_generation=route('/images/generations','image_model');
-    if (caps?.image_edit) routes.image_edit=route('/images/edits','image_model');
-    if (caps?.video_generation) routes.video_generation=route('/videos/generations','video_model');
-    return {provider_id:'glimmer',provider_name:'Glimmer · Windows',platform:'Windows',
-        base_url:'http://127.0.0.1:'+port+'/v1',protocol:'openai-compatible',authentication:'none',
-        group_by:'base_url',...(one && {unified_model:alias}),routes};
-}
 // Only return IDs from the caller's public catalog. Never forward probes to the engine.
 function sendModels(res,route,list,localPort) {
     if (route==='/v1/models') {
@@ -837,6 +831,9 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
                 const state=snapshot();
                 item=state.selected;
                 if (route==='/health') return json(res,200,{status:'ok'});
+                if (route===bootstrapPath) return json(res,200,openCodeConfig(req.socket.localPort,state));
+                if (route===discoveryPath)
+                    return json(res,200,{object:'list',data:openCodeRows(localCatalog(state,false,undefined,{agent:true}))});
                 if (route==='/v1/models' || route.startsWith('/v1/models/'))
                     return sendModels(res,route,id=>localCatalog(state,false,id,{agent:true}),req.socket.localPort);
                 if (route==='/api/tags') return json(res,200,{models:localCatalog(state,true)});
@@ -871,6 +868,10 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
                     abort.signal.throwIfAborted();
                 } else body=JSON.parse(takeBytes(parts,size));
                 requireValid(object(body));
+                if (pdf.contains(body,route)) {
+                    body=await pdf.expand(body,route,abort.signal);
+                    abort.signal.throwIfAborted();
+                }
                 const state=snapshot();
                 const ref=route==='/v1/responses' ? body.previous_response_id:route==='/api/generate' ? body.context:null;
                 let owner;
@@ -905,7 +906,6 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
                         catch {throw new RequestError(400,route===images.videoRoute?'视频参数无效':'图片参数无效');}
                     }
                     if (native) delete input.keep_alive;
-                    else preferDirectAnswer(input,input,target,route);
                     return input;
                 };
                 validInput=image || mayWake(route,body);
@@ -945,6 +945,7 @@ async function openLocal({port,snapshot,activate,imageSize,onUsage,onActivity,on
             },route,publicID,validInput);
         } catch(e) {
             if (res.headersSent) res.destroy();
+            else if (e instanceof pdf.Failure) pdfError(res,e);
             else if (e instanceof RequestError) fail(res,e.statusCode,e.message);
             else if (!res.destroyed) fail(res,e instanceof SyntaxError || e instanceof Invalid ? 400:502,'本机请求失败。');
         } finally {active.delete(abort);}
@@ -1125,6 +1126,12 @@ class LANShare {
         const one=!!this.snapshot;
         const image=images.routes.includes(req.url);
         const chat=req.url==='/v1/chat/completions';
+        if (req.method==='GET' && req.url===discoveryPath) {
+            active();
+            const rows=one ? localCatalog(this.snapshot(),false,alias,{agent:true})
+                :[modelInfo(this.model,[this.item],!images.enabled(this.item),true,true)];
+            return json(res,200,{object:'list',data:openCodeRows(rows)});
+        }
         if (req.method==='GET' && (req.url==='/v1/models' || req.url.startsWith('/v1/models/'))) {
             active();
             return sendModels(res,req.url,id=>{
@@ -1161,17 +1168,20 @@ class LANShare {
         let body,recheck,item=this.item;
         try {
             const bytes=takeBytes(chunks,size);
-            const raw=upload ? await images.editForm(bytes,type):JSON.parse(bytes.toString('utf8'));
+            let raw=upload ? await images.editForm(bytes,type):JSON.parse(bytes.toString('utf8'));
             if (job.signal.aborted || this.closed) return;
             if (one) requireValid(raw?.model===alias);
+            if (pdf.contains(raw,req.url)) {
+                raw=await pdf.expand(raw,req.url,job.signal);
+                if (job.signal.aborted || this.closed) return;
+            }
             const request=image ? raw:sharedChat(raw,this.model,this.legacyID,one);
             const prepare=(target,input)=>{
                 if (one) delete input[video?'video_model':image?'image_model':'text_model'];
                 if (image) return images.payload(input,this.model,req.url,target.imageMode,this.imageSize?.(target),target.videoSizes);
-                // Only validated inline images remain as multipart content.
-                requireValid(vision(target) || !input.messages.some(m=>Array.isArray(m.content)));
+                // Never send media to a replacement engine without the matching capability.
+                requireValid(chatInputs(req.url,input).every(label=>supports(target,label)));
                 delete input.think;
-                preferDirectAnswer(input,raw,target,req.url,true);
                 return input;
             };
             if (one) {
@@ -1182,7 +1192,11 @@ class LANShare {
                 recheck=queuedRoute(state,item,req.url,request,prepare,this.snapshot);
             }
             body=prepare(item,request);
-        } catch {return fail(res,400,video?'视频参数无效':image?'图片参数无效':'请检查模型和对话内容');}
+        } catch (e) {
+            if (e instanceof pdf.Failure) return pdfError(res,e);
+            if (e instanceof RequestError) return fail(res,e.statusCode,e.message);
+            return fail(res,400,video?'视频参数无效':image?'图片参数无效':'请检查模型和对话内容');
+        }
         active();
         try {
             leave=await this.queue.enter(item,job.signal,this,one);
@@ -1195,7 +1209,7 @@ class LANShare {
         } catch (e) {
             // Admission errors come from our scheduler. Never expose upstream details.
             if (!job.signal.aborted) fail(res,e instanceof RequestError ? e.statusCode:502,
-                !leave && e instanceof RequestError ? e.message:'本机模型服务不可用。');
+                e instanceof RequestError && (!leave || e.statusCode===422) ? e.message:'本机模型服务不可用。');
         }
     }
 }

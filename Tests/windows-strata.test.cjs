@@ -162,6 +162,27 @@ async function fixture(t,moveData=false) {
     return {app,root,cfg,original,marker,profile,opts,listeners,trunk};
 }
 
+test('Strata 只为独立有效的视觉组件开放图像输入，投影缺失时保留文本模型',options,async t=>{
+    const {root,cfg,original,opts,trunk}=await fixture(t);
+    const {catalog}=require('../Windows/strata.cjs');
+    const {ggufHeader}=require('../Windows/gguf.cjs');
+    const exe=file(root,'components/reader/strata-vision.exe','MZ');
+    const mm=file(root,'Strata-data/models/mmproj-Qwen4.gguf',gguf());
+    const plan=async mmproj=>{
+        fs.writeFileSync(original,JSON.stringify({...cfg,vision:{exe,model:trunk,mmproj},args:[...cfg.args,'--vision']}));
+        return [...(await catalog(opts.home,opts.env,ggufHeader)).values()].find(Boolean);
+    };
+    const visual=await plan(mm);
+    assert(visual.vision && visual.config.args.includes('--vision'));
+    assert.equal(visual.config.vision.mmproj,fs.realpathSync(mm));
+    assert.equal((await plan(trunk)).vision,false);
+    fs.writeFileSync(mm,'partial');
+    const text=await plan(mm);
+    assert(!text.vision && !text.config.args.includes('--vision'));
+    fs.unlinkSync(mm);
+    assert.equal((await plan(mm)).vision,false);
+});
+
 test('Strata 在原名无量化信息时读取安装记录、预处理目录或主权重，忽略附属权重和 KV 精度',options,async t=>{
     const {cfg,original,opts,trunk}=await fixture(t);
     const {catalog}=require('../Windows/strata.cjs');

@@ -345,6 +345,33 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         preferences.set(idleMinutes,forKey:"idleMinutes")
         scheduleIdle()
     }
+    func copyAgentInfo(to pasteboard:NSPasteboard = .general) {
+        guard let port=listeningPort,let selected,
+              let text=requestRouting(selected).agentConnectionText(port:port) else {
+            showNotice("本地服务尚未就绪")
+            return
+        }
+        pasteboard.clearContents()
+        showNotice(pasteboard.setString(text,forType:.string) ? "已复制接入指令":"复制失败")
+    }
+    var reasoningEffort:String {
+        guard let selected,!selected.effortOptions.isEmpty else{return "auto"}
+        return selected.reasoningPolicy(preferences).choice
+    }
+    private var lastEffortChange=ContinuousClock.now
+    func setReasoningEffort(_ level:String,for model:LocalModel,sentAt:ContinuousClock.Instant?=nil) {
+        guard let current=selected,current.id==model.id,current.usageID==model.usageID,!current.effortOptions.isEmpty,
+              level=="auto" || current.effortOptions.contains(level) else{return}
+        if let sentAt {
+            guard phase == .ready,!sleeping,level != "auto",sentAt>lastEffortChange else{return}
+        }else if !selectable {return}
+        // A delayed response must not undo a newer request or a manual slider change.
+        lastEffortChange=sentAt ?? .now
+        guard level=="auto" || level != preferences.string(forKey:current.effortKey) else{return}
+        objectWillChange.send()
+        if level=="auto" {preferences.removeObject(forKey:current.effortKey)}
+        else {preferences.set(level,forKey:current.effortKey)}
+    }
     func setIdleEnabled(_ enabled:Bool) {
         guard enabled != idleEnabled else{return}
         idleEnabled=enabled
@@ -427,6 +454,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         let routing=requestRouting(model)
         if unifiedAccess,oneSharing.access != nil {
             oneSharing.server.updateRouting(requestRouting(model,share:oneSharing.id),unified:true)
+        }else if !unifiedAccess,sharing.access != nil {
+            sharing.server.updateRouting(routing,unified:false)
         }
         if let listeningPort {
             if port != listeningPort {port=listeningPort}
@@ -454,7 +483,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             try localAPI.startLocal(port:address,backendPort:upstream,name:model.name,model:chatName,ollama:ollama,
                                     upstreamKey:upstreamKey,unified:unifiedAccess,scheduler:engineScheduler,engine:engineProvider(),
                                     image:ImageOptions(model,preferences:preferences),routing:routing,
-                                    capabilities:model.capabilityLabels,onDevices:{ [weak self] activity in
+                                    capabilities:model.capabilityLabels,
+                                    onDevices:{ [weak self] activity in
                 DispatchQueue.main.async {
                     guard let self,self.localActivity != activity,self.localAPI.activity==activity else{return}
                     self.localActivity=activity
@@ -607,7 +637,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 preferences.set(true,forKey:share.keyFlag)
                 let name=share.one ? LANAccess.alias:model.name
                 // Older Studio and MLX clients may still send the former public ID.
-                let legacy = !share.one && (model.backend == .studio || (model.backend == .mlx && !borrowed))
+                let legacy = !share.one && (model.backend == .studio || (model.backend == .mlx && !borrowed && !chatName.hasPrefix("/")))
                 let other=share.one ? sharing:oneSharing
                 let saved=preferences.integer(forKey:share.portKey)
                 let reserved=preferences.integer(forKey:other.portKey)
@@ -616,7 +646,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                     upstreamModel:chatName,legacyID:legacy ? chatName:nil,preferredPort:saved,excluding:skip,one:share.one,scheduler:engineScheduler,
                     upstreamKey:upstreamKey,engine:engineProvider(share:id),image:ImageOptions(model,preferences:preferences),
                     routing:share.one && routingEnabled ? requestRouting(model,share:id):nil,
-                    capabilities:model.capabilityLabels,onDevices:{ [weak share] activity in
+                    capabilities:model.capabilityLabels,reasoningLevels:model.intensityLevels,
+                    onDevices:{ [weak share] activity in
                         DispatchQueue.main.async {
                             guard let share,share.id==id,share.activity != activity,share.server.activity==activity else{return}
                             share.activity=activity
@@ -813,6 +844,10 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     @Published var generating = false
     @Published var context = 32.0
     var contextTokens:Int {Int(context*1024)}
+    var managedContext:Bool {
+        borrowed || controlledService != nil || (actualContext.map{$0 != contextTokens} ??
+            (selected?.backend == .mlx || selected?.backend == .basalt || selected?.backend == .compatible))
+    }
     @Published var models=[LocalModel]() {
         didSet {
             pickerIndex.prepare(models)
@@ -1359,6 +1394,15 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
         }
         let types=Set(files.compactMap(\.mlxArchitecture))
         let engines=MLXRuntime.engines(for:types,preferredEnvironment:preferred,environment:env,userHome:user)
+        for i in files.indices where files[i].backend == .mlx {
+            guard let architecture=files[i].mlxArchitecture,let engine=engines[architecture] else{continue}
+            if engine.lastPathComponent=="mlx_vlm.server" {
+                files[i].engineLabel = .vlm
+            } else {
+                if files[i].engineLabel == .vlm {files[i].engineLabel=nil}
+                files[i].capabilities?.removeAll{["视觉","音频","视频"].contains($0)}
+            }
+        }
         let ollama=EngineProcess.executable(.ollama,base:base,env:env,home:user)
         let gguf=EngineProcess.executable(.gguf,base:base,env:env,home:user)
         let (ollamaList,studioList,apiList)=await lists
@@ -1836,6 +1880,14 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             throw Issue("模型未能通过聊天测试 请检查引擎")
         }
     }
+    // Only merge declarations from an already validated, ready engine row.
+    private func updateReasoning(_ row:Object,for model:LocalModel) {
+        guard var current=selected,current.id==model.id,let levels=Catalog.reasoningLevels(row) else{return}
+        current.reasoningLevels=levels
+        current.defaultReasoningLevel=Catalog.defaultReasoningLevel(row,levels:levels)
+        if levels.isEmpty {current.capabilities?.removeAll{$0=="思考"}}
+        updateDetails(current)
+    }
     func waitForService()async throws{
         var header=Data()
         let portDeadline=ContinuousClock.now + .seconds(30)
@@ -1870,7 +1922,23 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 continue
             }
             // Recent MLX-LM scans the entire HF cache on /v1/models, which can also fail on a fresh Mac.
-            if selected?.backend == .mlx, (try? await json("/health",timeout:2))?["status"] as? String == "ok" {return}
+            if let model=selected,model.backend == .mlx {
+                let health=try? await json("/health",timeout:2)
+                if process?.executableURL?.lastPathComponent=="mlx_vlm.server" {
+                    if let failures=health?["preload_failures"] as? Object,!failures.isEmpty {
+                        throw Issue("多模态模型加载失败 请检查模型配套文件")
+                    }
+                    guard let health,health["model_ready"] as? Bool != false,
+                          health["preload_in_progress"] as? Bool != true,
+                          let id=health["loaded_model"] as? String,!id.isEmpty else{continue}
+                    guard id==model.path || (id.hasPrefix("/") && URL(fileURLWithPath:id).resolvingSymlinksInPath()==URL(fileURLWithPath:model.path).resolvingSymlinksInPath())
+                        else{throw Issue("引擎返回的模型不符 请刷新列表",allowsFallback:false)}
+                    instance=id
+                    actualContext=Catalog.tokenLimit([health["effective_context_limit"]])
+                    return
+                }
+                if health?["status"] as? String == "ok" {return}
+            }
             if let model=selected,model.backend == .mistralrs {
                 guard let listing=try? await json("/v1/models",timeout:2),
                       let rows=listing["data"] as? [Object],!rows.isEmpty else{continue}
@@ -1882,6 +1950,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 if activity == .unloaded {throw Issue("引擎未加载所选模型")}
                 if activity == .pending {continue}
                 if activity == .invalid {throw Issue("未确认引擎模型状态")}
+                updateReasoning(row,for:model)
                 actualContext=Catalog.tokenLimit([row["context_length"],row["max_model_len"]])
                 instance=name
                 return
@@ -1903,12 +1972,19 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 let activity=ServiceCatalog.activity(row)
                 if activity == .invalid {throw Issue("未确认引擎模型状态")}
                 if activity == .pending || activity == .unloaded || (basalt && row["is_ready"] as? Bool != true) {continue}
+                updateReasoning(row,for:model)
                 actualContext=Catalog.tokenLimit([row["effective_context"]]) ?? Catalog.contextLimit(row)
                 instance=id
                 return
             }
             guard let model=selected,model.strataFamily || model.backend == .inferSSD else{
-                if (try? await json(ollama ? "/api/version":"/v1/models",timeout:2)) != nil {return}
+                if let response=try? await json(ollama ? "/api/version":"/v1/models",timeout:2) {
+                    if !ollama,let model=selected,let rows=response["data"] as? [Object],
+                       let row=rows.first(where:{$0["id"] as? String==chatName}) {
+                        updateReasoning(row,for:model)
+                    }
+                    return
+                }
                 continue
             }
             guard let (code,listing)=try? await response("/v1/models",nil,at:nil,timeout:2) else{continue}
@@ -1921,6 +1997,7 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
             if activity == .pending {continue}
             if activity == .invalid {throw Issue("引擎加载失败 请检查模型配套文件")}
             // A lazy launcher loads the advertised model on the warmup request.
+            updateReasoning(row,for:model)
             if model.backend == .inferSSD {instance=expected}
             actualContext=Catalog.tokenLimit([row["context_length"],(row["meta"] as? Object)?["n_ctx"]]) ??
                 min(contextTokens,model.maxContext ?? contextTokens)
@@ -2123,9 +2200,15 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
     }
 
     private var currentEngineRoute:EngineRoute {
-        let strata=selected?.backend == .strata || selected?.apiEngine == .strata || selected?.apiOwner=="strata"
-        let qwen=strata && selected?.name.lowercased().firstMatch(of:#/(?:^|[^a-z0-9])qwen[-_ ]?4(?:$|[^a-z0-9])/#) != nil
-        return EngineRoute(port:upstream,model:chatName,key:upstreamKey,privateID:selected?.backend == .mistralrs,strataQwen:qwen)
+        // Bind the policy to the engine that actually woke up, not the original listener.
+        let session=sessionID,target=selected
+        return EngineRoute(port:upstream,model:chatName,key:upstreamKey,
+                    privateID:selected?.backend == .mistralrs || (selected?.backend == .mlx && chatName.hasPrefix("/")),
+                    effort:target?.reasoningPolicy(preferences) ?? .init(),
+                    acceptEffort:{ [weak self] level,sentAt in
+                        guard let self,sessionID==session,let target else{return}
+                        setReasoningEffort(level,for:target,sentAt:sentAt)
+                    })
     }
 
     // A request already accepted by an old listener must never wake a newly selected model.
@@ -2392,7 +2475,8 @@ func freePort(_ preferred:Int,locked:Bool=false,excluding:Int?=nil,claim:((Int)t
                 guard phase == .ready,displayedChatID==conversation else{return}
                 let chat=ChatStream(model:chatName,messages:messages,ollama:ollama,
                                     keepAlive:borrowed ? nil:(process == nil ? 300 : -1),
-                                    contextTokens:contextTokens,think:tag.lowercased().contains("qwen4"))
+                                    contextTokens:contextTokens,
+                                    effort:currentEngineRoute.effort)
                 let req=try request(ollama ? "/api/chat":"/v1/chat/completions")
                 let result=await chat.read(req,using:session) {text in
                     guard self.displayedChatID==conversation else{return}

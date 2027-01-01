@@ -11,10 +11,10 @@ const {setTimeout: delay} = require('node:timers/promises');
 const portsAPI=require('./ports.cjs');
 const {Activation,launchChild,stopChild,memoryPressure,waitForRelease,cancelIdle,resetIdle}=require('./lifecycle.cjs');
 const {OneQueue}=require('./scheduler.cjs');
-const {matchesSource}=require('./model-routing.cjs');
+const {matchesSource,applyReasoning,effortOptions,preferredStrength}=require('./model-routing.cjs');
 const {ViewState}=require('./view-state.cjs');
 const strata=require('./strata.cjs');
-const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,detectTags,exactQuant,entry,entryID,cleanName,isEngineName,isNonChatName,validModelTitle,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
+const {OL,LIVE,LM,GG,API,ST,apiLabels,managed,readMetadata,reasoningLevels,defaultReasoningLevel,detectTags,exactQuant,entry,entryID,cleanName,isEngineName,isNonChatName,validModelTitle,key,validLimit,contextLimit,nameQuant,rules:{ggufTypes}}=require('./model-metadata.cjs');
 const {ggufHeader,inspectOllamaWeight,inspectGGUF,auxiliary,pairVision}=require('./gguf.cjs');
 const images=require('./images.cjs');
 const direct=require('./engines.cjs');
@@ -23,7 +23,7 @@ const {LANShare,openLocal,RequestError,NoticeError,EngineUnavailable,StartupErro
 const {UsageBook,ReplyUsage,routingKey}=require('./usage.cjs');
 const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
-const catalogVersion=10;
+const catalogVersion=12;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
 const {ServiceChats,replacedWeights,selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,apiWeightSize,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
@@ -82,6 +82,20 @@ function ollamaWeights(layers) {
         layers.find(l=>/\.gguf$/i.test(l?.name) && !auxiliary.test(l.name));
 }
 
+function copyReasoning(target,source) {
+    target.reasoningLevels=source.reasoningLevels;
+    target.defaultReasoningLevel=source.defaultReasoningLevel;
+}
+
+// Keep GGUF titles, formats and other file metadata independent of a server's alias.
+function ggufReasoning(item,info) {
+    const levels=info && reasoningLevels(info);
+    if (!levels) return;
+    item.reasoningLevels=levels;
+    item.defaultReasoningLevel=defaultReasoningLevel(info,levels);
+    readMetadata(item);
+}
+
 function directModel(plan,gguf) {
     const m=entry(plan.backend,plan.name,plan.file,plan.size);
     if (plan.modelName) m.modelName=plan.modelName;
@@ -90,6 +104,7 @@ function directModel(plan,gguf) {
     m.detectedTags=plan.detectedTags;
     m.layerPrecisions=plan.layerPrecisions;
     m.capabilities=plan.capabilities?.length ? plan.capabilities:['文本'];
+    copyReasoning(m,plan.reasoningLevels===undefined && gguf ? gguf:plan);
     if (plan.backend==='mistral.rs') m.format='SAFETENSORS';
     if (gguf) {
         m.format='GGUF';
@@ -125,6 +140,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
         m.maxContext=plan.maxContext;
         m.quant=plan.quant;
         m.detectedTags=plan.detectedTags;
+        copyReasoning(m,plan);
         entries.set(m.id,readMetadata(m,{type:'llm',capabilities:{vision:plan.vision}}));
     }
     let remaining=100000;
@@ -169,6 +185,7 @@ async function diskModels(roots, active, home, env, indexed, incomplete, install
             m.maxContext=plan.maxContext;
             m.quant=plan.quant;
             m.detectedTags=plan.detectedTags;
+            copyReasoning(m,plan);
             readMetadata(m,{type:'llm',capabilities:{vision:plan.vision}});
         } else if (plan===null || strata.prepared.test(real) || /\.strata$/i.test(file)) {
             return incomplete();
@@ -355,6 +372,8 @@ class Backend {
         const hasIdleMinutes=idleOptions.includes(saved?.idleMinutes);
         this.imageSettings=new Map(Array.isArray(saved?.imageSettings) ? saved.imageSettings.filter(Array.isArray):[]);
         this.contexts=new Map(Array.isArray(saved?.contexts) ? saved.contexts.filter(Array.isArray) : []);
+        // A legacy global preference cannot be attributed to any particular model.
+        this.reasoningEfforts=new Map(Array.isArray(saved?.reasoningEfforts) ? saved.reasoningEfforts.filter(Array.isArray):[]);
         this.sharedModels=new Set(Array.isArray(saved?.sharedModels) ? saved.sharedModels.filter(id=>typeof id==='string') : []);
         // Read historical OpenCode totals only up to the first version with direct metering.
         this.usage.legacyBefore=Number.isSafeInteger(saved?.legacyBefore)?saved.legacyBefore:Date.now();
@@ -448,6 +467,8 @@ class Backend {
         // Keep the old catalogue for relinking preferences, never present stale entries during migration.
         const data=this.s.catalogReady ? this.s:{...this.s,models:[]};
         const state=this.viewState ? this.viewState.snapshot(data):structuredClone(data);
+        state.reasoningLevels=effortOptions(state.selected);
+        state.reasoningEffort=this.preferredReasoning(state.selected,state.reasoningLevels);
         if (this.track?.control) state.controlled=true;
         return state;
     }
@@ -703,6 +724,7 @@ class Backend {
         if (fullScan) this.upgradeFrom=undefined;
         const prefs={catalogVersion:this.upgradeFrom ?? catalogVersion,lastId:this.lastId,lastName:this.lastName,recentModels:this.recent,
             autoCheckUpdates:this.s.autoCheckUpdates,
+            reasoningEfforts:[...this.reasoningEfforts],
             idleEnabled:this.s.idleEnabled,idleMinutes:this.s.idleMinutes,
             glimmerOneEnabled:this.s.unifiedAccess || !!this.restoreOne,unifiedPort:this.restoreOne?.port ?? this.s.unifiedPort,pendingOnePort:this.pendingOnePort,
             oneShareEnabled:this.restoreOne?.shared ?? this.s.oneShareEnabled,oneSharePort:this.oneSharePort,hasOneShareKey:this.hasOneShareKey,
@@ -772,6 +794,7 @@ class Backend {
                     (!fresh.quant || fresh.quant!==item.quant || fresh.format && fresh.format!==item.format)) {
                 replaceTechnical(item,fresh);
                 item.capabilities=fresh.capabilities;
+                copyReasoning(item,fresh);
                 item.badges=fresh.badges;
             } else readMetadata(item,show);
             item.maxContext=contextLimit(show.model_info) ?? item.maxContext;
@@ -802,6 +825,19 @@ class Backend {
     mediaDefaults(item) {
         const settings=images.savedOptions(this.imageSettings.get(item.id),item);
         return images.video(item) ? settings:settings.size;
+    }
+    preferredReasoning(item,options=effortOptions(item)) {
+        if (!options.length) return 'auto';
+        return preferredStrength(item,options,this.reasoningEfforts.get(item.usageID || item.id));
+    }
+    setReasoningEffort(item,value) {
+        const id=item.usageID || item.id;
+        const previous=this.reasoningEfforts.get(id);
+        if ((previous ?? 'auto')===value) return;
+        const set=level=>level && level!=='auto' ? this.reasoningEfforts.set(id,level):this.reasoningEfforts.delete(id);
+        set(value);
+        if (!this.save()) set(previous);
+        this.push();
     }
     preferredContext(item,options=contextOptions(item?.maxContext)) {
         const saved=this.contexts.get(item?.usageID || item?.id) ?? this.contexts.get(item?.id);
@@ -1022,6 +1058,7 @@ class Backend {
                     if (fresh.modelName) item.modelName=fresh.modelName;
                     else if (fresh.path) delete item.modelName;
                     if (fresh.capabilities.length) item.capabilities=fresh.capabilities;
+                    if (fresh.reasoningLevels!==undefined || fresh.path) copyReasoning(item,fresh);
                     if (!item.path && validLimit(fresh.maxContext)) item.maxContext=fresh.maxContext;
                     if (priorLimit!==item.maxContext) this.restoreContext(item);
                     // A training limit alone cannot replace the context reported by the active instance.
@@ -1167,6 +1204,8 @@ class Backend {
             if (image) {
                 if (!Array.isArray(ok.data) || !ok.data.some(model=>model?.id===item.name))
                     throw new NoticeError('引擎返回的模型与所选模型不符');
+            } else if (item.backend===GG) {
+                if (Array.isArray(ok.data) && ok.data.length===1) ggufReasoning(item,ok.data[0]);
             } else if (managed.has(item.backend)) {
                 if (!Array.isArray(ok.data) || !ok.data.length) continue;
                 if (item.backend==='mistral.rs') {
@@ -1476,6 +1515,7 @@ class Backend {
         let control;
         signal.throwIfAborted();
         if (plan.fresh || profileEngines.has(item.backend) && plan.exe) {
+            copyReasoning(item,plan.fresh || plan);
             if (plan.fresh) {
                 if (item.backend===GG) item.ggufProjector=plan.fresh.ggufProjector;
                 const {modelName,quant,ggufQuant,detectedTags,layerPrecisions,capabilities,badges,size,maxContext,format}=plan.fresh;
@@ -1528,12 +1568,14 @@ class Backend {
             if (item.backend===GG && track.child) {
                 const meta=await request(track.port,'/props',null,{signal,timeout:1500}).catch(()=>null);
                 signal.throwIfAborted();
+                ggufReasoning(item,meta);
                 const actual=meta?.default_generation_settings?.n_ctx;
                 track.actual=validLimit(actual) ? actual:track.ctx;
             } else if (plan.meta) {
                 track.actual=[plan.context,plan.meta.context_length,plan.meta.meta?.n_ctx,plan.meta.max_model_len].find(validLimit) ||
                     (profileEngines.has(item.backend) ? contextLimit(plan.meta):null);
-                if (item.backend!==GG) readMetadata(item,plan.meta);
+                if (item.backend===GG) ggufReasoning(item,plan.meta);
+                else readMetadata(item,plan.meta);
             }
             const result=await query('/v1/chat/completions',{model:track.instance || name,messages:[{role:'user',content:'Hi'}],max_tokens:1,stream:false});
             if (!Array.isArray(result.choices) || !result.choices[0] || ReplyUsage.failed(result))
@@ -1669,6 +1711,7 @@ class Backend {
         const ready=phase==='ready' && !sleeping;
         return {models,selected,one:unifiedAccess,recent:this.recent,instance:this.track?.instance,ready,
             lowMemory:()=>memoryPressure()==='low',speed:m=>this.usage.speed(m),
+            reasoningChoice:m=>this.preferredReasoning(m),mediaDefaults:m=>this.mediaDefaults(m),
             contextLimit:m=>{
                 if (m===selected && ready && validLimit(actualContext)) return actualContext;
                 if (m.backend===API && validLimit(m.serviceContext)) return m.serviceContext;
@@ -1779,6 +1822,20 @@ class Backend {
     // shared wake has finished, since the port, key and Studio ID can all change.
     gateway(track,one=false) {
         return {
+            // The model can change on retry and a wake can refresh its capabilities.
+            applyReasoning:(body,route,active)=>{
+                const item=track.item;
+                const level=applyReasoning(body,item,route,this.preferredReasoning(item),one);
+                if (!active || !level) return;
+                // Simultaneous requests may receive their headers in reverse order.
+                const order=track.effortOrder=(track.effortOrder ?? 0)+1;
+                return ()=>{
+                    if (this.track!==track || track.signal.aborted || this.s.selected!==item ||
+                        order<=(track.effortApplied ?? 0) || !effortOptions(item).includes(level)) return;
+                    track.effortApplied=order;
+                    this.setReasoningEffort(item,level);
+                };
+            },
             upstream:async signal=>{
                 if (track.control && this.s.phase!=='ready') throw new NoticeError('正在停止模型');
                 if (one && this.s.sleeping) await this.wakeRequest(track,signal);
@@ -2137,12 +2194,12 @@ class Backend {
             chat.signal.throwIfAborted();
             if (!current()) return;
             payload.model=model;
+            applyReasoning(payload,track.item,route,this.preferredReasoning(track.item));
             if (ollama) {
                 if (!track.borrowed) {
                     payload.options={num_ctx:track.ctx};
                     payload.keep_alive=track.child?-1:300;
                 }
-                if (/qwen4/i.test(model)) payload.think='high';
             } else payload.stream_options={include_usage:true};
             return request(port,route,payload,{signal:chat.signal,stream,timeout:generationIdleMs,upstreamKey:key});
         }).then(()=>{
@@ -2199,6 +2256,16 @@ class Backend {
                 case 'launchAtLogin':
                     if (typeof arg==='boolean') this.syncLoginItem(arg);
                     break;
+                case 'reasoningEffort':{
+                    const item=this.s.selected;
+                    if (!item || arg?.id!==item.id || !['off','ready'].includes(this.s.phase)) break;
+                    const levels=effortOptions(item);
+                    if (!levels.length || arg.value!=='auto' && !levels.includes(arg.value)) break;
+                    // A manual choice supersedes every still-pending request, even at the same level.
+                    if (this.track) this.track.effortApplied=this.track.effortOrder;
+                    this.setReasoningEffort(item,arg.value);
+                    break;
+                }
                 case 'idleEnabled':
                 case 'idleMinutes':{
                     const previous=this.s[action];

@@ -9,10 +9,11 @@ ln -s "$PWD/Resources/ChironGoRoundTCVF.ttf" "$d/"
 swiftc -O -parse-as-library macOS/Typography.swift Tests/ChatLayout.swift -o "$d/ChatLayout"
 "$d/ChatLayout"
 cat macOS/EngineScheduler.swift Tests/Scheduler.swift | swift -
+cat macOS/PDFInput.swift Tests/PDFSample.swift Tests/PDFInputCheck.swift | swift -
 cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift Tests/MLXCatalog.swift Tests/ModelLocations.swift Tests/InferCheck.swift | swift -
 cat macOS/Catalog.swift macOS/ModelDisplay.swift macOS/Strata.swift macOS/ImageModels.swift macOS/InferSSD.swift macOS/Usage.swift Tests/UsageCheck.swift | swift -
 python3 Tests/tiny.py "$d/Tiny.gguf"
-core=(macOS/{Catalog,ModelDisplay,Strata,ImageModels,InferSSD,Images,Ports,Usage,ModelLibrary,ModelRouting,EngineScheduler,LAN,ChatStream,EngineProcess,ServiceControl,ServiceCatalog,Glimmer}.swift Tests/FixtureEngine.swift)
+core=(macOS/{Catalog,ModelDisplay,Strata,ImageModels,InferSSD,Images,Ports,Usage,ModelLibrary,ModelRouting,EngineScheduler,PDFInput,LAN,ChatStream,EngineProcess,ServiceControl,ServiceCatalog,Glimmer}.swift Tests/FixtureEngine.swift)
 python3 -B Tests/image-engine.py
 swiftc -DDEBUG -parse-as-library "${core[@]}" Tests/ImageCheck.swift -o "$d/Images"
 "$d/Images"

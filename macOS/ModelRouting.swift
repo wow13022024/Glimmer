@@ -1,5 +1,151 @@
 import Foundation
 
+// Engine IDs can be paths or endpoints. Leave them callable on the local API,
+// but never copy them into another client's persistent model list.
+private func privateAgentValue(_ value:String)->Bool {
+    value.contains("://") || value.contains("\\") ||
+        value.firstMatch(of:#/(?i)^(?:[a-z]:/|file:|https?:|data:|localhost:|/|~/|(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:[:/]|$))|(?:^|/)\.\.(?:/|$)|:[^ ]*@/#) != nil
+}
+private func agentModelID(_ id:String)->Bool {
+    id.utf8.count<=256 && !privateAgentValue(id) && !["__proto__","prototype","constructor"].contains(id) &&
+        id.wholeMatch(of:#/(?:(?:hf\.co/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.-]*/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.:+@ -]*/#) != nil
+}
+
+// Chat entries are discovered dynamically. The optional image tool uses the unified ID.
+// Discovery never imports arbitrary model metadata as OpenCode settings.
+enum OpenCodeDiscovery {
+    static let groupID="glimmer-mac",groupName="Glimmer · Mac"
+    static let catalog="/v1/opencode/models",bootstrap="/v1/opencode.json"
+    static func config(port:Int,models:[Object])->Object {
+        var provider:Object=["name":groupName,"package":"@opencode/ai/providers/openai-compatible",
+                             "settings":["baseURL":"http://127.0.0.1:\(port)/v1","apiKey":"glimmer"],
+                             "discovery":["format":"openrouter","path":catalog]]
+        // Keep one upstream ID for port matching. Named image tools pin the engine in the body.
+        if let one=models.first(where:{$0["id"] as? String==LANAccess.alias}),
+           (one["capabilities"] as? Object)?["image_generation"] as? Bool==true {
+            var entries=Object()
+            let reserved=Set(models.compactMap{$0["id"] as? String})
+            var used=Set(models.compactMap { row -> String? in
+                (row["output_modalities"] as? [String])?.contains("text")==true ? row["id"] as? String:nil
+            })
+            func add(_ row:Object,id:String?=nil) {
+                let base=id ?? "Glimmer One Image"
+                var key=base,n=1
+                while used.contains(key) || (key != base && reserved.contains(key)) {
+                    key=base+(n==1 ? " Image":" Image \(n)")
+                    n+=1
+                }
+                used.insert(key)
+                let edit=(row["capabilities"] as? Object)?["image_edit"] as? Bool==true
+                var image:Object=["type":"image","modelID":LANAccess.alias,
+                    "package":"@opencode/ai/providers/openai-compatible/images",
+                    "settings":["apiKey":"glimmer"],
+                    "capabilities":["tools":false,"input":edit ? ["text","image"]:["text"],"output":["image"]] as Object]
+                if let id {image["body"]=["image_model":id]}
+                entries[key]=image
+            }
+            add(one)
+            for row in models {
+                guard (row["capabilities"] as? Object)?["image_generation"] as? Bool==true,
+                      (row["variants"] as? [Object])?.contains(where:{$0["selector"] as? String=="image_model"})==true,
+                      let id=row["id"] as? String,agentModelID(id)
+                else{continue}
+                add(row,id:id)
+            }
+            provider["models"]=entries
+        }
+        return ["$schema":"https://opencode.ai/config.json","providers":[groupID:provider]]
+    }
+    static func rows(_ items:[Object])->[Object] {
+        items.compactMap { row in
+            guard let id=row["id"] as? String,!privateAgentValue(id),(row["output_modalities"] as? [String])?.contains("text")==true,
+                  let caps=row["capabilities"] as? Object else{return nil}
+            // Reference images accepted by an edit pipeline cannot be used for chat.
+            var inputs=(row["input_modalities"] as? [String] ?? ["text"]).filter{$0 != "image" || caps["chat_vision"] as? Bool==true}
+            inputs.append("file")
+            var params=[String]()
+            if caps["tools"] as? Bool==true {params += ["tools","tool_choice"]}
+            if caps["reasoning"] as? Bool==true {params.append("reasoning")}
+            var result:Object=["id":id,"name":row["name"] as? String ?? id,"supported_parameters":params,
+                               "architecture":["input_modalities":inputs,"output_modalities":["text"]]]
+            if caps["reasoning"] as? Bool==true {
+                // OpenRouter discovery otherwise invents a generic set of effort variants.
+                result["reasoning"]=["supported_efforts":row["reasoning_levels"] as? [String] ?? []]
+            }
+            if let limit=row["context_length"] as? Int {result["context_length"]=limit}
+            return result
+        }
+    }
+}
+
+struct ReasoningPolicy:Sendable {
+    static let labels=["minimal":"极轻","low":"轻度","medium":"中等","high":"高等","xhigh":"极高","max":"极致"]
+    static let budgetKeys=["reasoning_budget_tokens","thinking_token_budget","thinking_budget","thinking_budget_tokens"]
+    var enabled=false
+    var levels=[String]()
+    var choice="auto"
+    var mlx=false
+
+    static func budget(_ value:Any?)->Int? {
+        guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let i=Int32(exactly:n),i>0 else{return nil}
+        return Int(i)
+    }
+    static func requested(_ body:Object,allowed:[String]?=nil)->String? {
+        let options=body["reasoning"] as? Object,template=body["chat_template_kwargs"] as? Object
+        return [body["reasoning_effort"],options?["effort"],body["think"],template?["reasoning_effort"]]
+            .compactMap{($0 as? String)?.lowercased()}
+            .first{labels[$0] != nil && allowed?.contains($0) != false}
+    }
+    static func accepts(_ level:String?,levels:[String])->Bool {
+        guard let level,!levels.isEmpty else{return true}
+        return levels.contains(level)
+    }
+
+    // Apply once the actual destination is known, including after a queued One switch.
+    // Keep a valid positive client effort, never forward a contradictory opt-out.
+    @discardableResult
+    func apply(to body:inout Object,route:String)->String? {
+        let native=route=="/api/chat" || route=="/api/generate"
+        guard enabled,native || route=="/v1/chat/completions" || route=="/v1/responses" else{return nil}
+        var options=body["reasoning"] as? Object ?? [:]
+        var template=body["chat_template_kwargs"] as? Object ?? [:]
+        let requested=Self.requested(body,allowed:levels.isEmpty ? nil:levels)
+        let level=choice=="auto" ? nil:(requested ?? choice)
+        for key in Self.budgetKeys {
+            if body[key] != nil {body[key]=Self.budget(body[key])}
+        }
+        if var thinking=body["thinking"] as? Object {
+            if thinking["budget_tokens"] != nil {thinking["budget_tokens"]=Self.budget(thinking["budget_tokens"])}
+            if thinking["enabled"] != nil {thinking["enabled"]=true}
+            if let type=thinking["type"] as? String,type != "adaptive" {thinking["type"]="enabled"}
+            body["thinking"]=thinking
+        }else if body["thinking"] != nil {body["thinking"]=true}
+        if body["enable_thinking"] != nil {body["enable_thinking"]=true}
+        if template["enable_thinking"] != nil {template["enable_thinking"]=true}
+        if options["enabled"] != nil {options["enabled"]=true}
+        if options["budget_tokens"] != nil {options["budget_tokens"]=Self.budget(options["budget_tokens"])}
+        // Some engines give template kwargs precedence over top-level effort.
+        if template["reasoning_effort"] != nil || mlx {template["reasoning_effort"]=level}
+        if mlx {template["enable_thinking"]=true}
+        body["reasoning_effort"]=nil
+        options["effort"]=nil
+        if native {
+            if let level {body["think"]=level} else {body["think"]=true}
+        }else{
+            if body["think"] != nil {body["think"]=true}
+            if let level {
+                if route=="/v1/responses" {options["effort"]=level}
+                else {body["reasoning_effort"]=level}
+            }else{template["enable_thinking"]=true}
+        }
+        body["reasoning"]=options.isEmpty ? nil:options
+        body["chat_template_kwargs"]=template.isEmpty ? nil:template
+        // Never turn an injected default, a binary switch or a guessed level into a user preference.
+        return levels.count>1 ? requested:nil
+    }
+}
+
 // Image input may be vision, reference images for edits, or both. The two
 // image flags distinguish generation from an edit-only pipeline.
 func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions],
@@ -7,10 +153,8 @@ func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions]
     let generate=images.contains{!$0.isVideo && !$0.requiresInput},edit=images.contains{!$0.isVideo && $0.referenceLimit>0}
     let video=images.contains{$0.isVideo}
     var input=vision || images.contains(where:{$0.referenceLimit>0}) ? ["text","image"]:["text"]
-    if localName != nil {
-        if chat?.contains("音频")==true {input.append("audio")}
-        if chat?.contains("视频")==true {input.append("video")}
-    }
+    if chat?.contains("音频")==true {input.append("audio")}
+    if chat?.contains("视频")==true {input.append("video")}
     let output=(chat==nil ? []:["text"])+(generate || edit ? ["image"]:[])+(video ? ["video"]:[])
     let tools=chat?.contains("工具")==true
     let architecture=["input_modalities":input,"output_modalities":output]
@@ -24,6 +168,7 @@ func publishedModel(_ id:String,chat:[String]?,vision:Bool,images:[ImageOptions]
         row["name"]=localName
         // Reference images for edits do not imply a vision-capable chat model.
         capabilities["chat_vision"]=vision
+        if chat != nil {capabilities["pdf_text"]=true}
         if chat?.contains("思考")==true {capabilities["reasoning"]=true}
         if let maxContext,maxContext>0,maxContext<=Int32.max {row["max_context"]=maxContext}
     }
@@ -47,14 +192,47 @@ func localAgentInfo(baseURL:String,models:[Object],routed:Bool)->Object {
     if capabilities?["image_generation"] as? Bool==true {add("image_generation","/images/generations","image_model")}
     if capabilities?["image_edit"] as? Bool==true {add("image_edit","/images/edits","image_model")}
     if capabilities?["video_generation"] as? Bool==true {add("video_generation","/videos/generations","video_model")}
-    var info:Object=["provider_id":"glimmer","provider_name":"Glimmer · Mac","platform":"macOS",
+    var info:Object=["provider_id":"glimmer","provider_name":OpenCodeDiscovery.groupName,"platform":"macOS",
                      "protocol":"openai-compatible","base_url":baseURL,"authentication":"none",
-                     "group_by":"base_url","routes":routes]
+                     "group_id":OpenCodeDiscovery.groupID,"group_by":"base_url","routes":routes,
+                     "opencode":["config":OpenCodeDiscovery.bootstrap,"discovery":OpenCodeDiscovery.catalog]]
     if one != nil {info["unified_model"]=LANAccess.alias}
     return info
 }
 
 extension LocalModel {
+    var effortKey:String {"reasoningEffort."+usageID}
+    var intensityLevels:[String] {
+        guard !isImage,let levels=reasoningLevels else{return []}
+        return Catalog.reasoningOrder.filter{levels.contains($0) && ReasoningPolicy.labels[$0] != nil}
+    }
+    var effortOptions:[String] {
+        let levels=intensityLevels
+        return levels.count>1 ? levels:[]
+    }
+    // Older Strata Qwen4 endpoints support thinking but do not list named levels.
+    private var legacyStrataThinking:Bool {
+        !isImage && reasoningLevels==nil && (backend == .strata || apiEngine == .strata || apiOwner=="strata") &&
+            name.lowercased().firstMatch(of:#/(?:^|[^a-z0-9])qwen[-_ ]?4(?:$|[^a-z0-9])/#) != nil
+    }
+    var routingCapabilities:[String] {
+        let labels=capabilityLabels
+        return legacyStrataThinking && !labels.contains("思考") ? labels+["思考"]:labels
+    }
+    func reasoningPolicy(_ preferences:UserDefaults)->ReasoningPolicy {
+        guard !isImage,reasoningLevels?.isEmpty != true else{return .init()}
+        let levels=intensityLevels
+        if !levels.isEmpty {
+            let defaults=[preferences.string(forKey:effortKey),defaultReasoningLevel,"high","medium"].compactMap{$0}
+            let selected=defaults.first(where:levels.contains) ?? levels[levels.count-1]
+            let engine=apiEngine ?? engineLabel
+            return ReasoningPolicy(enabled:true,levels:levels,choice:selected,
+                                   mlx:backend == .mlx || engine == .mlx || engine == .vlm)
+        }
+        if legacyStrataThinking {return ReasoningPolicy(enabled:true,choice:"high")}
+        return ReasoningPolicy(enabled:reasoningLevels?.contains("on") ?? capabilityLabels.contains("思考"))
+    }
+
     func preferredContext(_ preferences:UserDefaults)->Double {
         let options=contexts
         let saved=preferences.object(forKey:contextKey) as? Double ?? preferences.double(forKey:"ctx."+id)
@@ -80,6 +258,7 @@ struct LocalRouting {
     let isReady:Bool
     private let lowMemory:()->Bool
     private let speed:(LocalModel)->Double?
+    private let preferences:UserDefaults
     var contextLimit:(LocalModel)->Int?
     let prepare:@MainActor (LocalModel,Bool,Bool) async throws -> EngineRoute?
     let record:(UsageCount,LocalModel)->Void
@@ -94,6 +273,7 @@ struct LocalRouting {
         self.isReady=isReady
         self.lowMemory=lowMemory
         self.speed=speed
+        self.preferences=preferences
         self.contextLimit={ model in
             if model.id==current.id,let actualContext,actualContext>0 {return actualContext}
             if model.backend == .mlx || model.backend == .compatible || model.backend == .basalt {
@@ -134,6 +314,17 @@ struct LocalRouting {
     private func named(_ id:String)->[LocalModel] {
         (byName[id] ?? []).map{choices[$0]}
     }
+    // Both local discovery and authenticated One discovery need a limit that
+    // every possible chat destination can honor. Unknown is not unlimited.
+    func contextLength(for items:[LocalModel])->Int? {
+        var minimum:Int?
+        for item in items where !item.isImage {
+            guard let value=contextLimit(item),value>0,value<=Int32.max else{return nil}
+            let maximum=item.maxContext.flatMap{$0>0 ? $0:nil} ?? value
+            minimum=min(minimum ?? value,value,maximum)
+        }
+        return minimum
+    }
     func listing(_ ids:[String],local:Bool=false)->[Object] {
         // The same immutable index serves discovery, details and exact requests.
         return ids.compactMap {id in
@@ -141,16 +332,43 @@ struct LocalRouting {
             guard !items.isEmpty else{return nil}
             // One may draw tools, reasoning and vision from different chat models.
             let text=items.first{!$0.isImage}
-            var chat=Set<String>()
-            for item in items where !item.isImage {chat.formUnion(item.capabilityLabels)}
+            var chat=Set<String>(),thinkers=[LocalModel]()
+            for item in items where !item.isImage {
+                let caps=item.routingCapabilities
+                chat.formUnion(caps)
+                if caps.contains("思考") {thinkers.append(item)}
+            }
             var row=publishedModel(id,chat:text==nil ? nil:Array(chat),vision:chat.contains("视觉"),images:items.compactMap{images[$0.id]},
                                    localName:local ? id:nil,maxContext:id==LANAccess.alias ? nil:text?.maxContext)
+            // A unified ID must keep the same scale when tools or media change its destination.
+            if let first=thinkers.first {
+                let levels=first.intensityLevels.filter {level in thinkers.allSatisfy{$0.reasoningLevels?.contains(level)==true}}
+                if !levels.isEmpty {
+                    row["reasoning_levels"]=levels
+                    if local {
+                        let choice=first.reasoningPolicy(preferences).choice
+                        if levels.contains(choice) {row["reasoning_effort"]=choice}
+                    }
+                }
+            }
+            if local {row["context_length"]=contextLength(for:items)}
             if local,id != LANAccess.alias {
+                if privateAgentValue(id) {row["agent_eligible"]=false}
+                for model in items where model.isImage {
+                    guard let options=images[model.id] else{continue}
+                    if options.isVideo {
+                        row["video_parameters"]=["size":options.defaultSize,"seconds":options.seconds,
+                            "sizes":options.availableVideoSizes,"max_reference_images":options.referenceLimit] as Object
+                    }else{
+                        row["image_parameters"]=["size":options.defaultSize,"steps":options.steps,
+                            "supports_strength":options.strength,"max_reference_images":options.referenceLimit] as Object
+                    }
+                }
                 // A name can be shared across output types. Publish only routable
                 // entries and keep the actual file, API host and credentials local.
                 let variants:[Object]=items.map { item in
                     let output=Self.modality(item),labels=item.badges,title=item.displayTitle(labels)
-                    let name=title.isEmpty || title.firstMatch(of:#/(?i)^(?:[a-z]:|file:|\/|~\/)|\\|(?:^|\/)\.\.\//#) != nil ? id:title
+                    let name=title.isEmpty || privateAgentValue(title) || item.modelName.map(privateAgentValue)==true ? id:title
                     var entry:Object=["name":name,"output":output,"features":item.agentFeatures(labels)]
                     if ambiguous[output]?.contains(id)==true {entry["requires_selection"]=true}
                     else {entry["selector"]=output+"_model"}
@@ -163,6 +381,51 @@ struct LocalRouting {
             }
             return row
         }
+    }
+
+    private static let agentSetup:String? = {
+        let file=Bundle.main.bundleURL.pathExtension=="app" ? Bundle.main.url(forResource:"AgentHelper",withExtension:"txt")
+            : URL(fileURLWithPath:"Resources/AgentHelper.txt")
+        guard let file else{return nil}
+        return try? String(contentsOf:file,encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+    }()
+
+    // The live catalog is authoritative. Keep private engine metadata and paths off the clipboard.
+    func agentConnectionText(port:Int)->String? {
+        guard OpenCodeEndpoint.valid(port) else{return nil}
+        let base="http://127.0.0.1:\(port)/v1",one=LANAccess.alias
+        let info=localAgentInfo(baseURL:base,models:listing([one]),routed:true)
+        guard let routes=info["routes"] as? [String:[String:String]],!routes.isEmpty else{return nil}
+        guard let setup=Self.agentSetup,!setup.isEmpty else{return nil}
+        var lines=[setup,"",
+            "分组  \(OpenCodeDiscovery.groupName)（\(OpenCodeDiscovery.groupID)）",
+            "本机 API  \(base)（OpenAI 兼容）",
+            "认证  无需密钥，客户端必填时使用 glimmer",
+            "统一模型 ID  \(one)",
+            "实时模型清单  GET \(base)/models"
+        ]
+        for (key,label) in [("chat","对话"),("image_generation","生图"),("image_edit","编辑图片"),("video_generation","生成视频")] {
+            if let path=routes[key]?["path"] {lines.append("\(label)  POST \(base)\(path)")}
+        }
+        if routes["chat"] != nil {
+            lines.append("Codex  POST \(base)/responses（仅在引擎支持 Responses 时使用独立提供商和配置，不替换登录账号）")
+        }
+        if routes["chat"] != nil || routes["image_generation"] != nil {
+            lines.append("OpenCode 分组配置  GET http://127.0.0.1:\(port)\(OpenCodeDiscovery.bootstrap)（支持时合并 providers，保留 discovery 和图片条目）")
+        }
+        var ids=[String:[String]](),budget=2048
+        for item in choices where item.name != one {
+            let id=item.name
+            budget-=id.utf8.count+3
+            // Omit the snapshot rather than present a partial list or paste untrusted free text.
+            guard budget>=0,agentModelID(id)
+            else{ids.removeAll();break}
+            ids[Self.modality(item),default:[]].append(id)
+        }
+        if !ids.isEmpty,let data=try? JSONSerialization.data(withJSONObject:ids,options:[.sortedKeys,.withoutEscapingSlashes]),data.count<=2048 {
+            lines.append("各输出类型的模型 ID  "+String(decoding:data,as:UTF8.self))
+        }else{lines.append("模型 ID 清单已省略，请读取实时模型清单。")}
+        return lines.joined(separator:"\n")
     }
 
     private static func toolOutput(_ type:String?)->Bool {
@@ -211,7 +474,7 @@ struct LocalRouting {
         }
     }
 
-    private static func chatInputs(_ body:Object,route:String)->Set<String> {
+    static func chatInputs(_ body:Object,route:String)->Set<String> {
         if route=="/api/generate" {return references(body) ? ["视觉"]:[]}
         if route=="/api/chat" {return containsObject(body["messages"],matching:references) ? ["视觉"]:[]}
         let responses=route=="/v1/responses"
@@ -377,21 +640,28 @@ struct LocalRouting {
         }
     }
 
-    static func usesReasoning(_ body:Object)->Bool {
+    typealias ReasoningRequest=(enabled:Bool,effort:String?)
+    static func reasoningRequest(_ body:Object)->ReasoningRequest {
+        if let level=ReasoningPolicy.requested(body) {return (true,level)}
+        return (usesReasoning(body),nil)
+    }
+    private static func usesReasoning(_ body:Object)->Bool {
         let reasoning=body["reasoning"] as? Object,template=body["chat_template_kwargs"] as? Object
+        let thinking=body["thinking"] as? Object
         let effort=firstValue(body["reasoning_effort"],reasoning?["effort"],body["think"],
                               body["enable_thinking"],template?["enable_thinking"],template?["reasoning_effort"])
-        if let level=effort as? String {return ["minimal","low","medium","high","xhigh"].contains(level)}
-        if effort==nil,let type=(body["thinking"] as? Object)?["type"] as? String {
+        if let level=effort as? String {return ReasoningPolicy.labels[level.lowercased()] != nil}
+        if effort==nil,let type=thinking?["type"] as? String {
             return type=="enabled" || type=="adaptive"
         }
-        if let value=effort ?? firstValue(body["thinking"],reasoning?["enabled"]) {
+        let enabled=thinking==nil ? body["thinking"]:thinking?["enabled"]
+        if let value=effort ?? firstValue(enabled,reasoning?["enabled"]) {
             guard let flag=value as? NSNumber else{return false}
             return CFGetTypeID(flag)==CFBooleanGetTypeID() && flag.boolValue
         }
-        let value=firstValue(body["reasoning_budget_tokens"],body["thinking_token_budget"],body["thinking_budget"],body["thinking_budget_tokens"])
-        guard let number=value as? NSNumber,CFGetTypeID(number) != CFBooleanGetTypeID(),let budget=Int32(exactly:number) else{return false}
-        return budget>0
+        let value=firstValue(body["reasoning_budget_tokens"],body["thinking_token_budget"],body["thinking_budget"],
+                             body["thinking_budget_tokens"],thinking?["budget_tokens"],reasoning?["budget_tokens"])
+        return ReasoningPolicy.budget(value) != nil
     }
 
     // Estimate only the text budget. Inline media is not text and a completion
@@ -460,7 +730,22 @@ struct LocalRouting {
         return first
     }
 
-    private func adaptiveChoice(_ models:[LocalModel],demand:(needed:Int,continuation:Bool)?,low:Bool,reason:Bool,excluding failedID:String?)throws->LocalModel {
+    private func pinned(_ item:LocalModel,effort:String?)throws->LocalModel {
+        if let effort,!ReasoningPolicy.accepts(effort,levels:item.intensityLevels) {throw Rejection.effort}
+        return item
+    }
+    private func reasoningCandidates(_ items:[LocalModel],_ reason:ReasoningRequest)throws->[LocalModel] {
+        guard reason.enabled else{return items}
+        let capable=items.filter{$0.routingCapabilities.contains("思考")}
+        if let effort=reason.effort {
+            let exact=capable.filter{$0.reasoningLevels?.contains(effort)==true}
+            if !exact.isEmpty {return exact}
+            if capable.contains(where:{!$0.intensityLevels.isEmpty}) {throw Rejection.effort}
+        }
+        return capable.isEmpty ? items:capable
+    }
+
+    private func adaptiveChoice(_ models:[LocalModel],demand:(needed:Int,continuation:Bool)?,low:Bool,reason:ReasoningRequest,excluding failedID:String?)throws->LocalModel {
         var candidates=models
         if let demand {
             var fit=[LocalModel](),possible=[LocalModel]()
@@ -475,13 +760,10 @@ struct LocalRouting {
             else if !possible.isEmpty {candidates=possible}
             else {
                 guard failedID==nil else{throw Rejection.route}
-                return try preferred(models)
+                return try pinned(preferred(models),effort:reason.effort)
             }
         }
-        if reason {
-            let capable=candidates.filter{$0.capabilityLabels.contains("思考")}
-            if !capable.isEmpty {candidates=capable}
-        }
+        candidates=try reasoningCandidates(candidates,reason)
         if let failedID {candidates.removeAll{$0.id==failedID}}
         let first=try preferred(candidates)
         if candidates.count<2 || demand?.continuation==true {return first}
@@ -524,7 +806,7 @@ struct LocalRouting {
                 let caps=item.capabilityLabels
                 guard inputs.isSubset(of:caps) || Self.inputLabels.isDisjoint(with:caps) else{throw Rejection.route}
             }
-            return item
+            return try pinned(item,effort:ReasoningPolicy.requested(body))
         }
         if let requested=body[video ? "video_model":"image_model"] {
             guard image,let name=requested as? String,name != LANAccess.alias,
@@ -542,7 +824,8 @@ struct LocalRouting {
                 return !item.isImage && (!native || Self.ollama(item))
             }
             let inputs=image ? Set<String>():Self.chatInputs(body,route:route)
-            let tools = !image && Self.usesTools(body),reason = !image && Self.usesReasoning(body)
+            let reason:ReasoningRequest=image ? (false,nil):Self.reasoningRequest(body)
+            let tools = !image && Self.usesTools(body)
             let adaptive=id==LANAccess.alias && (image || Self.canActivate(body,route:route))
             if !adaptive,failedID != nil {throw Rejection.route}
             let demand=adaptive && !image ? Self.contextDemand(body,route:route):nil
@@ -555,15 +838,15 @@ struct LocalRouting {
                 let caps=original.capabilityLabels
                 guard inputs.isSubset(of:caps) || Self.inputLabels.isDisjoint(with:caps) else{throw Rejection.route}
                 if let demand,let limit=contextLimit(original),limit>0,demand.needed>limit {throw Rejection.route}
-                return original
+                return try pinned(original,effort:reason.effort)
             }
             let low=adaptive && lowMemory()
             // Keep the admitted target while it still fits, even if another request just switched engines.
             let preferredItem=queued ?? current
             if failedID==nil,accepts(preferredItem) {
-                let caps=preferredItem.capabilityLabels
+                let caps=preferredItem.routingCapabilities
                 if inputs.isSubset(of:caps) && (!tools || caps.contains("工具")) &&
-                    (!reason || caps.contains("思考")) {
+                    (!reason.enabled || caps.contains("思考")) && (reason.effort.map{preferredItem.reasoningLevels?.contains($0)==true} ?? true) {
                     if !adaptive {return preferredItem}
                     let fits=demand.map{$0.needed <= (contextLimit(preferredItem) ?? 8192)} ?? true
                     if fits && (queued != nil || demand?.continuation==true || (isReady && !low)) {return preferredItem}
@@ -582,11 +865,7 @@ struct LocalRouting {
             if adaptive {
                 return try adaptiveChoice(matches,demand:demand,low:low,reason:reason,excluding:failedID)
             }
-            if reason {
-                let capable=matches.filter{$0.capabilityLabels.contains("思考")}
-                if !capable.isEmpty {matches=capable}
-            }
-            return try preferred(matches)
+            return try preferred(reasoningCandidates(matches,reason))
         }
         guard let id else{return current}
         guard !id.isEmpty else{throw Rejection.route}

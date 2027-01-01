@@ -6,7 +6,7 @@ const os=require('node:os');
 const {isDeepStrictEqual}=require('node:util');
 const {randomBytes}=require('node:crypto');
 const {localPath,strataRoot}=require('./discovery.cjs');
-const {nameQuant,exactQuant}=require('./model-metadata.cjs');
+const {nameQuant,exactQuant,reasoningLevels,defaultReasoningLevel}=require('./model-metadata.cjs');
 
 // A prepared trunk is only part of an installation. Never launch a program or
 // shortcut from a model folder. Resolve the official Control runtime afresh.
@@ -29,10 +29,10 @@ function profileQuant(cfg,file) {
 }
 
 // gguf.cjs uses the prepared-file filter above. Resolve the reader only after both modules load.
-function headerQuant(header,size,volumes) {
+function headerMetadata(header,size,volumes) {
     // The launch profile already determines modalities. Do not derive them from a tokenizer template.
     const model={name:'',capabilities:['文本']};
-    return require('./gguf.cjs').readGGUF(header,size,model,0,volumes) ? model.ggufQuant:undefined;
+    return require('./gguf.cjs').readGGUF(header,size,model,0,volumes) ? model:{};
 }
 // Only use validated MTP inputs. Speculative settings and draft paths alone do not identify a method.
 function mtpEnabled(value) {
@@ -233,15 +233,22 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target,explicit) {
     if (!local(cfg.tokenizer)) return;
     for (const token of ['vocab.json','merges.txt','token_type.json'])
         if (!await exists(path.join(cfg.tokenizer,token))) return;
-    let size=0,quant=profileQuant(cfg,real);
+    let size=0,quant=profileQuant(cfg,real),levels=reasoningLevels(cfg),defaultLevel;
     for (const weight of paths) {
         const stat=await fs.stat(weight);
         if (!stat.isFile() || !stat.size) return;
         if (/\.gguf$/i.test(weight)) {
-            const inspect=!quant && key(weight)===primary;
+            const inspect=(!quant || !levels) && key(weight)===primary;
             const header=await ggufHeader(weight,inspect ? undefined:24);
             if (!header) return;
-            if (inspect) quant=headerQuant(header,stat.size,split ? Number(split[2]):1);
+            if (inspect) {
+                const metadata=headerMetadata(header,stat.size,split ? Number(split[2]):1);
+                quant ??= metadata.ggufQuant;
+                if (!levels) {
+                    levels=metadata.reasoningLevels;
+                    defaultLevel=metadata.defaultReasoningLevel;
+                }
+            }
         } else if (!/\.strata$/i.test(weight) || !await nativeHeader(weight,stat.size)) return;
         size+=stat.size;
     }
@@ -253,10 +260,17 @@ async function check(cfg,root,store,ggufHeader,plans,engines,target,explicit) {
         if (cfg[k]!==undefined) config[k]=cfg[k];
     const vision=cfg.vision;
     if (vision && local(vision.exe) && /^strata-vision(?:-hip)?\.exe$/i.test(path.basename(vision.exe)) &&
-        local(vision.mmproj) && await exists(vision.exe) && await exists(vision.mmproj) && same(file,vision.model) &&
-        await inside(store,vision.exe)) config.vision={exe:vision.exe,mmproj:vision.mmproj,model:file,elastic:true};
+        local(vision.mmproj) && same(file,vision.model) && await exists(vision.exe) && await inside(store,vision.exe)) {
+        // Keep the text engine usable when a separate visual projector has gone missing or is incomplete.
+        const mm=await fs.realpath(vision.mmproj).catch(()=>null);
+        if (local(mm) && !same(real,mm) && await ggufHeader(mm,24).catch(()=>null)) {
+            if (!plans.has(key(mm))) plans.set(key(mm),null);
+            config.vision={exe:vision.exe,mmproj:mm,model:file,elastic:true};
+        }
+    }
     if (!config.vision && !arg('--vision')) config.args=args.filter(v=>v!=='--vision');
-    const plan={...control,store,config,file,name,size,quant,contextFlag,maxContext,port:cfg.port,
+    if (levels) defaultLevel=defaultReasoningLevel(cfg,levels) ?? defaultLevel;
+    const plan={...control,store,config,file,name,size,quant,reasoningLevels:levels,defaultReasoningLevel:defaultLevel,contextFlag,maxContext,port:cfg.port,
         vision:!!(config.vision || arg('--vision') || arg('--vision-shard'))};
     if (args.includes('--mtp') && (!mtp || mtpEnabled(mtp)) && !args.includes('--no-draft') &&
         Number(arg('--draft-tokens'))!==0) plan.detectedTags=['mtp'];
@@ -319,4 +333,4 @@ async function prepare(track,plan,env) {
         '--offline','--owner-fd','0','--shutdown-timeout','3'];
 }
 
-module.exports={prepared,profile,prepare,catalog,nativeHeader,profileQuant,headerQuant,mtpEnabled};
+module.exports={prepared,profile,prepare,catalog,nativeHeader,profileQuant,headerMetadata,mtpEnabled};

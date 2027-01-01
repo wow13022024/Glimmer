@@ -42,7 +42,8 @@ struct ImageContextBrowser:View {
             .foregroundStyle(active ? accent:Color.primary)
             .frame(maxWidth:.infinity).frame(height:height)
             .scrollEntryContent()
-            .haloSurface(HaloShape.row,tint:active ? accent.opacity(0.15):nil)
+            .background {if active {HaloShape.row.fill(accent.opacity(0.15))}}
+            .haloSurface(HaloShape.row)
             .overlay(alignment:.topTrailing) {
                 if active {
                     Image(systemName:"checkmark.circle.fill").font(.system(size:13))
@@ -92,13 +93,9 @@ struct ImageContextBrowser:View {
     }
 
     private func slider(_ title:String,_ value:Binding<Double>,range:ClosedRange<Double>,label:String)->some View {
-        HStack(spacing:12) {
-            Text(title).centeredBody(500)
-            Slider(value:value,in:range).tint(accent).environment(\.appearsActive,true)
-                .accessibilityLabel(title).accessibilityValue(label)
-            Text(label).monospacedDigit().centeredBody(500).foregroundStyle(accent)
-                .frame(width:46,height:18,alignment:.trailing)
-        }.padding(.horizontal,15).frame(height:sliderHeight).haloSurface(HaloShape.row)
+        ParameterSliderRow(title:title,label:label) {
+            Slider(value:value,in:range)
+        }
     }
 
     var body:some View {

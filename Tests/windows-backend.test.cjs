@@ -428,7 +428,7 @@ test('接管已加载模型，LM Studio 切换与流式解码，只卸载本应�
     const {b,opts}=await fixture(t,(url,data,json,res)=>{
         calls.push(url);
         if(url==='/api/tags') return json({models:[{name:'qwen4:fixture',size:100},{name:'cloud:cloud',size:100}]});
-        if(url==='/api/show') return json({capabilities:['completion']});
+        if(url==='/api/show') return json({capabilities:['completion'],supported_reasoning_efforts:['low','high']});
         if(url==='/api/ps') return json({models:[{name:'qwen4:fixture',context_length:4096}]});
         if(url==='/api/chat') {
             assert.equal(data.options,undefined);
@@ -3155,8 +3155,9 @@ test('GGUF 缓存未记录服务时，启动前核对新监听并保留磁盘身
     const {selected,endpoint}=await b.invoke('initialize');
     const calls=[];
     const port=await service(t,(url,body,json)=>{
-        if (url==='/v1/models') return json({data:[{id:'new-alias'}]});
+        if (url==='/v1/models') return json({data:[{id:'new-alias',reasoning:{levels:['low','high'],default:'low'}}]});
         if (url==='/props') return json({model_path:source,default_generation_settings:{n_ctx:1536}});
+        if (calls.length) assert.equal(body.reasoning_effort,'low');
         calls.push(body.model);
         return json({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:2,completion_tokens:1}});
     });
@@ -3168,6 +3169,8 @@ test('GGUF 缓存未记录服务时，启动前核对新监听并保留磁盘身
     assert.equal(b.s.selected.id,selected.id);
     assert.equal(b.s.actualContext,1536);
     assert.equal(b.s.borrowed,true);
+    assert.deepEqual(b.snapshot().reasoningLevels,['low','high']);
+    assert.equal(b.snapshot().reasoningEffort,'low');
     assert.deepEqual(calls,['new-alias','new-alias']);
     await b.invoke('stop');
     assert.equal((await fetch('http://127.0.0.1:'+port+'/v1/models')).status,200);

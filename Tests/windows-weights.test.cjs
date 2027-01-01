@@ -6,6 +6,34 @@ const os=require('node:os');
 const path=require('node:path');
 const {Backend}=require('../Windows/backend.cjs');
 
+test('思考能力与可调档位分别识别，刷新显式禁用后删除旧档位',()=>{
+    const {readMetadata,entry,API}=require('../Windows/model-metadata.cjs');
+    for (const [name,info,levels,fallback,enabled] of require('./model-capabilities.json').reasoningLevels) {
+        const item=readMetadata(entry(API,name),info);
+        assert.deepEqual(item.reasoningLevels,levels ?? undefined,name);
+        assert.equal(item.defaultReasoningLevel,fallback ?? undefined,name);
+        assert.equal(item.capabilities.includes('思考'),enabled,name);
+        readMetadata(item,{supports_reasoning:false});
+        assert.deepEqual(item.reasoningLevels,[],name);
+        assert.equal(item.defaultReasoningLevel,undefined,name);
+        assert(!item.capabilities.includes('思考'),name);
+    }
+});
+
+test('唯一匹配的 Strata 服务声明优先于本地模板，不修改缓存副本',()=>{
+    const {entry,ST}=require('../Windows/model-metadata.cjs');
+    const {combine}=require('../Windows/service-catalog.cjs');
+    const profile=entry(ST,'Orbit-7B');
+    profile.reasoningLevels=['low','high'];
+    const server={id:profile.name,servicePort:16601,apiEngine:'strata',owned_by:'strata',
+        reasoning:{efforts:['high','xhigh'],default:'xhigh'}};
+    const result=combine([profile],null,null,{models:[server]});
+    assert.equal(result.length,1);
+    assert.deepEqual(result[0].reasoningLevels,['high','xhigh']);
+    assert.equal(result[0].defaultReasoningLevel,'xhigh');
+    assert.deepEqual(profile.reasoningLevels,['low','high']);
+});
+
 function gguf(rows,bytes,alignment=32,contexts={},tags=[],title) {
     const u32=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
     const u64=n=>{const b=Buffer.alloc(8);b.writeBigUInt64LE(BigInt(n));return b;};
@@ -42,6 +70,7 @@ test('GGUF 大词表前后的模板识别一致，忽略词表内伪模板并复
         const alias={capabilities:[]};
         assert(await inspectOllamaWeight(file,fs.statSync(file),alias));
         assert.deepEqual(alias.capabilities,capabilities);
+        assert.deepEqual(alias.reasoningLevels,['none','on']);
     }
     fs.truncateSync(file,fs.statSync(file).size-1);
     assert.equal(await inspectGGUF(file),undefined);
