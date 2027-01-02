@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>适用于 macOS 和 Windows 的本地模型启动器</strong><br>
-  让 OpenCode 等 Agent 调用本机模型，阅读文档、分析图片、生成图片和短视频。<br>
-  选定一个模型，或让 Glimmer One 按任务切换。也可以共享给局域网内的设备。
+  让 OpenCode 等 Agent 调用本机模型，阅读 PDF、分析图片、生成图片和短视频。<br>
+  你可以指定模型，也可以让 Glimmer One 按任务切换，并与局域网设备共享。
 </p>
 
 <p align="center">
-  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.9/Glimmer-v1.1.9-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.9/Glimmer-v1.1.9-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.9">v1.1.9 发布说明</a>
+  <a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.10/Glimmer-v1.1.10-macOS-arm64.dmg"><strong>下载 macOS 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/download/v1.1.10/Glimmer-v1.1.10-Windows-x64.exe"><strong>下载 Windows 版</strong></a>&emsp;·&emsp;<a href="https://github.com/wow13022024/Glimmer/releases/tag/v1.1.10">v1.1.10 发布说明</a>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## 主要功能
 
-- **模型管理**　自动查找本机模型和可用引擎。按名称、量化格式或能力筛选，给兼容的 GGUF 模型自动匹配视觉投影文件。
+- **模型管理**　自动查找本机模型和可用引擎，按名称、量化精度和能力筛选。兼容的 GGUF 模型可自动匹配视觉投影文件。
 - **Agent 接入**　从 Agent-Helper 复制接入指令，交给本机 Agent 配置模型分组、上下文和思考档位。
 - **Glimmer One**　用同一个模型 ID 处理对话、图片和视频请求。Glimmer 会结合输入内容、思考档位、上下文和可用内存选择模型。
 - **文档与创作**　从兼容客户端发送带文字层的 PDF，让本机模型按页阅读。还可以用图片模型生成或编辑画面，再把图片作为首帧生成短视频。
@@ -59,7 +59,7 @@ Glimmer 会查找 GGUF 文件、MLX 模型目录，以及由 Ollama、LM Studio�
 <details>
 <summary>安装包校验与旧版升级</summary>
 
-Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.9)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.9/SHA256SUMS.txt)。
+Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名。请从[发布页](https://github.com/wow13022024/Glimmer/releases/tag/v1.1.10)下载安装包，并核对 [SHA-256 校验值](https://github.com/wow13022024/Glimmer/releases/download/v1.1.10/SHA256SUMS.txt)。
 
 1.0.7 起支持自动更新，也可在「功能 → 设置」中手动检查。1.0.6 及更早版本请手动安装。升级会中断模型服务和共享连接，请提前保存对话和生成结果。手动覆盖安装前，从菜单栏或系统托盘选择「退出软件」。[安装与升级说明](使用说明.md#安装与升级)
 
@@ -67,11 +67,11 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ## 功能截图
 
-以下截图来自 Glimmer 1.1.9 的 macOS 界面，使用演示数据。
+以下截图来自 Glimmer 1.1.10 的 macOS 界面，使用演示数据。
 
 ### 选择模型与设置参数
 
-通过引擎和量化标签区分[同名模型](docs/screenshots/picker-variants.png)，再按任务选择上下文长度和模型支持的思考档位。Glimmer 会分别记住每个模型的选择。
+用 `3.5bit` 等量化规格筛选模型，按引擎和技术标签区分[同名版本](docs/screenshots/picker-variants.png)。选定后可分别设置上下文长度与思考强度。
 
 <p align="center">
   <img src="docs/screenshots/picker.png" width="45%" alt="按图标和能力标签选择对话、图片或视频模型">&emsp;<img src="docs/screenshots/mac-context.png" width="45%" alt="模型参数中选中了 64 K 上下文和高等思考强度">
@@ -118,7 +118,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 **自动选模**　Glimmer 会先筛选能完成任务的模型，优先沿用已就绪的模型。需要加载时，还会参考内存压力和历史速度。如果自动选择的模型启动失败，符合条件的请求可改用一个兼容模型。指定模型或引用历史回复时不会改派，已经发给引擎的生成请求也不会重复发送。
 
-**思考强度**　客户端可以读取模型支持的档位。请求中的档位被引擎接受后，Glimmer 会同步更新该模型的选择。下次未指定档位时沿用这个设置。
+**思考强度**　客户端可以读取并指定模型支持的档位。成功回复后，Glimmer 会为实际使用的模型保存该档位。下次未指定时沿用这个选择。
 
 **阅读 PDF**　兼容客户端可通过对话接口发送 PDF。Glimmer 在本机提取文字和页码，纯文本模型也能回答文档问题。扫描件需先做文字识别。[查看请求示例与大小限制](使用说明.md#读取-pdf)
 
@@ -128,6 +128,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 | 任务 | 在 Base URL 后追加 | 模型选择 |
 | :--- | :--- | :--- |
 | 对话、PDF、读图与工具调用 | `/chat/completions` | 按输入类型、上下文和所需能力选择，可用 `text_model` 指定 |
+| 本机 Responses 对话 | `/responses` | 可用 `Glimmer One` 自动选择。指定模型时，将 `model` 设为原始模型 ID，需引擎支持此接口 |
 | 生成图片 | `/images/generations` | 自动选择文生图模型，可用 `image_model` 指定 |
 | 编辑图片 | `/images/edits` | 根据编辑能力和参考图数量筛选，可用 `image_model` 指定 |
 | 生成短视频 | `/videos/generations` | 自动选择视频模型，可用 `video_model` 指定 |
@@ -145,7 +146,7 @@ Mac 版采用本地签名，未经 Apple 公证。Windows 安装程序未签名�
 
 ## 用量统计与设置
 
-在「用量统计」中选择今日、本月或累计，查看当前模型的用量和生成速度。调用明细分别列出本机和网络请求。通过 Glimmer One 发出的请求记在实际运行的模型下。绕过 Glimmer 直连引擎的请求不计入统计。
+在「用量统计」中按今日、本月或累计查看输入、输出、缓存命中和生成速度，区分本机与网络请求。Glimmer One 的调用记在实际使用的模型下。绕过 Glimmer 直连引擎的请求不计入统计。
 
 用量优先按 Token 统计。如果引擎只返回分项数据，Glimmer 会汇总文本、图片、音频和视频的 Token。没有 Token 数据时，图片按张数、视频按部数统计。[用量与速度的计算方式](使用说明.md#如何看懂数字)
 
@@ -168,7 +169,7 @@ Glimmer 支持开机自启、自动加载上次选择的模型和自动检查更
 在「功能」中管理网络共享和查看用量。「关于软件」提供版本信息、项目地址、意见反馈和「请我喝茶」入口。
 
 <p align="center">
-  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.9，包含项目地址、意见反馈和请我喝茶">
+  <img src="docs/screenshots/mac-functions.png" width="45%" alt="功能页的网络共享、用量统计、关于软件与设置入口">&emsp;<img src="docs/screenshots/about.png" width="45%" alt="关于 Glimmer 1.1.10，包含项目地址、意见反馈和请我喝茶">
 </p>
 
 ## 参与开发

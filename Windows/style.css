@@ -601,8 +601,8 @@ dialog {
   color: var(--soft);
 }
 #usageHeadline { font-size: 12px; white-space: nowrap; }
-#usageHeadline > div { display: flex; align-items: baseline; gap: 6pt; }
-#usageHeadline strong { font-size: 29px; font-weight: 600; color: var(--text); }
+#usageHeadline > div { display: flex; align-items: baseline; gap: 6pt; height: 40px; line-height: 17px; }
+#usageHeadline strong { font-size: 29px; line-height: 40px; font-weight: 600; color: var(--text); }
 #usageHeadline > span { display: flex; align-items: center; gap: 4pt; margin-top: 4px; height: 18px; font-size: 11px; }
 #usageHeadline > span > span, #usageSpeed { text-box: trim-both cap alphabetic; }
 #usageHeadline img { width: 16px; height: 16px; filter: invert(75%); transform: translateY(.5px); -webkit-user-drag: none; }
@@ -626,8 +626,9 @@ dialog {
 #tokenParts div + div::after { content: ""; position: absolute; left: 0; top: calc(50% - 13px); height: 26px; border-left: 1px solid var(--edge); }
 #tokenParts div { color: var(--section); white-space: nowrap; }
 #tokenParts b { display: block; margin-top: 3px; font-size: 14px; font-weight: 500; line-height: 18px; }
-#usageDetails { display: flex; flex-direction: column; min-height: 0; padding: 0 4px; }
-#usageRows { min-height: 0; overflow-y: auto; }
+/* Keep the viewport stable when a missing-usage notice adds scrollable content. */
+#usageDetails { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0 4px; }
+#usageRows { flex: 1; min-height: 0; overflow-y: auto; }
 #usageRows .line { margin: 5px 0; }
 .usageRow { display: grid; grid-template-columns: minmax(0,1fr) max-content 104px; align-items: center; gap: 8px; height: 28px; }
 .usageRow.inactive { color: var(--soft); }

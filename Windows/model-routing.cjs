@@ -45,7 +45,7 @@ function preferred(state,choices) {
 
 // A routing estimate only. Count the longest prompt in a batch and never
 // charge inline media bytes as text or change the engine's token budget.
-function contextDemand(route,body) {
+function contextDemand(route,body,budget) {
     const bytes=v=>typeof v==='string' ? Buffer.byteLength(v):0;
     const text=v=>Array.isArray(v) ? v.reduce((n,p)=>n+bytes(p?.text)+bytes(p?.refusal),0):bytes(v);
     const schema=v=>v && typeof v==='object' ? bytes(JSON.stringify(v)):0;
@@ -84,7 +84,10 @@ function contextDemand(route,body) {
     }
     const output=native ? body.options?.num_predict:body.max_completion_tokens??body.max_output_tokens??body.max_tokens;
     const floor=native && validLimit(body.options?.num_ctx) ? body.options.num_ctx:0;
-    return {needed:Math.max(floor,Math.ceil(input/3)+(validLimit(output)?output:0)),continuation};
+    // A total output cap includes thinking. Only reserve a separate budget if it will reach the engine.
+    const tokens=Math.ceil(input/3),cap=validLimit(output)?output:undefined;
+    const basic=Math.max(floor,tokens+(cap ?? 0)),full=Math.max(floor,tokens+(cap ?? budget));
+    return {needed:m=>reasoningUnsupported(m)?basic:full,continuation};
 }
 
 // Resolve explicit strengths only after media, tools and context. A stale
@@ -110,17 +113,20 @@ function reasoningCandidates(choices,{enabled,effort}) {
 function adaptiveChoice(state,choices,demand,low,excludedID,reason) {
     if (demand) {
         const fit=[],possible=[];
+        let knownLongFit=false;
         for (const m of choices) {
             const capacity=state.contextLimit?.(m) ?? m.maxContext;
+            const needed=demand.needed(m);
             if (validLimit(capacity)) {
-                if (capacity<demand.needed) continue;
+                if (capacity<needed) continue;
+                if (needed>8192) knownLongFit=true;
                 fit.push(m);
-            }
+            } else if (needed<=8192) fit.push(m);
             possible.push(m);
         }
         // A missing limit is not proof of a mismatch. Prefer known capacity
         // for long requests, without displacing a live service on short ones.
-        if (fit.length && demand.needed>8192) choices=fit;
+        if (knownLongFit) choices=fit;
         else if (possible.length) choices=possible;
         else return excludedID===undefined ? pinned(preferred(state,choices),reason.effort):undefined;
     }
@@ -177,12 +183,8 @@ function usesTools(body) {
             typeof m.function_call?.name==='string' && m.function_call.name.length>0)));
 }
 const budgetKeys=['reasoning_budget_tokens','thinking_token_budget','thinking_budget','thinking_budget_tokens'];
+const reasoningUnsupported=item=>Array.isArray(item?.reasoningLevels) && !item.reasoningLevels.length;
 const strengthOrder=reasoningOrder.filter(level=>level!=='none' && level!=='on');
-function explicitReasoning(body) {
-    return ['think','thinking','enable_thinking','reasoning_effort',...budgetKeys].some(k=>body[k]!=null) ||
-        body.reasoning?.effort!=null || body.reasoning?.enabled!=null || body.reasoning?.budget_tokens!=null ||
-        body.chat_template_kwargs?.enable_thinking!=null || body.chat_template_kwargs?.reasoning_effort!=null;
-}
 function declaredStrengths(item) {
     if (images.enabled(item) || !Array.isArray(item?.reasoningLevels)) return [];
     return strengthOrder.filter(level=>item.reasoningLevels.includes(level));
@@ -201,7 +203,19 @@ function requestedEffort(body,levels=strengthOrder) {
 }
 function applyReasoning(body,item,route,choice,one=false) {
     const native=route==='/api/chat' || route==='/api/generate';
-    if ((!native && route!=='/v1/responses' && route!=='/v1/chat/completions') || !thinking(item)) return;
+    if (!native && route!=='/v1/responses' && route!=='/v1/chat/completions') return;
+    // Tools or media can force One onto a non-thinking engine. Missing metadata is inconclusive.
+    if (one && reasoningUnsupported(item)) {
+        for (const key of ['reasoning_effort','reasoning','thinking','think','enable_thinking',...budgetKeys]) delete body[key];
+        const template=body.chat_template_kwargs;
+        if (template && typeof template==='object' && !Array.isArray(template)) {
+            delete template.reasoning_effort;
+            delete template.enable_thinking;
+            if (!Object.keys(template).length) delete body.chat_template_kwargs;
+        }
+        return;
+    }
+    if (!thinking(item)) return;
     const levels=declaredStrengths(item);
     // Wake can replace stale catalog levels with the engine's actual scale.
     if (one) checkEffort(levels,requestedEffort(body));
@@ -244,11 +258,29 @@ function applyReasoning(body,item,route,choice,one=false) {
     // Only an explicit, accepted, adjustable level can change a saved choice.
     if (levels.length>1) return requested;
 }
-function reasoningRequest(body) {
-    const effort=requestedEffort(body);
-    return {effort,enabled:usesReasoning(body,effort)};
+// Budget aliases describe the same allowance. Rebuild only these numeric fields for LAN requests.
+function reasoningBudget(body,fields) {
+    let limit=0;
+    for (const key of budgetKeys) {
+        const value=body[key];
+        if (!validLimit(value)) continue;
+        if (fields) fields[key]=value;
+        limit=Math.max(limit,value);
+    }
+    for (const key of ['thinking','reasoning']) {
+        const value=body[key]?.budget_tokens;
+        if (!validLimit(value)) continue;
+        if (fields) fields[key]={budget_tokens:value};
+        limit=Math.max(limit,value);
+    }
+    return limit;
 }
-function usesReasoning(body,level=requestedEffort(body)) {
+function reasoningRequest(body) {
+    const effort=requestedEffort(body),budgetFields={};
+    const budget=reasoningBudget(body,budgetFields);
+    return {effort,enabled:usesReasoning(body,effort,budget),budget,budgetFields};
+}
+function usesReasoning(body,level=requestedEffort(body),budget=reasoningBudget(body)) {
     if (level) return true;
     const template=body.chat_template_kwargs,thinking=body.thinking;
     const effort=body.reasoning_effort ?? body.reasoning?.effort ?? body.think ??
@@ -257,8 +289,7 @@ function usesReasoning(body,level=requestedEffort(body)) {
     if (typeof thinking?.type==='string') return ['enabled','adaptive'].includes(thinking.type);
     const flag=(thinking && typeof thinking==='object' && !Array.isArray(thinking) ? thinking.enabled:thinking) ?? body.reasoning?.enabled;
     if (flag!=null) return flag===true;
-    return validLimit(body.reasoning_budget_tokens ?? body.thinking_token_budget ?? body.thinking_budget ??
-        body.thinking_budget_tokens ?? thinking?.budget_tokens ?? body.reasoning?.budget_tokens);
+    return budget>0;
 }
 const nonempty=v=>typeof v==='string' && /\S/u.test(v);
 // An inline media header alone must not trigger a model switch.
@@ -429,9 +460,11 @@ function privateAgentValue(value) {
     return value.includes('://') || value.includes('\\') ||
         /^(?:[a-z]:\/|file:|https?:|data:|localhost:|\/|~\/|(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:[:/]|$))|(?:^|\/)\.\.(?:\/|$)|:[^ ]*@/i.test(value);
 }
-function agentModelID(id) {
-    return Buffer.byteLength(id)<=256 && !privateAgentValue(id) && !['__proto__','prototype','constructor'].includes(id) &&
-        /^(?:(?:hf\.co\/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.-]*\/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.:+@ -]*$/u.test(id);
+function agentModelID(id,imageTool=false) {
+    if (Buffer.byteLength(id)>256 || privateAgentValue(id) || ['__proto__','prototype','constructor'].includes(id)) return false;
+    // Only structured image settings can carry folder tags such as (1) and [8bit].
+    const checked=imageTool ? id.replace(/\([一-鿿A-Za-z0-9_.+ -]+\)|\[[一-鿿A-Za-z0-9_.+ -]+\]/gu,'_'):id;
+    return /^(?:(?:hf\.co\/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.-]*\/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.:+@ -]*$/u.test(checked);
 }
 function agentVariant(m,id,ambiguous) {
     const title=displayTitle(m),output=modality(m);
@@ -465,9 +498,11 @@ function localCatalog(state,native=false,requested,{agent=false}={}) {
             if (limits.every(validLimit)) info.context_length=limits.reduce((a,b)=>Math.min(a,b));
             if (id!==alias && validLimit(text.maxContext)) info.max_context=text.maxContext;
             if (info.reasoning_levels) {
-                const thinker=items.find(thinking);
-                const choice=preferredStrength(thinker,declaredStrengths(thinker),state.reasoningChoice?.(thinker));
-                if (info.reasoning_levels.includes(choice)) info.reasoning_effort=choice;
+                const effort=m=>preferredStrength(m,declaredStrengths(m),state.reasoningChoice?.(m));
+                const first=items.find(thinking),choice=effort(first);
+                // Without a selected thinker, One can only report a unanimous choice.
+                if (info.reasoning_levels.includes(choice) && (id!==alias || first===state.selected ||
+                    items.every(m=>m===first || !thinking(m) || effort(m)===choice))) info.reasoning_effort=choice;
             }
         }
         if (id!==alias) {
@@ -574,7 +609,7 @@ function openCodeConfig(port,state) {
         add(one);
         for (const row of rows) {
             const {id}=row;
-            if (!row.capabilities.image_generation || !row.variants?.some(v=>v.selector==='image_model') || !agentModelID(id)) continue;
+            if (!row.capabilities.image_generation || !row.variants?.some(v=>v.selector==='image_model') || !agentModelID(id,true)) continue;
             add(row,id);
         }
     }
@@ -662,7 +697,7 @@ function localTarget(state,route,body,excludedID,owner,queued) {
         const supportsInputs=m=>inputs.every(label=>supports(m,label));
         const adaptive=id===alias && route!=='/api/show' && (image || mayWake(route,body));
         if (!adaptive && excludedID!==undefined) return;
-        const demand=adaptive && !image ? contextDemand(route,body):null;
+        const demand=adaptive && !image ? contextDemand(route,body,reason.budget):null;
         // Native references and token IDs are meaningful only to the original engine.
         if (owner || route==='/v1/responses' && nonempty(body.previous_response_id) ||
             route==='/api/generate' && Array.isArray(body.context) && body.context.length) {
@@ -671,7 +706,7 @@ function localTarget(state,route,body,excludedID,owner,queued) {
             const original=owner ? choices.find(owner):preferred(state,choices);
             if (!original || !supportsInputs(original) && !unreportedInputs(original)) return;
             const limit=state.contextLimit?.(original) ?? original.maxContext;
-            if (validLimit(limit) && demand?.needed>limit) return;
+            if (validLimit(limit) && demand?.needed(original)>limit) return;
             return pinned(original,reason.effort);
         }
         const low=adaptive && state.lowMemory?.();
@@ -683,7 +718,7 @@ function localTarget(state,route,body,excludedID,owner,queued) {
             (!reason.effort || preferredItem.reasoningLevels?.includes(reason.effort))) {
             if (!adaptive) return preferredItem;
             const limit=state.contextLimit?.(preferredItem) ?? preferredItem.maxContext;
-            const fits=!demand || demand.needed<=(validLimit(limit) ? limit:8192);
+            const fits=!demand || demand.needed(preferredItem)<=(validLimit(limit) ? limit:8192);
             if (fits && (queued || demand?.continuation || (ready && !low))) return preferredItem;
         }
         let candidates=localChoices(state,native).filter(accepts);
@@ -719,5 +754,5 @@ function localTarget(state,route,body,excludedID,owner,queued) {
 }
 
 module.exports={agentConnection,agentConnectionText,bootstrapPath,chatInputs,supports,effortOptions,preferredStrength,
-    applyReasoning,explicitReasoning,budgetKeys,reasoningRequest,requestedEffort,openCodeConfig,openCodeRows,discoveryPath,
+    applyReasoning,budgetKeys,reasoningRequest,requestedEffort,openCodeConfig,openCodeRows,discoveryPath,
     alias,ollama,vision,modelInfo,localCatalog,localTarget,matchesSource,mayWake,usesReasoning,Invalid,requireValid};

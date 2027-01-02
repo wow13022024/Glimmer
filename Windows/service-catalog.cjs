@@ -87,7 +87,10 @@ class ServiceChats {
 
 function ollamaCompletion(info,listing=true,name=info?.name) {
     const caps=info?.capabilities;
-    if (listing && (!Array.isArray(caps) || !caps.length)) return supportsChat(info,name);
+    if (listing) {
+        if (!supportsChat(info,name)) return false;
+        if (!Array.isArray(caps) || !caps.length) return true;
+    }
     return !Array.isArray(caps) || caps.some(c=>typeof c==='string' && c.toLowerCase()==='completion');
 }
 const modelRecord=m=>m && (m.object==null || m.object==='model') && !engineRole(m.type) && !engineRole(m.task) && !engineRole(m.pipeline_tag) &&

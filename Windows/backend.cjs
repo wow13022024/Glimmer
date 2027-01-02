@@ -23,7 +23,8 @@ const {LANShare,openLocal,RequestError,NoticeError,EngineUnavailable,StartupErro
 const {UsageBook,ReplyUsage,routingKey}=require('./usage.cjs');
 const {Preferences}=require('./preferences.cjs');
 const {request,freePort,findEngine,HOST,interruptedReply}=require('./engine-host.cjs');
-const catalogVersion=12;
+// Older service snapshots omitted task and pipeline tags. Recheck anonymous aliases once.
+const catalogVersion=13;
 const forks=require('./forks.cjs');
 const infer=require('./inferssd.cjs');
 const {ServiceChats,replacedWeights,selectionAfterScan,profileEngines,profileAPI,digestOf,ollamaCompletion,localChat,catalogChat,apiOwner,apiID,apiWeightSize,combine,listServices,mistralModels,hasPrecision}=require('./service-catalog.cjs');
@@ -407,9 +408,13 @@ class Backend {
             m.id===(m.backend===API ? apiID(m):[m.backend,m.scoped ? m.servicePort:key(m.path),m.name].join('|')) &&
             Array.isArray(m.badges) && Array.isArray(m.capabilities))
             ? saved.catalog:null;
-        const excluded=m=>m.backend===GG ? isNonChatName(m.modelName) :
-            m.backend===API ? isEngineName(m.name) && !validModelTitle(m.modelName) :
-            (m.backend===LM || m.backend===LIVE) && !(Number.isSafeInteger(m.size) && m.size>0) && isEngineName(m.name);
+        const excluded=m=>{
+            if (m.backend===GG) return [m.name,m.modelName,m.path].some(v=>isNonChatName(v));
+            if (m.backend!==API && m.backend!==LM && m.backend!==LIVE && m.backend!==OL) return false;
+            const chat=m.capabilities.includes('文本');
+            if (isNonChatName(m.name,chat) || isNonChatName(m.modelName,chat)) return true;
+            return m.backend!==OL && isEngineName(m.name) && (m.backend===API ? !validModelTitle(m.modelName):!(Number.isSafeInteger(m.size) && m.size>0));
+        };
         // Unchanged arrays stay linked to the preferences cache, avoiding a full rewrite on every launch.
         const catalog=cached?.some(excluded) ? cached.filter(m=>!excluded(m)):cached;
         if (catalog && saved.catalogVersion!==catalogVersion) this.upgradeFrom=saved.catalogVersion ?? 0;
@@ -1827,7 +1832,7 @@ class Backend {
                 const item=track.item;
                 const level=applyReasoning(body,item,route,this.preferredReasoning(item),one);
                 if (!active || !level) return;
-                // Simultaneous requests may receive their headers in reverse order.
+                // Simultaneous requests may finish in reverse order.
                 const order=track.effortOrder=(track.effortOrder ?? 0)+1;
                 return ()=>{
                     if (this.track!==track || track.signal.aborted || this.s.selected!==item ||

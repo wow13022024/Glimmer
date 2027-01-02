@@ -10,9 +10,10 @@ function quantizationPattern(rules) {
 
 // Never extract keywords from free text such as "[trial NVFP4]". A list must be entirely technical.
 function groupMarkers(group,known) {
-  const value=group.slice(1,-1).trim();
+  // Keep "3.5 bit" together before splitting a list. A comma still separates two distinct words.
+  const value=group.slice(1,-1).trim().replace(/([0-9])\s+bits?(?=$|[\s,，、·+|])/gi,'$1bit');
   if (known(value)) return [value];
-  const parts=value.split(/[ ,，、·+|]+/).filter(Boolean);
+  const parts=value.split(/[\s,，、·+|]+/).filter(Boolean);
   return parts.length>1 && parts.every(known) ? parts:[];
 }
 const markerGroups=/[-_.: ]?(\([^()]*\)|\[[^\[\]]*\]|（[^（）]*）|【[^【】]*】)/g;
@@ -87,6 +88,7 @@ function createModelDisplay(rules) {
       const words=labels.flatMap(label=>{
           const fp=label.match(/^FP?(16|32)$/);
           if (fp) return ['F'+fp[1],'FP'+fp[1],'FLOAT'+fp[1]];
+          if (/^[1-8]\.\d+bit$/i.test(label)) return [label,label+'s'];
           const alias=aliases.get(label.toUpperCase());
           if (alias) return [label,...alias];
           if (/^W[248]A(?:16|8|4)$/i.test(label)) return ['quantized.'+label,label];
@@ -99,12 +101,13 @@ function createModelDisplay(rules) {
           const short=compactBadge(label);
           return short!==label && short.endsWith('BIT') ? [label,short]:variants.get(label.toUpperCase()) || [label];
       });
-      const tokens=words.concat(labels.flatMap(precisionAliases)).map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/([2-8])bit(?=$|_)/i,'$1-bit')
+      const tokens=words.concat(labels.flatMap(precisionAliases)).map(label=>label.replace(/^(poly|project|infer)(strata|maya|ssd)$/i,'$1-$2').replace(/(\d)(bits?)(?=$|_)/i,'$1-$2')
           .split(/[-_ ]+/).filter(Boolean).map(RegExp.escape).join('[-_ ]?')).filter(Boolean);
       if (words.includes('abliterated') && rules.ablationPattern) tokens.unshift(rules.ablationPattern);
       const tags=tokens.join('|');
       if (!tags) return;
-      const patterns={plain:new RegExp('(?:^|[-_.: +])(?:'+tags+')(?=$|[-_: +]|[.](?![0-9]))','gi'),
+      // A dot between digits is part of the value, even when metadata reports a different width.
+      const patterns={plain:new RegExp('(?:^|[-_: +]|(?<![0-9])[.]|[.](?![0-9]))(?:'+tags+')(?=$|[-_: +]|[.](?![0-9]))','gi'),
           full:new RegExp('^(?:'+tags+')$','i')};
       if (patternCache.size>=128) patternCache.delete(patternCache.keys().next().value);
       patternCache.set(key,patterns);
@@ -215,7 +218,7 @@ function createModelDisplay(rules) {
     return changed;
   }
   function search(query,selectedID) {
-    const q=query.normalize('NFKC').trim().toLowerCase().replace(/\b([1-8])\s+bit\b/g,'$1bit');
+    const q=query.normalize('NFKC').trim().toLowerCase().replace(/\b([1-8](?:\.\d+)?)\s*bits?\b/g,'$1bit');
 
     const terms=!q ? []:q.split(/[\s·]+/).filter(Boolean).map(word=>{
       const key=searchKey(word),alias=capabilityAliases.get(word.toUpperCase().replaceAll('-','_'));
@@ -231,7 +234,7 @@ function createModelDisplay(rules) {
         const prefixes=[key,'ud'+key,'gsqrco'+key];
         return row=>row.tags.some(value=>prefixes.some(prefix=>value.startsWith(prefix)));
       }
-      if (/^[1-8]bit$/.test(key)) return row=>row.keys.some(value=>value===key || value==='ud'+key || value==='gsqrco'+key);
+      if (/^[1-8](?:\.\d+)?bit$/.test(key)) return row=>row.keys.some(value=>value===key || value==='ud'+key || value==='gsqrco'+key);
       return row=>(key && row.keys.some(value=>value.includes(key))) ||
         row.text.includes(word) || (alias && row.inputs.includes(alias));
     });

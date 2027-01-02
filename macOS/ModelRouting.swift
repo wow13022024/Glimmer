@@ -6,9 +6,11 @@ private func privateAgentValue(_ value:String)->Bool {
     value.contains("://") || value.contains("\\") ||
         value.firstMatch(of:#/(?i)^(?:[a-z]:/|file:|https?:|data:|localhost:|/|~/|(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:[:/]|$))|(?:^|/)\.\.(?:/|$)|:[^ ]*@/#) != nil
 }
-private func agentModelID(_ id:String)->Bool {
-    id.utf8.count<=256 && !privateAgentValue(id) && !["__proto__","prototype","constructor"].contains(id) &&
-        id.wholeMatch(of:#/(?:(?:hf\.co/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.-]*/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.:+@ -]*/#) != nil
+private func agentModelID(_ id:String,imageTool:Bool=false)->Bool {
+    guard id.utf8.count<=256,!privateAgentValue(id),!["__proto__","prototype","constructor"].contains(id) else{return false}
+    // Only structured image settings can carry folder tags such as (1) and [8bit].
+    let checked=imageTool ? id.replacing(#/\([一-鿿A-Za-z0-9_.+ -]+\)|\[[一-鿿A-Za-z0-9_.+ -]+\]/#,with:"_"):id
+    return checked.wholeMatch(of:#/(?:(?:hf\.co/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.-]*/)?[一-鿿A-Za-z0-9_][一-鿿A-Za-z0-9_.:+@ -]*/#) != nil
 }
 
 // Chat entries are discovered dynamically. The optional image tool uses the unified ID.
@@ -48,7 +50,7 @@ enum OpenCodeDiscovery {
             for row in models {
                 guard (row["capabilities"] as? Object)?["image_generation"] as? Bool==true,
                       (row["variants"] as? [Object])?.contains(where:{$0["selector"] as? String=="image_model"})==true,
-                      let id=row["id"] as? String,agentModelID(id)
+                      let id=row["id"] as? String,agentModelID(id,imageTool:true)
                 else{continue}
                 add(row,id:id)
             }
@@ -82,15 +84,12 @@ struct ReasoningPolicy:Sendable {
     static let labels=["minimal":"极轻","low":"轻度","medium":"中等","high":"高等","xhigh":"极高","max":"极致"]
     static let budgetKeys=["reasoning_budget_tokens","thinking_token_budget","thinking_budget","thinking_budget_tokens"]
     var enabled=false
+    var unsupported=false
     var levels=[String]()
     var choice="auto"
     var mlx=false
 
-    static func budget(_ value:Any?)->Int? {
-        guard let n=value as? NSNumber,CFGetTypeID(n) != CFBooleanGetTypeID(),
-              let i=Int32(exactly:n),i>0 else{return nil}
-        return Int(i)
-    }
+    static func budget(_ value:Any?)->Int? {Catalog.tokenLimit([value])}
     static func requested(_ body:Object,allowed:[String]?=nil)->String? {
         let options=body["reasoning"] as? Object,template=body["chat_template_kwargs"] as? Object
         return [body["reasoning_effort"],options?["effort"],body["think"],template?["reasoning_effort"]]
@@ -105,9 +104,20 @@ struct ReasoningPolicy:Sendable {
     // Apply once the actual destination is known, including after a queued One switch.
     // Keep a valid positive client effort, never forward a contradictory opt-out.
     @discardableResult
-    func apply(to body:inout Object,route:String)->String? {
+    func apply(to body:inout Object,route:String,one:Bool=false)->String? {
         let native=route=="/api/chat" || route=="/api/generate"
-        guard enabled,native || route=="/v1/chat/completions" || route=="/v1/responses" else{return nil}
+        guard native || route=="/v1/chat/completions" || route=="/v1/responses" else{return nil}
+        // Tools or media can force One onto a non-thinking engine. Missing metadata is inconclusive.
+        if one && unsupported {
+            for key in ["reasoning_effort","reasoning","thinking","think","enable_thinking"]+Self.budgetKeys {body[key]=nil}
+            if var template=body["chat_template_kwargs"] as? Object {
+                template["reasoning_effort"]=nil
+                template["enable_thinking"]=nil
+                body["chat_template_kwargs"]=template.isEmpty ? nil:template
+            }
+            return nil
+        }
+        guard enabled else{return nil}
         var options=body["reasoning"] as? Object ?? [:]
         var template=body["chat_template_kwargs"] as? Object ?? [:]
         let requested=Self.requested(body,allowed:levels.isEmpty ? nil:levels)
@@ -219,8 +229,10 @@ extension LocalModel {
         let labels=capabilityLabels
         return legacyStrataThinking && !labels.contains("思考") ? labels+["思考"]:labels
     }
+    var reasoningUnsupported:Bool {reasoningLevels?.isEmpty==true}
     func reasoningPolicy(_ preferences:UserDefaults)->ReasoningPolicy {
-        guard !isImage,reasoningLevels?.isEmpty != true else{return .init()}
+        guard !isImage else{return .init()}
+        if reasoningUnsupported {return .init(unsupported:true)}
         let levels=intensityLevels
         if !levels.isEmpty {
             let defaults=[preferences.string(forKey:effortKey),defaultReasoningLevel,"high","medium"].compactMap{$0}
@@ -347,7 +359,11 @@ struct LocalRouting {
                     row["reasoning_levels"]=levels
                     if local {
                         let choice=first.reasoningPolicy(preferences).choice
-                        if levels.contains(choice) {row["reasoning_effort"]=choice}
+                        // Without a selected thinker, One can only report a unanimous choice.
+                        if levels.contains(choice),id != LANAccess.alias || first.id==current.id ||
+                            thinkers.dropFirst().allSatisfy({$0.reasoningPolicy(preferences).choice==choice}) {
+                            row["reasoning_effort"]=choice
+                        }
                     }
                 }
             }
@@ -640,12 +656,29 @@ struct LocalRouting {
         }
     }
 
-    typealias ReasoningRequest=(enabled:Bool,effort:String?)
-    static func reasoningRequest(_ body:Object)->ReasoningRequest {
-        if let level=ReasoningPolicy.requested(body) {return (true,level)}
-        return (usesReasoning(body),nil)
+    struct ReasoningRequest {
+        var enabled=false
+        var effort:String?
+        var budget=0
+        var budgetFields=Object()
     }
-    private static func usesReasoning(_ body:Object)->Bool {
+    static func reasoningRequest(_ body:Object)->ReasoningRequest {
+        var intent=ReasoningRequest(effort:ReasoningPolicy.requested(body))
+        // Budget aliases describe the same allowance. Rebuild only these numeric fields for LAN requests.
+        for key in ReasoningPolicy.budgetKeys {
+            guard let value=ReasoningPolicy.budget(body[key]) else{continue}
+            intent.budgetFields[key]=value
+            intent.budget=max(intent.budget,value)
+        }
+        for key in ["thinking","reasoning"] {
+            guard let value=ReasoningPolicy.budget((body[key] as? Object)?["budget_tokens"]) else{continue}
+            intent.budgetFields[key]=["budget_tokens":value]
+            intent.budget=max(intent.budget,value)
+        }
+        intent.enabled=intent.effort != nil || usesReasoning(body,budget:intent.budget)
+        return intent
+    }
+    private static func usesReasoning(_ body:Object,budget:Int)->Bool {
         let reasoning=body["reasoning"] as? Object,template=body["chat_template_kwargs"] as? Object
         let thinking=body["thinking"] as? Object
         let effort=firstValue(body["reasoning_effort"],reasoning?["effort"],body["think"],
@@ -659,14 +692,16 @@ struct LocalRouting {
             guard let flag=value as? NSNumber else{return false}
             return CFGetTypeID(flag)==CFBooleanGetTypeID() && flag.boolValue
         }
-        let value=firstValue(body["reasoning_budget_tokens"],body["thinking_token_budget"],body["thinking_budget"],
-                             body["thinking_budget_tokens"],thinking?["budget_tokens"],reasoning?["budget_tokens"])
-        return ReasoningPolicy.budget(value) != nil
+        return budget>0
     }
 
+    private struct ContextDemand {
+        let basic:Int,full:Int,continuation:Bool
+        func needed(for item:LocalModel)->Int {item.reasoningUnsupported ? basic:full}
+    }
     // Estimate only the text budget. Inline media is not text and a completion
     // batch needs room for its longest prompt, not the sum of all prompts.
-    private static func contextDemand(_ body:Object,route:String)->(needed:Int,continuation:Bool) {
+    private static func contextDemand(_ body:Object,route:String,budget:Int)->ContextDemand {
         func bytes(_ value:Any?)->Int {(value as? String)?.utf8.count ?? 0}
         func text(_ value:Any?)->Int {
             guard let parts=value as? [Object] else{return bytes(value)}
@@ -718,7 +753,9 @@ struct LocalRouting {
         let options=native ? body["options"] as? Object:nil
         let output=native ? options?["num_predict"]:firstValue(body["max_completion_tokens"],body["max_output_tokens"],body["max_tokens"])
         let requested=Catalog.tokenLimit([options?["num_ctx"]]) ?? 0
-        return (max(requested,(input+2)/3+(Catalog.tokenLimit([output]) ?? 0)),continuation)
+        // A total output cap includes thinking. Only reserve a separate budget if it will reach the engine.
+        let tokens=(input+2)/3,cap=Catalog.tokenLimit([output])
+        return ContextDemand(basic:max(requested,tokens+(cap ?? 0)),full:max(requested,tokens+(cap ?? budget)),continuation:continuation)
     }
 
     private func preferred(_ matches:[LocalModel])throws->LocalModel {
@@ -745,18 +782,20 @@ struct LocalRouting {
         return capable.isEmpty ? items:capable
     }
 
-    private func adaptiveChoice(_ models:[LocalModel],demand:(needed:Int,continuation:Bool)?,low:Bool,reason:ReasoningRequest,excluding failedID:String?)throws->LocalModel {
+    private func adaptiveChoice(_ models:[LocalModel],demand:ContextDemand?,low:Bool,reason:ReasoningRequest,excluding failedID:String?)throws->LocalModel {
         var candidates=models
         if let demand {
-            var fit=[LocalModel](),possible=[LocalModel]()
+            var fit=[LocalModel](),possible=[LocalModel](),knownLongFit=false
             for model in models {
+                let needed=demand.needed(for:model)
                 if let limit=contextLimit(model),limit>0 {
-                    guard limit>=demand.needed else{continue}
+                    guard limit>=needed else{continue}
+                    if needed>8192 {knownLongFit=true}
                     fit.append(model)
-                }
+                }else if needed<=8192 {fit.append(model)}
                 possible.append(model)
             }
-            if !fit.isEmpty && demand.needed>8192 {candidates=fit}
+            if knownLongFit {candidates=fit}
             else if !possible.isEmpty {candidates=possible}
             else {
                 guard failedID==nil else{throw Rejection.route}
@@ -824,11 +863,11 @@ struct LocalRouting {
                 return !item.isImage && (!native || Self.ollama(item))
             }
             let inputs=image ? Set<String>():Self.chatInputs(body,route:route)
-            let reason:ReasoningRequest=image ? (false,nil):Self.reasoningRequest(body)
+            let reason=image ? ReasoningRequest():Self.reasoningRequest(body)
             let tools = !image && Self.usesTools(body)
             let adaptive=id==LANAccess.alias && (image || Self.canActivate(body,route:route))
             if !adaptive,failedID != nil {throw Rejection.route}
-            let demand=adaptive && !image ? Self.contextDemand(body,route:route):nil
+            let demand=adaptive && !image ? Self.contextDemand(body,route:route,budget:reason.budget):nil
             // Native references and token IDs are meaningful only to the original engine.
             if owner != nil || (route=="/v1/responses" && Self.nonempty(body["previous_response_id"])) ||
                 (route=="/api/generate" && (body["context"] as? [Any])?.isEmpty==false) {
@@ -837,7 +876,7 @@ struct LocalRouting {
                 let original=try preferred(owner.map{choices.filter($0)} ?? choices)
                 let caps=original.capabilityLabels
                 guard inputs.isSubset(of:caps) || Self.inputLabels.isDisjoint(with:caps) else{throw Rejection.route}
-                if let demand,let limit=contextLimit(original),limit>0,demand.needed>limit {throw Rejection.route}
+                if let demand,let limit=contextLimit(original),limit>0,demand.needed(for:original)>limit {throw Rejection.route}
                 return try pinned(original,effort:reason.effort)
             }
             let low=adaptive && lowMemory()
@@ -848,7 +887,7 @@ struct LocalRouting {
                 if inputs.isSubset(of:caps) && (!tools || caps.contains("工具")) &&
                     (!reason.enabled || caps.contains("思考")) && (reason.effort.map{preferredItem.reasoningLevels?.contains($0)==true} ?? true) {
                     if !adaptive {return preferredItem}
-                    let fits=demand.map{$0.needed <= (contextLimit(preferredItem) ?? 8192)} ?? true
+                    let fits=demand.map{$0.needed(for:preferredItem) <= (contextLimit(preferredItem) ?? 8192)} ?? true
                     if fits && (queued != nil || demand?.continuation==true || (isReady && !low)) {return preferredItem}
                 }
             }

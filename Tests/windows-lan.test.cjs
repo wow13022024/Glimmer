@@ -2032,8 +2032,9 @@ test('Responses API 普通和流式按实际终态计量，保留截断时返回
         for (const metrics of [true,false]) {
             const res=await fetch(b.snapshot().endpoint+'/v1/responses',{method:'POST',headers:{'Content-Type':'application/json'},
                 body:JSON.stringify({stream,input:{status,metrics}})});
-            assert.equal(res.status,200);
-            assert.match(await res.text(),new RegExp(status));
+            const rejected=!stream && ['failed','cancelled'].includes(status);
+            assert.equal(res.status,rejected ? 502:200);
+            assert.match(await res.text(),rejected ? /"error"/:new RegExp(status));
             if (status==='completed' || (status==='incomplete' && metrics)) {
                 calls++;
                 if (metrics) reported++;
@@ -3252,7 +3253,7 @@ test('One 续接按实际响应来源绑定，切换、冷启动、重复 ID 和
     await post({input:'first',stream:true});
     await post({input:'second'});
     await post({prompt:'start',stream:true});
-    await post({input:'invalid'});
+    await post({input:'invalid'},502);
     state.selected=b;
     const next={input:'follow',previous_response_id:'first'},native={prompt:'next',context:[1,2,3]};
     await post(next);
@@ -3294,6 +3295,14 @@ test('One 续接按实际响应来源绑定，切换、冷启动、重复 ID 和
     state.selected=a;
     await post({prompt:'more',context:long.context});
     assert.deepEqual(recorded.slice(10),['b','b']);
+    a.reasoningLevels=[];
+    a.capabilities=['文本','工具'];
+    state.selected=a;
+    await post({input:'budget-anchor'});
+    const follow={input:'hi',previous_response_id:'budget-anchor',thinking_budget:16384};
+    await post(follow);
+    assert.equal(recorded.at(-1),'a');
+    await post({...follow,max_output_tokens:16384},409);
 });
 
 test('One 视频任务不重叠，短对话可提前一次，连续对话不会饿死视频',{timeout:6000},async t=>{
@@ -4005,6 +4014,118 @@ test('One 本机与网络发现只公布共同档位和可用上下文，旧档�
     assert.equal(calls.at(-1).payload.reasoning_effort,'medium');
     assert.equal(b.s.selected.id,other.id);
     assert.equal(b.snapshot().reasoningEffort,'medium');
+});
+
+for (const shared of [false,true]) test((shared?'共享':'本机')+' One 选用明确不支持思考的工具模型时移除思考参数',async t=>{
+    const {b,chat,calls}=await local(t);
+    const [a,worker]=b.s.models,model='Glimmer One';
+    a.reasoningLevels=['low','high'];
+    worker.reasoningLevels=[];
+    worker.capabilities=['文本','工具'];
+    b.invalidateCatalog();
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const fields={tool_choice:'required',reasoning_effort:'low'};
+    const result=await (shared ? chat({model,...fields},{token:b.shareKey(true)}) : localPost(b.s.endpoint,model,fields));
+    assert.equal(result.status,200);
+    const {payload}=calls.at(-1);
+    assert.equal(payload.model,worker.name);
+    assert.equal(payload.tool_choice,'required');
+    assert.equal(Object.hasOwn(payload,'reasoning_effort'),false);
+});
+
+for (const shared of [false,true]) test((shared?'共享':'本机')+' One 根据嵌套预算选模并向引擎转发有效预算',async t=>{
+    const {b,chat,calls}=await local(t);
+    const [a,roomy]=b.s.models,model='Glimmer One';
+    a.reasoningLevels=roomy.reasoningLevels=['low','high'];
+    a.capabilities=roomy.capabilities=['文本','思考'];
+    a.maxContext=b.s.actualContext=b.track.actual=8192;
+    roomy.maxContext=32768;
+    b.invalidateCatalog();
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    for (const [key,budget,target] of [['thinking',4096,a],['reasoning',16384,roomy]]) {
+        const fields={[key]:{budget_tokens:budget,ignored:'x'}};
+        const result=await (shared ? chat({model,...fields},{token:b.shareKey(true)}) : localPost(b.s.endpoint,model,fields));
+        assert.equal(result.status,200);
+        const {payload}=calls.at(-1);
+        assert.equal(payload.model,target.name);
+        assert.equal(payload[key]?.budget_tokens,budget);
+        if (shared) assert.equal(Object.hasOwn(payload[key],'ignored'),false);
+    }
+});
+
+for (const shared of [false,true]) test((shared?'共享':'本机')+' One 兼容共享预算和冲突的思考指令',async t=>{
+    const {b,chat,calls}=await local(t);
+    const [a,roomy]=b.s.models,model='Glimmer One';
+    a.reasoningLevels=[];
+    roomy.reasoningLevels=['low','high'];
+    a.capabilities=['文本','工具'];
+    roomy.capabilities=['文本','工具','思考'];
+    a.maxContext=b.s.actualContext=b.track.actual=8192;
+    roomy.maxContext=32768;
+    b.invalidateCatalog();
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    for (const [flags,target] of [[{think:false,thinking_budget:128},a],
+            [{reasoning:{enabled:false,budget_tokens:128}},a],[{thinking_budget:128},roomy]]) {
+        const fields={...flags,tool_choice:'required'};
+        const result=await (shared ? chat({model,...fields},{token:b.shareKey(true)}) : localPost(b.s.endpoint,model,fields));
+        assert.equal(result.status,200);
+        const {payload}=calls.at(-1);
+        assert.equal(payload.model,target.name);
+        assert.equal(payload.tool_choice,'required');
+        assert.equal(payload.thinking_budget,target===roomy?128:undefined);
+        assert.equal(payload.reasoning?.budget_tokens,undefined);
+    }
+});
+
+test('Agent 切档以生成结果为准，校验错误状态与用量相互独立',async t=>{
+    const {gateway}=require('./reply-events.json');
+    const {b,calls,chat}=await local(t,({messages},res)=>{
+        const row=gateway[Number(messages[0].content)];
+        res.writeHead(200,{'Content-Type':row.mime || (row.stream?'text/event-stream':'application/json')});
+        res.end(row.body.padEnd(row.bytes));
+    });
+    const item=b.s.selected;
+    item.reasoningLevels=['low','high'];
+    b.invalidateCatalog();
+    await b.invoke('unifiedAccess',true);
+    await b.invoke('oneShare',true);
+    const token=b.shareKey(true);
+    for (const mode of ['lan','Glimmer One',item.name]) {
+        for (const [i,row] of gateway.entries()) {
+            await b.invoke('reasoningEffort',{id:item.id,value:'high'});
+            const before=(await b.usageReport(false)).periods[2].total;
+            const fields={messages:[{role:'user',content:String(i)}],reasoning_effort:'low',stream:!!row.stream};
+            if ('include' in row) fields.stream_options={include_usage:row.include};
+            const result=await (mode==='lan'?chat({model:'Glimmer One',...fields},{token}):localPost(b.s.endpoint,mode,fields));
+            const text=await result.text(),label=mode+' #'+i;
+            assert.equal(calls.at(-1).payload.reasoning_effort,'low',label);
+            assert.equal(result.status,row.status,label);
+            if (row.status>=400 || row.error) assert.match(text,/error/,label);
+            if (mode!==item.name) assert.doesNotMatch(text,/private-path/,label);
+            assert.equal(b.snapshot().reasoningEffort,row.accept?'low':'high',label);
+            const after=(await b.usageReport(false)).periods[2].total;
+            assert.equal(after.calls,before.calls+Number(!!row.meter),label);
+            for (const field of row.keep ?? []) assert(text.includes(field),label+' lost '+field);
+            if (row.counts) {
+                const diff=key=>(after[key] ?? 0)-(before[key] ?? 0);
+                assert.deepEqual(['input','output','cache'].map(diff),row.counts,label);
+                assert.equal(diff('unassigned'),0,label);
+            }
+            if (row.protocolError) {
+                assert.match(text,/"error":/,label);
+                assert.doesNotMatch(text,/private-path|\[DONE\]/,label);
+            }
+            if ('include' in row) {
+                for (const field of ['prompt_tokens','total_completion_time_sec']) assert.equal(text.includes(field),row.include,label);
+                assert.match(text,/"ok"[\s\S]*\[DONE\]/,label);
+                assert.equal(after.timedTokens-before.timedTokens,10,label);
+                assert.equal(after.seconds-before.seconds,0.5,label);
+            }
+        }
+    }
 });
 
 test('Agent 切档仅在引擎接受后记住，不能被失败请求、迟到响应和旧模型覆盖',async t=>{

@@ -78,7 +78,11 @@ import AppKit
         let photo=LocalModel(backend:.image,name:"Brush Image",path:"photo",capabilities:["文生图"])
         let edit=LocalModel(backend:.image,name:"Edit",capabilities:["图像编辑"])
         let video=LocalModel(backend:.image,name:"Movie",capabilities:["文生视频"],imagePipeline:"ltx-mlx")
-        let models=[chat,paint,photo,edit,video]+["/private/a","__proto__","{env:SECRET}"].map{
+        let folders=["Qwen-Image-Turbo (1)","owner/Qwen-Image [8bit]","[8bit] Qwen-Image"].map{
+            LocalModel(backend:.image,name:$0,path:$0,capabilities:["文生图"])
+        }
+        let models=[chat,paint,photo,edit,video]+folders+["/private/a","__proto__","{env:SECRET}",
+            "C:/private/model (1)","model [8bit] {env:SECRET}","x({file:private})","ip:secret@host (1)"].map{
             LocalModel(backend:.image,name:$0,capabilities:["文生图"])
         }
         for current in [paint,photo] {
@@ -88,12 +92,12 @@ import AppKit
             let config=OpenCodeDiscovery.config(port:11434,models:rows)
             let provider=(config["providers"] as! [String:Object])["glimmer-mac"]!
             let entries=provider["models"] as! [String:Object]
-            precondition(entries.count==3 && entries[chat.name]==nil && entries["Glimmer One Image"]?["body"]==nil)
-            for (key,item) in [("Brush Image 2",paint),("Brush Image",photo)] {
+            precondition(entries.count==3+folders.count && entries[chat.name]==nil && entries["Glimmer One Image"]?["body"]==nil)
+            for (key,item) in [("Brush Image 2",paint),("Brush Image",photo)]+folders.map({($0.name,$0)}) {
                 let entry=entries[key]!,hint=entry["body"] as! Object
                 precondition(entry["modelID"] as? String==LANAccess.alias && hint["image_model"] as? String==item.name)
                 let inputs=(entry["capabilities"] as? Object)?["input"] as? [String]
-                precondition(inputs==(item.id==photo.id ? ["text"]:["text","image"]))
+                precondition(inputs==(item.id==paint.id ? ["text","image"]:["text"]))
                 let target=try routing.target(LANAccess.alias,route:ImageOptions.generate,body:hint)
                 precondition(target.id==item.id)
             }
@@ -119,6 +123,29 @@ import AppKit
             defer {prefs.removeObject(forKey:thinker.effortKey)}
             let effort=thinker.reasoningPolicy(prefs)
             precondition(effort.choice=="high" && text.reasoningPolicy(prefs).choice=="auto")
+            var worker=text
+            worker.reasoningLevels=[]
+            var toolBody:Object=["model":one,"messages":[["role":"user","content":"Hi"]],"tool_choice":"required","max_tokens":32,
+                "reasoning_effort":"low","thinking_budget":8,
+                "chat_template_kwargs":["reasoning_effort":"low","enable_thinking":true,"other":1] as Object]
+            let toolTarget=try routing([thinker,worker]).target(one,route:chat,body:toolBody)
+            precondition(toolTarget.id==worker.id)
+            let unsupported=toolTarget.reasoningPolicy(prefs)
+            precondition(unsupported.apply(to:&toolBody,route:chat,one:true)==nil)
+            precondition(toolBody.count==5 && toolBody["tool_choice"] as? String=="required" && toolBody["max_tokens"] as? Int==32)
+            precondition(toolBody["chat_template_kwargs"] as? [String:Int]==["other":1])
+            let requests:[(String,Object)]=[("/v1/responses",["reasoning":["effort":"low"]]),("/api/chat",["think":"low"]),
+                ("/api/generate",["think":true]),(chat,["reasoning_effort":"low","enable_thinking":true,
+                    "thinking":["type":"enabled"],"chat_template_kwargs":["reasoning_effort":"low"]])]
+            for (route,fields) in requests {
+                var input=fields
+                unsupported.apply(to:&input,route:route)
+                precondition(NSDictionary(dictionary:input).isEqual(to:fields))
+                text.reasoningPolicy(prefs).apply(to:&input,route:route,one:true)
+                precondition(NSDictionary(dictionary:input).isEqual(to:fields))
+                unsupported.apply(to:&input,route:route,one:true)
+                precondition(input.isEmpty)
+            }
             let original=prefs.string(forKey:"reasoningEffort")
             defer {prefs.set(original,forKey:"reasoningEffort")}
             prefs.set("high",forKey:"reasoningEffort")
@@ -204,6 +231,17 @@ import AppKit
             precondition(mixed.compactMap{$0["reasoning_levels"] as? [String]}==[["high"],["low","high"],["medium","high","xhigh"]])
             precondition(mixed[0]["reasoning_effort"]==nil)
             precondition(routing([second,thinker]).listing([one])[0]["reasoning_levels"] as? [String]==["high"])
+            second.reasoningLevels=["low","high"]
+            for selected in [editor,text] {
+                let rows=routing([selected,second,thinker]).listing([one,second.name,thinker.name],local:true)
+                precondition(rows[0]["reasoning_levels"] as? [String]==["low","high"])
+                precondition(rows[0]["reasoning_effort"]==nil)
+                precondition(rows[1]["reasoning_effort"] as? String=="high" && rows[2]["reasoning_effort"] as? String=="low")
+            }
+            precondition(routing([thinker,second]).listing([one],local:true)[0]["reasoning_effort"] as? String=="low")
+            prefs.set("low",forKey:second.effortKey)
+            precondition(routing([editor,second,thinker]).listing([one],local:true)[0]["reasoning_effort"] as? String=="low")
+            prefs.removeObject(forKey:second.effortKey)
             second.reasoningLevels=["medium","xhigh"]
             let disjoint=routing([thinker,second]).listing([one],local:true)
             precondition(disjoint[0]["reasoning_effort"]==nil)
@@ -293,6 +331,10 @@ import AppKit
         let spaced=LocalModel(backend:.compatible,name:"org/Qwen4 35B-A3B:4bit")
         let grouped=routing([spaced,editor])
         let snippet=grouped.agentConnectionText(port:11744)!
+        precondition(snippet.contains("Responses") && snippet.contains("不传 text_model"))
+        let namedResponse=try grouped.target(spaced.name,route:"/v1/responses",body:["model":spaced.name,"input":"Hi"])
+        precondition(namedResponse.id==spaced.id)
+        precondition((try? grouped.target(one,route:"/v1/responses",body:["model":one,"text_model":spaced.name,"input":"Hi"]))==nil)
         for field in ["glimmer-mac","Glimmer · Mac","Glimmer One","context_length","group_id","写入并验证配置","保留其他服务","text_model","/v1/opencode.json"] {
             precondition(snippet.contains(field),field)
         }

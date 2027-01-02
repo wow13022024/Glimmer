@@ -47,7 +47,8 @@ final class ServiceChats {
 
 // Keep the persisted catalog independent of per-model preferences and UI state.
 final class ModelLibrary {
-    static let version=14
+    // Older service snapshots omitted task and pipeline tags. Recheck anonymous aliases once.
+    static let version=15
     private let defaults:UserDefaults
     private(set) var hasCatalog=false
     private var upgrading=false
@@ -79,7 +80,11 @@ final class ModelLibrary {
 
     private static func restoredModel(_ cached:LocalModel)->LocalModel? {
         var model=cached
-        if model.backend == .gguf,let title=model.modelName,Catalog.nonChatName(title) {return nil}
+        if model.backend == .gguf || model.usesServiceChats || model.backend == .external || model.backend == .ollama {
+            let chat=model.backend != .gguf && model.capabilities?.contains("文本")==true
+            let names=[model.name,model.modelName,model.backend == .gguf ? model.path:nil]
+            if names.compactMap({$0}).contains(where:{Catalog.nonChatName($0,hasChat:chat)}) {return nil}
+        }
         if let title=model.modelName,ModelRules.isEngineName(title) {model.modelName=nil}
         if model.backend == .compatible,ModelRules.isEngineName(model.name),Catalog.modelLabel(model.modelName)==nil {return nil}
         if model.backend == .studio || model.backend == .external,model.size<=0,ModelRules.isEngineName(model.name) {return nil}

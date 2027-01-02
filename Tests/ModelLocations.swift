@@ -169,6 +169,9 @@ func checkModelLocations() throws {
         try write(tags.appendingPathComponent("vision\(i)"),
                   #"{"config":{"digest":"sha256:\#(config)"},"layers":[{"mediaType":"application/vnd.ollama.image.model","size":\#(bytes),"digest":"sha256:\#(hash)"}]}"#)
     }
+    let auxiliary=tags.deletingLastPathComponent().appendingPathComponent("mmproj-F16.gguf")
+    try write(auxiliary.appendingPathComponent("latest"),
+              #"{"config":{"digest":"sha256:\#(config)"},"layers":[{"mediaType":"application/vnd.ollama.image.model","size":\#(shared.utf8.count),"digest":"sha256:\#(hash)"}]}"#)
     let aliases=manual(ollama)
     precondition(aliases.count==9 && Set(aliases.map(\.id)).count==9)
     precondition(aliases.allSatisfy{$0.maxContext==96})
@@ -179,6 +182,7 @@ func checkModelLocations() throws {
     try write(weight,String(repeating:"X",count:shared.utf8.count))
     precondition(cached.verifiedRepository()==nil && !scan().contains{$0.backend == .ollama})
     try fm.removeItem(at:tags)
+    try fm.removeItem(at:auxiliary)
     try write(weight,shared)
     try fm.removeItem(at:db)
     try write(db.deletingLastPathComponent().appendingPathComponent("config.json"),#"{"settings":{"Models":"\#(ollama.path)"}}"#)

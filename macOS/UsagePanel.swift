@@ -199,6 +199,8 @@ struct UsagePanel:View {
                         }
                         spacedText((pictures ? mediaUnit:"Token")+" / s").centeredText(.glimmer(11),lift:0.5).foregroundStyle(.secondary).fixedSize()
                     }
+                    // Reserve the same line box when the speed is a dash instead of a number.
+                    .frame(height:19)
                     .accessibilityElement(children:.ignore).accessibilityLabel("平均生成速度")
                     .accessibilityValue(speed.map{(estimated ? "约每秒 ":"每秒 ")+$0+(pictures ? mediaSuffix:" Token")} ?? "暂无数据")
                 }

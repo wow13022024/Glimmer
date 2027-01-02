@@ -367,7 +367,7 @@ private final class Client {
         let owner:((LocalModel)->Bool)?
         let defaults:[String]
         var limit:Int?
-        let reasoning:Bool
+        let reasoning:Bool?
     }
     let id=UUID()
     let socket: LANSocket
@@ -460,6 +460,7 @@ private struct LocalAPI {
         body["model"]=model
         if route=="/api/show" {body["name"]=model}
         meter.streaming = !route.hasPrefix("/api/") && body["stream"] as? Bool == true
+        meter.native=(route=="/api/chat" || route=="/api/generate") && body["stream"] as? Bool != false
         meter.responses = route=="/v1/responses"
         if route.hasPrefix("/api/") {
             body["keep_alive"]=nil // ownership stays with the launcher
@@ -674,7 +675,8 @@ private struct ChatHeader {
         let intent=LocalRouting.reasoningRequest(obj)
         if one {
             clean["text_model"]=obj["text_model"]
-            if intent.enabled {clean["think"]=true}
+            // Preserve the routing preference when a validated budget is parsed again after queuing.
+            if intent.enabled || intent.budget>0 {clean["think"]=intent.enabled}
         }
         if let format=obj["response_format"],!(format is NSNull) {
             clean["response_format"]=try responseFormat(format)
@@ -710,7 +712,7 @@ private struct ChatHeader {
         if let effort=intent.effort ?? obj["reasoning_effort"] as? String ?? (obj["reasoning"] as? Object)?["effort"] as? String {
             clean["reasoning_effort"]=effort
         }
-        for key in ReasoningPolicy.budgetKeys {clean[key]=ReasoningPolicy.budget(obj[key])}
+        clean.merge(intent.budgetFields){_,value in value}
         if let tools = obj["tools"], !(tools is NSNull) {
             guard let functions = tools as? [JSON], functions.count <= 256 else { throw Rejection.bad }
             clean["tools"] = try functions.map { try function($0) }
@@ -1253,7 +1255,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
                     let defaults=header.isImage ? ["size","steps","strength","seconds"].filter{object[$0]==nil}:[]
                     c.admission=Client.Admission(revision:routing.revision,hint:hint,owner:owner?.matches,defaults:defaults,
                         limit:header.isImage ? nil:routing.contextLimit(target),
-                        reasoning:local==nil && !header.isImage && object["think"] as? Bool==true)
+                        reasoning:local==nil && !header.isImage ? object["think"] as? Bool:nil)
                 }
             }
             object["text_model"]=nil
@@ -1367,7 +1369,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         for key in admission.defaults {body[key]=nil}
         body["model"]=LANAccess.alias
         body[header.selector]=admission.hint
-        if admission.reasoning {body["think"]=true}
+        if let reasoning=admission.reasoning {body["think"]=reasoning}
         let target=try routing.target(LANAccess.alias,route:header.route,body:body,excluding:retry ? original.id:nil,
                                       owner:admission.owner,queued:queued)
         if target.id != original.id {
@@ -1468,14 +1470,14 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             c.record={ [record=routing.record] count in record(count,target)}
         }
         let effort=destination.effort
-        if effort.enabled || destination.model != (c.target?.name ?? initial.model),let data=c.body {
+        if effort.enabled || (c.requestedOne && effort.unsupported) || destination.model != (c.target?.name ?? initial.model),let data=c.body {
             guard var payload=(try? JSONSerialization.jsonObject(with:data)) as? Object else{reject(c,.bad);return}
             // Loading or waking may replace cached levels with an engine-provided scale.
             if c.requestedOne,!ReasoningPolicy.accepts(ReasoningPolicy.requested(payload),levels:effort.levels) {
                 reject(c,.effort);return
             }
             payload["model"]=destination.model
-            if let level=effort.apply(to:&payload,route:route),c.mayWake,let accept=destination.acceptEffort {
+            if let level=effort.apply(to:&payload,route:route,one:c.requestedOne),c.mayWake,let accept=destination.acceptEffort {
                 let sentAt=ContinuousClock.now
                 c.confirmEffort={Task { @MainActor in accept(level,sentAt) }}
             }
@@ -1546,7 +1548,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     private func flush(_ c: Client) {
         guard clients[c.socket.fd] === c else { return }
-        let textLimit=c.meter.acceptsContext && c.meter.continuation != nil ? ReplyMeter.generateLimit+16_384:4_194_304
+        // Leave space for the HTTP header when flushing a full validated document.
+        let textLimit=(c.meter.acceptsContext && c.meter.continuation != nil ? ReplyMeter.generateLimit:ReplyMeter.jsonLimit)+16_384
         if c.output.count > (c.isImage ? c.responseLimit+16_384:textLimit) { drop(c); return }
         while !c.output.isEmpty {
             let n = c.output.withUnsafeBytes { send(c.socket.fd, $0.baseAddress, $0.count, 0) }
@@ -1581,6 +1584,8 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
 
     private func record(_ count:UsageCount,for c:Client) {
         c.countable=false
+        if c.meter.acceptsEffort(count) {c.confirmEffort?()}
+        c.confirmEffort=nil
         if let target=c.target,let route=c.header?.route,c.meter.continuation != nil || !c.meter.outputItems.isEmpty {
             let owner=Owner(target)
             if let key=c.meter.continuation {references.remember(route=="/api/generate" ? .tokens(key):.response(key),owner:owner)}
@@ -1602,16 +1607,30 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         let requestedStream=c.meter.streaming
         let ndjson=local != nil && response.mimeType=="application/x-ndjson"
         c.meter.streaming=ndjson || response.mimeType == "text/event-stream"
-        c.meter.native=ndjson || (!c.meter.streaming && (c.header?.route=="/api/chat" || c.header?.route=="/api/generate"))
+        c.meter.native=ndjson || (!c.meter.streaming && c.meter.native)
         c.countable=status==200 && c.header?.generation==true
-        if c.countable {c.confirmEffort?()}
-        c.confirmEffort=nil
+        c.meter.validateJSON=c.countable && !c.isImage && !c.meter.native && !c.meter.streaming
         if !c.countable || ndjson {c.meter.chatChoices=nil}
         // Some OpenAI-compatible engines return SSE with a missing or JSON content type.
         if c.isImage || (requestedStream && !c.meter.streaming && c.countable) {completionHandler(.allow);return}
         begin(c,status,ndjson ? "application/x-ndjson" : c.meter.streaming ? "text/event-stream" : "application/json")
         completionHandler(.allow)
         if c.meter.streaming || !c.countable {flush(c)}
+    }
+
+    // nil means an initial BOM or field name may still be split across reads.
+    private static func streamPrefix(_ data:Data)->Bool? {
+        let bom=ReplyMeter.utf8BOM
+        if data.count<bom.count && bom.starts(with:data) {return nil}
+        let text=data.dropFirst(data.starts(with:bom) ? bom.count:0).drop(while:{$0==9 || $0==10 || $0==13 || $0==32})
+        if text.first==58 {return true}
+        for name in ["data","event","id","retry"] {
+            if name.utf8.starts(with:text) {return nil}
+            if text.starts(with:name.utf8),let separator=text.dropFirst(name.utf8.count).first {
+                return separator==58 || separator==10 || separator==13
+            }
+        }
+        return false
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1625,11 +1644,9 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         if !c.responding {
             // Probe a bounded prefix without buffering the first generation.
             let prefix=c.input+data.prefix(512-c.input.count)
-            let bom=ReplyMeter.utf8BOM
-            if prefix.count<bom.count && bom.starts(with:prefix) {c.input=prefix;return}
-            let first=prefix.dropFirst(prefix.starts(with:bom) ? bom.count:0).first{!($0==9 || $0==10 || $0==13 || $0==32)}
-            if first==nil && prefix.count<512 {c.input=prefix;return}
-            c.meter.streaming=first.map{"deir:".utf8.contains($0)} ?? false
+            let stream=Self.streamPrefix(prefix)
+            if stream==nil && prefix.count<512 {c.input=prefix;return}
+            c.meter.streaming=stream ?? false
             begin(c,200,c.meter.streaming ? "text/event-stream":"application/json")
             if !c.input.isEmpty {
                 c.output.append(c.meter.receive(c.input))
@@ -1637,6 +1654,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
             }
         }
         let output=c.meter.receive(data)
+        if c.meter.invalidDocument && !c.sentResponse {reject(c,.backend);return}
         c.output.append(output)
         if c.meter.holdingJSON || (!c.sentResponse && !c.meter.streaming && output.isEmpty && !c.meter.streamEnded) {return}
         // Clients may disconnect at [DONE] before URLSession sees HTTP EOF.
@@ -1665,6 +1683,7 @@ private final class LANRelay: NSObject, URLSessionDataDelegate, @unchecked Senda
         }
         if !c.responding { reject(c, .backend); return }
         let result=c.meter.finish()
+        if c.meter.invalidDocument && !c.sentResponse {reject(c,.backend);return}
         if c.meter.emptyLimit {begin(c,422,"application/json")}
         c.output.append(result.tail)
         if c.countable,let count=result.usage {record(count,for:c)}

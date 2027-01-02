@@ -220,6 +220,48 @@ class Validation(unittest.TestCase):
                          {"prompt_tokens": 56, "estimated": False})
         self.assertEqual(engine.token_usage(None, 8, 0), {"prompt_tokens": 8, "estimated": False})
 
+    def test_media_usage_samples(self):
+        # Pipelines send one usage object, without the desktop meters' stream or native timing fields.
+        samples = json.loads(Path(__file__).with_name("media-usage.json").read_text("utf-8"))
+        for name, frames, expected in samples:
+            if len(frames) != 1 or set(frames[0]) != {"usage"}:
+                continue
+            with self.subTest(name=name):
+                want = {key.replace("input_", "prompt_").replace("output_", "completion_"): value
+                        for key, value in expected.items()}
+                if "prompt_tokens" in want and "completion_tokens" in want:
+                    want.setdefault("total_tokens", want["prompt_tokens"] + want["completion_tokens"])
+                actual = engine.token_usage(frames[0]["usage"], None, 0)
+                self.assertEqual(actual, dict(want, estimated=False))
+                for key, value in actual.items():
+                    if key.endswith("_tokens"):
+                        self.assertIs(type(value), int)
+                if "prompt_tokens_details" in actual:
+                    self.assertIs(type(actual["prompt_tokens_details"]["cached_tokens"]), int)
+
+    def test_media_usage_zero_and_fallback(self):
+        zero = {"prompt_tokens_details": {"text_tokens": 0}, "input_tokens_details": {"text_tokens": 12},
+                "output_tokens_details": {"image_tokens": 0, "reasoning_tokens": 9}}
+        self.assertEqual(engine.token_usage(zero, 10, 1024, estimated=True),
+                         dict(prompt_tokens=0, completion_tokens=0, total_tokens=0, estimated=False))
+        for detail in [{}, {"reasoning_tokens": 5}, {"image_tokens": False}, {"image_tokens": -1},
+                       {"image_tokens": 2.5}, {"image_tokens": float("nan")}, {"image_tokens": float("inf")},
+                       {"image_tokens": 2147483648.0}]:
+            self.assertEqual(engine.token_usage({"output_tokens_details": detail}, 10, 1024, estimated=True),
+                             dict(prompt_tokens=10, completion_tokens=1024, total_tokens=1034, estimated=True))
+
+    def test_media_usage_cache(self):
+        pair = {"prompt_cache_hit_tokens": 27, "prompt_cache_miss_tokens": 73}
+        expected = dict(prompt_tokens=100, prompt_tokens_details={"cached_tokens": 27}, estimated=False)
+        for report in [pair, dict(pair, input_tokens=100), {"input_tokens": 100, "prompt_cache_hit_tokens": 27}]:
+            self.assertEqual(engine.token_usage(report, 10, 1024, estimated=True), expected)
+        self.assertEqual(engine.token_usage(dict(pair, input_tokens=90), 10, 1024),
+                         dict(prompt_tokens=90, estimated=False))
+        explicit = dict(pair, input_tokens=100, input_tokens_details={"cached_tokens": 0})
+        self.assertEqual(engine.token_usage(explicit, 10, 1024), dict(expected, prompt_tokens_details={"cached_tokens": 0}))
+        self.assertEqual(engine.token_usage(dict(pair, total_tokens=90), 10, 1024),
+                         dict(total_tokens=90, estimated=False))
+
     def test_input(self):
         img = fixture()
         req, data = engine.parameters(json.dumps(dict(REQUEST, image=b64(img))), MODEL, True)

@@ -19,11 +19,13 @@
     "muse-glimmer": "muse-glimmer-1.5", "pixtral": "pixtral"
   },
   "engineTasks": ["engine", "runtime", "provider", "server", "backend", "runner", "engine-server", "inference-engine"],
+  "ggufAuxiliaryPattern": "(?:^|[/\\\\_. -])(?:(?:mmproj|dflash2[-_. ]draft)[^/\\\\]*|(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q[0-9][a-z0-9_]*))?(?:-[0-9]{5}-of-[0-9]{5})?)[.]gguf$",
   "nonChatTasks": [
     "embedding", "embeddings", "text-embedding", "text-embeddings", "feature-extraction", "decision",
     "sentence-similarity", "text-classification", "token-classification", "zero-shot-classification",
     "rerank", "reranker", "reranking", "tts", "asr", "speech-to-text", "automatic-speech-recognition",
-    "text-to-speech", "text-to-image", "image-generation", "image-edit", "image-editing", "transcription",
+    "text-to-speech", "text-to-audio", "speech-synthesis", "audio-generation",
+    "text-to-image", "image-generation", "image-edit", "image-editing", "transcription",
     "text-to-video", "image-to-video", "video-generation", "image-to-image"
   ],
   "nonChatNames": [
@@ -34,7 +36,7 @@
     "gte[-_](?:small|base|large|multilingual|qwen2|modernbert)",
     "all[-_](?:minilm|mpnet[-_]base)", "ms[-_]marco[-_]minilm",
     "(?:(?:faster|distil)[-_])?whisper[-_](?:tiny|base|small|medium|large|turbo|1)",
-    "qwen3[-_]asr"
+    "qwen3[-_](?:asr|tts)", "kokoro[-_]82m", "parler[-_]tts"
   ],
   "chatHints": ["text", "chat", "completion", "chat-completion", "chat-completions", "text-generation"],
   "videoSizes": [
@@ -119,9 +121,9 @@
     "w4a16[-_](?:nv|mx)fp4",
     "fp8[-_](?:dynamic|block)",
     "int[48][-_]a?sym",
-    "b?float16|float32|[2-8]bits",
-    "(?:int[234568]|nf4|fp4|w[248]a(?:16|8|4)|[2-8][-_ ]?bit|(?<![0-9][.])[1-8](?:[.][0-9]+)?bpw(?:[-_]h[2-8])?)[-_ ](?:awq|gptq|exl2|hqq|bnb)",
-    "(?:ud[-_])?[2-8][- _]?bit(?:[-_](?:g(?:32|64|128|256)|(?:32|64|128|256)g))?",
+    "b?float16|float32|(?<![0-9][.])(?:[2-8]bits|[1-8][.][0-9]+[-_ ]?bits?)",
+    "(?:int[234568]|nf4|fp4|w[248]a(?:16|8|4)|(?<![0-9][.])[2-8][-_ ]?bit|(?<![0-9][.])[1-8](?:[.][0-9]+)?bpw(?:[-_]h[2-8])?)[-_ ](?:awq|gptq|exl2|hqq|bnb)",
+    "(?:ud[-_])?(?<![0-9][.])[2-8][- _]?bit(?:[-_](?:g(?:32|64|128|256)|(?:32|64|128|256)g))?",
     "nvfp4|mxfp[48]|bf16|fp?(?:16|32|8(?:[-_]e(?:4m3|5m2)(?:fnuz|fn|uz)?)?)|fp4",
     "(?:awq|gptq|exl2|hqq|bnb)(?:[-_ ](?:int[234568]|nf4|fp4|w[248]a(?:16|8|4)|[2-8][-_ ]?bit|(?<![0-9][.])[1-8](?:[.][0-9]+)?bpw(?:[-_]h[2-8])?))?(?:[-_](?:g(?:32|64|128|256)|(?:32|64|128|256)g))?",
     "int[234568]|nf4|w[248]a(?:16|8|4)|(?<![0-9][.])[1-8](?:[.][0-9]+)?bpw(?:[-_]h[2-8])?"
@@ -157,6 +159,7 @@
     "refact", "rwkv6", "rwkv6qwen2", "rwkv7", "seed_oss", "smallthinker", "smollm3", "stablelm",
     "starcoder", "starcoder2", "step35", "xing4_0", "xverse", "zaya1"
   ],
+  "nonTextContextPrefixes": ["vision", "image", "video", "audio", "speech", "clip", "talker"],
   "contextFields": [
     "max_position_embeddings", "max_seq_len", "max_sequence_length", "max_context_length",
     "n_positions", "meta.n_ctx_train", "context_length", "max_model_len"

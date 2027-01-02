@@ -133,6 +133,56 @@ test('引擎名不是模型，真实模型保留服务 ID，已验证的本地�
             {key:'runtime',type:'llm',task:'runtime'}]}).map(m=>m.name).sort(),['MLX','Ollama']);
 });
 
+test('兼容服务纯目录识别不需要连接真实引擎',()=>{
+    const {combine}=require('../Windows/service-catalog.cjs');
+    const {services}=require('./model-capabilities.json');
+    const models=services.map(([id,info])=>({id,servicePort:14791,...info}));
+    assert.deepEqual(combine([],null,null,{models}).map(m=>m.name).sort(),
+        services.filter(row=>row[2]).map(row=>row[0]).sort());
+});
+
+test('三种服务使用同一份准入样本，Agent 只收到有效的原始模型 ID',()=>{
+    const {combine,ollamaCompletion}=require('../Windows/service-catalog.cjs');
+    const {localCatalog,alias}=require('../Windows/model-routing.cjs');
+    const {catalogAdmission}=require('./model-capabilities.json');
+    const expected=catalogAdmission.filter(row=>row[2]).map(row=>row[0]).sort();
+    for (const [i,field] of ['name','key','id'].entries()) {
+        const args=[null,null,null];
+        args[i]={models:catalogAdmission.map(([id,info])=>({[field]:id,size:512,size_bytes:512,servicePort:14217,type:'llm',...info}))};
+        const models=combine([],...args);
+        assert.deepEqual(models.map(m=>m.name).sort(),expected,field);
+        const rows=localCatalog({models,selected:models[0],one:true,ready:true,recent:[]},false,undefined,{agent:true});
+        assert.deepEqual(rows.map(row=>row.id).sort(),[alias,...expected].sort(),field);
+    }
+    assert(ollamaCompletion({},false));
+    assert(!ollamaCompletion({capabilities:['embedding']},false));
+});
+
+test('恢复旧目录时立即移除辅助权重和纯语音记录，保留多模态对话及手动端口',t=>{
+    const {Backend}=require('../Windows/backend.cjs');
+    const {entry,API}=require('../Windows/model-metadata.cjs');
+    const {apiID}=require('../Windows/service-catalog.cjs');
+    const home=fixture(t);
+    function cached(name,port,capabilities=[]) {
+        const m={...entry(API,name),servicePort:port,capabilities};
+        m.id=apiID(m);
+        return m;
+    }
+    const bad=cached('mmproj-BF16.gguf',14911,['文本']);
+    const main=cached('Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf',14912);
+    const hybrid=cached('Qwen3-TTS-Chat',14912,['文本','音频']);
+    const tagged=cached('mmproj-F16.gguf:latest',14911,['文本']);
+    const disk=entry('Ollama','Qwen4-DFlash2-draft-Q8_0.gguf:Q8_0',home,512);
+    const custom=cached('mmproj-F16.gguf@my-chat',14912,['文本']);
+    const catalog=[bad,tagged,disk,cached('Qwen3-TTS-12Hz-1.7B-Base',14911),main,hybrid,custom];
+    fs.writeFileSync(path.join(home,'local-models.json'),JSON.stringify({catalog,catalogVersion:12,lastId:bad.id}));
+    const app=new Backend({home,env:{},dataDir:home,resourcesDir:home});
+    t.after(()=>app.invoke('quit'));
+    assert.deepEqual(app.s.models.map(m=>m.name),[main.name,hybrid.name,custom.name]);
+    assert.deepEqual([...app.apiPorts],[14911,14912]);
+    assert.equal(app.s.catalogReady,false);
+});
+
 test('别名和基础模型仅在同一端口解析，模型继承可用的同名记录',()=>{
     const {combine}=require('../Windows/service-catalog.cjs');
     const models=combine([],null,null,{models:[

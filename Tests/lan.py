@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+GATEWAY = json.loads((ROOT / 'Tests/reply-events.json').read_text())['gateway']
 
 
 class Backend(BaseHTTPRequestHandler):
@@ -98,6 +99,34 @@ class Backend(BaseHTTPRequestHandler):
         if 'text_model' in data:
             self.server.failures.append('routing hint forwarded to backend')
         prompt = data['messages'][-1]['content']
+        if isinstance(prompt, str) and prompt.startswith('budget-'):
+            _, field, mode = prompt.split('-')
+            target, budget = ('fixture-a', 4096) if field == 'thinking' else ('roomy', 16384)
+            obj = data.get(field, {})
+            if (data.get('model') != target or obj.get('budget_tokens') != budget
+                    or (mode == 'shared' and 'ignored' in obj)):
+                self.server.failures.append('incorrect routing or budget filtering for ' + prompt)
+            return self.reply({'choices': [{'message': {'content': 'ok'}}]})
+        if prompt in ('intent-worker', 'intent-roomy'):
+            expected = prompt[7:]
+            if (data.get('model') != expected or data.get('tool_choice') != 'required'
+                    or data.get('thinking_budget') != (128 if expected == 'roomy' else None)
+                    or 'budget_tokens' in data.get('reasoning', {})):
+                self.server.failures.append('incorrect thinking intent for ' + prompt)
+            return self.reply({'choices': [{'message': {'content': 'ok'}}]})
+        if prompt == 'worker-request':
+            if data.get('model') != 'worker' or data.get('tool_choice') != 'required' or 'reasoning_effort' in data:
+                self.server.failures.append('One forwarded an unsupported effort or lost the required tool choice')
+            return self.reply({'choices': [{'message': {'content': 'ok'}}]})
+        if isinstance(prompt, str) and prompt.startswith('gateway-'):
+            case = GATEWAY[int(prompt.split('-')[1])]
+            if data.get('reasoning_effort') != 'low' or data.get('model') != 'fixture-a':
+                self.server.failures.append('gateway effort or model mismatch')
+            self.send_response(200)
+            self.send_header('Content-Type', case.get('mime') or ('text/event-stream' if case.get('stream') else 'application/json'))
+            self.end_headers()
+            self.wfile.write(case['body'].encode().ljust(case.get('bytes', 0)))
+            return
         if isinstance(prompt, list) and prompt[0].get('type') == 'input_audio':
             if (len(prompt) != 2 or set(prompt[0]['input_audio']) != {'format', 'data'} or
                     set(prompt[1]['video_url']) != {'url'} or data.get('reasoning_effort') != 'xhigh' or

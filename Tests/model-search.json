@@ -12,7 +12,7 @@
     "FP8_DYNAMIC", "INT4_SYM", "INT4_ASYM", "INT8_SYM", "INT8_ASYM", "EXL2_1.5BPW", "EXL2_4.0BPW_H6", "4BIT_G64", "GPTQ_INT4_128G", "AWQ_4BIT_G128", "W4A16_NVFP4", "W4A16_MXFP4", "1.58BPW", "FP8_E5M2FNUZ", "BNB_FP4", "FP8_BLOCK",
     "AWQ", "AWQ_INT4", "W4A16", "W8A8", "GPTQ_4BIT", "BNB_NF4", "EXL2_4.5BPW",
     "FP8_E4M3FN", "NF4", "UD-Q4_K_XL", "GSQ-RCO-IQ2_CH", "UD-IQ1_S", "UD-3BIT",
-    "3BIT", "4BIT", "5BIT", "6BIT", "8BIT", "MXFP8", "HQQ_3BIT", "FP32", "FP16", "INT4", "INT8", "TQ2_0"
+    "3BIT", "4BIT", "5BIT", "6BIT", "8BIT", "MXFP8", "HQQ_3BIT", "FP32", "FP16", "INT4", "INT8", "TQ2_0", "3.5BIT", "1.58BIT"
   ],
   "queries": [
     ["qwen4 去审查", [0]],
@@ -41,10 +41,12 @@
     ["  ", [0, 1, 2, 3, 4]]
   ],
   "aliases": ["GPTQ-Int4","AWQ-4bit","AWQ-8bit","IQ4_XS","INT4_SYM","GPTQ_INT4_128G","4BIT_G64","W4A16_NVFP4","BNB_NF4","FP8_DYNAMIC",
-    "NVFP4","MXFP4","FP8","MXFP8","FP8_E4M3FN","W4A16_MXFP4","W8A8","4.5BPW","BF16"],
+    "NVFP4","MXFP4","FP8","MXFP8","FP8_E4M3FN","W4A16_MXFP4","W8A8","4.5BPW","BF16",
+    "3.5bit","4.5-bit","5bit","12.5bit","4.0 bits"],
   "aliasQueries": [
     ["4 bit", [0,1,4,5,6,7,8,10,11,15]], ["NVFP4", [7,10]], ["GPTQ 4bit",[0,5]],
-    ["８ｂｉｔ", [2,9,12,13,14,16]], ["4bit NVFP4", [7,10]], ["MXFP4 8bit", []], ["Q4_XS", []], ["IQ4_XS", [3]]
+    ["８ｂｉｔ", [2,9,12,13,14,16]], ["4bit NVFP4", [7,10]], ["MXFP4 8bit", []], ["Q4_XS", []], ["IQ4_XS", [3]],
+    ["5bit", [21]], ["3.5 bit", [19]], ["4.5BIT", [20]], ["4.0 bits", [23]], ["2.5bit", []]
   ],
   "names": [
     "qwen4-35b-a3b-abliterated-ud-q4-k-xl",

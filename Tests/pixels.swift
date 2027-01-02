@@ -189,8 +189,18 @@ func checkCenter(_ image:NSBitmapImageRep,_ name:String,_ columns:Range<Int>,cen
     precondition(!ink.isNull && abs(dy)<=1/CGFloat(scale))
 }
 // Compare the visible strokes, including the leading bearing of the digit 1.
+var headlineBaseline:Int?
 for name in ["Empty","Estimated","Exact"] {
     let image=pixels("HaloSpeed"+name)
+    // The three fixtures all format as 0.00 M, with either a dash or a numeric speed.
+    let baseline=(100*scale..<134*scale).last { y in
+        (41*scale..<105*scale).contains { x in
+            image.colorAt(x:x,y:y)!.usingColorSpace(.sRGB)!.greenComponent>0.75
+        }
+    }
+    precondition(baseline != nil && (headlineBaseline==nil || headlineBaseline==baseline),
+                 "Usage total shifted when the speed changed: "+name)
+    headlineBaseline=baseline
     var groups=[CGRect]()
     for x in 39*scale..<178*scale {
         for y in 141*scale..<160*scale {

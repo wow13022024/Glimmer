@@ -10,6 +10,7 @@ const empty=()=>({calls:0,reported:0,input:0,output:0,cache:0,timedTokens:0,seco
 const valid=n=>Number.isInteger(n) && n>=0 && n<=0x7fffffff;
 const positive=n=>Number.isFinite(n) && n>0;
 const text=value=>typeof value==='string' && value.length>0;
+const object=value=>value!=null && typeof value==='object' && !Array.isArray(value);
 // Only visible text belongs in the transcript, never reasoning, tool arguments or media.
 function partText(part) {
     if (typeof part==='string') return part;
@@ -77,6 +78,12 @@ function retainPrior(active,saved,incoming) {
 // Strata and llama.cpp can send timings and usage in separate events.
 // Retain only numbers for one request. Never add snapshots of the same answer.
 class ReplyUsage {
+    static pairedInput(detail,hit,miss) {
+        const cached=detail ?? hit;
+        if (!valid(cached) || !valid(miss) || (valid(hit) && hit!==cached)) return;
+        const input=cached+miss;
+        if (valid(input)) return input;
+    }
     static messageText(message) {
         const content=message?.content;
         const body=Array.isArray(content) ? content.map(partText).join('') : text(content) ? content : '';
@@ -103,17 +110,18 @@ class ReplyUsage {
             latest.cache===saved.cache && saved.output>latest.output) return saved;
         return latest;
     }
-    get counts() {
+    get engineCounts() {
         let prompt=this.prompt;
         // An explicit hit/miss pair takes priority over the timing snapshot.
-        const hits=this.cacheDetail ?? this.cacheHit;
-        if (prompt==null && this.cacheMiss!=null && hits!=null && (this.cacheHit==null || hits===this.cacheHit)) {
-            const paired=this.cacheMiss+hits;
-            if (valid(paired) && (this.total==null || (this.output==null ? this.total>=paired:this.total===paired+this.output))) prompt=paired;
-        }
+        const paired=ReplyUsage.pairedInput(this.cacheDetail,this.cacheHit,this.cacheMiss);
+        if (prompt==null && paired!=null && (this.total==null ||
+            (this.output==null ? this.total>=paired:this.total===paired+this.output))) prompt=paired;
         const t=this.matchingBreakdown(prompt);
         if (prompt==null && t) prompt=t.input+t.cache;
-        let output=this.output ?? t?.output;
+        return {prompt,output:this.output ?? t?.output,cache:t?.cache ?? 0};
+    }
+    get counts() {
+        let {prompt,output,cache}=this.engineCounts;
         // Apply these last, so even a late partial breakdown cannot replace a
         // native count. Conflicting breakdowns leave the total unassigned.
         if (this.mediaInput || this.mediaOutput) {
@@ -125,7 +133,7 @@ class ReplyUsage {
         }
         if (prompt==null && output==null && this.total==null) return null;
         const cached=this.cacheHits(prompt);
-        const cache=prompt!=null && cached<=prompt ? cached:(t?.cache ?? 0);
+        if (prompt!=null && cached<=prompt) cache=cached;
         const c={...empty(),calls:1,reported:1,input:(prompt ?? 0)-cache,cache,output:output ?? 0};
         if (prompt==null) c.missingInput=1;
         if (output==null) c.missingOutput=1;
@@ -137,8 +145,14 @@ class ReplyUsage {
     static failureEvent(type) {
         return ['response.failed','response.cancelled','response.canceled','error'].includes(type);
     }
+    // Inspect protocol envelopes only, never generated JSON, tool arguments or generic "code" fields.
+    static errorEnvelope(obj) {
+        const status=obj?.status_code;
+        return obj?.object==='error' || (Number.isInteger(status) && status>=400 && status<600) ||
+            (typeof status==='string' && /^[45][0-9]{2}$/.test(status));
+    }
     static hasError(obj) {
-        return obj?.error!=null && obj.error!==false;
+        return ReplyUsage.errorEnvelope(obj) || (obj?.error!=null && obj.error!==false);
     }
     static failed(obj) {
         const errors=['failed','cancelled','canceled','error'];
@@ -146,6 +160,7 @@ class ReplyUsage {
             errors.includes(obj.done_reason) || (Array.isArray(obj.choices) && obj.choices.some(c=>errors.includes(c?.finish_reason))) ||
             ReplyUsage.failureEvent(obj.type);
     }
+    // The return value classifies the frame for delivery. Counters can stay unchanged on a timing-only event.
     update(obj,now=performance.now()) {
         if (text(obj?.response) || hasDelta(obj?.message) ||
             (Array.isArray(obj?.choices) && obj.choices.some(c=>text(c?.text) || hasDelta(c?.delta))) ||
@@ -155,21 +170,35 @@ class ReplyUsage {
         }
         const outer=obj?.usage,inner=obj?.response?.usage;
         const usage=replyMetrics(outer,inner);
+        const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
+        const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
+        // Keep raw fields for stream filtering even when a count is invalid.
+        const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,obj?.prompt_eval_cached_count];
+        const hit=usage?.prompt_cache_hit_tokens,miss=usage?.prompt_cache_miss_tokens;
+        const detail=details.find(valid),pair=ReplyUsage.pairedInput(detail,hit,miss);
+        const replacesPair=pair!=null && ReplyUsage.pairedInput(this.cacheDetail,this.cacheHit,this.cacheMiss)!=null;
         let media=false;
-        if (usage) {
+        if (usage || prompt!=null || output!=null) {
             const inputCount=mediaTokens(this.mediaInput,inner?.prompt_tokens_details,inner?.input_tokens_details,
                 outer?.prompt_tokens_details,outer?.input_tokens_details);
             const outputCount=mediaTokens(this.mediaOutput,inner?.completion_tokens_details,inner?.output_tokens_details,
                 outer?.completion_tokens_details,outer?.output_tokens_details);
+            // Only retire a fully accounted subtotal. An explicit input outranks a cache pair.
+            if (this.total!=null && !valid(usage?.total_tokens) &&
+                (this.mediaInput || this.mediaOutput || replacesPair)) {
+                const engine=this.engineCounts;
+                const oldInput=engine.prompt ?? this.mediaInput?.total ?? 0;
+                const oldOutput=engine.output ?? this.mediaOutput?.total ?? 0;
+                if (oldInput+oldOutput===this.total) {
+                    const newInput=prompt ?? this.prompt ?? pair ?? engine.prompt ?? inputCount?.total ?? oldInput;
+                    const newOutput=output ?? engine.output ?? outputCount?.total ?? oldOutput;
+                    if (newInput!==oldInput || newOutput!==oldOutput) this.total=undefined;
+                }
+            }
             if (inputCount) {this.mediaInput=inputCount;media=true;}
             if (outputCount) {this.mediaOutput=outputCount;media=true;}
         }
         if (usage?.estimated===true) this.estimated=true;
-        const prompt=[usage?.prompt_tokens,usage?.input_tokens,obj?.prompt_eval_count].find(valid);
-        const output=[usage?.completion_tokens,usage?.output_tokens,obj?.eval_count].find(valid);
-        // Identify cache-only events for stream filtering even when a count is invalid.
-        const details=[usage?.prompt_tokens_details?.cached_tokens,usage?.input_tokens_details?.cached_tokens,obj?.prompt_eval_cached_count];
-        const hit=usage?.prompt_cache_hit_tokens,miss=usage?.prompt_cache_miss_tokens;
         const unconfirmed=this.output==null;
         const explicit=media || prompt!=null || output!=null || valid(usage?.total_tokens) || valid(miss) || hit!==undefined || details.some(n=>n!==undefined);
         if (explicit) {
@@ -181,16 +210,15 @@ class ReplyUsage {
             this.prompt=prompt ?? this.prompt;
             this.output=output ?? this.output;
             if (valid(usage?.total_tokens)) this.total=usage.total_tokens;
-            const detail=details.find(valid);
+            // Invalidate stale peers before writing either half of the new snapshot.
+            if (this.prompt==null && this.cacheMiss!=null) {
+                if (valid(miss) && (this.cacheMiss!==miss || replacesPair)) this.cacheDetail=this.cacheHit=undefined;
+                const previous=this.cacheDetail ?? this.cacheHit,current=detail ?? hit;
+                if (previous!=null && valid(current) && previous!==current) this.cacheMiss=undefined;
+            }
             if (detail!=null && (this.prompt==null || detail<=this.prompt)) this.cacheDetail=detail;
-            if (valid(hit) && (this.prompt==null || hit<=this.prompt)) {
-                if (this.prompt==null && this.cacheHit!=null && this.cacheHit!==hit) this.cacheMiss=undefined;
-                this.cacheHit=hit;
-            }
-            if (valid(miss)) {
-                if (this.prompt==null && this.cacheMiss!=null && this.cacheMiss!==miss) this.cacheHit=undefined;
-                this.cacheMiss=miss;
-            }
+            if (valid(hit) && (this.prompt==null || hit<=this.prompt)) this.cacheHit=hit;
+            if (valid(miss)) this.cacheMiss=miss;
         }
         // llama.cpp prompt_n excludes reused tokens, unlike usage.prompt_tokens.
         const {prompt_n:fresh,predicted_n:predicted,cache_n:cache=0}=obj?.timings ?? {};
@@ -219,10 +247,12 @@ class ReplyUsage {
         }
         // Bind an unnumbered duration once. A later output revision needs a new duration.
         if (current && this.timing && this.timing.tokens==null) this.timing.tokens=current;
-        if (current && this.timing?.tokens===current && tokens==null) return explicit || breakdown;
+        const statsRate=obj?.stats?.tokens_per_second;
+        const hasMetrics=explicit || breakdown || object(usage) || object(obj?.timings) || obj?.eval_duration!=null || statsRate!=null;
+        if (current && this.timing?.tokens===current && tokens==null) return hasMetrics;
         if (tokens==null || valid(tokens)) {
             const duration=obj?.eval_duration,ms=obj?.timings?.predicted_ms;
-            const rate=obj?.timings?.predicted_per_second ?? obj?.stats?.tokens_per_second ?? usage?.avg_compl_tok_per_sec;
+            const rate=obj?.timings?.predicted_per_second ?? statsRate ?? usage?.avg_compl_tok_per_sec;
             const seconds=positive(duration) ? duration/1e9 : positive(ms) ? ms/1000 :
                 positive(usage?.total_completion_time_sec) ? usage.total_completion_time_sec:0;
             if (seconds<86400 && (seconds || positive(rate))) {
@@ -234,7 +264,7 @@ class ReplyUsage {
                 } else if (timing.tokens>=(this.nextTiming?.tokens ?? 0)) this.nextTiming=timing;
             }
         }
-        return explicit || breakdown;
+        return hasMetrics;
     }
     result() {
         const c=this.counts;

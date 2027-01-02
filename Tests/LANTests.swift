@@ -309,7 +309,7 @@ private func check(_ condition: Bool, _ description: String) throws {
         try await post(["input":"first","stream":true])
         try await post(["input":"second"])
         try await post(["prompt":"start","stream":true])
-        try await post(["input":"invalid"])
+        try await post(["input":"invalid"],502)
         server.updateRouting(state(b),unified:true)
         let next:Object=["input":"follow","previous_response_id":"first"],native:Object=["prompt":"next","context":[1,2,3]]
         try await post(next)
@@ -363,6 +363,16 @@ private func check(_ condition: Bool, _ description: String) throws {
         let part:Object=["type":"input_file","filename":"secret.pdf","file_data":source]
         let data=try await post(["input":[["role":"user","content":[part]] as Object]])
         try check(String(decoding:data,as:UTF8.self).contains("PDF received"),"Missing Responses PDF extract")
+        a.reasoningLevels=[]
+        a.capabilities=["文本","工具"]
+        server.updateRouting(state(a),unified:true)
+        try await post(["input":"budget-anchor"])
+        let follow:Object=["input":"hi","previous_response_id":"budget-anchor","thinking_budget":16384]
+        try await post(follow)
+        try check(recorded.last==a.name,"Unsupported thinking budget changed the conversation owner")
+        var capped=follow
+        capped["max_output_tokens"]=16384
+        try await post(capped,409)
     }
 
     @MainActor static func loadedContext(port:Int,backend:Int,host:LANHost) async throws {
@@ -423,6 +433,101 @@ private func check(_ condition: Bool, _ description: String) throws {
         try check(empty==422 && String(decoding:why,as:UTF8.self).contains("pdf_no_text"),"Blank PDF did not fail explicitly")
         let (ok,reply)=try await post(source,key)
         try check(ok==200 && String(decoding:reply,as:UTF8.self).contains("PDF received"),"Missing chat PDF extract")
+    }
+
+    @MainActor static func replyDecisions(port:Int,backend:Int,host:LANHost,verifier:LANVerifier,key:String) async throws {
+        let file=URL(fileURLWithPath:#filePath).deletingLastPathComponent().appendingPathComponent("reply-events.json")
+        let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:file)) as! Object
+        let suite="glimmer.gateway.tests."+UUID().uuidString
+        let prefs=UserDefaults(suiteName:suite)!
+        defer {prefs.removePersistentDomain(forName:suite)}
+        let item=LocalModel(backend:.ollama,name:"fixture-a",maxContext:8192,capabilities:["文本","思考"],reasoningLevels:["low","high"])
+        let roomy=LocalModel(backend:.ollama,name:"roomy",maxContext:32768,capabilities:["文本","思考"],reasoningLevels:["low","high"])
+        let worker=LocalModel(backend:.ollama,name:"worker",maxContext:32768,capabilities:["文本","工具"],reasoningLevels:[])
+        var accepted=[String](),calls=0
+        var lastUsage=UsageCount()
+        let state=LocalRouting(current:item,models:[item,worker,roomy],preferences:prefs,isReady:true,actualContext:8192,prepare:{target,_,_ in
+            EngineRoute(port:backend,model:target.name,key:nil,effort:target.reasoningPolicy(prefs),
+                        acceptEffort:{level,_ in accepted.append(level)})
+        },record:{count,_ in calls+=count.calls;lastUsage=count})
+        for mode in ["lan",LANAccess.alias,item.name] {
+            let server=LANServer()
+            defer {server.stop()}
+            let address:String
+            if mode=="lan" {
+                address=try server.start(host:host,backendPort:backend,model:LANAccess.alias,verifier:verifier,
+                                         one:true,routing:state,onLoss:{}).url
+            }else{
+                try server.startLocal(port:port,backendPort:backend,name:item.name,model:item.name,ollama:true,
+                                      unified:mode==LANAccess.alias,scheduler:EngineScheduler(),routing:state,onUsage:{_ in})
+                address="http://127.0.0.1:\(port)/v1"
+            }
+            for (i,row) in (fixtures["gateway"] as! [Object]).enumerated() {
+                let before=calls,label="\(mode) gateway #\(i)"
+                accepted.removeAll()
+                var body:Object=["model":mode=="lan" ? LANAccess.alias:mode,"reasoning_effort":"low",
+                                 "stream":row["stream"] as? Bool ?? false,"messages":[["role":"user","content":"gateway-\(i)"]]]
+                if let include=row["include"] as? Bool {body["stream_options"]=["include_usage":include]}
+                let (code,data)=try await fetch(request(address+"/chat/completions",key:mode=="lan" ? key:nil,body:body))
+                let text=String(decoding:data,as:UTF8.self)
+                try check(code==row["status"] as? Int,"\(label) status \(code)")
+                if code>=400 || row["error"] as? Bool==true {try check(text.contains("error"),"\(label) lost error")}
+                if mode != item.name {try check(!text.contains("private-path"),"\(label) private engine path")}
+                await Task.yield()
+                try check(accepted==(row["accept"] as? Bool==true ? ["low"]:[]),"\(label) effort \(accepted)")
+                try check(calls-before==(row["meter"] as? Bool==true ? 1:0),"\(label) usage")
+                for field in row["keep"] as? [String] ?? [] {
+                    try check(text.contains(field),"\(label) lost \(field)")
+                }
+                if let counts=row["counts"] as? [Int] {
+                    try check([lastUsage.input,lastUsage.output,lastUsage.cache]==counts && lastUsage.total==counts.reduce(0,+),"\(label) revised counts")
+                }
+                if row["protocolError"] as? Bool==true {
+                    try check(text.contains("\"error\":") && !text.contains("[DONE]") && !text.contains("private-path"),"\(label) protocol error")
+                }
+                if let include=row["include"] as? Bool {
+                    try check(text.contains("total_completion_time_sec")==include && text.contains("prompt_tokens")==include &&
+                              text.contains("[DONE]") && text.contains("\"ok\""),"\(label) timing visibility")
+                    try check(lastUsage.total==22 && lastUsage.timedTokens==10 && lastUsage.seconds==0.5,"\(label) internal timing")
+                }
+            }
+            if mode != item.name {
+                for (field,budget) in [("thinking",4096),("reasoning",16384)] {
+                    let prompt="budget-\(field)-"+(mode=="lan" ? "shared":"local")
+                    let body:Object=["model":LANAccess.alias,field:["budget_tokens":budget,"ignored":"x"] as Object,
+                                     "messages":[["role":"user","content":prompt]]]
+                    let (code,_)=try await fetch(request(address+"/chat/completions",key:mode=="lan" ? key:nil,body:body))
+                    try check(code==200,prompt)
+                }
+                accepted.removeAll()
+                let body:Object=["model":LANAccess.alias,"reasoning_effort":"low","tool_choice":"required",
+                                 "messages":[["role":"user","content":"worker-request"]]]
+                let (code,_)=try await fetch(request(address+"/chat/completions",key:mode=="lan" ? key:nil,body:body))
+                await Task.yield()
+                try check(code==200 && accepted.isEmpty,"\(mode) tool request should not set an unsupported effort")
+                var plain=worker,reasoner=roomy
+                plain.maxContext=8192
+                reasoner.capabilities=["文本","工具","思考"]
+                let mixed=LocalRouting(current:plain,models:[plain,reasoner],preferences:prefs,isReady:true,
+                                       actualContext:8192,prepare:{target,_,_ in
+                    EngineRoute(port:backend,model:target.name,key:nil,effort:target.reasoningPolicy(prefs))
+                },record:{_,_ in})
+                server.updateRouting(mixed,unified:true)
+                let cases:[(Object,String)]=[
+                    (["think":false,"thinking_budget":128],plain.name),
+                    (["reasoning":["enabled":false,"budget_tokens":128] as Object],plain.name),
+                    (["thinking_budget":128],reasoner.name)
+                ]
+                for (fields,target) in cases {
+                    var chat=fields
+                    chat["model"]=LANAccess.alias
+                    chat["tool_choice"]="required"
+                    chat["messages"]=[["role":"user","content":"intent-"+target]]
+                    let (code,_)=try await fetch(request(address+"/chat/completions",key:mode=="lan" ? key:nil,body:chat))
+                    try check(code==200,"\(mode) conflicting thinking flags \(fields)")
+                }
+            }
+        }
     }
 
     @MainActor static func run() async throws {
@@ -778,6 +883,7 @@ private func check(_ condition: Bool, _ description: String) throws {
             try localServer.startLocal(port:taken,backendPort:backend,name:a.model,model:a.model,ollama:true) {_ in}
             localServer.stop()
         }
+        try await replyDecisions(port:taken,backend:backend,host:host,verifier:rotated,key:next.key)
         let plain=LocalModel(backend:.ollama,name:"text",path:"/private/hidden.gguf",maxContext:32768,capabilities:["text"])
         let vision=LocalModel(backend:.ollama,name:"fixture-a",capabilities:["vision"])
         let disk=LocalModel(backend:.gguf,name:vision.name,path:"/private/same.gguf")

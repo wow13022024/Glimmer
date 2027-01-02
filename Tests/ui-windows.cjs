@@ -2358,6 +2358,41 @@ async function checkCatalogUpdates(page){
   await page.waitForFunction(()=>document.querySelectorAll('#items .entry').length===3);
   await page.keyboard.press('Escape');
 }
+async function checkUsagePeriods(page,scale){
+  const {report}=require('../Windows/usage.cjs');
+  const records=[
+    {day:'2026-12-23',source:'chat',values:{calls:1,reported:1,input:9e5,output:1e5,cache:0,timedTokens:600,seconds:5}},
+    {day:'2026-11-23',source:'lan',values:{calls:20,reported:20,input:1e9,output:2e8,cache:5e7,timedTokens:600,seconds:15}}
+  ];
+  const periods=[0,1,2].map(i=>report(records,i,new Date(2026,11,24)));
+  await page.evaluate(async periods=>{
+    window.totals={periods};
+    window.notify('usagePanel');
+    await document.fonts.ready;
+  },periods);
+  const layout=()=>page.evaluate(()=>{
+    const measure=selector=>[...document.querySelectorAll(selector)].map(el=>{
+      const {top,height}=el.getBoundingClientRect();
+      const text=[...el.childNodes].find(n=>n.nodeType===Node.TEXT_NODE && n.textContent.trim());
+      if (!text) return [top,height];
+      const range=document.createRange();
+      range.selectNodeContents(text);
+      return [top,height,range.getBoundingClientRect().bottom];
+    });
+    const mark=document.querySelector('#usageHeadline b:not(:empty)').getBoundingClientRect();
+    return {
+      speedCenter:mark.top+mark.height/2,
+      summary:measure('#tokenSum,#tokenUnit,#usageHeadline > span,#usageHeadline img,#usageSpeed+span,#usageDial,#tokenParts div,#tokenParts b,.usageHeader span,#usageRows'),
+      rows:measure('#usageRows .usageRow,#usageRows .usageRow > span')
+    };
+  });
+  const empty=await layout();
+  for (const i of [1,2,1,0]) {
+    await page.locator('#usagePeriod button').nth(i).press('Enter');
+    assert.equal(await page.textContent('#usageSpeed'),['','120.0','60.0'][i]);
+    assert.deepEqual(await layout(),empty,scale+'× 切换统计周期时总量、速度、分项和明细基线不移动');
+  }
+}
 async function checkWindowEdges(browser,url){
   for (const scale of [1,1.25,1.5,1.75,2]) {
     const page=await browser.newPage({viewport:{width:390,height:366},deviceScaleFactor:scale});
@@ -2404,7 +2439,7 @@ async function checkWindowEdges(browser,url){
         for(const edge of edges) assert.deepEqual(edge,[0,255,255,true],scale+'× 外角透明、直边无留白、弧线抗锯齿');
       };
       await checkEdges(true);
-      await page.evaluate(()=>window.notify('usagePanel'));
+      await checkUsagePeriods(page,scale);
       const bar=page.locator('#usagePeriod');
       const rect=await bar.boundingBox();
       for(const interrupt of ['pointercancel','blur']) {
@@ -3227,6 +3262,7 @@ async function run(){
       [['round','7px',false],['round','7px',true],['round','7px',true]]);
     await checkColumns();
     const detailHeader=await page.locator('.usageHeader').boundingBox();
+    const detailBox=await usageRows.boundingBox();
     await settlePeriod();
     await noUsageTips();
     await view('usage-large');
@@ -3259,6 +3295,7 @@ async function run(){
     assert((await entries(noticeHeight-4,usageRows)).length>0,'用量提示超出视口时应跟随滚动');
     assert(await usageRows.evaluate(el=>{el.scrollTop=el.scrollHeight;return el.scrollTop>0;}));
     assert.deepEqual(await page.locator('.usageHeader').boundingBox(),detailHeader);
+    assert.deepEqual(await usageRows.boundingBox(),detailBox,'未返回 Token 提示只增加可滚动内容，不改变明细视口');
     await page.evaluate(empty=>{window.totals={periods:[empty]};window.setState({selected:null});},report([],0,now));
     assert.equal(await page.textContent('.usageEmpty'),'未选择模型');
     assert.equal(await page.textContent('#tokenSum'),'0.00');

@@ -8,6 +8,7 @@ struct ModelRules:Decodable {
     let capabilityOrder:[String]
     let nonChatTasks:Set<String>?
     let nonChatNames:[String]?
+    let ggufAuxiliaryPattern:String?
     let chatHints:Set<String>?
     let engineIdentifiers:Set<String>?
     let engineBuildSuffix:String?
@@ -20,6 +21,7 @@ struct ModelRules:Decodable {
     let weightWidth:String?
     let quantization:[String]
     let ggufTypes:[String?]
+    let nonTextContextPrefixes:Set<String>
     let contextFields:[String]
     let inferSSDArchitectures:[String]?
     let mistralrsArchitectures:[String]?
@@ -34,8 +36,9 @@ struct ModelRules:Decodable {
         guard let data=try? Data(contentsOf:file),let rules=try? JSONDecoder().decode(Self.self,from:data),
               rules.prefixes.allSatisfy({$0.count==2}),rules.capabilities.allSatisfy({$0.count==2}) else{
             // A damaged resource must not prevent startup or recognition by the original model ID.
-            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,nonChatNames:nil,chatHints:nil,engineIdentifiers:nil,engineBuildSuffix:nil,languageLayerPattern:nil,ggufVisionProjectors:nil,engineTasks:nil,
-                        variantBadges:nil,ablationPattern:nil,precisionAliases:nil,weightWidth:nil,quantization:[],ggufTypes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
+            return Self(spellings:[],prefixes:[],capabilities:[],capabilityOrder:[],nonChatTasks:nil,nonChatNames:nil,ggufAuxiliaryPattern:nil,chatHints:nil,engineIdentifiers:nil,engineBuildSuffix:nil,languageLayerPattern:nil,ggufVisionProjectors:nil,engineTasks:nil,
+                        variantBadges:nil,ablationPattern:nil,precisionAliases:nil,weightWidth:nil,quantization:[],ggufTypes:[],
+                        nonTextContextPrefixes:[],contextFields:[],inferSSDArchitectures:nil,mistralrsArchitectures:nil,videoSizes:nil)
         }
         return rules
     }()
@@ -66,9 +69,14 @@ struct ModelRules:Decodable {
               let bits=Range(match.range(at:1),in:label),LocalModel.quantization(label,exact:true) != nil else{return nil}
         return String(label[bits])+"BIT"
     }
+    // Omni keeps its language model under the thinker. Never use the vision, audio or talker config.
+    static func textConfigs(_ config:Object)->[Object] {
+        let thinker=config["thinker_config"] as? Object
+        return [config["text_config"],thinker?["text_config"]].compactMap{$0 as? Object}
+    }
     // Shared display metadata. Runtime eligibility is validated independently by each engine.
     static func quantizationLabel(_ config:Object)->String? {
-        for case let scope? in [config,config["text_config"] as? Object] {
+        for scope in [config]+textConfigs(config) {
             let primary=quantSpec(scope["quantization"])
             let detail=quantSpec(scope["quantization_config"])
             if let label=LocalModel.precisionLabel(primary?.uppercased(),detail) {
@@ -139,12 +147,20 @@ struct ModelRules:Decodable {
     private static let languageLayer=shared.languageLayerPattern.flatMap{try? NSRegularExpression(pattern:$0)}
     static func layerPrecisions(_ config:Object)->[String]? {
         // MLX may publish a default mode and a separate per-layer declaration together.
-        let text=config["text_config"] as? Object
-        for case let q as Object in [config["quantization"],config["quantization_config"],text?["quantization"],text?["quantization_config"]] {
-            let settings=q["quantization"] as? Object ?? q
-            if let result=mixedLayers(settings,allowInline:true) {return result}
+        for (index,scope) in ([config]+textConfigs(config)).enumerated() {
+            var layers:[String]?
+            for case let q as Object in [scope["quantization"],scope["quantization_config"]] {
+                let settings=q["quantization"] as? Object ?? q
+                layers=mixedLayers(settings,allowInline:true)
+                if layers != nil {break}
+            }
+            guard let result=layers ?? mixedLayers(scope) else{continue}
+            // A nested map may refine an explicit export label, never contradict it.
+            if index>0,let label=metadataPrecision(config,allowConfig:false),
+               !result.contains(where:{LocalModel.precisionLabel(label,$0) != label || LocalModel.precisionLabel($0,label)==label}) {return nil}
+            return result
         }
-        return mixedLayers(config)
+        return nil
     }
     private static func mixedLayers(_ settings:Object,allowInline:Bool=false)->[String]? {
         // MLX stores per-layer overrides alongside the default mode. ModelOpt nests them.
@@ -170,9 +186,11 @@ struct ModelRules:Decodable {
     static let aliases=shared.capabilities.reduce(into:["图像":"视觉"]) {$0[$1[0].uppercased()]=$1[1]}
     // Do not extract a technical word from free text such as "[trial NVFP4]".
     static func groupMarkers(_ group:Substring,known:(String)->Bool)->[String] {
+        // Keep "3.5 bit" together before splitting a list. A comma still separates two distinct words.
         let value=group.dropFirst().dropLast().trimmingCharacters(in:.whitespaces)
+            .replacing(#/(?i)([0-9])\s+bits?(?=$|[\s,，、·+|])/#) {String($0.1)+"bit"}
         if known(value) {return [value]}
-        let parts=value.split(whereSeparator:{" ,，、·+|".contains($0)}).map(String.init)
+        let parts=value.split(whereSeparator:{$0.isWhitespace || ",，、·+|".contains($0)}).map(String.init)
         return parts.count>1 && parts.allSatisfy(known) ? parts:[]
     }
     // Require both boundaries so a brand, owner or version cannot become an ablation tag.
@@ -294,7 +312,8 @@ extension LocalModel {
     private final class TitlePatterns {
         let plain:NSRegularExpression,full:NSRegularExpression
         init(_ tags:String) throws {
-            plain=try NSRegularExpression(pattern:"(?:^|[-_.: +])(?:"+tags+")(?=$|[-_: +]|[.](?![0-9]))",options:.caseInsensitive)
+            // A dot between digits is part of the value, even when metadata reports a different width.
+            plain=try NSRegularExpression(pattern:"(?:^|[-_: +]|(?<![0-9])[.]|[.](?![0-9]))(?:"+tags+")(?=$|[-_: +]|[.](?![0-9]))",options:.caseInsensitive)
             full=try NSRegularExpression(pattern:"^(?:"+tags+")$",options:.caseInsensitive)
         }
     }
@@ -310,6 +329,7 @@ extension LocalModel {
         if let patterns=patternCache.object(forKey:key) {return patterns}
         let words=labels.flatMap { label -> [String] in
             if let size=label.wholeMatch(of:#/FP?(16|32)/#)?.1 {return ["F"+String(size),"FP"+String(size),"FLOAT"+String(size)]}
+            if label.wholeMatch(of:#/(?i)[1-8]\.\d+bit/#) != nil {return [label,label+"s"]}
             if let aliases=ModelRules.aliasByPrecision[label.uppercased()] {return [label]+aliases}
             if label.wholeMatch(of:#/W[248]A(?:16|8|4)/#) != nil {return ["quantized."+label,label]}
             if let pair=label.firstMatch(of:#/^(AWQ|GPTQ|BNB|HQQ|EXL2)_(.+)$/#) {
@@ -327,7 +347,7 @@ extension LocalModel {
         let formats=labels.compactMap(precisionSuffix)
         var tags=(words+widths+formats).filter{!$0.isEmpty}.map { label in
             label.replacingOccurrences(of:#"(?i)^(poly|project|infer)(strata|maya|ssd)$"#,with:"$1-$2",options:.regularExpression)
-                .replacingOccurrences(of:#"(?i)([2-8])bit(?=$|_)"#,with:"$1-bit",options:.regularExpression)
+                .replacingOccurrences(of:#"(?i)([0-9])(bits?)(?=$|_)"#,with:"$1-$2",options:.regularExpression)
                 .split(whereSeparator:{"-_ ".contains($0)}).map{NSRegularExpression.escapedPattern(for:String($0))}
                 .joined(separator:#"[-_ ]?"#)
         }.filter{!$0.isEmpty}.joined(separator:"|")
@@ -412,7 +432,7 @@ extension LocalModel {
         var leaf=String(value.split(whereSeparator:{"/\\".contains($0)}).last ?? "")
         if leaf.contains(where:{"([（【".contains($0)}) {
             leaf=leaf.replacing(ModelRules.markerGroups) { match in
-                ModelRules.groupMarkers(match.1,known:ModelRules.technical).isEmpty ? " ":String(match.0)
+                "["+ModelRules.groupMarkers(match.1,known:ModelRules.technical).joined(separator:",")+"]"
             }
         }
         return leaf
@@ -437,6 +457,7 @@ extension LocalModel {
     private static func precisionName(_ value:Substring)->String {
         let raw=value.uppercased()
         if let label=ModelRules.shared.precisionAliases?[raw] {return label}
+        if let width=raw.wholeMatch(of:#/([1-8]\.\d+)[-_ ]?BITS?/#)?.1 {return String(width)+"BIT"}
         if let m=raw.firstMatch(of:#/^(?:(UD|GSQ[-_]RCO)[-_])?(I?Q[1-8])[-_]?K(?:[-_]?(X{0,3}[SML]))?$/#) {
             let prefix=m.1.map{$0.replacingOccurrences(of:"_",with:"-")+"-"} ?? ""
             return prefix+String(m.2)+"_K"+(m.3.map{"_"+$0} ?? "")
@@ -480,7 +501,7 @@ extension LocalModel {
             (modelFormat=="MLX" || (modelFormat==nil && name=="qwen4:35b-a3b-dflash2-nvfp4"))
         var labels=isImage ? (modelFormat.map{[$0]} ?? [])+notes+["SAFETENSORS"]:[backend.rawValue]
         func add(_ value:String) {
-            let label=value.uppercased().replacingOccurrences(of:#"^([2-8])[-_ ]?BIT$"#,with:"$1bit",options:.regularExpression)
+            let label=value.uppercased().replacingOccurrences(of:#"^([2-8]|[1-8]\.\d+)[-_ ]?BIT$"#,with:"$1bit",options:.regularExpression)
             let tag=label=="DFLASH2" ? "DFlash2":label
             if !labels.contains(tag) {labels.append(tag)}
         }
@@ -692,7 +713,7 @@ struct ModelListItem:Identifiable {
     }
 
     static func results(_ rows:[Self],query:String,selectedID:String?)->[Self] {
-        let q=query.isEmpty ? "":query.precomposedStringWithCompatibilityMapping.lowercased().replacing(#/\b([1-8])\s+bit\b/#) { "\($0.1)bit" }
+        let q=query.isEmpty ? "":query.precomposedStringWithCompatibilityMapping.lowercased().replacing(#/\b([1-8](?:\.\d+)?)\s*bits?\b/#) { "\($0.1)bit" }
         let terms=q.split(whereSeparator:{$0.isWhitespace || $0=="·"}).map { part -> (Self)->Bool in
             let word=String(part),key=LocalModel.searchKey(word)
             if let variant=ModelRules.variants.first(where:{$0.words.contains(word)}) {
@@ -705,7 +726,7 @@ struct ModelListItem:Identifiable {
                 let prefixes=[key,"ud"+key,"gsqrco"+key]
                 return { row in row.tags.contains { value in prefixes.contains(where:value.hasPrefix) } }
             }
-            if key.wholeMatch(of:#/[1-8]bit/#) != nil {
+            if key.wholeMatch(of:#/[1-8](?:\.\d+)?bit/#) != nil {
                 let tags=[key,"ud"+key,"gsqrco"+key]
                 return { row in row.keys.contains(where:tags.contains) }
             }

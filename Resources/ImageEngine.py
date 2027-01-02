@@ -279,43 +279,77 @@ def source_name(index):
     return "source.png" if index == 0 else f"source-{index+1}.png"
 
 
+def token_count(value):
+    # Match both desktop meters for integral JSON numbers, excluding booleans.
+    if type(value) is float and value.is_integer():
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 0x7fffffff else None
+
+
+def media_count(reported, direction, alias):
+    # Both spellings can contribute channels, but a repeated channel (even
+    # zero) belongs to the first spelling. Cache and reasoning are subsets.
+    channels = {}
+    for name in (direction, alias):
+        details = reported.get(name + "_tokens_details")
+        if not isinstance(details, dict):
+            continue
+        values = {k: token_count(details[k]) for k in ("text_tokens", "image_tokens", "audio_tokens", "video_tokens")
+                  if details.get(k) is not None}
+        if None not in values.values():
+            for key, value in values.items():
+                channels.setdefault(key, value)
+    return token_count(sum(channels.values())) if channels else None
+
+
 def token_usage(reported, count, visual, estimated=False):
     """Prefer a pipeline's counters, even when it reports only one field."""
     usage = {}
     if isinstance(reported, dict):
         for keys in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"), ("total_tokens",)):
             for key in keys:
-                value = reported.get(key)
-                if type(value) is int and 0 <= value <= 0x7fffffff:
+                value = token_count(reported.get(key))
+                if value is not None:
                     usage[keys[0]] = value
                     break
-        # Native per-modality counts outrank the tokenizer/grid estimate. Do
-        # not add cached or reasoning tokens to the channels they overlap.
+        cached = None
+        for field in ("prompt_tokens_details", "input_tokens_details"):
+            details = reported.get(field)
+            if isinstance(details, dict):
+                cached = token_count(details.get("cached_tokens"))
+                if cached is not None:
+                    break
+        hit = token_count(reported.get("prompt_cache_hit_tokens"))
+        miss = token_count(reported.get("prompt_cache_miss_tokens"))
+        # A consistent hit/miss pair describes the whole prompt, including
+        # channels that may be absent from the per-modality breakdown.
+        paired_hit = cached if cached is not None else hit
+        if ("prompt_tokens" not in usage and paired_hit is not None and miss is not None
+                and (hit is None or hit == paired_hit)):
+            prompt = paired_hit + miss
+            total = usage.get("total_tokens")
+            output = usage.get("completion_tokens")
+            fits = total is None or (prompt <= total if output is None else prompt + output == total)
+            if token_count(prompt) is not None and fits:
+                usage["prompt_tokens"] = prompt
         breakdown = {}
         for direction, alias in (("prompt", "input"), ("completion", "output")):
             key = direction + "_tokens"
             if key in usage:
                 continue
-            for name in (direction, alias):
-                details = reported.get(name + "_tokens_details")
-                if not isinstance(details, dict):
-                    continue
-                values = [details.get(k) for k in ("text_tokens", "image_tokens", "audio_tokens", "video_tokens")]
-                values = [v for v in values if v is not None]
-                if all(type(v) is int and v >= 0 for v in values) and 0 < sum(values) <= 0x7fffffff:
-                    breakdown[key] = sum(values)
-                    break
+            value = media_count(reported, direction, alias)
+            if value is not None:
+                breakdown[key] = value
         known = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
         if "total_tokens" not in usage or known + sum(breakdown.values()) <= usage["total_tokens"]:
             usage.update(breakdown)
+        prompt = usage.get("prompt_tokens", -1)
+        if cached is not None and cached <= prompt:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        elif hit is not None and hit <= prompt and (miss is None or hit + miss == prompt):
+            usage["prompt_tokens_details"] = {"cached_tokens": hit}
     if usage:
         estimated = reported.get("estimated") is True
-        for field in ("prompt_tokens_details", "input_tokens_details"):
-            details = reported.get(field)
-            cached = details.get("cached_tokens") if isinstance(details, dict) else None
-            if type(cached) is int and 0 <= cached <= usage.get("prompt_tokens", -1):
-                usage["prompt_tokens_details"] = {"cached_tokens": cached}
-                break
     else:
         if count is not None:
             usage["prompt_tokens"] = count

@@ -365,6 +365,20 @@ func checkReplyEvents() throws {
     let cases=try JSONSerialization.jsonObject(with:bytes) as! [String:[Object]]
     for item in cases["success"]! {precondition(!ReplyUsage.failed(item))}
     for item in cases["failure"]! {precondition(ReplyUsage.failed(item))}
+    // Some chat engines add native or Responses fields before their final timing/error event.
+    for marker in [#""status":"completed""#,#""status":"incomplete""#,#""done":true"#] {
+        var meter=ReplyMeter(streaming:true)
+        let first="data: {\(marker),\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":10}}\n\n"
+        _=meter.receive(Data(first.utf8))
+        precondition(!meter.streamEnded && meter.terminalUsage==nil,"premature accounting \(marker)")
+        var rejected=meter
+        _=rejected.receive(Data("data: {\"status_code\":503}\n\ndata: [DONE]\n\n".utf8))
+        precondition(rejected.terminalUsage==nil && rejected.finish().usage==nil)
+        let timing=Data("data: {\"choices\":[],\"usage\":{\"total_completion_time_sec\":0.5}}\n\n".utf8)
+        precondition(meter.receive(timing).isEmpty)
+        _=meter.receive(Data("data: [DONE]\n\n".utf8))
+        precondition(meter.terminalUsage?.total==22 && meter.terminalUsage?.seconds==0.5)
+    }
     let revisions=cases["timingRevisions"]!
     for order in [[0,1],[0,1,2],[0,2,1],[0,1,0,2],[0,1,2,1],[1,0,2],[0,1,3,2]] {
         var meter=ReplyUsage()

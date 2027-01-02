@@ -4,7 +4,7 @@ const fsp=require('node:fs/promises');
 const path=require('node:path');
 const strata=require('./strata.cjs');
 const {localPath}=require('./discovery.cjs');
-const {GG,OL,readMetadata,reasoningLevels,defaultReasoningLevel,detectTags,rules:{ggufTypes,ggufVisionProjectors,capabilityOrder},entry,cleanName,isEngineName,isNonChatName,key,validLimit,exactQuant}=require('./model-metadata.cjs');
+const {GG,OL,readMetadata,reasoningLevels,defaultReasoningLevel,detectTags,rules:{ggufTypes,ggufVisionProjectors,capabilityOrder},entry,cleanName,isEngineName,isNonChatName,ggufAuxiliary:auxiliary,key,validLimit,exactQuant}=require('./model-metadata.cjs');
 
 const firstHeaderBytes=1024*1024,extraHeaderBytes=64*1024,maxMetadataBytes=32*1024*1024;
 // Only grow the first volume for an unfinished metadata field. Tensor data and
@@ -272,7 +272,6 @@ async function pairVision(model,active,folders=new Map()) {
         return;
     }
 }
-const auxiliary=/mmproj|dflash2-draft|(?:^|[-_. ])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$/i;
 function ggufParts(file) {
     const split=path.basename(file).match(/-(\d{5})-of-(\d{5})\.gguf$/i);
     if (!split) return [file];
@@ -282,7 +281,7 @@ function ggufParts(file) {
 }
 async function inspectGGUF(file,active=()=>true) {
     const name=path.basename(file);
-    if (!cleanName(name.slice(0,-5)) || isNonChatName(name) || auxiliary.test(name) || strata.prepared.test(file)) return;
+    if (!cleanName(name.slice(0,-5)) || isNonChatName(name) || strata.prepared.test(file)) return;
     const parts=ggufParts(file),count=parts.length;
     if (!count) return;
     const model=entry(GG,name.slice(0,-5),file);
@@ -291,8 +290,7 @@ async function inspectGGUF(file,active=()=>true) {
     for (let n=1;n<=count;n++) {
         if (!active()) return;
         const real=await fsp.realpath(parts[n-1]);
-        if (!localPath(real) || strata.prepared.test(real) || isNonChatName(real) ||
-            auxiliary.test(path.basename(real)) || shards.has(key(real))) return;
+        if (!localPath(real) || strata.prepared.test(real) || isNonChatName(real) || shards.has(key(real))) return;
         shards.add(key(real));
         const stat=await fsp.stat(real);
         if (!stat.isFile()) return;

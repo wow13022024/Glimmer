@@ -413,18 +413,21 @@ enum Catalog {
     static func contextLimit(_ info:Object?)->Int? {
         guard let info else{return nil}
         let arch=info["general.architecture"] as? String
-        if let arch,let limit=tokenLimit([info[arch+".context_length"]]) {return limit}
+        let excluded=ModelRules.shared.nonTextContextPrefixes
+        if let arch,!excluded.contains(arch.lowercased()),let limit=tokenLimit([info[arch+".context_length"]]) {return limit}
         func fields(_ config:Object)->Int? {
             let meta=config["meta"] as? Object
             return tokenLimit(ModelRules.shared.contextFields.map {key in
                 key=="meta.n_ctx_train" ? meta?["n_ctx_train"]:config[key]
             })
         }
-        // A multimodal wrapper can expose a different limit from its text model.
-        if let text=info["text_config"] as? Object,let limit=fields(text) {return limit}
+        for text in ModelRules.textConfigs(info) {
+            if let limit=fields(text) {return limit}
+        }
         if arch==nil {
             let keys=info.keys.filter{$0.hasSuffix(".context_length") && $0.split(separator:".").count==2}
-            if keys.count==1,let limit=tokenLimit([info[keys[0]]]) {return limit}
+            if keys.count==1,!excluded.contains(keys[0].dropLast(".context_length".count).lowercased()),
+               let limit=tokenLimit([info[keys[0]]]) {return limit}
         }
         return fields(info)
     }
@@ -678,7 +681,10 @@ enum Catalog {
     }
     static func ollamaCompletion(_ info:Object,listing:Bool=true,name:String?=nil)->Bool {
         let caps=info["capabilities"] as? [Any]
-        if listing,caps?.isEmpty != false {return supportsChat(info,name:name)}
+        if listing {
+            guard supportsChat(info,name:name) else{return false}
+            if caps?.isEmpty != false {return true}
+        }
         return caps?.contains{($0 as? String)?.lowercased()=="completion"} ?? true
     }
     private static func isLocal(_ name:String,_ info:Object)->Bool {
@@ -805,6 +811,9 @@ enum Catalog {
     private static let nonChatPattern=ModelRules.shared.nonChatNames.flatMap{
         try? NSRegularExpression(pattern:"^(?:"+$0.joined(separator:"|")+")(?:$|[-_.: @])",options:.caseInsensitive)
     }
+    private static let ggufAuxiliary=ModelRules.shared.ggufAuxiliaryPattern.flatMap{
+        try? NSRegularExpression(pattern:$0,options:.caseInsensitive)
+    }
     // A Hugging Face snapshot ends in a revision hash, not the repository's model name.
     private static func modelLeaf(_ path:String)->String {
         let parts=path.split(whereSeparator:{$0=="/" || $0=="\\"})
@@ -813,12 +822,19 @@ enum Catalog {
         }
         return String(parts.last ?? "")
     }
-    static func nonChatName(_ path:String)->Bool {
-        let name=modelLeaf(path).trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:" ",with:"-")
-        return nonChatPattern?.firstMatch(in:name,range:NSRange(name.startIndex...,in:name)) != nil
+    // A hybrid model can override a name hint, but a projector or draft is never a standalone model.
+    static func nonChatName(_ path:String,hasChat:Bool=false)->Bool {
+        var name=modelLeaf(path).trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:" ",with:"-")
+        // Only remove standard file tags for this check. Custom aliases and the wire ID stay intact.
+        if let tag=name.wholeMatch(of:#/(?i)(.+\.gguf)(?::latest|[:@]([^:@]+))/#),
+           tag.2==nil || tag.2.flatMap({LocalModel.quantization(String($0),exact:true)}) != nil {
+            name=String(tag.1)
+        }
+        let range=NSRange(name.startIndex...,in:name)
+        return ggufAuxiliary?.firstMatch(in:name,range:range) != nil || (!hasChat && nonChatPattern?.firstMatch(in:name,range:range) != nil)
     }
     private static func auxiliaryGGUF(_ path:String)->Bool {
-        strataPart(path) || nonChatName(path) || path.range(of:#"(?i)(?:mmproj|dflash2-draft)[^/]*$|(?:^|[/_. -])(?:projection|projector|imatrix|mtp|lora-adapter)(?:[-_. ](?:bf16|f16|fp16|q\d\w*))?(?:-\d{5}-of-\d{5})?\.gguf$"#,options:.regularExpression) != nil
+        strataPart(path) || nonChatName(path)
     }
     // A scan shares directory listings only. At launch both the target and the projector are reopened.
     final class Projectors {
@@ -1223,14 +1239,14 @@ enum Catalog {
             if enabled {active.append(key)}
             else if chat(key) {blocked=true}
         }
-        if blocked {return active.contains(where:chat)}
-        // A repository's pipeline tag or name can describe only one capability of a hybrid model.
-        if requireChatHint || (item["pipeline_tag"] as? String).map(excluded)==true || (output==nil && active.contains(where:excluded)) ||
-            (name ?? item["id"] as? String).map(nonChatName)==true ||
-            ["display_name","alias_of","root"].contains(where:{(item[$0] as? String).map(nonChatName)==true}) {
-            return ["type","task","pipeline_tag"].contains(where:{(item[$0] as? String).map(chat)==true}) || active.contains(where:chat)
-        }
-        return true
+        if blocked && !active.contains(where:chat) {return false}
+        // "text" may describe the input to a speech synthesizer. Look for an actual generation capability.
+        let hints=["type","task","pipeline_tag"].compactMap{item[$0] as? String}+active
+        let generates=hints.contains{chat($0) && canonical($0) != "text"}
+        if !generates && ((item["pipeline_tag"] as? String).map(excluded)==true || (output==nil && active.contains(where:excluded))) {return false}
+        if requireChatHint && !hints.contains(where:chat) {return false}
+        let names=[name ?? item["id"] as? String,item["display_name"] as? String,item["alias_of"] as? String,item["root"] as? String]
+        return !names.compactMap{$0}.contains{nonChatName($0,hasChat:generates)}
     }
     static func modelLabel(_ value:String?,limit:Int=256)->String? {
         guard let value,value.count<=limit,isLocal(value,[:]),!ModelRules.isEngineName(value),

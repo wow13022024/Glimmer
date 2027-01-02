@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {rules,entry,readMetadata}=require('../Windows/model-metadata.cjs');
+const {rules,entry,readMetadata,contextLimit}=require('../Windows/model-metadata.cjs');
 const {createModelDisplay}=require('../Windows/model-display.js');
 
 test('共用名称规则，显示标签增减时重新判断哪些特性可省去',()=>{
@@ -232,6 +232,12 @@ test('Ollama 刷新区分标签缺失、明确撤回和单项禁用，保留混�
         const detail=readMetadata({...previous[0]},fields);
         assert.deepEqual(detail.badges,expected,JSON.stringify(fields));
         assert.equal(fresh.id,previous[0].id);
+    }
+});
+
+test('多模态上下文读取语言模型配置，排除视觉与语音组件的上限',()=>{
+    for (const [name,info,expected] of require('./model-capabilities.json').contextLimits) {
+        assert.equal(contextLimit(info),expected,name);
     }
 });
 

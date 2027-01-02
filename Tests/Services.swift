@@ -207,6 +207,26 @@ import SQLite3
         let moved=endpoints([apiModels[1]])[0]
         precondition(moved.usageID==endpoints([apiModels[0]])[0].usageID)
         let legacy=LocalModel(backend:.compatible,name:"local",servicePort:15101)
+        do {
+            let suite="glimmer.legacy-catalog."+UUID().uuidString
+            let prefs=UserDefaults(suiteName:suite)!
+            defer {prefs.removePersistentDomain(forName:suite)}
+            let bad=LocalModel(backend:.compatible,name:"mmprojF16.gguf",capabilities:["文本"],servicePort:15102)
+            let hybrid=LocalModel(backend:.compatible,name:"Qwen3-TTS-Chat",capabilities:["文本","音频"],servicePort:15101)
+            let tagged=LocalModel(backend:.external,name:"mmproj-F16.gguf:latest",capabilities:["文本"])
+            let disk=LocalModel(backend:.ollama,name:"Qwen4-DFlash2-draft-Q8_0.gguf:Q8_0")
+            let custom=LocalModel(backend:.compatible,name:"mmproj-F16.gguf@my-chat",servicePort:15101)
+            prefs.set(try JSONEncoder().encode([bad,tagged,disk,legacy,hybrid,custom]),forKey:"modelCatalog")
+            prefs.set(ModelLibrary.version-1,forKey:"modelCatalogVersion")
+            prefs.set(bad.id,forKey:"lastModel")
+            let library=ModelLibrary(prefs)
+            let restored=library.restore()
+            precondition(!library.hasCatalog && restored?.models==[legacy,hybrid,custom] && restored?.selected==legacy)
+            precondition(prefs.array(forKey:"apiPorts") as? [Int]==[15101,15102])
+            prefs.removeObject(forKey:"modelCatalog")
+            prefs.set(try JSONEncoder().encode(tagged),forKey:"lastSelection")
+            precondition(library.restore()==nil)
+        }
         let upgraded=endpoints([apiModels[0]],previous:[legacy])
         precondition(endpoints([apiModels[1]],previous:upgraded)[0].usageID==legacy.usageID)
         precondition(moved.usageID != endpoints([["id":"local","servicePort":15102,"owned_by":"other"]])[0].usageID)

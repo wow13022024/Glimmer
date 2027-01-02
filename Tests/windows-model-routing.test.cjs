@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {alias,localCatalog,localTarget,effortOptions,applyReasoning}=require('../Windows/model-routing.cjs');
 
 test('Agent-Helper 按实际能力复制本机分组，过滤私有数据，不切换模型',()=>{
-    const {agentConnectionText,openCodeRows}=require('../Windows/model-routing.cjs');
+    const {agentConnectionText,openCodeRows,Invalid}=require('../Windows/model-routing.cjs');
     const a={id:'a',name:'owner/qwen4:35b',backend:'GGUF',path:'C:\\private\\weights',apiKey:'token-secret'};
     const b={id:'b',name:'canvas',backend:'Diffusers',imageMode:'edit'};
     const twin={id:'c',name:'Twin',backend:'GGUF'};
@@ -15,6 +15,11 @@ test('Agent-Helper 按实际能力复制本机分组，过滤私有数据，不�
     const mixed=copy();
     for (const field of ['glimmer-windows','Glimmer · Windows','Glimmer One','context_length','group_id','写入并验证配置','保留其他服务','text_model','/v1/opencode.json'])
         assert.ok(mixed.includes(field),field);
+    assert.match(mixed,/Responses[^。]*原始模型 ID[^。]*不传 text_model/);
+    assert.match(mixed,/Chat Completions[^。]*Glimmer One[^。]*text_model/);
+    assert.equal(localTarget(state,'/v1/responses',{model:a.name,input:'Hi'}),a);
+    assert.throws(()=>localTarget(state,'/v1/responses',{model:alias,text_model:a.name,input:'Hi'}),Invalid);
+    assert.equal(localTarget(state,'/v1/chat/completions',{model:alias,text_model:a.name}),a);
     assert.ok(mixed.includes('11744/v1/images/edits') && mixed.includes('owner/qwen4:35b'));
     assert.doesNotMatch(mixed,/token-secret|private|Twin|images\/generations/);
     assert.equal(state.one,false);
@@ -84,6 +89,22 @@ test('OpenCode 图片工具按原始 ID 绑定，避开对话模型与重名，�
     state.models=[text,{...a,name:'editor',imageMode:'edit'}];
     state.selected=text;
     assert.equal(provider().models,undefined);
+});
+
+test('OpenCode 图片配置保留括号目录名，仍过滤私有 ID 和配置表达式',()=>{
+    const {openCodeConfig,agentConnectionText}=require('../Windows/model-routing.cjs');
+    const pictures=['Qwen-Image-Turbo (1)','owner/Qwen-Image [8bit]','[8bit] Qwen-Image'].map(name=>({id:name,name,backend:'Diffusers',imageMode:'both'}));
+    const state={selected:pictures[0],models:[...pictures],one:true};
+    assert.ok(!agentConnectionText(11744,state).includes(pictures[0].name));
+    for (const name of ['C:/private/model (1)','model [8bit] {env:SECRET}','x({file:private})','ip:secret@host (1)'])
+        state.models.push({...pictures[0],id:name,name});
+    const tools=openCodeConfig(11744,state).providers['glimmer-windows'].models;
+    assert.deepEqual(Object.keys(tools).sort(),['Glimmer One Image',...pictures.map(m=>m.name)].sort());
+    for (const item of pictures) {
+        const tool=tools[item.name];
+        assert.equal(tool.body.image_model,item.name);
+        assert.equal(localTarget(state,'/v1/images/generations',{model:tool.modelID,...tool.body,prompt:'test'}),item);
+    }
 });
 
 test('本机 Agent 汇总不同模型的工具与思考能力，单项、详情和网络列表按各自范围返回',()=>{
@@ -321,6 +342,29 @@ test('One 按实际上下文、内存与历史速度选模，保持会话和备�
     }
 });
 
+test('One 当前未选择思考模型时只报告一致的档位，保留每个模型的独立选择',()=>{
+    const a={id:'a',name:'A',backend:'GGUF',reasoningLevels:['low','high']};
+    const b={...a,id:'b',name:'B'};
+    const photo={id:'p',name:'photo',backend:'Diffusers',imageMode:'strength'};
+    const plain={id:'c',name:'plain',backend:'GGUF',capabilities:['文本']};
+    const state={selected:photo,models:[a,b,photo,plain],one:true,recent:['b'],reasoningChoice:m=>m===a?'high':'low'};
+    const one=()=>localCatalog(state,false,alias,{agent:true})[0];
+    assert.equal(localTarget(state,'/v1/chat/completions',{model:alias,messages:[{role:'user',content:'Hi'}]}),b);
+    for (const selected of [photo,plain]) {
+        state.selected=selected;
+        const rows=localCatalog(state,false,undefined,{agent:true});
+        assert.deepEqual(one().reasoning_levels,['low','high']);
+        assert.equal(one().reasoning_effort,undefined);
+        assert.equal(rows[0].reasoning_effort,undefined);
+        assert.deepEqual(rows.filter(r=>['A','B'].includes(r.id)).map(r=>r.reasoning_effort),['high','low']);
+    }
+    state.selected=b;
+    assert.equal(one().reasoning_effort,'low');
+    state.selected=photo;
+    state.reasoningChoice=()=>'high';
+    assert.equal(one().reasoning_effort,'high');
+});
+
 test('One 仅公布可共用的思考档位，不伪造默认选择或影响单模型',()=>{
     const {openCodeRows}=require('../Windows/model-routing.cjs');
     const a={id:'a',name:'A',backend:'GGUF',reasoningLevels:['none','low','high']};
@@ -362,6 +406,27 @@ test('只有客户端显式要求思考时才引导 One 选模，模型偏好不
     state.models.pop();
     assert.deepEqual(list().map(m=>m.id),[alias,'t','s']);
     assert.deepEqual(list()[0].architecture.input_modalities,['text','file']);
+});
+
+test('One 选中明确不支持思考的工具模型时仅剔除思考参数，保留点名和能力未知请求',()=>{
+    const a={id:'a',name:'thinker',backend:'GGUF',reasoningLevels:['low','high']};
+    const b={id:'b',name:'worker',backend:'GGUF',capabilities:['文本','工具'],reasoningLevels:[]};
+    const state={selected:a,models:[a,b],one:true,ready:true,recent:[]};
+    const chat='/v1/chat/completions';
+    const base={model:alias,messages:[{role:'user',content:'Hi'}],tool_choice:'required',max_tokens:32};
+    const body={...base,reasoning_effort:'low',thinking_budget:8,chat_template_kwargs:{enable_thinking:true,reasoning_effort:'low',other:1}};
+    const target=localTarget(state,chat,body);
+    assert.equal(target,b);
+    assert.equal(applyReasoning(body,target,chat,'auto',true),undefined);
+    assert.deepEqual(body,{...base,chat_template_kwargs:{other:1}});
+    for (const [route,fields] of [['/v1/responses',{reasoning:{effort:'low'}}],['/api/chat',{think:'low'}],
+        ['/api/generate',{think:true}], [chat,{reasoning_effort:'low',enable_thinking:true,thinking:{type:'enabled'},chat_template_kwargs:{reasoning_effort:'low'}}]]) {
+        for (const [model,one] of [[b,false],[{...b,reasoningLevels:undefined},true],[b,true]]) {
+            const input=structuredClone(fields);
+            applyReasoning(input,model,route,'auto',one);
+            assert.deepEqual(input,one && model===b ? {}:fields);
+        }
+    }
 });
 
 test('思考强度至少需要两种可调档位，只有开关或固定值也保持开启',()=>{

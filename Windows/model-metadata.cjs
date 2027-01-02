@@ -21,6 +21,7 @@ const apiLabels=new Map([['llama.cpp','llama.cpp'],['koboldcpp','KoboldCpp'],['v
 const cleanName = name => typeof name === 'string' && !!name.trim() &&
     !/([:-]cloud|:cloud-.+)$/i.test(name) && !/[\p{Cc}\p{Bidi_Control}]/u.test(name);
 const engineIDs=new Set(rules.engineIdentifiers);
+const nonTextContextPrefixes=new Set(rules.nonTextContextPrefixes);
 const engineBuildSuffix=new RegExp(rules.engineBuildSuffix);
 function isEngineName(value) {
     if (typeof value!=='string') return false;
@@ -37,7 +38,7 @@ function quantLabel(value) {
     const tag=value.toUpperCase();
     // Keep custom engine labels intact. Only canonicalize recognized quantizations.
     if (tag.match(quantization)?.[0]!==tag) return tag;
-    return (rules.precisionAliases?.[tag] ?? tag).replace(/^([2-8])[-_ ]?BIT$/,'$1bit').replace(/[- ]/g,'_')
+    return (rules.precisionAliases?.[tag] ?? tag).replace(/^([2-8]|[1-8]\.\d+)[-_ ]?BITS?$/,'$1bit').replace(/[- ]/g,'_')
         .replace(/([2-8])_BIT(?=$|_)/,'$1BIT')
         .replace(/^(.+)_(AWQ|GPTQ|EXL2|HQQ|BNB)$/,'$2_$1')
         .replace(/(I?Q[1-8])_?(K)(?:_?(X{0,3}[SML]))?$/,(_,q,k,size)=>q+'_K'+(size?'_'+size:''))
@@ -45,9 +46,7 @@ function quantLabel(value) {
         .replace(/^UD_/,'UD-').replace(/^GSQ_RCO_/,'GSQ-RCO-');
 }
 function quantizationLeaf(name) {
-    return path.win32.basename(name).replace(markerGroups,(all,group)=>{
-        return groupMarkers(group,isTechnical).length ? all:' ';
-    });
+    return path.win32.basename(name).replace(markerGroups,(_,group)=>'['+groupMarkers(group,isTechnical).join(',')+']');
 }
 function nameQuant(name) {
     const tag=quantizationLeaf(name).match(quantization)?.[0];
@@ -69,10 +68,13 @@ const container=v=>typeof v==='string' && /^(?:gguf|mlx|safetensors|onnx)$/i.tes
 const exactQuant=v=>typeof v==='string' && v.match(quantization)?.[0]===v ? quantLabel(v):null;
 const variantWords=new Set(variants.flatMap(([,words])=>words));
 const isTechnical=word=>variantWords.has(variantWord(word.toLowerCase())) || container(word) || exactQuant(word);
+// Omni keeps its language model under the thinker. Never use the vision, audio or talker config.
+function textConfigs(info) {
+    return [info.text_config,info.thinker_config?.text_config].filter(config=>config && typeof config==='object' && !Array.isArray(config));
+}
 // Display metadata only. A precision name never enables a runtime or changes the engine ID.
 function configuredQuant(info) {
-    for (const scope of [info,info.text_config]) {
-        if (!scope) continue;
+    for (const scope of [info,...textConfigs(info)]) {
         const label=precisionLabel(quantSpec(scope.quantization),quantSpec(scope.quantization_config));
         if (label) return label;
     }
@@ -149,15 +151,19 @@ function precisionLabel(declared,named) {
 function contextLimit(info) {
     if (!info) return null;
     const arch=info['general.architecture'];
-    if (typeof arch==='string' && validLimit(info[arch+'.context_length'])) return info[arch+'.context_length'];
+    if (typeof arch==='string' && !nonTextContextPrefixes.has(arch.toLowerCase()) &&
+        validLimit(info[arch+'.context_length'])) return info[arch+'.context_length'];
     function fields(config) {
         return rules.contextFields.map(key=>key==='meta.n_ctx_train' ? config.meta?.n_ctx_train:config[key]).find(validLimit);
     }
-    const text=info.text_config && fields(info.text_config);
-    if (text) return text;
+    for (const text of textConfigs(info)) {
+        const limit=fields(text);
+        if (limit) return limit;
+    }
     if (typeof arch!=='string') {
         const keys=Object.keys(info).filter(k=>/^[^.]+\.context_length$/.test(k));
-        if (keys.length===1 && validLimit(info[keys[0]])) return info[keys[0]];
+        if (keys.length===1 && !nonTextContextPrefixes.has(keys[0].split('.')[0].toLowerCase()) &&
+            validLimit(info[keys[0]])) return info[keys[0]];
     }
     return fields(info) ?? null;
 }
@@ -171,7 +177,16 @@ function modelLeaf(value) {
     if (parts.at(-2)==='snapshots' && parts.at(-3)?.startsWith('models--')) return parts.at(-3).split('--').at(-1);
     return parts.at(-1) || '';
 }
-const isNonChatName=value=>typeof value==='string' && nonChatPattern.test(modelLeaf(value).trim().replaceAll(' ','-'));
+const ggufAuxiliary=new RegExp(rules.ggufAuxiliaryPattern || '(?!)','i');
+// A hybrid model can override a name hint, but a projector or draft is never a standalone model.
+function isNonChatName(value,hasChat=false) {
+    if (typeof value!=='string') return false;
+    let name=modelLeaf(value).trim().replaceAll(' ','-');
+    // Only remove standard file tags for this check. Custom aliases and the wire ID stay intact.
+    const tag=name.match(/^(.+\.gguf)(?::latest|[:@]([^:@]+))$/i);
+    if (tag && (!tag[2] || exactQuant(tag[2]))) name=tag[1];
+    return ggufAuxiliary.test(name) || (!hasChat && nonChatPattern.test(name));
+}
 const nonChatTasks=new Set(rules.nonChatTasks),chatHints=new Set(rules.chatHints),engineTasks=new Set(rules.engineTasks);
 const taskKey=value=>typeof value==='string' ? value.trim().toLowerCase().replaceAll('_','-'):'';
 const engineRole=value=>engineTasks.has(taskKey(value));
@@ -191,24 +206,33 @@ function supportsChat(item,name=item?.id,requireChatHint=false) {
             if (enabled===false && chatHints.has(taskKey(key))) blocked=true;
         }
     }
-    if (blocked) return active.some(v=>chatHints.has(taskKey(v)));
-    // A repository's pipeline tag or name can describe only one capability of a hybrid model.
-    if (requireChatHint || excluded(item?.pipeline_tag) || (!output && active.some(excluded)) || isNonChatName(name) ||
-        isNonChatName(item?.display_name) || isNonChatName(item?.alias_of) || isNonChatName(item?.root)) {
-        return [item?.type,item?.task,item?.pipeline_tag,...active].some(v=>chatHints.has(taskKey(v)));
-    }
-    return true;
+    const chat=v=>chatHints.has(taskKey(v));
+    if (blocked && !active.some(chat)) return false;
+    // "text" may describe the input to a speech synthesizer. Look for an actual generation capability.
+    const hints=[item?.type,item?.task,item?.pipeline_tag,...active];
+    const generates=hints.some(v=>chat(v) && taskKey(v)!=='text');
+    if (!generates && (excluded(item?.pipeline_tag) || (!output && active.some(excluded)))) return false;
+    if (requireChatHint && !hints.some(chat)) return false;
+    return ![name,item?.display_name,item?.alias_of,item?.root].some(v=>isNonChatName(v,generates));
 }
 
 // The language layers can differ from vision, draft weights and KV cache precision.
 const languageLayer=new RegExp(rules.languageLayerPattern);
 function layerPrecisions(info) {
     // A default MLX mode may coexist with a complete per-layer quantization_config.
-    for (const q of [info.quantization,info.quantization_config,info.text_config?.quantization,info.text_config?.quantization_config]) {
-        const result=mixedLayers(q?.quantization ?? q,true);
-        if (result) return result;
+    for (const scope of [info,...textConfigs(info)]) {
+        let result;
+        for (const q of [scope.quantization,scope.quantization_config]) {
+            result=mixedLayers(q?.quantization ?? q,true);
+            if (result) break;
+        }
+        result??=mixedLayers(scope);
+        if (!result) continue;
+        // A nested map may refine an explicit export label, never contradict it.
+        const label=scope!==info && metadataPrecision(info,false);
+        if (label && !result.some(value=>precisionLabel(label,value)!==label || precisionLabel(value,label)===label)) return;
+        return result;
     }
-    return mixedLayers(info);
 }
 function mixedLayers(settings,allowInline=false) {
     // MLX stores per-layer mode overrides alongside the default mode.
@@ -531,4 +555,4 @@ function entry(backend, name, file = '', size = 0) {
     return readMetadata({id,backend,name,path:file,size:Number(size)||0,capabilities:[]});
 }
 
-module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,runtimeCapabilities,chatTemplate,capabilityFlag,reasoningOrder,reasoningLevels,defaultReasoningLevel,readMetadata,rules,entry,entryID,cleanName,isEngineName,modelLeaf,isNonChatName,engineRole,supportsChat,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};
+module.exports={OL,LIVE,LM,GG,API,ST,apiLabels,managed,features,runtimeCapabilities,chatTemplate,capabilityFlag,reasoningOrder,reasoningLevels,defaultReasoningLevel,readMetadata,rules,entry,entryID,cleanName,isEngineName,modelLeaf,isNonChatName,ggufAuxiliary,engineRole,supportsChat,validModelTitle,key,validLimit,contextLimit,nameQuant,exactQuant,configuredQuant,detectTags};

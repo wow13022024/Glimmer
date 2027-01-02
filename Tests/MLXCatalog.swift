@@ -127,6 +127,9 @@ func checkMLXCatalog() throws {
     precondition(endpoints.map(\.name)==["tools","vision","text"])
     precondition(endpoints.map(\.capabilities)==[["文本","视觉","工具"],["文本","视觉"],["文本"]])
     let fixtures=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:"Tests/model-capabilities.json"))) as! [String:[[Any]]]
+    for row in fixtures["contextLimits"]! {
+        precondition(Catalog.contextLimit(row[1] as? Object)==row[2] as? Int,row[0] as! String)
+    }
     for row in fixtures["reasoningLevels"]! {
         var item=LocalModel(backend:.compatible,name:row[0] as! String)
         item.readMetadata(row[1] as! Object)
@@ -185,6 +188,16 @@ func checkMLXCatalog() throws {
         ["key":"vectors","type":"llm","task":"embedding"],["key":"video-worker","type":"llm","output_modalities":["video"]],
         ["key":"broken","type":"llm","state":["value":" FAILED "]]]
     precondition(Catalog.serviceModels(.studio,["models":studioRows]).map(\.name)==["MLX"])
+    let admission=fixtures["catalogAdmission"]!
+    for (backend,field) in [(Backend.external,"name"),(.studio,"key"),(.compatible,"id")] {
+        let rows=admission.map { row in
+            (row[1] as! Object).merging([field:row[0],"size":512,"size_bytes":512,"servicePort":14217,"type":"llm"]){a,_ in a}
+        }
+        let names=Catalog.serviceModels(backend,["models":rows]).map(\.name)
+        precondition(names==admission.filter{$0[2] as! Bool}.map{$0[0] as! String},"\(backend): \(names)")
+    }
+    precondition(Catalog.ollamaCompletion([:],listing:false))
+    precondition(!Catalog.ollamaCompletion(["capabilities":["embedding"]],listing:false))
     let quantized=LocalModel(backend:.mlx,name:"qwen4-35b-a3b-mlx-4bit",notes:["4bit"])
     let service=LocalModel(backend:.ollama,name:"qwen4:35b-a3b-dflash2-nvfp4")
     precondition(quantized.title=="Qwen4 35B-A3B" && quantized.title==service.title)

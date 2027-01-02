@@ -146,6 +146,7 @@ test('同次扫描只读取一次 Ollama 共享权重头，保留各标签的身
     const info=JSON.stringify({capabilities:['completion','vision']});
     write('repo/blobs/sha256-'+'b'.repeat(64),info);
     alias.config={digest:'sha256:'+'b'.repeat(64),size:info.length};
+    write('repo/manifests/registry.ollama.ai/library/mmproj-F16.gguf/latest',JSON.stringify(alias));
     for (let i=0;i<8;i++) write(tag+'vision'+i,JSON.stringify(alias));
     alias.layers[0].size++;
     write(tag+'bad-size',JSON.stringify(alias));
